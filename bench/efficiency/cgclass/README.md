@@ -24,9 +24,8 @@ valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=/tmp/cg.js /tmp/
 `<work>/json/input.jsonl` is the input the comparison harness makes in its
 build phase: from this repository's root, run
 `lsc run <harness folder> -- --phase build --work <work>`, where
-`<harness folder>` is bench/efficiency/compare in the private repository
-that now holds the harness, outside the public copy
-(bench/efficiency/README.md, item 1).
+`<harness folder>` is the comparison harness's folder (not in the public
+copy; bench/efficiency/README.md, item 1).
 
 ## Run
 

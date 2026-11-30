@@ -137,7 +137,7 @@ are steadier.
 
 ## Decisions
 
-Each is a language or toolchain choice the CEO may veto; each says what
+Each is a language or toolchain choice the maintainers may veto; each says what
 else was weighed.
 
 1. Names from hashes, not from order (src/codegen/compact.rs). A renamed

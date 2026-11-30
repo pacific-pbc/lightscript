@@ -144,7 +144,7 @@ fn check[fs.read, log](release_ms: int) -> null | IoError | catalog_web.ReleaseE
   new <= fs.readText("catalog.json")
   r = catalog_web.releaseCheck(old!, new!, "1.4.0", "1.5.0", release_ms)!
   for line in r.lines():
-    _ <= log.out(line)
+    log(line)
   null
 ```
 

@@ -2320,7 +2320,7 @@ fn main[args, fs, log]() -> null | IoError:
     now input = input + line
     now lines = lines.add(1, saturate)
   await fs.writeText(path, input)!
-  _ <= log.out("bytes=" + input.length().text() + " lines=" + lines.text())
+  log("bytes=" + input.length().text() + " lines=" + lines.text())
   null
 ```
 
@@ -2419,7 +2419,7 @@ fn main[args, fs, log]() -> null | IoError:
 fn main[args, fs, clock, log]() -> null | IoError:
   arguments = args.list()
   text <= fs.readText(arguments.get(0) ?: "/etc/hostname")!
-  _ <= log.out(clock.nowMs().text() + " " + text.length().text())
+  log(clock.nowMs().text() + " " + text.length().text())
   null
 ```
 

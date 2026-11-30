@@ -14,13 +14,13 @@ import lsc/store
 fn pullOnce[fs, clock, log](dir: str) -> int in 0..255:
   got <= store.takeLock(dir + "/.pull.flock", "pull")
   if got is store.Busy:
-    _ <= log.out("busy: " + store.holderWords(got.holder))
+    log("busy: " + store.holderWords(got.holder))
     return 75
   if got is IoError:
-    _ <= log.err("take the lock: " + got.message)
+    log.error("take the lock: " + got.message)
     return 1
   if left := got.left_by:
-    _ <= log.out("took over from " + store.holderWords(left) + ", which was killed")
+    log("took over from " + store.holderWords(left) + ", which was killed")
   // ... the work ...
   _ <= store.releaseLock(got)
   0

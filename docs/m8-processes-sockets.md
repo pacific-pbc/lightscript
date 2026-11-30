@@ -501,7 +501,7 @@ fn main[proc, log]() -> null | IoError:
   o = out!
   if o.status != 0: return IoError(message: "git failed")
   head = o.stdout.text()
-  if head is String: log.out(head.trim())
+  if head is String: log(head.trim())
   null
 ```
 
@@ -807,7 +807,7 @@ error that names it.
       ```
       p <= proc.start(wrapper, args: [job], contain: true)
       if p is UnsupportedError:
-        _ <= log.err("no containment here: " + p.message)
+        log.error("no containment here: " + p.message)
       ...
       now p.kill()
       _ <= p.wait(timeout_ms: grace)

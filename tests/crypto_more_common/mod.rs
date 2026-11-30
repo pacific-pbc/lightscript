@@ -11,7 +11,7 @@
 /// struct fields `hash` and `uuid`, a parameter, a `for` variable, a
 /// closure's parameter and an `if ... :=` binding named `hkdf`, and locals
 /// `hash` and `uuid` with methods called on them. A root `fn hash` and
-/// another module's `pub fn hash` are built-in names now (the CEO's Q2),
+/// another module's `pub fn hash` are built-in names now (the maintainers' Q2),
 /// so this is the program as `lsc fix` leaves `OWN_ITEMS`, with
 /// `myHash`; a module named `uuid` and an import bound as `hmac`, which
 /// `lsc fix` does not rename, are `ids` and `sha`.

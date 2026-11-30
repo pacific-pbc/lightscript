@@ -401,7 +401,7 @@ fn complete_fits_its_budget() {
 }
 
 /// No example of the complete doc lists `log` in `main` without a `log.`
-/// call: `lsc check` gives no warning for a `log` that a `print` stands beside, and such an
+/// or bare `log(` call: `lsc check` gives no warning for a `log` that a `print` stands beside, and such an
 /// example taught models to add `[log]` and swap a `--dev` program's
 /// `print` for `log.out` (79 of 146 first tries on Qwen with v1).
 #[test]
@@ -417,9 +417,14 @@ fn complete_examples_list_log_in_main_only_where_they_use_it() {
                 .and_then(|rest| rest.split_once(']'))
                 .is_some_and(|(caps, _)| caps.split(',').any(|c| c.trim() == "log"))
         });
-        if lists_log && !block.body.contains("log.") {
+        // A bare `log(x)` (`log.info(x)`) is a call of `log` too, as
+        // `log.error(x)` is: not `math.log(x)` or a name that ends in `log`.
+        let calls_bare_log = block.body.match_indices("log(").any(|(at, _)| {
+            !block.body[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        });
+        if lists_log && !block.body.contains("log.") && !calls_bare_log {
             wrong.push(format!(
-                "{}:{}: `main` lists `log` and nothing calls `log.`: drop it",
+                "{}:{}: `main` lists `log` and nothing calls `log.` or `log(`: drop it",
                 block.doc, block.line
             ));
         }

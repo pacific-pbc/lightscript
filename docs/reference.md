@@ -9,7 +9,7 @@ the checker knows is not named on this page. For a short tour by example,
 read `lsc doc guide` (docs/lightscript.md).
 
 1. Run a program with `lsc run main.lsc`, or `lsc run dir/` for a
-   directory of `.lsc` files. It writes output with `_ <= log.out(x)` in
+   directory of `.lsc` files. It writes output with `log(x)` in
    `fn main[log]()`. `print(x)` needs a dev build: `lsc run --dev main.lsc`.
 2. Use a package from `lib/` with `import lsc/json`. It needs no flag, as
    long as the program has no `package.lsc`.
@@ -39,9 +39,9 @@ fn greet(first_name: str) -> str:
   "hello, " + first_name
 
 fn main[log]():
-  _ <= log.out(greet("ada"))
-  _ <= log.out(42)
-  if true: _ <= log.out("one line")
+  log(greet("ada"))
+  log(42)
+  if true: log("one line")
 ```
 
 ```output
@@ -53,16 +53,16 @@ one line
 1. `fn main` is the entry point. Its capabilities go in `[...]` before the
    parameters.
 2. The last expression of a block is its value. `return x` also works.
-3. `_ <= log.out(x)` writes a number, bool or str to stdout and needs
-   `log`. The write waits and gives `null | IoError`, its error when the
-   write fails; `_ <=` drops it on purpose, and `await log.out(x)!`
-   passes it up. The levels are plain statements like `print(x)`, with
-   no value and no wait: `log.info(x)`, or `log(x)` for short, writes
-   `log.out`'s line, and `log.warn(x)` and `log.error(x)` `log.err`'s; a
-   failed one makes the exit status nonzero (item 6). A plain
-   `log.debug(x)` is one too.
-   `log.err(x)` writes to stderr. For a List or a struct, build a str
-   first, or write `log.debug(x)`: any value that holds data, as `print`
+3. `log(x)` writes a number, bool or str to stdout and needs `log`. It
+   is `log.info(x)` for short, and like `print(x)` it is a plain
+   statement, with no value and no wait; a failed one makes the exit
+   status nonzero (item 6). `log.warn(x)` and `log.error(x)` write to
+   stderr the same way, and a plain `log.debug(x)` is one too.
+   `log.out(x)` and `log.err(x)` write the same lines but wait and give
+   `null | IoError`, the write's error: `_ <= log.out(x)` drops it on
+   purpose, and `await log.out(x)!` passes it up. For a List or a
+   struct, build a str first, or write `log.debug(x)`: any value that
+   holds data, as `print`
    shows it, to stderr, in any build. `debugText(x)` gives that line as a
    str, in any build and with no capability: `debugText([1, 2])` is
    `[1, 2]`. A str alone is itself, as `print` writes it, and in quotes
@@ -381,13 +381,13 @@ b2true
       1. A branch written for the error is one that `is` tests chose and
          where `v` can hold only errors: the then-branch of
          `v is IoError` (as a polling loop's `if v is TimedOutError: continue`,
-         or `if v is IoError: _ <= log.out(v.message)`, which logs and goes
+         or `if v is IoError: log(v.message)`, which logs and goes
          on), the `else:` of `v is Bytes`, also at the end of an `elif`
          chain, an `| is IoError:` arm, or an `| else:` arm after the
          success arms. An `else:` whose only line is an `if` is an
          `elif`.
       2. Testing only the success type handles nothing: with
-         `if v is Bytes: _ <= log.out(v.length())` and no `else:`, a read that
+         `if v is Bytes: log(v.length())` and no `else:`, a read that
          keeps failing goes round forever, so it is an error. Nor does an
          `is` used as a value (`seen = v is IoError`), an `elif` with no
          `else:` after `v is Bytes`, or a test that may not run, as one
@@ -523,12 +523,12 @@ b2true
      for x in xs:
        if x < 0:
          cpu.cold:
-           _ <= log.err("negative: " + x.text())
+           log.error("negative: " + x.text())
        now sum = sum.add(x, saturate)
      sum
 
    fn main[log]():
-     _ <= log.out(total([3, -1, 4]).await)
+     log(total([3, -1, 4]).await)
    ```
 
    ```output
@@ -646,7 +646,7 @@ fn main[log]():
       method, or give or take a task or a `Seq` through its block.
    6. Inside `( )`, `[ ]`, a call's arguments, a `~` group's lines or
       `${...}`, a block call may stand anywhere, as an argument, an item
-      or an operand: `log.out(q.collect(): n => n.upper())`,
+      or an operand: `log(q.collect(): n => n.upper())`,
       `[q.first(): r => r.id, 0]`, `(q.collect(): n =>
       n.upper()).join(", ")`. Its block is one statement that starts on
       the call's line and ends where a closure's body ends: at the `,`,
@@ -721,7 +721,7 @@ fn main[log]():
       "unexpected indent": end the line above with `:` to open a block,
       or wrap a chain in `( )` to continue it.
    7. Inside brackets (item 4.6), a receiver block holds one item or
-      statement too, as `log.out(page("Menu"): title => .li(title))`.
+      statement too, as `log(page("Menu"): title => .li(title))`.
    8. After a `.` item's own block, as `.ul:` and its lines, the next `.`
       line is the next item. After any other statement's block call on
       indented lines, it is a chain line (item 4.7), which the checker
@@ -761,8 +761,8 @@ fn here() -> str: callerLocation()
 fn whereFrom(at: str) -> str: here(at)
 
 fn main[log]():
-  _ <= log.out(here().endsWith(":6"))
-  _ <= log.out(whereFrom("elsewhere.lsc:3"))
+  log(here().endsWith(":6"))
+  log(whereFrom("elsewhere.lsc:3"))
 ```
 
 ```output
@@ -794,21 +794,21 @@ fn main[log]():
   let total = 0
   each([1, 2, 3]): x =>
     now total = total.add(x, saturate)
-  _ <= log.out(total)
+  log(total)
   y = twice(2): n => n.min(4) + 1
-  _ <= log.out(y)
-  _ <= log.out(firstOver([1, 5, 7], 4))
+  log(y)
+  log(firstOver([1, 5, 7], 4))
   words = map([1, 2]): n =>
     n.text() + "!"
-  _ <= log.out(words.join(" "))
-  _ <= log.out((map([3, 4]): n => n.text()).join("+"))
+  log(words.join(" "))
+  log((map([3, 4]): n => n.text()).join("+"))
   ys: List<int in 0..9> = [1, 2, 3, 4]
   for i in ys:
     each([2]): x =>
       // `continue` reaches the `for` around the call.
       if x == i: continue
     if i == 3: break
-    _ <= log.out(i)
+    log(i)
 ```
 
 ```output
@@ -861,9 +861,9 @@ fn main[log]():
         .li(drink)
     if drinks.length() > 1:
       .li(title + " ends")
-  _ <= log.out(html)
-  _ <= log.out(query(["a", "b"]) catch "empty")
-  _ <= log.out(query(["a", ""]) catch "empty")
+  log(html)
+  log(query(["a", "b"]) catch "empty")
+  log(query(["a", ""]) catch "empty")
 ```
 
 ```output
@@ -930,7 +930,7 @@ fn area(width: int in 0..100, height: int in 0..100) -> int:
   width * height
 
 fn main[log]():
-  _ <= log.out(area(width: 3, 4))
+  log(area(width: 3, 4))
 // error: an argument without a label cannot follow a labeled one
 // fix: `area(width: 3, height: 4)`, or `area(3, 4)`
 ```
@@ -940,7 +940,7 @@ fn area(width: int in 0..100, height: int in 0..100) -> int:
   width * height
 
 fn main[log]():
-  _ <= log.out(area(3, heigth: 4))
+  log(area(3, heigth: 4))
 // error: unexpected argument label `heigth`
 // fix: `height:`, as the help line says
 ```
@@ -950,11 +950,11 @@ fn area(width: int in 0..100, height: int in 0..100) -> int:
   width * height
 
 fn noted[log](name: str, value: int in 0..100) -> int in 0..100:
-  _ <= log.out(name)
+  log(name)
   value
 
 fn main[log]():
-  _ <= log.out(area(height: noted("height", 4), width: noted("width", 3)))
+  log(area(height: noted("height", 4), width: noted("width", 3)))
 // error: `area` takes `width` before `height`: write its labels in that order here
 // fix: `area(width: noted("width", 3), height: noted("height", 4))`, or bind each value to a name on the line before
 ```
@@ -1014,7 +1014,7 @@ fn area(width: int in 0..100, height: int in 0..100) -> int:
   width * height
 
 fn main[log]():
-  _ <= log.out(area~ 3, 4)
+  log(area~ 3, 4)
 // error: `~` ends its line: on one line, write `area(3, 4)`
 // fix: `area(3, 4)`, or `area~` with one argument per line below it
 ```
@@ -1027,7 +1027,7 @@ fn main[log]():
   x = area(3, 4) + area~
     1
     2
-  _ <= log.out(x)
+  log(x)
 // error: a `~` group stands at the head of a line; here, write `area(` and `)`
 // fix: `area(1, 2)`, or bind the group to a name on the lines before
 ```
@@ -1106,7 +1106,7 @@ fn box(width: int in 0..10, height: int in 0..10) -> str:
   f'${width}x${height}'
 
 fn main[log]():
-  _ <= log.out(box(width: 3))
+  log(box(width: 3))
 // error: the call of `box` has no argument for `height`
 // fix: `box(width: 3, height: 1)`, or give `height` a default: `height: int in 0..10 = 1`
 ```
@@ -1776,7 +1776,7 @@ type Dependent = .destroy | .nullify
 
 fn main[log]():
   d: Dependent = .destory
-  _ <= log.out(d.text())
+  log(d.text())
 // error: `Dependent` has no case `.destory`
 // fix: `.destroy`, which the help line names.
 ```
@@ -1786,7 +1786,7 @@ type Effect = .read | .write
 
 fn main[log]():
   e = .read
-  _ <= log.out(e.text())
+  log(e.text())
 // error: `.read` names a case, but no type with cases is expected here
 // fix: `e = Effect.read`, or `e: Effect = .read`.
 ```
@@ -1800,7 +1800,7 @@ fn score(e: Effect) -> int:
     | == .write: 2
 
 fn main[log]():
-  _ <= log.out(score(.read))
+  log(score(.read))
 // error: `if` does not handle `.destructive`
 // fix: add `| == .destructive: 3`, or end with `| else: 0`.
 ```
@@ -1833,15 +1833,15 @@ fn total<T fits Shape>(x: T) -> int:
   x.area()
 
 fn main[log]():
-  _ <= log.out(Pair(first: 1, second: "one").second)
-  _ <= log.out(firstOf([4, 5]) ?: 0)
-  _ <= log.out(total(Rect(w: 2, h: 3)))
+  log(Pair(first: 1, second: "one").second)
+  log(firstOf([4, 5]) ?: 0)
+  log(total(Rect(w: 2, h: 3)))
   shapes: List<Shape> = [Sq(side: 4) as Shape, Sq(side: 1) as Shape]
-  _ <= log.out(shapes.length())
+  log(shapes.length())
   one = Sq(side: 3) as Shape
-  if one is Sq: _ <= log.out(one.side)
+  if one is Sq: log(one.side)
   rect = one as Rect
-  if rect is null: _ <= log.out("null")
+  if rect is null: log("null")
 ```
 
 ```output
@@ -1999,7 +1999,7 @@ fn openRecords<T>(d: str) -> Records<T>:
 
 fn main[log]():
   r = openRecords<State>("x")
-  _ <= log.out(r.dir)
+  log(r.dir)
 // error: `openRecords<State>(...)`: LightScript has no explicit type arguments at a call
 // fix: `r: Records<State> = openRecords("x")`
 ```
@@ -2047,8 +2047,8 @@ fn start<C: Component<S, M> + Equal, S, M>(c: C) -> Live<C, S, M>:
 
 fn main[log]():
   live = start(Counter(name: "a"))
-  _ <= log.out(live.up())
-  _ <= log.out(live.props == Counter(name: "a"))
+  log(live.up())
+  log(live.props == Counter(name: "a"))
 ```
 
 ```output
@@ -2869,16 +2869,16 @@ fn area(w: int in 0..10_000, h: int in 0..10_000) -> int:
   w * h
 
 fn main[log]():
-  _ <= log.out(area(3, 4))
+  log(area(3, 4))
   big: int = 9_223_372_036_854_775_807
-  _ <= log.out(big.add(1, saturate))
-  _ <= log.out(big.add(1, checked) ?: -1)
+  log(big.add(1, saturate))
+  log(big.add(1, checked) ?: -1)
   h: int = 300
-  _ <= log.out(h.to(uint8, wrap))
-  _ <= log.out(uint32(h))
+  log(h.to(uint8, wrap))
+  log(uint32(h))
   u: uint32 = 7
-  _ <= log.out(int(u))
-  _ <= log.out(0xff.bitAnd(0x0f))
+  log(int(u))
+  log(0xff.bitAnd(0x0f))
 ```
 
 ```output
@@ -3151,7 +3151,7 @@ fn number(s: str) -> (int, int):
 
 fn main[log]():
   (v, end) = number("1234abc")
-  _ <= log.out(f'${v} ${end}')
+  log(f'${v} ${end}')
 ```
 
 ```output
@@ -3163,14 +3163,14 @@ fn main[log]():
 ```lsc
 fn main[log]():
   f = 2.5
-  _ <= log.out(f * 2.0)
-  _ <= log.out(f.to(int, round, saturate))
-  _ <= log.out(16.0.sqrt())
-  _ <= log.out(10.0.rem(3.0))
-  _ <= log.out(math.pow(2.0, 10.0))
-  _ <= log.out(7.to(float64))
+  log(f * 2.0)
+  log(f.to(int, round, saturate))
+  log(16.0.sqrt())
+  log(10.0.rem(3.0))
+  log(math.pow(2.0, 10.0))
+  log(7.to(float64))
   v = float64.fromText("1.25")
-  if v is float64: _ <= log.out(v)
+  if v is float64: log(v)
 ```
 
 ```output
@@ -3289,11 +3289,11 @@ fn wait(d: int<ms>) -> str:
 
 fn main[log]():
   size = 3_mb
-  _ <= log.out(f'${size + 4_mb} ${size * 4} ${(size * 4) / size}')
-  _ <= log.out(f'${size * 4_chicken} ${120_mib / 4_MibPerSecond}')
-  _ <= log.out(f'${2_s.to(ms)} ${1500_ms.to(s, truncate)} ${64_mb.to(mib, round)}')
-  _ <= log.out(wait(1_s.to(ms)))
-  _ <= log.out(f'${size / 1_mb} ${size > 2_mb}')
+  log(f'${size + 4_mb} ${size * 4} ${(size * 4) / size}')
+  log(f'${size * 4_chicken} ${120_mib / 4_MibPerSecond}')
+  log(f'${2_s.to(ms)} ${1500_ms.to(s, truncate)} ${64_mb.to(mib, round)}')
+  log(wait(1_s.to(ms)))
+  log(f'${size / 1_mb} ${size > 2_mb}')
 ```
 
 ```output
@@ -3336,13 +3336,13 @@ waited 1000 ms
 unit chicken
 
 fn main[log]():
-  _ <= log.out(f'${3_mb * 4_chicken}')
+  log(f'${3_mb * 4_chicken}')
 ```
 
 ```lsc-error
 // error: `+` needs one unit on both sides, and these are `int<mb>` and `int<ms>`
 fn main[log]():
-  _ <= log.out(f'${3_mb + 4_ms}')
+  log(f'${3_mb + 4_ms}')
 ```
 
 ## Money
@@ -3366,10 +3366,10 @@ fn total(lines: List<Line>) -> Money<usd> | null:
 fn main[log]():
   lines = [Line(item: "tea", price: 3.50_usd), Line(item: "cake", price: 4.25_usd)]
   sum = total(lines) ?: 0.00_usd
-  _ <= log.out(f'${sum} ${tax(sum)} ${sum.minor()} ${775 * 0.01_usd}')
-  _ <= log.out(10.00_usd.split(3).map(part => part.text()).join(", "))
-  _ <= log.out(f'${5_usd} ${500_jpy} ${1.250_kwd} ${-0.05_usd}')
-  _ <= log.out(f'${0.05_usd.mulRatio(1, 2, halfEven)} ${0.05_usd.mulRatio(1, 2, halfUp)}')
+  log(f'${sum} ${tax(sum)} ${sum.minor()} ${775 * 0.01_usd}')
+  log(10.00_usd.split(3).map(part => part.text()).join(", "))
+  log(f'${5_usd} ${500_jpy} ${1.250_kwd} ${-0.05_usd}')
+  log(f'${0.05_usd.mulRatio(1, 2, halfEven)} ${0.05_usd.mulRatio(1, 2, halfUp)}')
 ```
 
 ```output
@@ -3411,7 +3411,7 @@ fn main[log]():
 // error: `/` on `Money<usd>` can leave a fraction of a minor unit, so money has no `/`
 // fix: `x.mulRatio(1, 3, halfEven)`, or `x.split(3)` to share it out
 fn main[log]():
-  _ <= log.out(f'${10.00_usd / 3}')
+  log(f'${10.00_usd / 3}')
 ```
 
 ## Tasks, channels and services
@@ -3436,20 +3436,20 @@ fn produce(ch: Channel<int in 0..9>):
 fn main[log, task]():
   h = task fib(20)
   x <= h
-  _ <= log.out(x)
+  log(x)
   [a, b] <= [task fib(10), task fib(15)]
-  _ <= log.out(a.add(b, saturate))
+  log(a.add(b, saturate))
   ch = Channel<int in 0..9>(capacity: 4)
   p = task produce(ch)
   let total = 0
   while v <:= ch.receive():
     now total = total.add(v, saturate)
-  _ <= log.out(total)
+  log(total)
   await p
   c = Counter()
   await c.add(3)
   n <= c.add(4)
-  _ <= log.out(n)
+  log(n)
 ```
 
 ```output
@@ -3482,7 +3482,7 @@ fn main[log, task]():
    give exactly `unit`: there it is a statement, as on any other line
    ("Functions and closures", item 4.1). Inside a line,
    `call().await` waits in place and gives the result:
-   `log.out(size(p).await)`. A built-in call that waits
+   `log(size(p).await)`. A built-in call that waits
    (a file, a socket, a process, `clock.sleepMs`) must have one of them,
    and so must a call of a function of the program's own that waits
    (item 2.1) or holds `fs` or `signals` (rule S9). A plain call of one is
@@ -3932,7 +3932,7 @@ true
          sum
 
        fn main[log, cpu]():
-         _ <= log.out(checksum("abc".bytes()))
+         log(checksum("abc".bytes()))
        ```
 
        ```output
@@ -3964,8 +3964,8 @@ import geometry.{area}
 
 fn main[log]():
   p = geometry.Point(x: 2, y: 3)
-  _ <= log.out(geometry.dot(p, p))
-  _ <= log.out(area(4))
+  log(geometry.dot(p, p))
+  log(area(4))
 // file: geometry/point.lsc
 pub struct Point:
   x: int in -1000..1000
@@ -4038,8 +4038,8 @@ pub fn area(side: int in 0..1000) -> int:
 import geometry
 
 fn main[log]():
-  _ <= log.out(geometry.dot(east(), east()))
-  _ <= log.out(width())
+  log(geometry.dot(east(), east()))
+  log(width())
 // file: shapes.lsc
 import geometry
 
@@ -4065,7 +4065,7 @@ pub fn dot(a: Point, b: Point) -> int:
 
 ```lsc-error
 fn main[log]():
-  _ <= log.out(geometry.dot(east(), east()))
+  log(geometry.dot(east(), east()))
 // error: not in this file: add `import geometry` at the top of this file
 // fix: `import geometry` at the top of main.lsc; `lsc fix` adds it.
 // file: shapes.lsc
@@ -4363,16 +4363,16 @@ fn main[fs, log, clock, random, env, args]() -> null | IoError:
   r <= save[fs.under(root)](root, "hello")
   r!
   text <= fs.readTextStrict(root + "/note.txt")
-  _ <= log.out(text!)
+  log(text!)
   names <= fs.list(root)
-  for name in names!: _ <= log.out(name)
+  for name in names!: log(name)
   info <= fs.info(root + "/note.txt")
-  _ <= log.out(info!.size)
+  log(info!.size)
   drawn <= random.int(5, 5)!
-  _ <= log.out(drawn)
-  _ <= log.out(clock.nowMs() > 0)
-  _ <= log.out(env.get("LSC_NO_SUCH_VAR")! ?: "unset")
-  _ <= log.out(args.list().length())
+  log(drawn)
+  log(clock.nowMs() > 0)
+  log(env.get("LSC_NO_SUCH_VAR")! ?: "unset")
+  log(args.list().length())
   a <= fs.remove(root + "/note.txt")
   a!
   b <= fs.removeDir(root)
@@ -4917,7 +4917,7 @@ true
    fn main[mem, log]():
      r <= mem.resident()
      if r is IoError:
-       _ <= log.out(f'cannot tell: ${r.message}')
+       log(f'cannot tell: ${r.message}')
        return
      print(r.peakBytes >= r.bytes)
    ```
@@ -5072,7 +5072,7 @@ fn main[listen, proc, log]() -> null | IoError:
   server <= listen.unix("/tmp/lsc-peer-example.sock")!
   conn <= server.accept()!
   ok = sameUser(conn)!
-  _ <= log.out(if ok: "same user" else: "another user")
+  log(if ok: "same user" else: "another user")
   null
 ```
 
@@ -5081,7 +5081,7 @@ fn main[listen, proc, log]() -> null | IoError:
 fn main[net, log]() -> int in 0..255:
   s <= net.unix("/nonexistent-dir/x.sock")
   if s is IoError:
-    _ <= log.out(s.message)
+    log(s.message)
     return 1
   0
 ```
@@ -5101,7 +5101,7 @@ fn count[net](name: str) -> null | IoError:
 
 fn main[net, log]():
   counted <= count[net]("jobs.done")
-  if counted is IoError: _ <= log.err(counted.message)
+  if counted is IoError: log.error(counted.message)
 ```
 
 1. It looks the host up as `net.connect` does, IPv4 and IPv6, and sends
@@ -5147,7 +5147,7 @@ fn echo[proc, log](message: str) -> null | IoError:
       | is IoError: return chunk
       | else: now out = out + chunk
   code <= child.wait()
-  _ <= log.out(code!)
+  log(code!)
   null
 
 fn serve[listen, net](path: str) -> null | IoError:
@@ -5207,11 +5207,11 @@ true
    fn main[listen, net, log]():
      l <= listen.tcp(Port(0))
      if l is IoError:
-       _ <= log.out(l.message)
+       log(l.message)
        return
      port = l.port()
      s <= net.connect("127.0.0.1", port)
-     _ <= log.out(port.number > 0 and s is Stream)
+     log(port.number > 0 and s is Stream)
    ```
 
    ```output
@@ -5233,7 +5233,7 @@ true
 fn main[listen, net, log]():
   got <= listen.inherited("web")
   if got is IoError:
-    _ <= log.err(got.message)
+    log.error(got.message)
     return
   c <= got.accept()
   if c is Stream:
@@ -5460,13 +5460,13 @@ end:
 ```lsc-check
 fn main[log, stdio]() -> int in 0..255:
   if not stdio.input.isTerminal():
-    _ <= log.err("run this on a terminal")
+    log.error("run this on a terminal")
     return 1
   secret <= stdio.readSecret("Password: ")
   if secret is IoError:
-    _ <= log.err(secret.message)
+    log.error(secret.message)
     return 1
-  _ <= log.out(f'read ${secret.length()} characters')
+  log(f'read ${secret.length()} characters')
   0
 ```
 
@@ -5632,7 +5632,7 @@ fn where[env]() -> str | IoError:
 
 fn main[env, log]() -> null | IoError:
   shown = where[env.with(["APP_MODE=test", "HOME=/tmp/app-home", "TMPDIR=/tmp/app-tmp/"])]()
-  _ <= log.out(shown!)
+  log(shown!)
   null
 ```
 
@@ -5713,10 +5713,10 @@ fn main[keychain, log]() -> null | IoError:
   await keychain.set("myapp", "ada", "s3cret")!
   t <= token("ada")
   secret = t!
-  if secret is str: _ <= log.out(secret)
+  if secret is str: log(secret)
   gone <= keychain.remove("myapp", "ada")
   removed = gone!
-  _ <= log.out(f'removed: ${removed}')
+  log(f'removed: ${removed}')
   null
 ```
 
@@ -5865,7 +5865,7 @@ fn main[stdio, log]() -> int in 0..255:
     if line is End: break
     if line is IoError: return 1
     if line != "": now count = count.add(1, saturate)
-  _ <= log.out(count)
+  log(count)
   0
 ```
 
@@ -6044,7 +6044,7 @@ fn main[stdio, log]() -> null | IoError:
   while true:
     name <= stdio.prompt("Name? ")
     if name is End: return null
-    _ <= log.out("hello, " + name!)
+    log("hello, " + name!)
   null
 ```
 
@@ -6465,14 +6465,14 @@ already exists
 ```lsc
 fn lookup[proc, log]():
   r <= proc.output("/usr/bin/security", args: ["find-generic-password"], timeout_ms: 5000)
-  if r is IoError: _ <= log.out("security: " + r.message)
+  if r is IoError: log("security: " + r.message)
 
 fn main[proc, log]() -> null | IoError:
   out <= proc.output("/bin/sh", args: ["-c", "echo hi; echo oops >&2; exit 3"], timeout_ms: 10000)
   o = out!
-  _ <= log.out(f'${o.status} ${o.stdout.length()} ${o.stderr.length()}')
+  log(f'${o.status} ${o.stdout.length()} ${o.stderr.length()}')
   fed <= proc.output("/bin/cat", args: [], input: "abc".bytes(), timeout_ms: 10000)
-  _ <= log.out(fed!.stdout.length())
+  log(fed!.stdout.length())
   await lookup[proc.only("/bin/cat"), log]()
   null
 ```
@@ -7315,12 +7315,12 @@ security: permission denied
    fn watch[proc.read, log]() -> null | IoError:
      all <= proc.list()
      for p in all!:
-       if (p.residentBytes ?: 0) > 1000000000000: _ <= log.out(f'${p.pid} ${p.name}')
+       if (p.residentBytes ?: 0) > 1000000000000: log(f'${p.pid} ${p.name}')
      null
 
    fn main[proc, log]() -> null | IoError:
      me <= proc.info(proc.selfPid())
-     _ <= log.out(me!.parent > 0)
+     log(me!.parent > 0)
      await watch[proc.read, log]()!
      null
    ```
@@ -7506,11 +7506,11 @@ security: permission denied
     fn main[proc, log]() -> null | IoError:
       me = proc.selfPid()
       argv <= proc.args(me)
-      _ <= log.out(argv!.length() > 0)
+      log(argv!.length() > 0)
       dir <= proc.cwd(me)
-      _ <= log.out(dir!.startsWith("/"))
+      log(dir!.startsWith("/"))
       open <= proc.files(me)
-      _ <= log.out(open!.length() > 0)
+      log(open!.length() > 0)
       null
     ```
 
@@ -7613,14 +7613,14 @@ security: permission denied
       p = started!
       attached <= proc.attach(p)
       let mut h = attached!
-      _ <= log.out(h.identity.startsWith("linux:"))
+      log(h.identity.startsWith("linux:"))
       sent = proc.sendSignal(h, "term")
       if sent is IoError: return sent
       ended <= h.wait(timeout_ms: 5000)
       if ended is IoError: return ended
       status <= p.wait()
       now h.close()
-      _ <= log.out(status is int)
+      log(status is int)
       null
     ```
 14. docs/m8-processes-sockets.md has the full rules.
@@ -8003,9 +8003,9 @@ struct Login:
 fn main[log]():
   login = Login(user: "ada", password: Secret("hunter2"))
   print(login)
-  _ <= log.out(f'password: ${login.password}')
+  log(f'password: ${login.password}')
   typed: Secret<str> = Secret("hunter2")
-  _ <= log.out(login.password.reveal().bytes().equalSecret(typed.reveal().bytes()))
+  log(login.password.reveal().bytes().equalSecret(typed.reveal().bytes()))
 ```
 
 ```output
@@ -8674,7 +8674,7 @@ CryptoError(message: "crypto.rsaPublicKeyFromSpki: the DER has no SubjectPublicK
 // fix: a tag of a message under a key is `hmac.sha256(key, message)`.
 fn main[log]():
   key = "k".bytes()
-  _ <= log.out(hash.sha256(key, "message".bytes()).finish().hex())
+  log(hash.sha256(key, "message".bytes()).finish().hex())
 ```
 
 ```lsc-error
@@ -8682,7 +8682,7 @@ fn main[log]():
 // fix: read what a SHA-2 state has taken with its digest: `h.finish()`.
 fn main[log]():
   h = hash.sha256("abc".bytes())
-  _ <= log.out(h.taken)
+  log(h.taken)
 ```
 
 ## Libraries
@@ -8703,20 +8703,20 @@ import lsc/path
 fn main[log]() -> null | json.JsonError | regex.RegexError:
   doc = json.parse("{\"name\": \"ada\", \"tags\": [\"x\", \"y\"]}")!
   root = doc.root()
-  _ <= log.out(doc.getString(root, "name")!)
+  log(doc.getString(root, "name")!)
   tags = doc.get(root, "tags") ?: -1
-  for i in doc.items(tags): _ <= log.out(doc.string(i)!)
+  for i in doc.items(tags): log(doc.string(i)!)
   mut w = json.jsonWriter()
   now w.objectStart()
   now w.key("ok")
   now w.bool(true)
   now w.end()
-  _ <= log.out(w.text()!)
+  log(w.text()!)
   re = regex.compile("[0-9]+")!
-  _ <= log.out(re.find("ab 42 c")?.text() ?: "none")
-  _ <= log.out(sha256.sha256Text("abc").slice(0, 16) ?: "")
-  _ <= log.out(path.join("/srv/app", "../logs", "a.txt"))
-  _ <= log.out(path.isWithin("/srv/app/../x", "/srv/app"))
+  log(re.find("ab 42 c")?.text() ?: "none")
+  log(sha256.sha256Text("abc").slice(0, 16) ?: "")
+  log(path.join("/srv/app", "../logs", "a.txt"))
+  log(path.isWithin("/srv/app/../x", "/srv/app"))
   null
 ```
 
@@ -8745,12 +8745,12 @@ fn fetch[net](host: str, path: str) -> http.Response | http.HttpError | IoError:
 fn main[net, log]() -> null | http.HttpError | IoError | jsonpath.QueryError:
   got <= fetch("example.com", "/")
   response = got!
-  _ <= log.out(response.status)
+  log(response.status)
   mut body = response.body
   all <= now body.readAll()
-  _ <= log.out(all!.length())
+  log(all!.length())
   out = jsonpath.jqRun("{\"a\": 7}", ".a / 2", jsonpath.jqOptions())!
-  _ <= log.out(out.text)
+  log(out.text)
   null
 ```
 
@@ -8778,7 +8778,7 @@ fn ask[net, clock, random](path: str, request: str) -> str | http.HttpError | Io
 
 fn main[net, clock, random, log]() -> null | http.HttpError | IoError:
   reply <= ask("/tmp/app.sock", "{\"id\":1,\"method\":\"ping\"}")!
-  _ <= log.out(reply)
+  log(reply)
   null
 ```
 
@@ -8921,7 +8921,7 @@ fn view(m: Model) -> ui.Node<Msg>:
 
 fn main[log]() -> null | ui.RenderError:
   m = update(update(start("K8M2QR"), Flip()), Recode(code: "READYGO"))
-  _ <= log.out(ui.html(view(m), ui.noGrants("app"))!)
+  log(ui.html(view(m), ui.noGrants("app"))!)
   null
 ```
 
@@ -9002,8 +9002,8 @@ import lsc/css
 
 fn main[log]():
   name = "Bob's \"best\" </style>"
-  _ <= log.out("h1::before { content: " + css.quote(name) + "; }")
-  _ <= log.out(css.quote("line\nbreak"))
+  log("h1::before { content: " + css.quote(name) + "; }")
+  log(css.quote("line\nbreak"))
 ```
 
 ```output
@@ -9121,12 +9121,12 @@ fn steps() -> List<migrate.Step>:
 
 fn main[log]() -> null | migrate.MigrateError:
   mut record = migrate.Memory(marks: [])
-  _ <= log.out(migrate.check(record, steps())!.text())
-  _ <= log.out(migrate.run(mut record, steps(), "2026-11-05T10:00:00Z")!.text())
-  _ <= log.out(migrate.run(mut record, steps(), "2026-11-05T11:00:00Z")!.text())
-  _ <= log.out(record.marks.length())
+  log(migrate.check(record, steps())!.text())
+  log(migrate.run(mut record, steps(), "2026-11-05T10:00:00Z")!.text())
+  log(migrate.run(mut record, steps(), "2026-11-05T11:00:00Z")!.text())
+  log(record.marks.length())
   late = migrate.plan(steps(), ["0002-tags"])
-  if late is migrate.PlanError: _ <= log.out(late.kind + ": " + late.message)
+  if late is migrate.PlanError: log(late.kind + ": " + late.message)
   null
 ```
 
@@ -9441,7 +9441,7 @@ import lsc/json
 fn main[log]() -> null | json.JsonError:
   doc = json.parse("{}")!
   name: str = doc.getString(doc.root(), "name") ?: ""
-  _ <= log.out(name)
+  log(name)
   null
 ```
 
@@ -9907,9 +9907,9 @@ fn save<T>(codec: json.Codec<T>, value: T) -> str | json.JsonError:
 fn main[log]() -> null | json.DecodeError | json.JsonError:
   configs = json.codec<Config>()
   config = load(configs, "{\"name\": \"web\", \"port\": 8080}")!
-  _ <= log.out(save(configs, config)!)
+  log(save(configs, config)!)
   bad = load(configs, "{\"name\": \"web\", \"port\": 0}")
-  if bad is json.DecodeError: _ <= log.out(bad.message)
+  if bad is json.DecodeError: log(bad.message)
   null
 ```
 
@@ -9927,7 +9927,7 @@ fn load<T>(text: str) -> T | json.DecodeError:
   json.decode<T>(text)
 
 fn main[log]():
-  _ <= log.out("x")
+  log("x")
 ```
 
 ```lsc-error
@@ -9940,7 +9940,7 @@ struct Config:
 
 fn main[log]():
   config = json.decode("{\"port\": 80}")
-  _ <= log.out("read")
+  log("read")
 ```
 
 13. A repeated key in an object is refused by what reads the object. A
@@ -10036,8 +10036,8 @@ flags:
 
 A program passes `args.list()`: `read = flags.parse(cli(), args.list())`
 in `fn main[args, log]() -> int in 0..255 | flags.FlagError`, then
-`log.out(read.text)` and `return 0` for `Help`, and
-`log.err(read.message)` and `return 2` for a `FlagError`. The package
+`log(read.text)` and `return 0` for `Help`, and
+`log.error(read.message)` and `return 2` for a `FlagError`. The package
 needs no capability and runs the same on node.
 
 1. Declare the command line as values, each method giving a copy:
@@ -10099,7 +10099,7 @@ import lsc/flags
 
 fn main[args, log]() -> null | flags.FlagError:
   read = flags.parse(flags.command("tool", ""), args.list())!
-  _ <= log.out(read.getBool("verbose")!)
+  log(read.getBool("verbose")!)
   null
 ```
 
@@ -10228,9 +10228,9 @@ fn main[stdio, fs, log]() -> null | ParseError | IoError:
   for item in csv.readMaps(stdio.input):
     row = item!
     now total = total.add(int.parse(row.get("amount") ?: "")!, saturate)
-  _ <= log.out(total)
+  log(total)
   n <= countRows("data.csv")
-  _ <= log.out(n!)
+  log(n!)
   null
 ```
 
@@ -10398,16 +10398,16 @@ import lsc/gzip
 fn main[log]() -> null | ParseError | IoError:
   text = "hello hello hello hello world".bytes()
   packed = gzip.gzip(text, 9)
-  _ <= log.out(packed.slice(0, 10)?.hex() ?: "")
-  _ <= log.out(gzip.gunzip(packed, 1000)!.textLossy())
-  _ <= log.out(gzip.deflate(text, 6).hex())
-  _ <= log.out(gzip.crc32("123456789".bytes()).text(radix: 16))
+  log(packed.slice(0, 10)?.hex() ?: "")
+  log(gzip.gunzip(packed, 1000)!.textLossy())
+  log(gzip.deflate(text, 6).hex())
+  log(gzip.crc32("123456789".bytes()).text(radix: 16))
   zeros = gzip.gzip(Bytes(size: 100000), 6)
-  _ <= log.out(zeros.length())
+  log(zeros.length())
   big = gzip.gunzip(zeros, 4096)
-  if big is TooLargeError: _ <= log.out("too large: " + big.message)
+  if big is TooLargeError: log("too large: " + big.message)
   bad = gzip.gunzip("hello".bytes(), 1000)
-  if bad is ParseError: _ <= log.out(bad.at.text() + ": " + bad.message)
+  if bad is ParseError: log(bad.at.text() + ": " + bad.message)
   null
 ```
 
@@ -10503,7 +10503,7 @@ fn main[log]() -> null | ParseError | IoError:
   while true:
     got = now g.next()
     if got is Bytes:
-      _ <= log.out(got.length())
+      log(got.length())
       continue
     if got is ParseError or got is IoError: return got
     break
@@ -10745,7 +10745,7 @@ fn main[env, fs, log, proc]() -> null | IoError | svc.SpecError:
   job = svc.Spec(label: "bike.pny.hello", program: "/usr/local/bin/hello", every_s: 300)
   await svc.install[proc.only(svc.toolOf(m)), fs.write.under(svc.grantOf(m))](m, job)!
   st <= svc.status[proc.only(svc.toolOf(m))](m, job.label)
-  _ <= log.out(st!.state)
+  log(st!.state)
   await svc.kick[proc.only(svc.toolOf(m))](m, job.label)!
   await svc.remove[proc.only(svc.toolOf(m)), fs.write.under(svc.grantOf(m))](m, job.label)!
   null
@@ -10971,9 +10971,9 @@ fn main[net, clock, task, proc, fs, env, log]() -> null | IoError:
   )
   q <= jobs.enqueue(c, req, 30_000)
   if q is jobs.EnqueueError:
-    _ <= log.err("not enqueued: " + q.message)
+    log.error("not enqueued: " + q.message)
   else:
-    _ <= log.out(f'job ${q.id}, deduped: ${q.deduped}')
+    log(f'job ${q.id}, deduped: ${q.deduped}')
   cfg = jobs.WorkerConfig(
     client: c
     host: "demo"
@@ -11273,19 +11273,19 @@ jobs worker is dead or refused: bike.pny.lsc-fleet is on today's cadence
      )
      g <= jobs.backstopBegin[fs.under(b.dir), clock, proc.only(b.po), env](b, false)
      if g is IoError:
-       _ <= log.err("backstop: " + g.message)
+       log.error("backstop: " + g.message)
        return 1
-     _ <= log.out(g.decision.line)
+     log(g.decision.line)
      for line in g.lines:
-       _ <= log.out(line)
+       log(line)
      if not g.decision.run: return 0
      done <= follow()
      ended <= jobs.backstopEnd[fs.under(b.dir), clock, proc.only(b.po), env](b, g, done)
      if ended is IoError:
-       _ <= log.err("backstop: " + ended.message)
+       log.error("backstop: " + ended.message)
        return 1
      for line in ended.lines:
-       _ <= log.out(line)
+       log(line)
      if done.succeeded: return 0
      1
    ```
@@ -11331,7 +11331,7 @@ fn main[proc, clock, log]() -> null | IoError:
   )
   got <= oslog.show[proc.only("/usr/bin/log")](q, timeout_ms: 90_000)
   for e in got!:
-    _ <= log.out(f'${e.time_ms} ${e.process}[${e.pid ?: -1}] ${e.level}: ${e.message}')
+    log(f'${e.time_ms} ${e.process}[${e.pid ?: -1}] ${e.level}: ${e.message}')
   // The journal's error lines of one unit, as they come, for a minute.
   errors = oslog.Query(os: "linux", level: "error", units: ["ssh.service"])
   started <= oslog.stream[proc.only("/usr/bin/journalctl")](errors)
@@ -11341,7 +11341,7 @@ fn main[proc, clock, log]() -> null | IoError:
     left = until.sub(clock.monoMs(), saturate)
     e <= now f.nextEntry(timeout_ms: if left > 0: left else: 0)
     if e is oslog.Entry:
-      _ <= log.out(e.message)
+      log(e.message)
     elif e is End:
       break
     elif e is not TimedOutError:
@@ -11662,7 +11662,7 @@ milliseconds, any of 1 to 9 digits), `%s` Unix seconds, `%z` `-0500`,
 import lsc/time
 
 fn main[log]():
-  _ <= log.out(time.fromMs(0).format("%Y-%m-%d"))
+  log(time.fromMs(0).format("%Y-%m-%d"))
 ```
 
 ### Time zones
@@ -11769,12 +11769,12 @@ import lsc/tls
 fn main[net, clock, random, fs.read, env, task, log]() -> null | http.HttpError | IoError | tls.TlsError | ParseError:
   got <= https.fetch(https.get("https://api.github.com/"))
   r = got!
-  _ <= log.out(r.status)
-  _ <= log.out(r.headers.get("content-type") ?: "-")
-  _ <= log.out(r.body.textLossy())
+  log(r.status)
+  log(r.headers.get("content-type") ?: "-")
+  log(r.body.textLossy())
   post = https.request("POST", "https://example.com/items").header("Content-Type", "application/json")
   sent <= https.fetch(post.withBody("{\"n\": 1}".bytes()).withTimeout(5000).withMaxBytes(65536).withRedirects(3))
-  _ <= log.out(sent!.url)
+  log(sent!.url)
   null
 ```
 
@@ -11875,7 +11875,7 @@ fn size[net, clock, random, fs.read, env, task](host: str, path: str) -> int | h
 
 fn main[net, clock, random, fs.read, env, task, log]() -> null | http.HttpError | IoError | tls.TlsError:
   got <= size("forge.example.com", "/")
-  _ <= log.out(got!)
+  log(got!)
   null
 ```
 
@@ -11999,7 +11999,7 @@ fn firstBytes[net, random, clock, fs.read, env](host: str) -> Bytes | null | tls
 fn main[net, random, clock, fs.read, env, log]() -> null | tls.TlsError | IoError:
   got <= firstBytes("example.com")
   first = got!
-  if first is Bytes: _ <= log.out(first.length())
+  if first is Bytes: log(first.length())
   null
 ```
 
@@ -13208,7 +13208,7 @@ lsc test                         # run every test under this folder
 
 ```lsc
 fn main[log]():
-  _ <= log.out("version " + (build.get("commit") ?: "unversioned"))
+  log("version " + (build.get("commit") ?: "unversioned"))
 ```
 
 ```output
@@ -13745,7 +13745,7 @@ fn main[log]() -> null | testing.Failure:
   testing.expect("a,b".split(",").length() == 2, "split makes two parts")!
   testing.expectEqual("abc".slice(0, 2) ?: "", "ab")!
   testing.expectEqual([3, 1, 2].sorted(), [1, 2, 3])!
-  _ <= log.out("ok")
+  log("ok")
 ```
 
 ```output
@@ -14022,7 +14022,7 @@ struct Job:
 
 fn run[log](job: Job):
   while not job.done:
-    _ <= log.out("working")
+    log("working")
 
 fn main[log]():
   await run(Job(done: true))
@@ -14135,7 +14135,7 @@ fn main():
 
 ```lsc-error
 // error: `print` is for dev builds
-// fix: run a dev build, `lsc run --dev main.lsc` (`--dev` before the first source), or write `_ <= log.out(x)` in `fn main[log]()`.
+// fix: run a dev build, `lsc run --dev main.lsc` (`--dev` before the first source), or write `log(x)` in `fn main[log]()`.
 // build: prod
 fn main():
   print(1)

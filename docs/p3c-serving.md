@@ -7,12 +7,11 @@ archive, the URL client and the pin mechanism are built, and `ROOTS` in
 `pkg/src/trust_root.rs` pins `https://pkg.lightscript.org` (origin
 `pkg.lightscript.org`, the log key made on Sep 28 2026).
 
-Status, Nov 5 2026: `https://pkg.lightscript.org` is live on the tailnet
-only, served from a tailnet host by the registry's server,
-as requested: "making pkg.lightscript.org exist now but only within our
-tailnet". The public hosting below (GitHub Pages) is not used while the
-registry is private; the hosting that replaces it is the tailnet host above,
-because the registry stays private for now.
+Status, Nov 5 2026: `https://pkg.lightscript.org` is live on a private
+network only, served from a private host by the registry's server. The
+public hosting below (GitHub Pages) is not used while the registry is
+private; the hosting that replaces it is the private host above, because
+the registry stays private for now.
 Going public still waits for approval.
 
 ## Takeaways
@@ -99,7 +98,7 @@ Going public still waits for approval.
 
 The hosting items below are the public plan, on hold while the registry
 is private; the log key's custody (item 3, with item 3.3's host copy from
-R6) holds on the tailnet.
+R6) holds on the private network.
 
 1. Hosting: GitHub Pages from the `pages` branch of
    https://github.com/pacific-pbc/lightscript-registry, custom domain
@@ -113,21 +112,20 @@ R6) holds on the tailnet.
       or a deleted repo cannot leave the name open to takeover by another
       GitHub account.
    4. "Enforce HTTPS" is on once GitHub issues the certificate.
-2. DNS: two records in the `lightscript.org` zone, which is in a personal Cloudflare account and which the fleet token reaches (the IT lead,
-   Sep 28 2026), both DNS-only (not proxied), so GitHub can issue the
+2. DNS: two records in the `lightscript.org` zone, which the maintainers manage (Sep 28 2026), both DNS-only (not proxied), so GitHub can issue the
    certificate:
    1. `pkg.lightscript.org CNAME pacific-pbc.github.io`;
    2. the TXT record GitHub gives for the domain verification,
       `_github-pages-challenge-pacific-pbc.lightscript.org`.
    Each is read back after it is made; no other record changes.
-3. The log key: an Ed25519 key generated on the Mac mini, private half in
+3. The log key: an Ed25519 key generated on the registry host, private half in
    a key folder on that host (mode 0600, never committed,
    printed, or put in a PR, an artifact or mail; its other copies are
    item 3.3's), public half
    compiled into `lsc`. Only the registry writer reads it.
-   1. Until agent sessions run as separate macOS users, any session on the
-      mini could use it; the design names that limit for Pacific's owner
-      keys too. The key moves to the separate registry user when those
+   1. Until sessions on that host run as separate users, any session on
+      it could use it; the design names that limit for the owner keys
+      too. The key moves to the separate registry user when those
       users exist.
    2. What a compromise costs before P5: the thief can sign checkpoints,
       so can append entries and fork the log. Owner-signed entries still
@@ -147,8 +145,8 @@ R6) holds on the tailnet.
       which runs as its own user and passes lsc only the credential's
       path. Since Nov 28 the key is also held in the team's password
       vault, which the seal reads from; the vault items stay, and the
-      host copy is the second working copy. Once sealed, the Mac mini's
-      copy stays as the fallback and is not deleted, and the Mac, the
+      host copy is the second working copy. Once sealed, the registry host's
+      copy stays as the fallback and is not deleted, and that host, the
       vault and the host are the key's whole custody. Removing the vault
       items, like any secret delete, waits for approval first.
 

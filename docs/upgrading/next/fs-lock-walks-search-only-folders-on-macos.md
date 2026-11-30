@@ -42,5 +42,5 @@ Not loud: ☑️ whether a folder may be listed or searched is a run-time fact
 no compile error can reach; the change turns one refusal into the lock the
 call asked for, and moves one other refusal, under a narrowing, from
 `PermissionError` to `SandboxError` with the same message
-(the Mac build lead, Nov 15; the member change from a reviewer's
+(the maintainers, Nov 15; the member change from a reviewer's
 finding, accepted by the maintainers, Nov 19).

@@ -17,9 +17,9 @@ cent without naming its rounding.
 ```lsc
 fn main[log]():
   price = 19.99_usd
-  _ <= log.out(f'${price * 3} ${price.mulRatio(825, 10_000, halfEven)}')
-  _ <= log.out(10.00_usd.split(3).map(part => part.text()).join(", "))
-  _ <= log.out(f'${price.minor()} ${1234 * 0.01_usd} ${500_jpy}')
+  log(f'${price * 3} ${price.mulRatio(825, 10_000, halfEven)}')
+  log(10.00_usd.split(3).map(part => part.text()).join(", "))
+  log(f'${price.minor()} ${1234 * 0.01_usd} ${500_jpy}')
 ```
 
 ```output

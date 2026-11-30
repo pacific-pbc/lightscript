@@ -6,7 +6,7 @@ pr: 16115
 
 # On node, a SIGHUP, SIGINT or SIGTERM that came as held output went out still ends the program
 
-From a language-team follow-up (Nov 21 2026).
+From a CI flake's follow-up (Nov 21 2026).
 
 1. What changed. On node, while scrub-on-write holds output, the runtime listens for SIGHUP, SIGINT and SIGTERM. It took its listeners off in the same turn of node's event loop that the last held byte went out. Node's own handler takes a signal at once but hands it to the JavaScript listeners only on its next turn. So a signal that came in that turn found no listener and was dropped, and the program ran on. Now the scrub's listeners stay for two more turns, and one that gets such a signal ends the program by it, as the signal's default action would.
 2. What they see. A node program that gets SIGHUP, SIGINT or SIGTERM just as a partial line it printed goes out now ends by that signal, where it sometimes lived on before. A signal during the two turns after the output has gone also ends the program by it, after at most the scrub's 1 s release deadline. With nothing held, that release is at once.

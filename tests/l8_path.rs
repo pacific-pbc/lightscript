@@ -281,7 +281,7 @@ fn a_name_from_another_language_names_the_function() {
 }
 
 /// `import lsc/path.{split}` beside `String`'s `split`: the built-in method
-/// wins (the CEO's Q3), and since the imported function takes a String
+/// wins (the maintainers' Q3), and since the imported function takes a String
 /// too, the method call is an error that says which it calls.
 #[test]
 fn split_imported_by_name_says_the_string_method_wins() {

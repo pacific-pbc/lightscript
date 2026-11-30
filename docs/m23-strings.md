@@ -2,7 +2,7 @@
 
 The design is the team-tentative version of the strings design. Its three questions ("length bytes",
 "string ranges", "interpolation dollar") were decided on the team's
-recommendations on Oct 1 2026, on the COO's ruling; they can be overruled. The remarks of Oct 10 2026 already changed the surface:
+recommendations on Oct 1 2026, by the maintainers; they can be overruled. The remarks of Oct 10 2026 already changed the surface:
 `f'...'` and multiline strings (items 15 to 17 of the string operations).
 
 ## Scope

@@ -17,8 +17,8 @@ unit MegabyteChicken = mb * chicken
 
 fn main[log]():
   size = 3_mb
-  _ <= log.out(f'${size} ${size * 4_chicken} ${64_mb.to(mib, round)}')
-  _ <= log.out(f'${1500_ms.to(s, truncate)} ${2_s.to(ms)} ${size / 1_mb}')
+  log(f'${size} ${size * 4_chicken} ${64_mb.to(mib, round)}')
+  log(f'${1500_ms.to(s, truncate)} ${2_s.to(ms)} ${size / 1_mb}')
 ```
 
 ```output

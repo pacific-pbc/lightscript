@@ -65,9 +65,9 @@ fn main[listen, log, clock]() -> null | IoError:
         | is web.Routed: now reply = now app.answer(step, web.textReply(200, "ok\n"))
       sent <= now conn.send(req, reply)
       if sent is IoError:
-        _ <= log.err("send: " + sent.message)
+        log.error("send: " + sent.message)
       elif sent.dropped != "":
-        _ <= log.err(f'${req.method} ${req.path}: ${sent.dropped}')
+        log.error(f'${req.method} ${req.path}: ${sent.dropped}')
   null
 ```
 
@@ -584,7 +584,7 @@ neither surface, for an app of routes alone.
      refused = now served.anyOrigin("bearer-only clients on a unix socket no browser reaches")
      if refused is web.NoReason: return refused
      for line in served.startLines():
-       _ <= log.out(line)
+       log(line)
      served
    ```
 4. `now app.exactTargets()`: a route serves only a request whose target

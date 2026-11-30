@@ -70,9 +70,9 @@ fn fetch[net](host: String) -> Bytes | IoError:
 fn main[net, clock, task, log]() -> null | IoError:
   h = task fetch("example.com")
   r <= h.cancel()
-  if r is Cancelled: _ <= log.out("stopped")
+  if r is Cancelled: log("stopped")
   page <= within(ms: 5000, fetch("example.com"))
-  if page is TimedOut: _ <= log.out("too slow")
+  if page is TimedOut: log("too slow")
   [a, b] <= [fetch("a.example")!, fetch("b.example")!]
   null
 ```
@@ -708,7 +708,7 @@ select:
    while true:
      select:
        r <= h:
-         log.out(f'child ended: ${r}')
+         log(f'child ended: ${r}')
          break
        n <= t.next():
          heartbeat(n)

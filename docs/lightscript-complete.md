@@ -22,7 +22,7 @@ hello
 ```
 
 1. `main` is the entry point. With `--dev`, `print(x)` writes any
-   value; keep `print` when fixing. Prod needs `_ <= log.out(x)` and `[log]`.
+   value; keep `print` when fixing. Prod needs `log(x)` and `[log]`.
 
 Rules that break most programs (each checked with `lsc check`):
 
@@ -265,7 +265,7 @@ fn add(a: int, b: int) -> int:
   a + b
 
 fn main[log]():
-  _ <= log.out(add(1, 2))
+  log(add(1, 2))
 ```
 
 ## Floats
@@ -351,7 +351,7 @@ fn main():
 // error: `/` on `Money<usd>` can leave a fraction of a minor unit, so money has no `/`
 // fix: `x.mulRatio(1, 3, halfEven)`, or `x.split(3)` to share it out
 fn main[log]():
-  _ <= log.out(f'${10.00_usd / 3}')
+  log(f'${10.00_usd / 3}')
 ```
 ## Strings
 
@@ -670,13 +670,13 @@ fn firstOver(xs: List<int in 0..9>) -> int:
 fn main[log]():
   mut here = Point(x: 1)
   grow(mut here)
-  _ <= log.out(here.x)
+  log(here.x)
   ys: List<int in 0..100> = [4, 5]
-  _ <= log.out(sum(1, 2, ...ys))
-  _ <= log.out(box(3, d: 9))
+  log(sum(1, 2, ...ys))
+  log(box(3, d: 9))
   addBase = x => x + 10
-  _ <= log.out(addBase(1))
-  _ <= log.out(firstOver([1, 5, 7]))
+  log(addBase(1))
+  log(firstOver([1, 5, 7]))
 ```
 
 ```output
@@ -737,10 +737,10 @@ struct Name:
 fn main[log]():
   mut c = Counter(count: 0)
   now c.bump()
-  _ <= log.out(c.shown())
+  log(c.shown())
   c2 = Counter(...c, label: "x")
-  _ <= log.out(c2.shown())
-  _ <= log.out(Name("  ada ").text)
+  log(c2.shown())
+  log(Name("  ada ").text)
 ```
 
 ```output
@@ -767,14 +767,14 @@ ada
 ```lsc
 fn main[log]():
   name: str | null = null
-  _ <= log.out(name ?: "anon")
+  log(name ?: "anon")
   let cached: int | null = null
   now cached ?= 5
-  _ <= log.out(cached ?: 0)
+  log(cached ?: 0)
   x: int in 0..9 | null = 3
-  if x is int: _ <= log.out(x + 1)
-  if (k := [4, 5].get(1)) and k > 4: _ <= log.out(k)
-  _ <= log.out([name?, "z"].length())
+  if x is int: log(x + 1)
+  if (k := [4, 5].get(1)) and k > 4: log(k)
+  log([name?, "z"].length())
 ```
 
 ```output
@@ -800,7 +800,7 @@ A `T | null` is not a `T`, and `!` does not unwrap it:
 fn main[log]():
   xs: List<int in 0..9> = [1, 2]
   v: int in 0..9 = xs.get(0)
-  _ <= log.out(v)
+  log(v)
 // error: expected `int`, found `int in 0..9 | null`
 // fix: `xs.get(0) ?: 0`, or `if v is int:` first
 ```
@@ -809,7 +809,7 @@ fn main[log]():
 fn main[log]():
   xs = [1, 2]
   v = xs.get(0)!
-  _ <= log.out(v)
+  log(v)
 // error: nothing to bubble: `xs.get(0)` has no error type
 // fix: `xs.get(0) ?: 0`, or `xs.get(0) ?: return`
 ```
@@ -837,16 +837,16 @@ fn load(key: str) -> int | StoreError:
 
 fn main[log]() -> null | TooBig:
   r = twice(60)
-  if r is TooBig: _ <= log.out("limit " + r.limit.text())
+  if r is TooBig: log("limit " + r.limit.text())
   for key in ["a", "b"]:
     l = load(key)
     if l:
-      | is Missing: _ <= log.out("gone")
-      | is StoreError: _ <= log.out(l.message)
-      | is int: _ <= log.out(l)
-  _ <= log.out(twice(70) catch -1)
+      | is Missing: log("gone")
+      | is StoreError: log(l.message)
+      | is int: log(l)
+  log(twice(70) catch -1)
   twice(99)!
-  _ <= log.out("not reached")
+  log("not reached")
   null
 ```
 
@@ -892,7 +892,7 @@ fn size(s: Shape) -> int:
     | == .empty: 0
 
 fn main[log]():
-  _ <= log.out(size(Circle(r: 3)))
+  log(size(Circle(r: 3)))
 ```
 
 ```output
@@ -915,14 +915,14 @@ fn hint(e: Effect) -> str:
     | else: "other"
 
 fn main[log]():
-  _ <= log.out(hint(.destructive))
+  log(hint(.destructive))
   e = Effect.write
-  _ <= log.out(f'${e} ${e == .write}')
+  log(f'${e} ${e == .write}')
   effects: List<Effect> = [
     .read,
     .write,
   ]
-  _ <= log.out(effects.map(.text()).join(","))
+  log(effects.map(.text()).join(","))
 ```
 
 ```output
@@ -947,7 +947,7 @@ type Effect = .read | .write
 
 fn main[log]():
   e = .read
-  _ <= log.out(e.text())
+  log(e.text())
 // error: `.read` names a case, but no type with cases is expected here
 // fix: `e = Effect.read`, or `e: Effect = .read`.
 ```
@@ -977,11 +977,11 @@ fn total<T fits Shape>(x: T) -> int:
   x.area()
 
 fn main[log]():
-  _ <= log.out(firstOf([4, 5]) ?: 0)
-  _ <= log.out(total(Rect(w: 6)))
+  log(firstOf([4, 5]) ?: 0)
+  log(total(Rect(w: 6)))
   one = Sq(side: 3) as Shape
-  if one is Sq: _ <= log.out(one.side)
-  _ <= log.out((one as Rect) is null)
+  if one is Sq: log(one.side)
+  log((one as Rect) is null)
 ```
 
 ```output
@@ -1131,11 +1131,11 @@ fn main[fs, log, random, env, args]() -> null | IoError:
   r <= save[fs.under(dir)](path, "hello\n")
   r!
   text <= fs.readTextStrict(path)
-  _ <= log.out(text!.trim())
+  log(text!.trim())
   n <= random.int(7, 7)
-  _ <= log.out(n!)
-  _ <= log.out(env.get("LSC_NO_SUCH_VAR")! ?: "unset")
-  _ <= log.out(args.list().get(0) ?: "no args")
+  log(n!)
+  log(env.get("LSC_NO_SUCH_VAR")! ?: "unset")
+  log(args.list().get(0) ?: "no args")
   await fs.remove(path)!
   await fs.removeDir(dir)!
   null
@@ -1160,8 +1160,8 @@ no args
    `env.with(["K=v"])` (for tests). A call outside the narrowing is a
    `SandboxError`.
 4. The operations:
-   - `log.out(x)`, `log.err(x)`, `log.debug(x)`: wait,
-     give `null | IoError`. `print` is `--dev` only.
+   - `log(x)` (`log.info`), `log.warn(x)`, `log.error(x)`, `log.debug(x)`:
+     plain statements, no value, no wait. `print` is `--dev` only.
    - `clock.nowMs()`, `clock.monoMs()`, `clock.monoNs()`: no wait.
      `clock.sleepMs(ms)` waits. There is no `clock.now`.
    - `random.int(lo, hi)` (the checker must prove `lo <= hi`),
@@ -1328,8 +1328,8 @@ import geometry.{area}
 
 fn main[log]():
   p = geometry.Point(x: 2, y: 3)
-  _ <= log.out(geometry.dot(p, p))
-  _ <= log.out(area(4))
+  log(geometry.dot(p, p))
+  log(area(4))
 // file: geometry/point.lsc
 pub struct Point:
   x: int in -1000..1000
@@ -1499,7 +1499,7 @@ import lsc/tls
 fn main[net, clock, random, fs.read, env, task, log]() -> null | http.HttpError | IoError | tls.TlsError | ParseError:
   got <= https.fetch(https.get("https://api.github.com/"))
   r = got!
-  _ <= log.out(r.status)
+  log(r.status)
   null
 ```
 
@@ -1739,7 +1739,7 @@ fn main[fs]():
 
 ```lsc-error
 // error: `print` is for dev builds
-// fix: `_ <= log.out(x)` in `fn main[log]()` (helpers need `[log]` too), or `lsc run --dev`.
+// fix: `log(x)` in `fn main[log]()` (helpers need `[log]` too), or `lsc run --dev`.
 // build: prod
 fn main():
   print(1)

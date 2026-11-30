@@ -65,8 +65,8 @@ Tentatively decided by the maintainers, Sep 26 2026; it can be overruled
       that thread runs its handler, which writes it to the pipe `next`
       reads. Before, `next` read only that pipe, so on a loaded host a
       `signals.next(timeout_ms: 0)` could miss a signal the sender had
-      already sent: a CI tool's carry check let a SIGINT through
-      (an end-to-end test). Now, on Linux, each `next` first takes the pipe's
+      already sent: an end-to-end test that sends itself SIGINT let one
+      through. Now, on Linux, each `next` first takes the pipe's
       events, then each event signal the kernel still holds for the
       process (rt_sigtimedwait with no wait; runtime/signals.lsc,
       `takeKernelPending`). tests/m13_stop.rs holds the delivery thread

@@ -53,10 +53,10 @@ on a system stack, and it wipes that stack.
       cofactorless check added in `src/runtime-ed25519.c`. Those files,
       and the generated `src/runtime-ed25519-*.ll`, are deleted.
 2. Approval (rule 4).
-   1. The binding of the C: the CTO's gavel, tentative, 12:38 UTC Oct
-      9 2026, and the reviewer's APPROVE, 13:02 UTC
+   1. The binding of the C: the maintainers' tentative decision, 12:38
+      UTC Oct 9 2026, and the reviewer's APPROVE, 13:02 UTC
       Oct 9. Rule 4 itself is
-      tentative (the COO, Oct 1).
+      tentative (the maintainers, Oct 1).
    2. The port: the review of its pull request.
 3. Stack (rule 1).
    1. Each of the three entries, `lsc_ed25519_key`, `lsc_ed25519_sign`

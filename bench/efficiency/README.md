@@ -45,8 +45,8 @@ against their ports in `ports/c`,
 1. It needs clang 19 or later (for lsc on x86-64), cargo and go on
    `PATH`. From the repository root, after `cargo build --release`, run the
    harness with these flags (`lsc run <harness folder> -- [flags]`, where
-   `<harness folder>` is bench/efficiency/compare in the private
-   repository that now holds the harness, outside the public copy).
+   `<harness folder>` is the comparison harness's folder; the harness is
+   not in the public copy).
 2. The flags:
    1. `--runs <n>`: rounds, 11 by default. Each round runs every variant
       of a program once, in an order that rotates each round.

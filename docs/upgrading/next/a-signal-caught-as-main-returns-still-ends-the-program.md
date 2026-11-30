@@ -6,7 +6,7 @@ pr: 15840
 
 # A SIGHUP, SIGINT or SIGTERM caught as main returns still ends the program by it, not with main's status
 
-From a language-team flake check (Nov 21 2026), for the maintainers.
+From a CI flake (Nov 21 2026), for the maintainers.
 
 1. What changed. A program whose cleanup thread catches SIGHUP, SIGINT
    and SIGTERM catches them when it registers a cleanup

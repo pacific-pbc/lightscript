@@ -30,7 +30,7 @@ and `T | null` where M4 first had `Option[T]`.
    the budget runs out, the process stops with `SIGKILL` (the answer on memory). `a.tryConcat(b)` returns `String | null`.
 4. `print(s)` prints a string. From M5 it needed `log` in the function's
    capability list; since `print` became a dev-build call it needs none, and prod code writes
-   with `log.out(s)` ([M5](m5-capabilities.md)).
+   with `log(s)` ([M5](m5-capabilities.md)).
 5. `n.text()` converts an integer to a `String`.
 6. `a == b` compares bytes.
 

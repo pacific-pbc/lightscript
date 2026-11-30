@@ -116,8 +116,8 @@ each that is not `""` as one line and returns `code`.
 ```lsc
 read = flags.read(program(), args.list())
 if read is flags.Exit:
-  if read.stdout != "": _ <= log.out(read.stdout)
-  if read.stderr != "": _ <= log.err(read.stderr)
+  if read.stdout != "": log(read.stdout)
+  if read.stderr != "": log.error(read.stderr)
   return read.code
 ```
 
@@ -158,9 +158,9 @@ g = flags.values(read, json.codec<RunGiven>())
 if g is flags.FlagError:
   if g.kind == "invalidValue":
     refused = flags.refusal(g)
-    _ <= log.err(refused.stderr)
+    log.error(refused.stderr)
     return refused.code
-  _ <= log.err("tool: internal: " + g.message)
+  log.error("tool: internal: " + g.message)
   return 1
 ```
 
