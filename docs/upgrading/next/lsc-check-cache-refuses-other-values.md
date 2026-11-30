@@ -19,7 +19,7 @@ pr: 6879
 2. What they see.
 
    ```
-   error: LSC_CHECK_CACHE=verfy is not a mode of lsc2's check cache: write off, verify or on, or leave it unset for on
+   error: LSC_CHECK_CACHE=verfy is not a mode of lsc's check cache: write off, verify or on, or leave it unset for on
    ```
 
    and, from `lsc run` or `lsc test` of a program it had kept, the same

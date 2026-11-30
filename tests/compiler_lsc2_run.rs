@@ -1371,7 +1371,7 @@ fn a_build_that_cannot_start_leaves_the_check_first() {
     let passing = "fn main[log]():\n  _ <= log.out(\"ran\")\n";
     for (name, head, under_test, said) in [
         ("fails", "fn main():\n  print(\"hi\")\n", true, "`print` is for dev builds"),
-        ("passes", passing, true, "cannot start lsc2: refused for a test"),
+        ("passes", passing, true, "cannot start lsc: refused for a test"),
         ("stray", passing, false, ""),
     ] {
         let dir = scratch(&format!("no-build-start-{name}"));
@@ -2892,7 +2892,7 @@ fn a_run_lowers_only_what_it_reaches_unless_reached_only_is_off() {
     )
     .unwrap();
     let path = source.to_str().unwrap();
-    let gap = "lsc2 has no `int128` to a float yet";
+    let gap = "lsc has no `int128` to a float yet";
     let cut = run(lsc2(), &["--dev", path], &home, &stdin, &[]);
     assert!(cut.status.success(), "the cut run: {}", shown(&cut));
     assert_eq!(text(&cut.stdout), "ok\n", "the cut run: {}", shown(&cut));

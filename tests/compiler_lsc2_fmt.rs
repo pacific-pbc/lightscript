@@ -95,7 +95,7 @@ fn make(dir: &Path, scenario: &Scenario) {
 
 /// A file to rewrite whose mode has a setuid or setgid bit: the Rust lsc
 /// kept the bit, but lsc2's `fs.writeAtomic` takes a mode no greater than 0o777, so
-/// lsc2 stands aside (exit 2) before it writes any file, rather than drop
+/// lsc stands aside (exit 2) before it writes any file, rather than drop
 /// the bit, on each way `--write` writes: one file alone, several
 /// sources and a directory (the special file after a plain one it would
 /// rewrite too), and one file of its directory's module.

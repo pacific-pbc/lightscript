@@ -129,7 +129,7 @@ fn lsc_fix_refuses_a_timings_value_it_does_not_take() {
     let refused = run(&dir, "app/", Some("1"));
     let said = String::from_utf8_lossy(&refused.stderr).to_string();
     assert!(!refused.status.success(), "{said}");
-    assert!(said.contains("error: LSC_FIX_TIMINGS=1 is not a mode of lsc2's fix: write on,"), "{said}");
+    assert!(said.contains("error: LSC_FIX_TIMINGS=1 is not a mode of lsc's fix: write on,"), "{said}");
 }
 
 /// A package's module that its root does not import is fixed as a program

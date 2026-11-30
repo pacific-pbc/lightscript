@@ -36,7 +36,7 @@
 //!
 //! Not covered: an internal error of lsc2's own (`internal error: ...`, a
 //! stand-aside, a message of the node target). No fixture can make an
-//! internal error, since compiler/lsc2 has no switch or test-only path that
+//! internal error, since compiler/lsc has no switch or test-only path that
 //! forces one: its `LSC_TEST_*` variables set the check cache's and the
 //! tester's knobs and run.lsc's own faults (a build's folder, its start, its
 //! image), and `--plant-trap` plants a run-time trap in a program's code,

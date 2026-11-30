@@ -1040,7 +1040,7 @@ fn pointer_access(instruction: &str, target: &str) -> Option<(bool, u32)> {
 /// load, so that no compiler can see it is 0 or -1 and branch on it
 /// (runtime/crypto.lsc). Their code in lsc2's `program` keeps both: the
 /// last store of `bits` through a pointer, and after it a load of `bits`
-/// through one, before the function returns. lsc2 has no pass that would
+/// through one, before the function returns. lsc has no pass that would
 /// drop them, so this guards the day one comes.
 fn check_mask(program: &Path, target: &str, by: &str, name: &str, address: u64, bits: u32) {
     let label = format!("{target}, {by}");

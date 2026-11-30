@@ -14,7 +14,7 @@ pr: 2523
 2. What they see.
 
    ```
-   error: LSC_LOWER_CACHE=verfy is not a mode of lsc2's lowering cache: write off, verify or on, or leave it unset for on
+   error: LSC_LOWER_CACHE=verfy is not a mode of lsc's lowering cache: write off, verify or on, or leave it unset for on
    ```
 
 3. Who it hits. Only someone who sets `LSC_LOWER_CACHE` to another value.

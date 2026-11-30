@@ -22,8 +22,8 @@
 //!
 //! Beside them, a guard reads compiler/lsc2's sources: every string that
 //! says `yet` is a refusal at a gap of lsc2's own, with the gap's mark,
-//! ` [lsc2 gap]`, or a stand-aside, or is listed with why it is neither
-//! (`NOT_GAPS`), so a new refusal of something lsc2 has not ported cannot
+//! ` [lsc gap]`, or a stand-aside, or is listed with why it is neither
+//! (`NOT_GAPS`), so a new refusal of something lsc has not ported cannot
 //! miss the mark and pass for an error in the user's program: a marked
 //! error passes through as it is, mark and all, and `stoodAside`
 //! (compiler/lsc2/front.lsc) counts it as lsc2's gap, apart from the
@@ -354,11 +354,11 @@ fn the_list_check_names_a_test_file_whose_tests_are_not_listed() {
     );
 }
 
-/// Every string of compiler/lsc2 that says `yet`, as in "lsc2 has no
+/// Every string of compiler/lsc2 that says `yet`, as in "lsc has no
 /// `rt.x` yet", and that the front door does not already count as lsc2's
 /// (`marked`), with why it carries no gap's mark: the file, a piece of the string, and the
 /// reason. A refusal of lsc2's at a gap of its own (the program is valid,
-/// but lsc2 has no code for it yet) ends with ` [lsc2 gap]`, made by
+/// but lsc has no code for it yet) ends with ` [lsc gap]`, made by
 /// `gapText(...)` (compiler/lsc2/front.lsc): it passes through as it is,
 /// and `stoodAside` (front.lsc) counts it as lsc2's gap; an internal error
 /// of lsc2's, a broken invariant, has no mark and fails loudly. Neither
@@ -815,7 +815,7 @@ fn literals(source: &str) -> Result<Vec<Literal>, String> {
 }
 
 /// Whether the front door counts `literal` as lsc2's own gap or
-/// stand-aside (front.lsc, `stoodAside`), or it says so itself: it is inside `gapText(...)`; it is what lsc2 stands aside at,
+/// stand-aside (front.lsc, `stoodAside`), or it says so itself: it is inside `gapText(...)`; it is what lsc stands aside at,
 /// inside `aside(...)`, `fxAside(...)` or another call whose name ends
 /// with `Aside`, or in a function so named; or its own words say lsc2
 /// stands aside or name lsc's last Rust release (front.lsc, `stoodAside`).
@@ -871,7 +871,7 @@ fn every_yet_refusal_of_lsc2s_carries_the_gap_mark() {
     }
     assert!(
         unmarked.is_empty(),
-        "these strings say `yet` with no gap's mark. Where the program is valid and lsc2 has no code for it \
+        "these strings say `yet` with no gap's mark. Where the program is valid and lsc has no code for it \
          yet, wrap the message in `gapText(...)` (compiler/lsc2/front.lsc), so it ends with the gap's mark and \
          the front door counts it as lsc2's gap. Where it is lsc's own refusal, word for word, or no refusal, add it to NOT_GAPS in \
          tests/compiler_lsc2_unit.rs with its reason. Word an internal error of lsc2's without `yet`.\n{}",

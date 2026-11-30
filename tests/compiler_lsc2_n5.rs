@@ -171,7 +171,7 @@ fn what_lsc2_cannot_lower_is_refused() {
         "int128-float",
         "fn main[log]():\n  print(0.to(int128, wrap).to(float64))\n",
         "2:27",
-        "lsc2 has no `int128` to a float yet [lsc2 gap]",
+        "lsc has no `int128` to a float yet [lsc gap]",
     )];
     for (name, text, place, message) in programs {
         let source = directory.join(format!("{name}.lsc"));

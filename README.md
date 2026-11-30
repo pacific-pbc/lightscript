@@ -1,175 +1,143 @@
 # LightScript
 
-LightScript is a compiled language with Python-like syntax whose compiler
-catches the bugs that usually reach production: integer overflow,
-out-of-bounds indexes, unhandled errors and missing values. Each function
-also names what it may touch, such as files, the network or the clock.
-`lsc` compiles it to native code for x86_64 and arm64, with no LLVM, and to
-JavaScript for node and the browser.
+LightScript is a compiled programming language with Python-like indented blocks, built around security and predictability. The compiler proves that integer arithmetic cannot overflow and every list index is in bounds, so arithmetic and indexing cannot fail at run time, while each function declares the capabilities it uses and every wait, error, and mutation shows at the call site. `lsc` compiles LightScript directly to native x86_64 and arm64 code with no LLVM, clang, or C toolchain, and to JavaScript for Node and the browser.
 
-## A first look
-
-This program prices shopping carts that arrive as JSON. Save it as
-`main.lsc` and run `lsc run main.lsc`.
+Save the program below as `main.lsc` and run `lsc run main.lsc`.
 
 ```lsc
-import lsc/json
-
-// A struct is a plain value. A range type bounds an integer, so the
-// compiler can prove that `qty * cents` never overflows.
-struct Item:
-  name: str
-  qty: int in 1..100
-  cents: int in 0..100_000
-
-struct Cart:
-  customer: str
-  items: List<Item>
-  coupon: str | null
-
 struct PercentOff:
-  percent: int in 0..100
+  rate: int in 0..100
 
-struct AmountOff:
-  cents: int in 0..10_000
+struct FlatOff:
+  cents: int in 0..1000
 
-// A union: a discount is a percentage, a fixed amount, or none.
-type Discount = PercentOff | AmountOff | .none
+type Discount = PercentOff | FlatOff | .regular
 
-// An error is a value, returned as one member of a union.
-error struct UnknownCoupon:
-  code: str
+struct Item:
+  sku: str
+  qty: int in 1..100
+  price: int in 0..1000
+  discount: Discount
+  buyer: str | null = null
 
-fn discountFor(code: str | null) -> Discount | UnknownCoupon:
-  if code:
-    | is null: .none
-    | == "TEN": PercentOff(percent: 10)
-    | == "FIVER": AmountOff(cents: 500)
-    | else: UnknownCoupon(code: code)
+  fn totalCents(self) -> int:
+    gross = self.qty * self.price
+    d = self.discount
+    if d:
+      | is PercentOff: gross * (100 - d.rate) / 100
+      | is FlatOff: (gross - d.cents).max(0)
+      | == .regular: gross
 
-fn subtotal(items: List<Item>) -> int:
-  let sum = 0
+error struct UnknownSku:
+  sku: str
+
+fn tallyBatch(items: List<Item>, catalog: Map<str, str>) -> Map<str, int> | UnknownSku:
+  mut totals = Map<str, int>()
   for item in items:
-    now sum = sum.add(item.qty * item.cents, saturate)
-  sum
+    category = catalog.get(item.sku) ?: return UnknownSku(sku: item.sku)
+    prev = totals.get(category) ?: 0
+    // Unbounded sums must name their overflow behavior.
+    now totals[category] = prev.add(item.totalCents(), saturate)
+  totals
 
-fn total(cart: Cart) -> int | UnknownCoupon:
-  sum = subtotal(cart.items)
-  discount = discountFor(cart.coupon)!
-  off = if discount:
-    | is PercentOff: sum.mul(discount.percent, saturate) / 100
-    | is AmountOff: discount.cents
-    | == .none: 0
-  sum.sub(off, saturate).max(0)
+fn printSummary[log](label: str, totals: Map<str, int>):
+  for category, cents in totals:
+    _ <= log.out(f'${label} ${category}: ${cents} cents')
 
-fn dollars(cents: int) -> str:
-  rest = cents % 100
-  pad = if rest < 10: "0" else: ""
-  f'$${cents / 100}.${pad}${rest}'
-
-fn describe(cart: Cart) -> str:
-  names = cart.items.map(item => item.name).join(", ")
-  t = total(cart)
-  if t:
-    | is int: f'${cart.customer} (${names}): ${dollars(t)}'
-    | is UnknownCoupon: f'${cart.customer}: no coupon called ${t.code}'
-
-fn main[log]() -> null | json.DecodeError:
-  carts = json.decode<List<Cart>>(raw'
-    [
-      {"customer": "ada", "coupon": "TEN", "items": [
-        {"name": "tea", "qty": 3, "cents": 450},
-        {"name": "scone", "qty": 2, "cents": 325}]},
-      {"customer": "bo", "coupon": "FIVER", "items": [{"name": "cake", "qty": 1, "cents": 600}]},
-      {"customer": "cy", "coupon": null, "items": [{"name": "pie", "qty": 4, "cents": 250}]},
-      {"customer": "dee", "coupon": "FREE", "items": []}
-    ]
-  ')!
-  lines = [for cart in carts: describe(cart)]
-  // Decoding checks the types' ranges too: a qty of 0 is refused.
-  bad = json.decode<Item>(raw'{"name": "pie", "qty": 0, "cents": 99}')
-  note = if bad is json.DecodeError: bad.message else: "decoded"
-  _ <= log.out([...lines, note].join("\n"))
+fn main[log, task]() -> null | UnknownSku:
+  catalog = Map("tea": "drinks", "coffee": "drinks", "mug": "goods")
+  online = [
+    Item(sku: "tea", qty: 3, price: 450, discount: PercentOff(rate: 10), buyer: "ada"),
+    Item(sku: "coffee", qty: 1, price: 600, discount: .regular, buyer: "lin"),
+    Item(sku: "mug", qty: 2, price: 900, discount: FlatOff(cents: 150))
+  ]
+  store = [
+    Item(sku: "coffee", qty: 2, price: 600, discount: .regular),
+    Item(sku: "mug", qty: 1, price: 900, discount: .regular, buyer: "sam")
+  ]
+  // Tally both batches concurrently, then wait for each result.
+  online_task = task tallyBatch(online, catalog)
+  store_task = task tallyBatch(store, catalog)
+  online_res <= online_task
+  store_res <= store_task
+  await printSummary("online", online_res!)
+  await printSummary("store", store_res!)
+  buyers = online.concat(store).map(item => item.buyer ?: "guest")
+  _ <= log.out("buyers: " + buyers.join(", "))
   null
 ```
 
-It prints:
-
 ```output
-ada (tea, scone): $18.00
-bo (cake): $1.00
-cy (pie): $10.00
-dee: no coupon called FREE
-$.qty: expected an int in 1..100, found a number out of range
+online drinks: 1815 cents
+online goods: 1650 cents
+store drinks: 1200 cents
+store goods: 900 cents
+buyers: ada, lin, guest, guest, sam
 ```
 
-What it shows:
+### What to notice
 
-1. **Proven arithmetic.** `qty` is at most 100 and `cents` at most
-   100,000, so `item.qty * item.cents` compiles as it is. A running sum
-   has no such bound, so the code says what happens at the limit:
-   `sum.add(x, saturate)` stops at the largest `int`.
-2. **Unions and exhaustive `if`.** A `Discount` is one of three cases, and
-   `if discount:` must handle every one of them, or it doesn't compile.
-3. **Errors as values.** `discountFor` returns a discount or an
-   `UnknownCoupon`. `!` passes an error up to the caller, and `describe`
-   handles it. There are no exceptions, and no error is dropped silently.
-4. **No null surprises.** `coupon: str | null` may be missing, and the
-   compiler makes the code check before using it.
-5. **Capabilities.** `main[log]` may write output and nothing else: no
-   files, no network, no clock. A function that reads files says
-   `[fs.read]`, and its caller can narrow that to one folder.
-6. **A batteries-included library.** `json.decode<List<Cart>>` checks the
-   JSON against the types, ranges included, and says where it failed.
+- Functions declare the exact [capabilities](docs/lightscript.md#capabilities-and-files) they need, so `printSummary[log]` can write output without access to tasks, files, or the network.
+- The checker uses range types such as `int in 0..1000` to prove that arithmetic cannot overflow, while a sum it cannot bound names its overflow rule with `.add(..., saturate)` in [integers and ranges](docs/lightscript.md#integers-and-ranges).
+- `Discount` is a [union](docs/lightscript.md#unions) handled by an exhaustive pipe-case `if` that narrows each member inside its branch.
+- `UnknownSku` is a typed [error](docs/lightscript.md#errors) returned in a union, and `!` passes it up to `main`.
+- Optional values use `T | null` with `?:` for a fallback in [optional values](docs/lightscript.md#optional-values), while `mut` and `now` mark every mutation.
+- `Item` is a value [struct with a method](docs/lightscript.md#structs-and-methods) and default field values.
+- `task` starts concurrent work, `<=` waits and binds a result, and `await` waits on a call that does I/O and drops its result in [tasks, channels and services](docs/lightscript.md#tasks-channels-and-services).
 
-## Install
+Read the whole language on one page in [docs/lightscript.md](docs/lightscript.md), or consult the full reference in [docs/reference.md](docs/reference.md).
 
-`lsc` is one binary per platform, with the standard library and these
-docs built in. No release is published publicly yet, so there is no
-public download, and `lsc update` has no public release feed to install
-from; [docs/install.md](docs/install.md) has the status and how to build
-`lsc` from this repository.
+## Getting lsc
 
-## Use
+Public binary releases are not published yet. Once public releases exist, binaries will be published for Apple silicon Macs (`aarch64-apple-darwin`) and Linux on arm64 or x86_64 (`aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`), and `lsc update` will keep an installed `lsc` on the newest one. See [docs/install.md](docs/install.md) for installation details.
+
+Building from source also requires an existing `lsc` release as a seed.
+
+## Commands
 
 ```sh
-lsc run main.lsc            # compile (cached) and run
-lsc check main.lsc          # type-check only
-lsc build main.lsc -o app   # a native binary
-lsc test                    # run every test under this folder
-lsc fmt --write main.lsc    # format in place
-lsc doc guide               # the language in one page
+lsc run main.lsc          # compile and run, caching unchanged builds
+lsc check main.lsc        # parse and type-check without building
+lsc build main.lsc -o app # build a native binary (--target node --main for a Node program)
+lsc test                  # run *.test.lsc files, test_*.lsc programs and tests/ folders
+lsc fmt --write main.lsc  # format source files
+lsc migrate               # after moving to a newer lsc: apply and record due migrations
+lsc fix main.lsc          # apply the rewrites compile errors suggest
+lsc doc                   # print the reference (lsc doc guide for the one-page guide)
+lsc --help                # list all commands and flags
 ```
 
-A `.lsc` file whose first line is `#!/usr/bin/env -S lsc run` runs as a
-script once it is executable, and a second run of an unchanged script
-skips the compile ([docs/script-mode.md](docs/script-mode.md)).
-`lsc --help` lists every command.
+`lsc run` caches native builds in `${XDG_CACHE_HOME:-$HOME/.cache}/lsc/run/`, so running an unchanged program again skips compilation. A `.lsc` file starting with `#!/usr/bin/env -S lsc run` can also be marked executable and run directly, as described in [docs/script-mode.md](docs/script-mode.md). For breaking changes across releases, see [docs/upgrading/](docs/upgrading/): each breaking change produces a compile error that says what to write, and `lsc migrate` and `lsc fix` apply what they can.
 
-## Learn the language
+## Building from source
 
-1. [docs/lightscript.md](docs/lightscript.md): the language in one page,
-   by example (`lsc doc guide`). Start here.
-2. [docs/reference.md](docs/reference.md): the full reference for the
-   language, capabilities, standard library and commands (`lsc doc`).
-3. [docs/lightscript-complete.md](docs/lightscript-complete.md): every
-   feature with a short example, sized for a coding agent's context.
-4. [docs/upgrading/](docs/upgrading/): what changed between releases, and
-   `lsc migrate`, which updates your code.
-5. [editors/README.md](editors/README.md): syntax highlighting for
-   VS Code.
+Building `lsc` from this checkout uses an existing `lsc` release as `<seed>`. The release named in `release-hashes/bootstrap.pin` is the seed the project keeps able to build this checkout, and a recent release usually works too.
 
-## Build and test
+```sh
+<seed> build compiler/lsc2 -o stage1
+./stage1 --write-home --commit $(git rev-parse HEAD) -o home
+./stage1 build --home home compiler/lsc2 -o lsc
+./lsc --version     # lsc <the commit>
+```
 
-`lsc` is written in LightScript and builds itself: a pinned release
-compiles the compiler, which then rebuilds itself and must produce the
-same bytes. [docs/install.md](docs/install.md) has the steps.
+The `--write-home` step packs `lib/`, `runtime/`, and the other support files into the final binary so it reports `lsc <commit>`. Release builds run this same chain for each target and verify that stage 2 rebuilds itself byte for byte.
 
-`cargo nextest run` runs the test suites in `tests/`. Every program in
-`tests/programs/` must print its `// expect:` lines, every program in
-`tests/errors/` must fail with its `// error:` message, and the examples
-in this README and the language docs must print what they show.
+## Tests
+
+To test LightScript code, run `lsc test`. It runs the `it` blocks in `*.test.lsc` files beside your code, plus `test_*.lsc` programs and `tests/` folders, in parallel (`lsc doc testing`).
+
+To run the compiler's own test suites in `tests/*.rs`, run `cargo nextest run`. Every program in `tests/programs/` is compiled, executed, and checked against its `// expect:` lines, while every program in `tests/errors/` must fail with its `// error:` message. By default, the suite builds and tests the `lsc` binary from this checkout using `LSC_TEST_SEED` or the `lsc` on `PATH` as the seed. Set `LSC_TEST_COMPILER` to test an existing `lsc` binary instead.
+
+## Documentation
+
+- [docs/lightscript.md](docs/lightscript.md) walks through the whole language by example on a single page.
+- [docs/reference.md](docs/reference.md) is the complete reference covering the language, capabilities, standard library, and commands.
+- [docs/install.md](docs/install.md) explains how to get and update `lsc`.
+- [docs/upgrading/](docs/upgrading/) collects migration notes for breaking changes across releases.
+- [docs/script-mode.md](docs/script-mode.md) covers executable `#!` scripts and the `lsc run` build cache.
+- [editors/README.md](editors/README.md) provides syntax highlighting setup for VS Code.
+- [examples/](examples/) contains runnable LightScript programs.
 
 ## License
 
-Apache-2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+LightScript is licensed under the Apache License 2.0. See [LICENSE](LICENSE) for the full text and [NOTICE](NOTICE) for third-party notices.

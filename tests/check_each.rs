@@ -168,7 +168,7 @@ fn records(log: &Path) -> Vec<String> {
 
 #[test]
 fn a_stand_aside_relays_its_standard_output_and_exits_2() {
-    // A folder whose source is not UTF-8: lsc2 stands aside, on standard
+    // A folder whose source is not UTF-8: lsc stands aside, on standard
     // output, with status 2 (tests/compiler_lsc2_front.rs, `write_asides`).
     let dir = scratch("aside", &[("a.lsc", PASSES)]);
     std::fs::create_dir_all(dir.join("bad")).unwrap();
@@ -730,7 +730,7 @@ mod children {
         let status = lsc.wait();
         let stderr = lsc.stderr();
         assert_eq!(status.code(), Some(1), "{}", lsc.said());
-        assert!(stderr.contains("error: lsc2 was replaced while it ran"), "{stderr}");
+        assert!(stderr.contains("error: lsc was replaced while it ran"), "{stderr}");
         assert!(stderr.ends_with("1 program, 0 passed, 1 failed: wait.lsc\n"), "{stderr}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

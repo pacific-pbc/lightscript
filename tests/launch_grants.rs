@@ -636,7 +636,7 @@ fn main[proc, log]():
 /// `proc.sandboxWarnings` among them. Its `proc.sandboxSupport()` reads
 /// what the kernel can hold of the OS sandbox, which no narrowing limits, so
 /// it warns as it does with the whole of `proc`. lsc2 refused the program
-/// before it took that value ("lsc2 has no narrowed capability through
+/// before it took that value ("lsc has no narrowed capability through
 /// `sandboxSupport` yet", lower_io.lsc).
 #[test]
 fn a_proc_grant_leaves_the_sandbox_warnings_as_they_are() {
@@ -676,7 +676,7 @@ fn a_flag_that_takes_a_value_never_swallows_a_grant() {
         refused(
             &dir,
             words,
-            "--home needs a home file, as `lsc2 --write-home -o <file>` writes one, not the flag",
+            "--home needs a home file, as `lsc --write-home -o <file>` writes one, not the flag",
         );
     }
     // `--` is no file's name but the end of lsc's flags.
@@ -702,7 +702,7 @@ fn a_flag_that_takes_a_value_never_swallows_a_grant() {
         &["--target", "js", "files.lsc", "-o", "--grant=log"][..],
         &["--target", "dom", "files.lsc", "-o", "--grant=log"][..],
     ] {
-        refused(&dir, words, "lsc2's own build form takes a grant as two words, `--grant log`");
+        refused(&dir, words, "lsc's own build form takes a grant as two words, `--grant log`");
     }
     assert!(!dir.join("out").exists(), "a refused build wrote its program");
     assert!(!dir.join("--grant=log").exists(), "`-o` took the grant as its file");

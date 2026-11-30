@@ -341,7 +341,7 @@ fn lsc_fix_log_off_writes_no_log_and_prints_each_edit() {
         assert_eq!(
             stderr(&refused),
             format!(
-                "error: LSC_FIX_LOG={value} is not a mode of lsc2's fix log: write off, or leave it unset for a log\n"
+                "error: LSC_FIX_LOG={value} is not a mode of lsc's fix log: write off, or leave it unset for a log\n"
             )
         );
         assert_eq!(workspace.read(source), PROGRAM, "{value}");

@@ -307,7 +307,7 @@ fn lsc2_schema_ignores_a_selective_import_when_naming_an_alias() {
 }
 
 /// `-o <file>/child.lsc`, where the output's parent is a regular file:
-/// lsc2 stands aside where it would make that folder (exit 2; it does not
+/// lsc stands aside where it would make that folder (exit 2; it does not
 /// give lsc's error for it yet), writes nothing, and leaves the file as it
 /// was. Its line is on standard error, as `sources`' is, and nothing is on
 /// standard output.

@@ -229,13 +229,13 @@ fn commands_lsc2_lacks_and_the_switches() {
     for (extra, said) in [
         (
             &[("LSC_COMPILER", "rust")][..],
-            "error: LSC_COMPILER=rust: the Rust lsc is gone, so lsc runs only lsc2; unset LSC_COMPILER \
-             (docs/upgrading names lsc's last Rust release, for a command lsc2 lacks)\n",
+            "error: LSC_COMPILER=rust: the Rust lsc is gone; unset LSC_COMPILER \
+             (docs/upgrading names lsc's last Rust release, for a command lsc lacks)\n",
         ),
         (
             &[("LSC_RUST", stand_in)],
             "error: LSC_RUST: the Rust lsc is gone, so lsc hands no command to it; unset LSC_RUST (docs/upgrading \
-             names lsc's last Rust release, for a command lsc2 lacks)\n",
+             names lsc's last Rust release, for a command lsc lacks)\n",
         ),
     ] {
         for words in [&["check", "hello.lsc"][..], &["build", "hello.lsc", "-o", "nothing"], &["--version"]] {
@@ -305,7 +305,7 @@ fn bare(test: &str) -> PathBuf {
     dir
 }
 
-/// Programs lsc2 stands aside at for good reasons, in `dir`: `bad`, a
+/// Programs lsc stands aside at for good reasons, in `dir`: `bad`, a
 /// folder whose source is not UTF-8, which `check`, `build` and `run`
 /// stand aside at; `setuid.lsc`, which `fmt --write` would change but whose
 /// setuid bit lsc2's write cannot keep; and `desc.lsc`, whose `describe`
@@ -501,7 +501,7 @@ fn a_run_or_test_that_stands_aside_is_an_error_where_no_rust_lsc_takes_it() {
     );
     let strict = run(&dir, "lsc", &["run", "bad"], &[("LSC_COMPILER", "lsc2")]);
     assert_eq!(strict.status.code(), Some(1), "{}", show(&strict));
-    assert!(text(&strict.stderr).contains(": error: lsc2 stands aside: "), "{}", show(&strict));
+    assert!(text(&strict.stderr).contains(": error: lsc stands aside: "), "{}", show(&strict));
     let suite = dir.join("suite");
     std::fs::create_dir_all(suite.join("tests")).unwrap();
     std::fs::copy(dir.join("bad/main.lsc"), suite.join("tests/main.lsc")).unwrap();
@@ -517,7 +517,7 @@ fn a_run_or_test_that_stands_aside_is_an_error_where_no_rust_lsc_takes_it() {
     assert!(!show(&tested).contains("stands aside"), "{}", show(&tested));
     let strict = run(&dir, "lsc", &["test", "suite"], &[("LSC_COMPILER", "lsc2")]);
     assert_eq!(strict.status.code(), Some(1), "{}", show(&strict));
-    assert!(text(&strict.stdout).contains("lsc2 stands aside: "), "{}", show(&strict));
+    assert!(text(&strict.stdout).contains("lsc stands aside: "), "{}", show(&strict));
     assert_eq!(text(&strict.stderr), "", "{}", show(&strict));
 }
 
@@ -579,7 +579,7 @@ fn lsc2_runs_a_program_under_the_os_sandbox_itself() {
     for extra in [&[("LSC_COMPILER", "lsc2")][..], &[]] {
         let ran = run(&dir, "lsc", &["run", "--os-sandbox", "hello.lsc", "--", "x"], extra);
         assert!(!names_the_rust_lsc(&ran), "{extra:?}: {}", show(&ran));
-        assert!(!text(&ran.stderr).contains("[lsc2 gap]"), "{extra:?}: {}", show(&ran));
+        assert!(!text(&ran.stderr).contains("[lsc gap]"), "{extra:?}: {}", show(&ran));
         if cfg!(target_os = "linux") {
             assert!(ran.status.success(), "{extra:?}: {}", show(&ran));
             assert_eq!(text(&ran.stdout), "hello\n", "{extra:?}: {}", show(&ran));

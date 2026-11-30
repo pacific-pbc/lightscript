@@ -1147,7 +1147,7 @@ fn build_refuses_camera_as_lsc_does() {
 /// links the heap unit, whose
 /// `lsc.terminal_hook` the read's cleanup before a fatal stop sets, and it
 /// reads on an I/O thread, as lsc's does (compiler/lsc2/units.lsc,
-/// `isScheduled`). Before, lsc2 found no label for that export.
+/// `isScheduled`). Before, lsc found no label for that export.
 /// The Mach-O's own run is a macOS check: tests/stdio_terminal.rs.
 #[test]
 fn build_takes_a_lone_secret_read_for_arm64_macos() {
@@ -1996,10 +1996,7 @@ fn reached_only_off_beats_the_flag() {
             .checked_output();
         let said = text(&whole.stderr);
         assert!(!whole.status.success(), "LSC_REACHED_ONLY=off with {args:?} built: {said}");
-        assert!(
-            said.contains("lsc2 has no `int128` to a float yet"),
-            "LSC_REACHED_ONLY=off {args:?}: {said}"
-        );
+        assert!(said.contains("lsc has no `int128` to a float yet"), "LSC_REACHED_ONLY=off {args:?}: {said}");
         assert!(!directory.join(out).exists(), "LSC_REACHED_ONLY=off {args:?} wrote an executable");
     }
 }
@@ -2039,13 +2036,13 @@ fn alloc_report_prints_on_a_build_the_cache_holds() {
         text(&output.stderr)
     };
     let first = build("first", false);
-    assert!(!first.contains("lsc2 allocation report"), "{first}");
+    assert!(!first.contains("lsc allocation report"), "{first}");
     let second = build("second", true);
     // The report's own head (codegen/alloc_report.lsc,
     // `x86AllocationReport`), not one of the lines that say why there is
     // none, which start the same way.
     assert!(
-        second.lines().any(|line| line.starts_with("lsc2 allocation report: ")
+        second.lines().any(|line| line.starts_with("lsc allocation report: ")
             && line.contains("spin (x86_64): ")
             && line.contains(" ops, ")
             && line.contains(" webs of ")),
@@ -2065,7 +2062,7 @@ fn alloc_report_prints_on_a_build_the_cache_holds() {
     );
     let third = build("third", false);
     assert!(
-        third.lines().any(|line| line == "lsc build: cache hit") && !third.contains("lsc2 allocation report"),
+        third.lines().any(|line| line == "lsc build: cache hit") && !third.contains("lsc allocation report"),
         "{third}"
     );
     let ran = Command::new(directory.join("second")).checked_output();

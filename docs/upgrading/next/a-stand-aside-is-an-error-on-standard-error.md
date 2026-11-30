@@ -20,7 +20,7 @@ pr: 4416
    compile commands. `run` and `test` also fail at a check that stood
    aside, where they used to skip it and build on. A native build's
    stand-aside, which was already an error,
-   `<path>: error: lsc2 stands aside: <what>`, now reads the same way.
+   `<path>: error: lsc stands aside: <what>`, now reads the same way.
    Nothing is written that was not written before: `fmt --write` and
    `fix` still leave the file as it was. lsc runs these commands in a
    child of its own to see the stand-aside, with its output held in a

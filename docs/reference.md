@@ -511,7 +511,7 @@ b2true
    and what may run around it may run in it. Put it at the top of the
    branch that is rare: the rest of the code it starts in is cold too,
    so at the top of a function body it marks the whole function rare.
-   Node and lsc2's native code ignore it.
+   Node and lsc's native code ignore it.
 
    ```lsc
    fn total[log](xs: List<int>) -> int:
@@ -3916,7 +3916,7 @@ true
        A task may start in it and be waited for after it. The block is
        lexical: a function it calls keeps its own checks and its own
        waits, and so does `xs.parallelMap(f)`, which joins the tasks it
-       starts inside the call. Node and lsc2's native code have no checks, so there the
+       starts inside the call. Node and lsc's native code have no checks, so there the
        block changes nothing at run time.
 
        ```lsc
@@ -4862,9 +4862,9 @@ true
    or block that holds `mem`, split or not, whose body passes any
    capability on or checks an optional one (`fs != null`,
    `fs?.op(...)`), goes directly to a call, a method call or an invoke
-   whose result and other operands cannot hold a closure. lsc2 refuses
+   whose result and other operands cannot hold a closure. lsc refuses
    one bound to a local, returned or stored, with
-   "lsc2 has no closure that carries `mem` in a program that splits `mem`
+   "lsc has no closure that carries `mem` in a program that splits `mem`
    and may outlive its frame yet: give it directly to a call that takes and
    gives no closure".
    Ordinary allocations are not counted: a split limits only what the
@@ -5676,9 +5676,9 @@ test /tmp/app-home /tmp/app-tmp
    line. `--grant` takes no `env.with`.
 9. A program that makes an `env.with` anywhere passes `env` as a value
    at run time, as a program that narrows passes its narrowings, so the
-   places where lsc2 carries no narrowed capability yet refuse it there
+   places where lsc carries no narrowed capability yet refuse it there
    too: a type's own `text`, `equals`, `compare` or `hash` that holds
-   `env` gives "lsc2 has no narrowed capability in a method that an
+   `env` gives "lsc has no narrowed capability in a method that an
    operator, a map key or a text piece calls yet". A closure carries its
    own copy of the changed `env`, in a program that splits `mem` too. A
    program with no `env.with` builds as before.
@@ -8448,7 +8448,7 @@ CryptoError(message: "crypto.rsaPublicKeyFromSpki: the DER has no SubjectPublicK
     GCM spec's and Wycheproof's vectors on each. The native code takes no
     branch and no memory index from a scalar, a key or a plaintext, which
     tests/compiler_lsc2_secrets.rs checks under Valgrind (ctgrind) on
-    x86_64, in the code lsc2 makes, with a negative control for each
+    x86_64, in the code lsc makes, with a negative control for each
     entry; and each call zeroes the stack it used, which the same test's
     stack probe checks. (The checks of clang's code went with the Rust
     lsc; no timing test has measured the code yet.) A shared secret or a
@@ -12764,8 +12764,7 @@ lsc test                         # run every test under this folder
        keeps its error, with the line to write there.
    14. `lsc fix --fluent` makes only the opt-in rewrites of hand-written
        loops onto List's methods, and none of
-       the fixes above, so it does not mix with `--prod` or `--fmt`. lsc2 makes them; the Rust lsc's `fix --fluent` is an
-       error that says to run `lsc`. Each rule is a row of one table, with
+       the fixes above, so it does not mix with `--prod` or `--fmt`. Each rule is a row of one table, with
        its name, pattern, conditions and template:
        1. `flat-map`: `let out: List<U> = []` (or `mut`) just before a
           `for x in xs:` whose one statement is
@@ -13432,10 +13431,11 @@ here.
 | `LSC_CHECK_RELOCATE` | `off`, `on` | `on` | Whether kept check runs are keyed by node position and replayed at this build's node ids, so code that moves keeps its runs; `off` keys and replays exact ids, the kill switch. |
 | `LSC_CHECK_END_KEPT` | `off`, `verify`, `on` | `on` | Whether the check's last step reads and keeps its facts by module: `off` makes every function's facts afresh, and `verify` makes them afresh too and fails where a kept fact differs. |
 | `LSC_CHECK_END_PACK` | `off`, `on` | `on` | Whether the check's last step also reads and keeps its facts as one pack of every module, beside the per-module entries; `off` reads and keeps no pack. |
+| `LSC_CHECK_CODEC_UNIT` | `off`, `on` | `on` | Whether the check keeps the json codecs' check as a unit of its own, keyed from the codecs' start; `off` checks them again every build with the other functions past the modules, the kill switch. |
 | `LSC_CHECK_FILE_GROUPS` | `off`, `on` | `on` | Whether a large module's check runs are cut at its files into groups, each keyed by its own nodes, so an edit to one file keeps the other groups; `off` keys each run by its whole module, the kill switch. |
 | `LSC_CODEC_TREE` | `off`, `verify`, `on` | `on` | Whether a build reuses the kept parse tree of the JSON codecs: `off` parses them every build, and `verify` parses them too and fails where the kept tree differs; `LSC_SOURCES_CACHE=off` also turns it off. |
 | `LSC_CODEC_TREE_EARLY` | `on`, `off` | `on` | Whether the codecs' kept tree is read in a task started with the build, beside other work, where the build has enough CPU workers; `off` reads it later on the build's own thread, with the same result. |
-| `LSC_COMPILER` | `lsc2`, `rust` | `lsc2` | Which compiler `lsc` runs: lsc2, the only one; `lsc2` says so explicitly, and `rust` stops with an error, since the Rust lsc is gone. |
+| `LSC_COMPILER` | `lsc2`, `rust` | lsc, where a stand-aside is an error | Which compiler `lsc` runs: there is only one. Unset, a stand-aside is lsc's error (status 1), and a set `LSC_RUST` stops it with an error; `lsc2`, its old name, asks for the raw stand-aside report (its line, status 2), as lsc's own children do, and ignores `LSC_RUST`; `rust` stops with an error, since the Rust lsc is gone. |
 | `LSC_CONFINE_MACOS` | `on`, `refuse` | this host's default | Whether a confined start on macOS (`--os-sandbox`, `proc.start(confine:)`) runs the program under a Seatbelt profile built from its grants: `on` does; `refuse`, the kill switch, refuses such a start as before, or runs it unconfined under `best_effort`. |
 | `LSC_DENSE_TYPES` | `on`, `off` | `on` | Whether the reached-only cut reads node types from a list indexed by node id rather than from a map; `off` reads the map as before, the kill switch, and both reach the same nodes. |
 | `LSC_EARLY_CUTOFF` | `off`, `on`, `verify` | `on` | Whether the encode cache keys units by the encoder's own code digest rather than the whole compiler's: `off` keys by the whole compiler, and `verify` encodes every kept unit again and compares, as about one build in 50 does under `on`. |
@@ -13497,7 +13497,7 @@ here.
 | `LSC_REFUSAL_SCANS` | `fast`, `old`, `verify` | `fast` | The scans that refuse a program's camera, keychain and GPU use: `fast` uses the name index; `old` runs the earlier scans, the kill switch; `verify` runs both and fails on a difference. |
 | `LSC_REST_REUSE` | `off`, `on`, `verify` | off, verify in CI and on our runners | Whether the checker keeps each module's rest-parameter lists between builds: `off` gathers every list again; `on` reuses them; `verify` reuses them, gathers them too and fails on a difference. |
 | `LSC_REUSE_VALUES` | `on`, `off` | `on` | Whether lowering works a value out once where a block would work it out twice; `off` lowers each use apart, as before, the kill switch. |
-| `LSC_RUNTIME_FIRST` | `on`, `off` | `off` | The text layout of an x86_64 Linux build: `on` lays the heap helpers, the functions lsc2 makes and the runtime units before the program, so an edit to the program moves none of them; unset or `off` lays the program first. |
+| `LSC_RUNTIME_FIRST` | `on`, `off` | `off` | The text layout of an x86_64 Linux build: `on` lays the heap helpers, the functions lsc makes and the runtime units before the program, so an edit to the program moves none of them; unset or `off` lays the program first. |
 | `LSC_RUN_CACHE` | `off`, `verify`, `on` | `on` | The run cache of built programs that `lsc run` and `lsc test` reuse: `off` builds every time without it, and `verify` keeps it but still loads and keys the sources on every run, so a stale entry shows. |
 | `LSC_RUN_CACHE_LOG` | `1`, `2`, `0` | `0` | The run cache's log on standard error: `1` prints each hit, miss or off and each prune that drops programs; `2` also prints what the manifest did; `0` prints none of it. |
 | `LSC_SERVER` | `off`, `verify`, `on` | on in a git checkout on Linux; off in CI, on our runners and PR hosts, under LSC_FIX=off and on macOS | The resident build server that serves builds in a git checkout: `on` asks for one even where it would not start by default, `off` never starts one, and `verify` asks for one and also checks every build it serves against a plain build. |

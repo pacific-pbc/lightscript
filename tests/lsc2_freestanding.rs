@@ -178,7 +178,7 @@ fn the_image_scan_refuses_svc_tpidr_el0_and_fp() {
         let stderr = lsc2_planted(&format!("scan-{kind}"), OS_MAIN_RETURNS_7, kind)
             .unwrap_or_else(|| panic!("--plant-trap {kind}: the build must be refused"));
         let expected = format!(
-            "aarch64-none: lsc2 made code that bare metal cannot run: {what}, in `lsc2.plant.{kind}` at code offset "
+            "aarch64-none: lsc made code that bare metal cannot run: {what}, in `lsc2.plant.{kind}` at code offset "
         );
         assert!(stderr.contains(&expected), "--plant-trap {kind}: expected {expected:?} in:\n{stderr}");
     }
@@ -1302,7 +1302,7 @@ fn handler_shapes_are_checked() {
 
 /// `--reached-only` keeps `osMain` and each `[irq]` handler, which only the
 /// boot stub calls: before, the cut dropped them and the
-/// build failed with "lsc2 found no label for a function". Each handler
+/// build failed with "lsc found no label for a function". Each handler
 /// writes 0xC0FFEE, whose `movz w.., #0xffee` must be in the image both
 /// ways, and the cut image boots as the whole one does.
 #[test]
@@ -1368,7 +1368,7 @@ fn the_irq_walk_refuses_a_print_or_a_system_call_that_lowering_adds() {
     for (kind, reached) in [
         (
             "irq-print",
-            "a `PrintInt` op, which calls lsc2's print helpers and the boot stub's `lscbare_console_write`",
+            "a `PrintInt` op, which calls lsc's print helpers and the boot stub's `lscbare_console_write`",
         ),
         ("irq-syscall", "`lsc_sys_getpid`"),
     ] {

@@ -64,6 +64,11 @@
 //! 16. The content digests reused between builds (check_digest_reuse.lsc):
 //!     every group's but an edited one's, and none of an untouched module's once
 //!     another module's edit makes its link write into it.
+//! 17. The json codecs' check is a unit of its own:
+//!     kept and replayed where an edit leaves them, wherever their start
+//!     moves; checked again where a codec changes; the spread helpers stay
+//!     in the one unkept run of the functions past the modules; and
+//!     `LSC_CHECK_CODEC_UNIT=off` puts the codecs back in it.
 
 #[path = "support/docstrings.rs"]
 mod docstrings;
@@ -234,6 +239,7 @@ fn build_at(directory: &Path, way: &str, extra: &[&str], source: &str) -> Output
         .env_remove("LSC_CHECK_END_KEPT")
         .env_remove("LSC_CHECK_DECL_KEYS")
         .env_remove("LSC_CHECK_FILE_GROUPS")
+        .env_remove("LSC_CHECK_CODEC_UNIT")
         .env_remove("LSC_CHECK_RUN_MAX")
         .env_remove("LSC_TEST_CHECK_GROUP_FLOOR")
         .env_remove("LSC_TEST_CHECK_VERIFY")
@@ -380,6 +386,28 @@ fn build_at(directory: &Path, way: &str, extra: &[&str], source: &str) -> Output
         }
         "groupsoff" => {
             command.env("LSC_TEST_CHECK_GROUP_FLOOR", "1").env("LSC_CHECK_FILE_GROUPS", "off");
+        }
+        // The codec unit under `verify`, with the module keys pinned off
+        // (`LSC_MODULE_KEYS`, under which the unit stands aside), whatever
+        // their default where the test runs; its kill switch, likewise;
+        // and the module keys under `verify`, where the unit stands aside.
+        "codecv" => {
+            command.env("LSC_CHECK_CACHE", "verify").env("LSC_MODULE_KEYS", "off");
+        }
+        "codecoff" => {
+            command
+                .env("LSC_CHECK_CODEC_UNIT", "off")
+                .env("LSC_CHECK_CACHE", "verify")
+                .env("LSC_MODULE_KEYS", "off");
+        }
+        "codecmk" => {
+            command.env("LSC_CHECK_CACHE", "verify").env("LSC_MODULE_KEYS", "verify");
+        }
+        // The codec unit under `verify` with the module keys as lsc's own
+        // default leaves them: the tripwire of the codec unit's stand-aside
+        // (`the_codec_unit_is_on_under_the_default_module_keys`).
+        "codecdefault" => {
+            command.env("LSC_CHECK_CACHE", "verify").env_remove("LSC_MODULE_KEYS");
         }
         _ => {}
     }
@@ -1115,7 +1143,7 @@ fn an_edit_another_module_reads_misses_it() {
     // generic function, each used from b: a's later ids and lines move, but
     // b's key holds only the signatures it can look up, so b keeps its check
     // (`step` compares each build with one that checked every function). (A
-    // block function is not built on the native target: lsc2 stands aside.)
+    // block function is not built on the native target: lsc stands aside.)
     edit(&directory, "a/a.lsc", "pub struct Point:\n", "pub fn spare() -> int:\n  1\n\npub struct Point:\n");
     let above_struct = step(&directory);
     assert!(above_struct.misses.contains(&"a".to_string()), "{:?}", above_struct.misses);
@@ -1826,7 +1854,7 @@ fn an_unknown_mode_is_refused() {
             assert!(!output.status.success(), "{command_word}, cache {cache}: {err}");
             assert!(
                 err.contains(
-                    "error: LSC_CHECK_CACHE=verfy is not a mode of lsc2's check cache: write off, verify or on, or leave it unset for on"
+                    "error: LSC_CHECK_CACHE=verfy is not a mode of lsc's check cache: write off, verify or on, or leave it unset for on"
                 ),
                 "{command_word}, cache {cache}: {err}"
             );
@@ -2256,6 +2284,7 @@ fn check_with_env(directory: &Path, way: &str, extra: &[&str], env: &[(&str, &st
         .env_remove("LSC_CHECK_END_KEPT")
         .env_remove("LSC_CHECK_DECL_KEYS")
         .env_remove("LSC_CHECK_FILE_GROUPS")
+        .env_remove("LSC_CHECK_CODEC_UNIT")
         .env_remove("LSC_CHECK_RUN_MAX")
         .env_remove("LSC_TEST_CHECK_GROUP_FLOOR")
         .env_remove("LSC_TEST_CHECK_VERIFY")
@@ -3563,7 +3592,7 @@ fn the_check_ends_switch_is_refused_misspelt_keeps_nothing_off_and_refuses_a_dif
         assert!(!output.status.success(), "{command_word}: {err}");
         assert!(
             err.contains(
-                "error: LSC_CHECK_END_KEPT=verfy is not a mode of lsc2's kept check end: write off, verify or on, or leave it unset for on"
+                "error: LSC_CHECK_END_KEPT=verfy is not a mode of lsc's kept check end: write off, verify or on, or leave it unset for on"
             ),
             "{command_word}: {err}"
         );
@@ -4747,7 +4776,7 @@ fn a_file_groups_mode_that_is_not_one_is_refused() {
     assert!(!output.status.success());
     assert!(
         text(&output.stderr)
-            .contains("error: LSC_CHECK_FILE_GROUPS=files is not a mode of lsc2's file groups"),
+            .contains("error: LSC_CHECK_FILE_GROUPS=files is not a mode of lsc's file groups"),
         "{}",
         text(&output.stderr)
     );
@@ -5556,7 +5585,7 @@ fn a_declaration_keys_mode_that_is_not_one_is_refused() {
     assert!(!output.status.success());
     assert!(
         text(&output.stderr)
-            .contains("error: LSC_CHECK_DECL_KEYS=kept is not a mode of lsc2's declaration keys"),
+            .contains("error: LSC_CHECK_DECL_KEYS=kept is not a mode of lsc's declaration keys"),
         "{}",
         text(&output.stderr)
     );
@@ -5711,7 +5740,7 @@ fn the_check_ends_pack_is_read_whole_falls_back_when_torn_and_is_off_when_switch
     assert!(!refused.status.success(), "{}", text(&refused.stderr));
     assert!(
         text(&refused.stderr).contains(
-            "error: LSC_CHECK_END_PACK=of is not a mode of lsc2's kept check end: write off or on, or leave it unset for on"
+            "error: LSC_CHECK_END_PACK=of is not a mode of lsc's kept check end: write off or on, or leave it unset for on"
         ),
         "{}",
         text(&refused.stderr)
@@ -7438,7 +7467,7 @@ fn a_reused_digest_that_differs_is_worked_out_afresh_and_fails_verify() {
     let err = text(&tampered.stderr);
     assert!(tampered.status.success(), "{err}");
     let warning =
-        err.lines().find(|l| l.starts_with("lsc build: warning: lsc2's check digest reuse: ")).unwrap_or("");
+        err.lines().find(|l| l.starts_with("lsc build: warning: lsc's check digest reuse: ")).unwrap_or("");
     assert!(!warning.is_empty(), "{err}");
     let line = err.lines().find(|l| l.starts_with("lsc build: check digest reuse: ")).unwrap_or("");
     assert!(line.ends_with("differ, every group worked out afresh"), "{line}");
@@ -7500,6 +7529,7 @@ fn a_line_added_to_a_root_test_file_keeps_a_hidden_modules_reused_content() {
             .env_remove("LSC_CHECK_END_KEPT")
             .env_remove("LSC_CHECK_DECL_KEYS")
             .env_remove("LSC_CHECK_FILE_GROUPS")
+            .env_remove("LSC_CHECK_CODEC_UNIT")
             .env_remove("LSC_CHECK_RUN_MAX")
             .env_remove("LSC_TEST_CHECK_GROUP_FLOOR")
             .env_remove("LSC_TEST_CHECK_VERIFY")
@@ -8065,6 +8095,233 @@ fn count_names_each_detector_and_an_order_free_digest() {
     assert_eq!(a, b, "mid's closure digest followed the loader's order");
 }
 
+/// Module `a` of the codec unit's program: a struct, a function that
+/// builds one from a call with a spread (`expandSpreads` makes it a spread
+/// helper past the slots, which stays in the unkept run of the functions
+/// past the modules), and a body to edit.
+const CODEC_A: &str = "pub struct Point:
+  x: int
+  y: int = 3
+
+pub fn origin() -> Point:
+  Point(x: 0)
+
+pub fn moved() -> Point:
+  Point(...origin(), x: 5)
+
+pub fn small() -> int:
+  1
+";
+
+/// The root module of the codec unit's program: a struct its one
+/// `json.encode` call writes codecs for, after `a`'s slot.
+const CODEC_MAIN: &str = "import lsc/json
+import a
+
+struct Hen:
+  name: str
+  eggs: int = 0
+
+fn main[log]():
+  r = json.encode<Hen>(Hen(name: \"ada\"))
+  if r is str: _ <= log.out(r)
+  _ <= log.out(a.moved().x)
+  _ <= log.out(a.small())
+";
+
+fn codec_program(directory: &Path) {
+    std::fs::create_dir_all(directory.join("a")).unwrap();
+    std::fs::write(directory.join("a/a.lsc"), CODEC_A).unwrap();
+    std::fs::write(directory.join("main.lsc"), CODEC_MAIN).unwrap();
+}
+
+/// The codec unit's line (`check codec unit: <n> functions, nodes <from>
+/// to <to>, ...`): its functions and its section's bounds.
+fn codec_unit_line(output: &Output) -> Option<(usize, usize, usize)> {
+    let err = text(&output.stderr);
+    let rest = err.lines().find_map(|line| line.strip_prefix("lsc build: check codec unit: "))?;
+    let words: Vec<&str> = rest.split([' ', ',']).filter(|w| !w.is_empty()).collect();
+    let functions = words.first()?.parse().ok()?;
+    let at = words.iter().position(|w| *w == "nodes")?;
+    Some((functions, words.get(at + 1)?.parse().ok()?, words.get(at + 3)?.parse().ok()?))
+}
+
+/// Whether the log says the codec unit was checked: missed, checked in
+/// pieces, or checked with no key.
+fn codecs_checked(output: &Output) -> bool {
+    let err = text(&output.stderr);
+    err.contains("lsc build: check miss the json codecs")
+        || err.contains("lsc build: check pieces of the json codecs")
+        || err.contains("lsc build: check fresh the json codecs")
+}
+
+/// Whether the log says the codec unit was read back.
+fn codecs_hit(output: &Output) -> bool {
+    text(&output.stderr).lines().any(|line| line.starts_with("lsc build: check hit the json codecs"))
+}
+
+/// The `way` build's executable is a build without the build cache's.
+fn assert_same_executable(directory: &Path, way: &str) {
+    let off = build_with(directory, "off", &[]);
+    assert!(off.status.success(), "{}", text(&off.stderr));
+    let got = std::fs::read(directory.join(format!("out-{way}/out"))).unwrap();
+    let want = std::fs::read(directory.join("out-off/out")).unwrap();
+    assert!(got == want, "the {way} build's executable differs from a build without the cache");
+}
+
+/// The codec unit misses cold,
+/// hits warm, with every unit's end facts read back; it hits after a body
+/// edit of the module that holds the spread helper, which misses alone, and
+/// after a function added before the codecs; the helper is checked in the
+/// unkept run of the functions past the modules, never as a codec; every
+/// build passes `verify` and makes a build without the cache's executable.
+#[test]
+fn the_json_codecs_are_a_unit_of_their_own() {
+    let directory = scratch("codec-unit");
+    codec_program(&directory);
+    let cold = build_with(&directory, "codecv", &[]);
+    assert!(cold.status.success(), "{}", text(&cold.stderr));
+    let (functions, from, to) =
+        codec_unit_line(&cold).unwrap_or_else(|| panic!("no codec unit line: {}", text(&cold.stderr)));
+    assert!(functions > 0 && to > from, "{}", text(&cold.stderr));
+    assert!(codecs_checked(&cold), "{}", text(&cold.stderr));
+    assert!(
+        text(&cold.stderr).contains("check fresh the functions past the modules"),
+        "{}",
+        text(&cold.stderr)
+    );
+    let warm = build_with(&directory, "codecv", &[]);
+    assert!(warm.status.success(), "{}", text(&warm.stderr));
+    assert!(codecs_hit(&warm), "{}", text(&warm.stderr));
+    assert!(!text(&warm.stderr).contains("lsc build: check end-miss"), "{}", text(&warm.stderr));
+    edit(&directory, "a/a.lsc", "  1\n", "  2\n");
+    let body = build_with(&directory, "codecv", &[]);
+    assert!(body.status.success(), "{}", text(&body.stderr));
+    assert!(codecs_hit(&body), "{}", text(&body.stderr));
+    assert!(logged(&body, "miss").iter().any(|m| m == "a"), "{}", text(&body.stderr));
+    assert!(!logged(&body, "miss").iter().any(|m| m == "main.lsc"), "{}", text(&body.stderr));
+    assert_same_executable(&directory, "codecv");
+    // Criterion 4's second test: a function the codecs do not call, added
+    // before them, leaves their content and their start as they were.
+    edit(&directory, "a/a.lsc", "pub fn small", "pub fn added() -> int:\n  7\n\npub fn small");
+    let added = build_with(&directory, "codecv", &[]);
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    assert!(codecs_hit(&added), "{}", text(&added.stderr));
+    assert_eq!(codec_unit_line(&added).map(|(_, f, _)| f), Some(from), "{}", text(&added.stderr));
+}
+
+/// Module `a` grows past its slot, so the
+/// codecs start further on; their unit's key, from their start, is the
+/// same, and it hits under `verify` at the new start.
+#[test]
+fn the_json_codecs_hit_where_their_start_moved() {
+    let directory = scratch("codec-unit-moved");
+    codec_program(&directory);
+    let cold = build_with(&directory, "codecv", &[]);
+    assert!(cold.status.success(), "{}", text(&cold.stderr));
+    let (_, from, _) = codec_unit_line(&cold).unwrap_or_else(|| panic!("{}", text(&cold.stderr)));
+    let ones = vec!["1"; 3000].join(", ");
+    edit(
+        &directory,
+        "a/a.lsc",
+        "pub fn small",
+        &format!("pub fn big() -> int:\n  xs = [{ones}]\n  xs.length()\n\npub fn small"),
+    );
+    let grown = build_with(&directory, "codecv", &[]);
+    assert!(grown.status.success(), "{}", text(&grown.stderr));
+    let (_, moved, _) = codec_unit_line(&grown).unwrap_or_else(|| panic!("{}", text(&grown.stderr)));
+    assert!(moved > from, "the codecs did not move ({from} then, {moved} now): {}", text(&grown.stderr));
+    assert!(codecs_hit(&grown), "{}", text(&grown.stderr));
+    assert_same_executable(&directory, "codecv");
+}
+
+/// A field added to a struct a codec reads, and a
+/// new `json.decode<T>` call, each miss the codec unit under `verify`; the
+/// field, which grows the codecs within their padding, leaves the codecs'
+/// section where it was, so no later section's ids move.
+#[test]
+fn a_codec_edit_misses_the_json_codecs() {
+    let directory = scratch("codec-unit-miss");
+    codec_program(&directory);
+    let cold = build_with(&directory, "codecv", &[]);
+    assert!(cold.status.success(), "{}", text(&cold.stderr));
+    let (_, from, to) = codec_unit_line(&cold).unwrap_or_else(|| panic!("{}", text(&cold.stderr)));
+    edit(&directory, "main.lsc", "  eggs: int = 0\n", "  eggs: int = 0\n  legs: int = 2\n");
+    let field = build_with(&directory, "codecv", &[]);
+    assert!(field.status.success(), "{}", text(&field.stderr));
+    assert!(codecs_checked(&field) && !codecs_hit(&field), "{}", text(&field.stderr));
+    assert_eq!(codec_unit_line(&field).map(|(_, f, t)| (f, t)), Some((from, to)), "{}", text(&field.stderr));
+    edit(
+        &directory,
+        "main.lsc",
+        "  _ <= log.out(a.small())\n",
+        "  _ <= log.out(a.small())\n  d = json.decode<Hen>(\"{}\")\n  if d is Hen: _ <= log.out(d.name)\n",
+    );
+    let decode = build_with(&directory, "codecv", &[]);
+    assert!(decode.status.success(), "{}", text(&decode.stderr));
+    assert!(codecs_checked(&decode) && !codecs_hit(&decode), "{}", text(&decode.stderr));
+    assert_same_executable(&directory, "codecv");
+}
+
+/// The codec unit's kill switch and a program with no codecs: `off` checks the
+/// functions past the modules in one unkept run, as before, and passes
+/// `verify`; a program with no codecs has no codec unit, no key and no
+/// entry of one.
+#[test]
+fn the_codec_unit_switched_off_and_a_program_with_none() {
+    let directory = scratch("codec-unit-off");
+    codec_program(&directory);
+    let off = build_with(&directory, "codecoff", &[]);
+    assert!(off.status.success(), "{}", text(&off.stderr));
+    assert!(codec_unit_line(&off).is_none(), "{}", text(&off.stderr));
+    assert!(text(&off.stderr).contains("the functions past the modules"), "{}", text(&off.stderr));
+    let again = build_with(&directory, "codecoff", &[]);
+    assert!(again.status.success(), "{}", text(&again.stderr));
+    assert!(!codecs_hit(&again), "{}", text(&again.stderr));
+    let plain = scratch("codec-unit-none");
+    program(&plain);
+    let none = build_with(&plain, "codecv", &[]);
+    assert!(none.status.success(), "{}", text(&none.stderr));
+    assert!(codec_unit_line(&none).is_none(), "{}", text(&none.stderr));
+    assert!(!text(&none.stderr).contains("the json codecs"), "{}", text(&none.stderr));
+}
+
+/// The tripwire of the codec unit's stand-aside under `LSC_MODULE_KEYS`:
+/// with the module keys at lsc's own default, the codec unit is on. A
+/// change that makes `verify` or `on` the default, in CI or anywhere,
+/// fails this test until the codec unit's content holds the free
+/// functions' waiting bits, so the unit does not go off unseen with it.
+#[test]
+fn the_codec_unit_is_on_under_the_default_module_keys() {
+    let directory = scratch("codec-unit-default-keys");
+    codec_program(&directory);
+    let cold = build_with(&directory, "codecdefault", &[]);
+    assert!(cold.status.success(), "{}", text(&cold.stderr));
+    assert!(
+        codec_unit_line(&cold).is_some(),
+        "the module keys' default turned the codec unit off: hold the waiting bits in its content first: {}",
+        text(&cold.stderr)
+    );
+}
+
+/// Under `LSC_MODULE_KEYS` other than `off`, the codec unit stands aside:
+/// the module keys hold the free functions' waiting bits beside a group's
+/// content, which the codec unit's content does not hold, so the codecs are
+/// checked in the unkept run of the functions past the modules, as before,
+/// and the build passes `verify`.
+#[test]
+fn the_codec_unit_stands_aside_under_module_keys() {
+    let directory = scratch("codec-unit-module-keys");
+    codec_program(&directory);
+    let cold = build_with(&directory, "codecmk", &[]);
+    assert!(cold.status.success(), "{}", text(&cold.stderr));
+    assert!(codec_unit_line(&cold).is_none(), "{}", text(&cold.stderr));
+    assert!(!text(&cold.stderr).contains("the json codecs"), "{}", text(&cold.stderr));
+    let warm = build_with(&directory, "codecmk", &[]);
+    assert!(warm.status.success(), "{}", text(&warm.stderr));
+    assert!(codec_unit_line(&warm).is_none(), "{}", text(&warm.stderr));
+}
+
 // The check's module keys (check_module_keys.lsc; `LSC_MODULE_KEYS`, the
 // switch lightscript/module-keys). The check takes main.lsc's run first,
 // then `low`, `mid`, `far` and `zed`, in import order. `low` and `mid`
@@ -8390,7 +8647,7 @@ fn a_check_module_key_difference_fails_the_check_in_ci() {
         );
         let err = text(&failed.stderr);
         assert!(!failed.status.success(), "{hook}: a difference passed in CI: {err}");
-        assert!(err.contains("lsc2's check module keys kept another result"), "{hook}: {err}");
+        assert!(err.contains("lsc's check module keys kept another result"), "{hook}: {err}");
     }
 }
 

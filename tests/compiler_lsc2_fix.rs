@@ -214,7 +214,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
         // A dropped error is placed by the text lsc read too: past the Map
         // pairs, lsc places it in `one`, sets `one` aside, and then passes
         // over the drop, which no function's body holds, for the check
-        // after the fix to give. lsc2 stands aside at such a drop.
+        // after the fix to give. lsc stands aside at such a drop.
         (
             "dropped-error-on-one-line",
             vec![(
@@ -822,7 +822,7 @@ fn lsc2_fix_stands_aside_at_a_setuid_or_sticky_file_before_any_note() {
 }
 
 /// A setuid or sticky `main.lsc` with old syntax (`'abc'`) and a link error
-/// (`json.foo`): lsc2 stands aside at the link, and its source-level
+/// (`json.foo`): lsc stands aside at the link, and its source-level
 /// rewrites past that stand-aside (fix_past_stop.lsc) stop at the file's
 /// mode, whose bit lsc2's write cannot keep: the file keeps its bytes and
 /// its mode, and one line on standard error says why.
@@ -869,7 +869,7 @@ fn lsc2_fix_writes_no_source_level_edit_in_a_setuid_or_sticky_file() {
 }
 
 /// A folder lsc2 cannot read: lsc's write needs no read of it, and lsc2's
-/// `fs.writeAtomic` opens it to sync it, so lsc2 stands aside before it
+/// `fs.writeAtomic` opens it to sync it, so lsc stands aside before it
 /// prints or writes anything.
 #[cfg(unix)]
 #[test]
@@ -914,7 +914,7 @@ fn lsc2_fix_stands_aside_at_a_folder_it_cannot_read() {
 /// A `.gitignore` in `.lightscript` that is a link to nothing, where the
 /// one change is a `path` dependency's file that a module the package's
 /// root does not import names: lsc's write of the `.gitignore` follows the
-/// link and lsc2's does not, so lsc2 stands aside before it prints
+/// link and lsc2's does not, so lsc stands aside before it prints
 /// anything, as for a file of its own (`fxLogBlocked`).
 #[cfg(unix)]
 #[test]
@@ -962,7 +962,7 @@ fn lsc2_fix_stands_aside_at_a_dangling_log_ignore_for_a_modules_dependency() {
 
 /// A `.lightscript` folder lsc2 cannot read: lsc writes `fix.log` there with
 /// write and search permission alone, and lsc2's `fs.writeAtomic` opens it
-/// to sync the log, so lsc2 stands aside before it prints or writes
+/// to sync the log, so lsc stands aside before it prints or writes
 /// anything (`fxLogBlocked`).
 #[cfg(unix)]
 #[test]

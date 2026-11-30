@@ -37,10 +37,10 @@ pr: lsc/coredump-fix
       hard, where it showed 0. `ulimit -c` in a child still prints 0, since
       it counts in blocks of 512 or 1,024 bytes.
 3. Who it hits. Every program in this repo that calls it
-   (a fleet backup tool, a fleet boot tool's execute-one,
-   a forge backup tool's generation transfer and a release bot's
-   signer credential), each before
-   it holds a key. None reads
+   (a forge backup tool's generation transfer and a release bot's
+   signer credential; a fleet boot tool's execute-one and a fleet
+   backup tool, which now live in another repository, call it too),
+   each before it holds a key. None reads
    /proc/self/environ or auxv, or attaches to itself; the forge backup tool's
    lock reads another holder's `/proc/<pid>/stat`, whose state and start
    time stay readable.

@@ -61,6 +61,6 @@ fn a_mistyped_switch_stops_lsc_before_any_work() {
         let err = String::from_utf8_lossy(&out.stderr).to_string();
         assert_eq!(out.status.code(), Some(1), "{name}={value}: {err}");
         assert_eq!(err.lines().count(), 1, "{name}={value}: {err}");
-        assert_eq!(err, format!("error: {name}={value} is not a mode of lsc2's {takes}\n"), "{name}={value}");
+        assert_eq!(err, format!("error: {name}={value} is not a mode of lsc's {takes}\n"), "{name}={value}");
     }
 }

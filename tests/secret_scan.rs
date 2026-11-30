@@ -12174,7 +12174,7 @@ fn node_module(name: &str, source: &str, on: bool, mutant: &[(&str, &str)]) -> P
         .arg(&out)
         .checked_output();
     succeeded(&format!("lsc2 --target node {name}"), &built);
-    // lsc2 stands aside, and writes nothing, where a carried file's hash is
+    // lsc stands aside, and writes nothing, where a carried file's hash is
     // not the one carried.lsc holds.
     assert!(
         out.is_file(),

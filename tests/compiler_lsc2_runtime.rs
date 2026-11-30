@@ -299,7 +299,7 @@ fn lsc2_checks_a_unit_with_docs() {
 }
 
 /// The forms lsc2's checker does not port yet (runtime_check.lsc's head):
-/// lsc2 stands aside at each, and exits 0, never with an error of its own.
+/// lsc stands aside at each, and exits 0, never with an error of its own.
 #[test]
 fn lsc2_stands_aside_at_the_forms_it_does_not_port() {
     let sources = [("fn f(a: Addr, b: Addr):\n  rt.copyBlock(a, b)\n", "`rt.copyBlock`")];

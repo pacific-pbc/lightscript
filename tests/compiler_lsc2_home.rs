@@ -925,7 +925,7 @@ fn a_reinstall_or_a_release_of_the_same_code_keeps_the_caches() {
                 "{what}'s acknowledgement"
             );
         } else {
-            assert!(text(&ran.stderr).contains("lsc2 was replaced while it ran"), "{}", shown(&what, &ran));
+            assert!(text(&ran.stderr).contains("lsc was replaced while it ran"), "{}", shown(&what, &ran));
             assert!(!ack.exists(), "{what} acknowledged");
         }
         std::fs::remove_file(folder.join("parented")).ok();
@@ -1091,9 +1091,9 @@ fn build_home_refusals_and_a_program_that_carries_one() {
         (&["build", "--home", "missing", "hello.lsc"], "cannot read missing: "),
         (
             &["build", "--home", "not-a-home", "hello.lsc"],
-            "not-a-home is not a home file, as `lsc2 --write-home` writes one: it does not start `lsc-home 1`\n",
+            "not-a-home is not a home file, as `lsc --write-home` writes one: it does not start `lsc-home 1`\n",
         ),
-        (&["build", "--home"], "--home needs a home file, as `lsc2 --write-home -o <file>` writes one\n"),
+        (&["build", "--home"], "--home needs a home file, as `lsc --write-home -o <file>` writes one\n"),
         (&["build", "--home=a", "--home=b", "hello.lsc"], "`--home` is given twice\n"),
         (
             &["build", "--home", "not-a-home", "--target", "node", "hello.lsc"],
@@ -1112,7 +1112,7 @@ fn build_home_refusals_and_a_program_that_carries_one() {
         assert!(output.stdout.is_empty(), "{args:?}");
     }
     let usage = run_in(lsc2(), &directory, &["--write-home"]);
-    assert_eq!(text(&usage.stderr), "usage: lsc2 --write-home [--commit <40 hex>] -o <file>\n");
+    assert_eq!(text(&usage.stderr), "usage: lsc --write-home [--commit <40 hex>] -o <file>\n");
     let home = directory.join("home");
     let wrote = run_in(lsc2(), &root(), &["--write-home", "-o", home.to_str().unwrap()]);
     assert!(wrote.status.success(), "{}", shown("--write-home", &wrote));
@@ -1129,7 +1129,7 @@ fn build_home_refusals_and_a_program_that_carries_one() {
         (extra, "it holds lib/zz-not-lsc.lsc, which is not one of lsc's files\n".to_string()),
         (
             changed,
-            "its lib/sha1/sha1.lsc is not the text this lsc2 carries (compiler/lsc2/carried.lsc)".to_string(),
+            "its lib/sha1/sha1.lsc is not the text this lsc carries (compiler/lsc2/carried.lsc)".to_string(),
         ),
     ];
     for (i, (files, message)) in wrong.into_iter().enumerate() {
@@ -1140,7 +1140,7 @@ fn build_home_refusals_and_a_program_that_carries_one() {
             run_in(lsc2(), &directory, &["build", "--home", &name, "--target", "x86_64-linux", "hello.lsc"]);
         assert_eq!(output.status.code(), Some(1), "{}", shown(&name, &output));
         let error = text(&output.stderr);
-        let start = format!("error: {name} is not a home file, as `lsc2 --write-home` writes one: {message}");
+        let start = format!("error: {name} is not a home file, as `lsc --write-home` writes one: {message}");
         assert!(error.starts_with(&start), "{name}: {error}");
     }
     // `--home` binds the region to lsc2's `boundRegion` text: a program
@@ -1153,7 +1153,7 @@ fn build_home_refusals_and_a_program_that_carries_one() {
     assert_eq!(refused.status.code(), Some(1), "{}", shown("hello with --home", &refused));
     assert!(
         text(&refused.stderr)
-            .starts_with("error: cannot carry lsc's files in hello: `--home` binds them to lsc2"),
+            .starts_with("error: cannot carry lsc's files in hello: `--home` binds them to lsc,"),
         "{}",
         shown("hello with --home", &refused)
     );
@@ -1706,10 +1706,7 @@ fn embedded_units_required_refuses_what_it_cannot_carry() {
     std::fs::write(directory.join("changed.units"), flipped(&units, 100_000)).unwrap();
     let cases = [
         ("alone", "error: `--embedded-units required`: cannot read alone.units: "),
-        (
-            "changed",
-            "error: `--embedded-units required`: changed.units does not hold what this lsc2 checks: ",
-        ),
+        ("changed", "error: `--embedded-units required`: changed.units does not hold what this lsc checks: "),
     ];
     for (name, start) in cases {
         let output = run_in(
@@ -1802,7 +1799,7 @@ fn the_embedded_units_switch_and_a_damaged_entry() {
     let refused = build(&carried.copy, "bogus", Some("bogus"));
     assert_eq!(refused.status.code(), Some(1), "{}", shown("LSC_EMBEDDED_UNITS=bogus", &refused));
     assert!(
-        text(&refused.stderr).contains("error: LSC_EMBEDDED_UNITS=bogus is not a mode of lsc2's embedded runtime units: write off or verify,"),
+        text(&refused.stderr).contains("error: LSC_EMBEDDED_UNITS=bogus is not a mode of lsc's embedded runtime units: write off or verify,"),
         "{}",
         shown("LSC_EMBEDDED_UNITS=bogus", &refused)
     );

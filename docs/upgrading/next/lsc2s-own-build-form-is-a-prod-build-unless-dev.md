@@ -29,7 +29,7 @@ From review follow-ups 1 and 2 of the lsc2 build form change.
    of a number, a bool or a string), or build with `--dev`". An
    arm64-macos build that only N5's path could make after the checker
    stood aside now fails at the form the checker stands aside at, the
-   one `lsc build` names: the own form says `lsc2 stands aside: <what>`,
+   one `lsc build` names: the own form says `lsc stands aside: <what>`,
    and `lsc build` says `lsc does not support <what> yet`. Every
    other program builds as before, to the same bytes; that includes
    stage 2 of lsc2 itself and the release tool's stage builds

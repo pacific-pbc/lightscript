@@ -763,7 +763,7 @@ fn another_lsc_fix_value_is_an_error_naming_on_and_off() {
         assert!(!out.status.success() && !fixed, "{value}: {}", said(&out));
         assert!(
             err.contains(&format!(
-                "error: LSC_FIX={value} is not a mode of lsc2's fix on build: write on or off, or leave it unset for on, or off in CI"
+                "error: LSC_FIX={value} is not a mode of lsc's fix on build: write on or off, or leave it unset for on, or off in CI"
             )),
             "{value}: {err}"
         );
@@ -1084,7 +1084,7 @@ fn the_strict_mark_is_one_and_the_old_marks_hold_beside_it() {
 }
 
 /// A rebuild after the fix that stands aside did not build: with `-o`
-/// a link whose target is not UTF-8, lsc2 stands aside rather than write
+/// a link whose target is not UTF-8, lsc stands aside rather than write
 /// through it (driver.lsc, `throughLinks`, `unclearLink`). The first build
 /// fails on BROKEN's error before it writes, the fix repairs the source,
 /// and the rebuild stands aside: no exit 3, no "so it exits 3" line, and

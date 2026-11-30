@@ -200,7 +200,7 @@ fn main[log]():
     assert!(said.contains("unknown method `toUpperCase` for `str | null`"), "{said}");
     assert!(!said.contains("`lsc fix <file>` makes this edit"), "{said}");
     let fix = lsc(&dir, &["fix", "main.lsc"]);
-    // lsc2 stands aside on standard output, with exit 2; here it sets
+    // lsc stands aside on standard output, with exit 2; here it sets
     // `shout` aside with its error, exit 1.
     assert!(!text(&fix.stdout).contains("stands aside"), "{}", text(&fix.stdout));
     assert_eq!(fix.status.code(), Some(1), "{}{}", text(&fix.stdout), text(&fix.stderr));

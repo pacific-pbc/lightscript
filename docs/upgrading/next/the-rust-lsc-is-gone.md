@@ -20,7 +20,7 @@ pr: 5004
       not support <what> yet`
       (docs/upgrading/next/a-stand-aside-is-an-error-on-standard-error.md),
       or lsc2's own refusal at a gap, an error line that ends with
-      ` [lsc2 gap]`. `lsc run` and `lsc test` fail at it too, and no test
+      ` [lsc gap]`. `lsc run` and `lsc test` fail at it too, and no test
       is built by the Rust lsc.
    3. `lsc ir` is gone, with any words: it printed the Rust lsc's LLVM
       IR, and lsc2 builds machine code itself.
@@ -46,10 +46,10 @@ pr: 5004
 
    ```
    $ LSC_COMPILER=rust lsc check app.lsc; echo $?
-   error: LSC_COMPILER=rust: the Rust lsc is gone, so lsc runs only lsc2; unset LSC_COMPILER (docs/upgrading names lsc's last Rust release, for a command lsc2 lacks)
+   error: LSC_COMPILER=rust: the Rust lsc is gone; unset LSC_COMPILER (docs/upgrading names lsc's last Rust release, for a command lsc lacks)
    2
    $ LSC_RUST=~/bin/lsc-rust lsc build app.lsc; echo $?
-   error: LSC_RUST: the Rust lsc is gone, so lsc hands no command to it; unset LSC_RUST (docs/upgrading names lsc's last Rust release, for a command lsc2 lacks)
+   error: LSC_RUST: the Rust lsc is gone, so lsc hands no command to it; unset LSC_RUST (docs/upgrading names lsc's last Rust release, for a command lsc lacks)
    2
    $ lsc ir app.lsc; echo $?
    error: `lsc ir` is gone: lsc makes no LLVM IR, since it builds machine code itself; to read that code, disassemble a build, as `objdump -d` does (docs/upgrading)

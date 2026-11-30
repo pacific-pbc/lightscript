@@ -990,7 +990,7 @@ fn a_planted_inlining_failure_ends_the_build() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "LSC_FREE_OFF_PATH={free:?}: {stderr}");
         assert!(
-            stderr.contains("lsc2 planted the inlining's failure (--plant-trap inline-error)"),
+            stderr.contains("lsc planted the inlining's failure (--plant-trap inline-error)"),
             "LSC_FREE_OFF_PATH={free:?}: not the planted failure: {stderr}"
         );
         assert!(!stderr.contains("deadlock"), "LSC_FREE_OFF_PATH={free:?}: a task never ended: {stderr}");

@@ -817,10 +817,10 @@ const INDEX_JQ: &str = r##"# Inputs (slurped): $pkgs (pages of packages), $rv ([
 #    when a header line holds a backtick). A rating counts for a version only when it names at least one version and
 #    each is the version itself or a prefix of it at a dot (`2.1` rates 2.1.0). The kind's latest such rating counts.
 # 2. Notes: every review counts, in order: its low ratings (2 or less), then each line that starts with `Note` or
-#    `Issue` and whose first word after it is a bad word (`Issue: crashes ...`); the kinds a line names (`users`,
-#    `maintainers`) take it, and a line that names neither, or a quoted line, counts for both. A note later than the
-#    kind's counted rating makes the score `issue:<id>`; a counted rating of 2 or less is `low:<id>`; else the score
-#    is `<n>:<id>`, or `none:0` with no rating.
+#    `Issue` and whose first word after it is a bad word, or that has no word after it (`Issue: crashes ...`); the
+#    kinds a line names (`users`, `maintainers`) take it, and a line that names neither, or a quoted line, counts for
+#    both. A note from a review with a higher id than the kind's counted rating makes the score `issue:<id>`; a
+#    counted rating of 2 or less is `low:<id>`; else the score is `<n>:<id>`, or `none:0` with no rating.
 # 3. Flags: a review that does not open with ratings and is not the index's own (`index-tidy:`) flags the package
 #    when `index: flag` appears anywhere in it; only a later review whose first line with text, after up to three
 #    spaces or a name and `: `, is exactly `index: unflag` ends it, and only when it comes from the flag's own author,

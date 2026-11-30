@@ -209,7 +209,7 @@ fn the_hand_json_switch_refuses_a_bad_value() {
     assert!(!out.status.success());
     assert!(
         text(&out.stderr)
-            .contains("LSC_HAND_JSON=maybe is not a mode of lsc2's hand-built JSON check: write off or on"),
+            .contains("LSC_HAND_JSON=maybe is not a mode of lsc's hand-built JSON check: write off or on"),
         "{}",
         text(&out.stderr)
     );

@@ -140,7 +140,7 @@ fn a_prod_own_form_build_takes_no_n5_path_where_the_checker_stands_aside() {
     let out = dir.join("aside");
     let out_arg = out.to_str().unwrap();
     let mac = ["--target", "arm64-macos"];
-    // The aside's form, which the own form says as `lsc2 stands aside: ...`
+    // The aside's form, which the own form says as `lsc stands aside: ...`
     // and `lsc build` as `lsc does not support ... yet`.
     let aside = "`now x.inner.grow(...)` on a field of `x`, which a test narrowed from `Failure | H2`";
 

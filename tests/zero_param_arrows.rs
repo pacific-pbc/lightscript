@@ -263,7 +263,7 @@ fn a_closure_head_still_reads_across_lines() {
 
 /// A program with a comment inside two of its three `() =>`, with no
 /// `HEADER`. Before the fix, lsc2 could not build a block function
-/// that nothing calls ("lsc2 found no label for a closure's frame"), and
+/// that nothing calls ("lsc found no label for a closure's frame"), and
 /// an lsc2 released before it still cannot.
 const COMMENTS: &str = "fn main[log]():\n  later = ( // keep: deferred\n  ) => 42\n  soon = () // why\n    => 7\n  plain = () => 1\n  _ <= log.out(later() + soon() + plain())\n";
 

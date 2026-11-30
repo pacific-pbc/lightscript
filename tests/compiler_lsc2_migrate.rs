@@ -290,7 +290,7 @@ fn lsc2_stands_aside_at_a_module_no_root_reaches() {
         let got = run_unchanged(&unreached, args);
         assert_eq!(got.status, Some(2), "{got:?}");
         assert!(got.out().starts_with(aside), "{got:?}");
-        assert!(got.err().contains("lsc migrate: `lib` did not migrate: lsc2 stands aside\n"), "{got:?}");
+        assert!(got.err().contains("lsc migrate: `lib` did not migrate: lsc stands aside\n"), "{got:?}");
     }
 }
 
@@ -610,7 +610,7 @@ fn lsc2_stands_aside_at_a_name_that_is_not_utf8() {
             if !args.contains(&"--json") {
                 assert!(
                     got.err()
-                        .contains(&format!("lsc migrate: `{entry}` did not migrate: lsc2 stands aside\n")),
+                        .contains(&format!("lsc migrate: `{entry}` did not migrate: lsc stands aside\n")),
                     "{got:?}"
                 );
             }

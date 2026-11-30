@@ -331,7 +331,7 @@ fn a_cache_mode_is_read_before_any_hit() {
         let refused = test_in(lsc2(), &tree, &[], &home, &[(name, "verfy")]);
         let said = text(&refused.stderr);
         assert_eq!(refused.status.code(), Some(1), "{name}: {said}");
-        assert!(said.contains(&format!("error: {name}=verfy is not a mode of lsc2's ")), "{name}: {said}");
+        assert!(said.contains(&format!("error: {name}=verfy is not a mode of lsc's ")), "{name}: {said}");
         assert!(!text(&refused.stdout).contains("PASS"), "{name}: {}", text(&refused.stdout));
         for mode in ["off", "verify"] {
             let output = test_in(lsc2(), &tree, &[], &home, &[(name, mode), ("LSC_RUN_CACHE_LOG", "1")]);
@@ -1016,7 +1016,7 @@ fn a_test_whose_build_cannot_start_fails_with_the_start_error() {
     assert_eq!((refused.status.code(), refused.status.signal()), (Some(1), None), "{}", shown(&refused));
     assert!(stdout.contains("FAIL test_start.lsc (does not build)\n"), "{}", shown(&refused));
     let cause = "--- FAIL test_start.lsc (does not build)\n\
-                 cannot start lsc2: refused for a test (LSC_TEST_PAIR_BUILD_START)\n";
+                 cannot start lsc: refused for a test (LSC_TEST_PAIR_BUILD_START)\n";
     assert!(stdout.contains(cause), "the start error is not the test's output: {}", shown(&refused));
     assert!(stdout.contains("\n0 passed, 1 failed ("), "{}", shown(&refused));
     assert!(!stdout.contains("PASS") && !stdout.contains("hello from"), "{}", shown(&refused));
@@ -1540,7 +1540,7 @@ fn a_test_lowers_only_what_it_reaches_unless_reached_only_is_off() {
     let said = format!("{}{}", text(&whole.stdout), text(&whole.stderr));
     assert!(!whole.status.success(), "LSC_REACHED_ONLY=off passed: {said}");
     assert!(said.contains("FAIL test_gap.lsc (does not build)"), "LSC_REACHED_ONLY=off: {said}");
-    assert!(said.contains("lsc2 has no `int128` to a float yet"), "LSC_REACHED_ONLY=off: {said}");
+    assert!(said.contains("lsc has no `int128` to a float yet"), "LSC_REACHED_ONLY=off: {said}");
 }
 
 /// `compiler <words>` (`check`, or `build ... -o <out>`) in `dir`, with

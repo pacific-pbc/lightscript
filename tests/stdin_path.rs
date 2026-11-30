@@ -4,7 +4,10 @@
 //! runtime's `resolve` spliced it in as a name, as realpath(3) does, and
 //! failed with "file I/O failed". Now `resolve` keeps the link, a pipe
 //! opens through it, and a socket's descriptor is copied (open(2) refuses
-//! a socket's link). Linux only: macOS's /dev/fd/N are devices, no links.
+//! a socket's link). Linux only: macOS's /dev/fd/N are devices, no links;
+//! runtime/tests/stdin_devfd.test.lsc reads /dev/stdin and /dev/fd/0 with
+//! a regular file at standard input, and /dev/stdin with a pipe, on both,
+//! and writes and reads /dev/fd/1 with a regular file at standard output.
 #![cfg(target_os = "linux")]
 
 #[path = "support/child_stdin.rs"]

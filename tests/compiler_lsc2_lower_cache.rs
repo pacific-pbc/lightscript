@@ -518,7 +518,7 @@ fn lower_free_on_and_off_build_the_same_bytes() {
     assert_eq!(refused.status.code(), Some(1));
     assert_eq!(
         text(&refused.stderr),
-        "error: LSC_LOWER_FREE=yes is not a mode of lsc2's lowering: write on or off, or leave it unset for on\n"
+        "error: LSC_LOWER_FREE=yes is not a mode of lsc's lowering: write on or off, or leave it unset for on\n"
     );
 }
 
@@ -2788,6 +2788,98 @@ fn memo_program(directory: &Path) {
     {
         std::fs::create_dir_all(directory.join(name)).unwrap();
         std::fs::write(directory.join(format!("{name}/{name}.lsc")), body).unwrap();
+    }
+}
+
+/// Two modules with typed routes, for `memo_program`, shaped as a large
+/// program's are: `rdefs` declares a `@route` struct, and `routes`, which
+/// imports it, makes the routes' table (`web.routeTable`). The link then
+/// keeps `link_after` marked (check_digest_reuse.lsc, `linkAfterRouted`).
+const MEMO_RDEFS: &str = "pub struct Note:
+  id: str
+
+@route(post: \"/v1/notes\", reply: Note, auth: \"any\")
+pub struct NewNote:
+  title: str
+";
+
+const MEMO_ROUTES: &str = "import lsc/web
+import rdefs
+
+pub fn routes() -> int:
+  let n = 0
+  for row in web.routeTable<rdefs.NewNote>():
+    now n = n.add(row.pattern.length(), saturate)
+  n
+";
+
+/// The keys' memo keys a program whose link makes typed routes: before,
+/// the link left `link_after` empty for it, so no run was keyed (a large
+/// program's warm builds: none keyed). Two neutral edits to the root's
+/// text (the first keeps the memos, the second takes them); then under
+/// `on`, `user`, `plain`, `early` and `rdefs`, which declares a route but
+/// makes no table, take their memos, and `routes`, which records a route
+/// call and is never kept by the link, reads none. Then the route's path
+/// changes in `rdefs`, between a build that kept every memo and the next.
+/// Under `verify` every key is worked out whole and compared with the
+/// memo's, failing the build where one differs. The warm build after the
+/// neutral edits, and the build after the route's path changes, each give
+/// the bytes of a build without the cache, and the check's content reuse
+/// says it took nothing from the routed link.
+#[test]
+fn the_key_memo_keys_a_program_with_typed_routes() {
+    let args = ["build", "--target", "x86_64-linux", "main.lsc", "-o", "out"];
+    for mode in ["on", "verify"] {
+        let directory = scratch(&format!("memo-routes-{mode}"));
+        memo_program(&directory);
+        for (name, body) in [("rdefs", MEMO_RDEFS), ("routes", MEMO_ROUTES)] {
+            std::fs::create_dir_all(directory.join(name)).unwrap();
+            std::fs::write(directory.join(format!("{name}/{name}.lsc")), body).unwrap();
+        }
+        let main = MEMO_MAIN.replace("import plain\n", "import plain\nimport routes\n").replace(
+            "  _ <= log.out(\"zero\")\n",
+            "  _ <= log.out(\"zero\")\n  _ <= log.out(routes.routes().text())\n",
+        );
+        std::fs::write(directory.join("main.lsc"), main).unwrap();
+        let vars = [("LSC_LOWER_KEY_MEMO", mode), ("LSC_CHECK_RELOCATE", "on")];
+        let same_as_fresh = |when: &str, kept: &[u8], printed: &str| {
+            let (fresh, fresh_printed, _) = outcome(&directory, &args, &[("LSC_BUILD_CACHE", "off")]);
+            assert!(kept == fresh.as_slice(), "{mode}, {when}: other bytes than a build without the cache");
+            assert_eq!(printed, fresh_printed, "{mode}, {when}");
+        };
+        let (_, _, cold) = outcome(&directory, &args, &vars);
+        assert!(cold.status.success(), "{mode}: {}", text(&cold.stderr));
+        // The first warm build keeps each kept module's memo; the second
+        // takes them.
+        edit(&directory, "main.lsc", "log.out(\"zero\")", "log.out(\"one\")");
+        outcome(&directory, &args, &vars);
+        edit(&directory, "main.lsc", "log.out(\"one\")", "log.out(\"two\")");
+        let (kept, printed, warm) = outcome(&directory, &args, &vars);
+        let err = text(&warm.stderr);
+        let (said_mode, hits) = memo_said(&warm).unwrap_or_else(|| panic!("{mode}: no memo line: {err}"));
+        assert_eq!(said_mode, mode, "{err}");
+        assert!(hits > 0, "{mode}: no run took its memo: {err}");
+        for module in ["user", "plain", "early", "rdefs"] {
+            assert!(memo_took(&warm, module), "{mode}: {module} took no memo: {err}");
+        }
+        assert!(memo_unkeyed(&warm).iter().any(|m| m == "routes "), "{mode}: routes was keyed: {err}");
+        assert!(
+            err.contains("check digest reuse: none, the link made typed routes"),
+            "{mode}: the check's content reuse did not say it refused the routed link: {err}"
+        );
+        assert!(
+            !err.lines()
+                .any(|l| l.contains("check digest reuse: on,") || l.contains("check digest reuse: verify,")),
+            "{mode}: the check's content reuse took a routed link's keys: {err}"
+        );
+        same_as_fresh("a neutral edit", &kept, &printed);
+        // A route's path changes, after a build that kept every memo.
+        edit(&directory, "main.lsc", "log.out(\"two\")", "log.out(\"three\")");
+        outcome(&directory, &args, &vars);
+        edit(&directory, "rdefs/rdefs.lsc", "\"/v1/notes\"", "\"/v1/notes/new\"");
+        let (kept, printed, changed) = outcome(&directory, &args, &vars);
+        assert!(changed.status.success(), "{mode}: {}", text(&changed.stderr));
+        same_as_fresh("a route's path changed", &kept, &printed);
     }
 }
 

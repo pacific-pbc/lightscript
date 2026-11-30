@@ -189,7 +189,7 @@ fn carried_modules() -> Vec<PathBuf> {
     modules
 }
 
-/// lsc2 has no generator: no function returns a `Seq<T>`, and no line
+/// lsc has no generator: no function returns a `Seq<T>`, and no line
 /// yields, in its own source or in a hidden module it may link
 /// (`carried_modules`). So lsc2's source built by two lsc2s that lower
 /// generators differently gives the same bytes, and stage 2 still equals

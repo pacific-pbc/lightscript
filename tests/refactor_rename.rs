@@ -961,7 +961,7 @@ fn renames_another_modules_type_argument() {
     w.runs(".", "a\nb\n");
 }
 
-/// Where lsc2 stands aside at a source named after the first, its line,
+/// Where lsc stands aside at a source named after the first, its line,
 /// which lsc turns into its error, names that source, not the first:
 /// a file whose folder holds a `.lsc` file
 /// whose name is not UTF-8, which lsc2 would read as U+FFFD, and that

@@ -177,7 +177,7 @@ fn each_row_says_what_lsc_refuses_and_takes() {
             .unwrap();
         let err = text(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{name}=not-a-mode: {err}");
-        let start = format!("error: {name}=not-a-mode is not a mode of lsc2's ");
+        let start = format!("error: {name}=not-a-mode is not a mode of lsc's ");
         let end = format!(": write {}, or leave it unset for {}\n", said(&row.values), row.unset);
         assert!(
             err.starts_with(&start) && err.ends_with(&end),

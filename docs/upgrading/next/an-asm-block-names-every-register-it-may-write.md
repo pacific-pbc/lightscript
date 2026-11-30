@@ -25,12 +25,12 @@ From a review.
    with a line after the trap, and names no vector register
    (`callq *%rax`, `ud2`, `pause`):
    ```
-   lsc2 found an `asm` block that writes xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15 with no `clobber` line that names them: add `clobber xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15`
+   lsc found an `asm` block that writes xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15 with no `clobber` line that names them: add `clobber xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15`
    ```
    and for `leaq 1f(%rip), %rax` in a block that names none of the
    registers a call keeps:
    ```
-   lsc2 found an `asm` block that writes rbx, r12, r13, r14, r15 with no `clobber` line that names it
+   lsc found an `asm` block that writes rbx, r12, r13, r14, r15 with no `clobber` line that names it
    ```
 3. Who it hits. A block whose `clobber` lines left out a register it may
    write. No block in this repo's runtime/, lib/, compiler/ or tests/ is

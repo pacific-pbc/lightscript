@@ -2212,7 +2212,7 @@ fn an_output_link_is_written_through_as_lsc_writes_it() {
 
 /// lsc2 reads a link's text as UTF-8, with U+FFFD for bytes that are not,
 /// where lsc follows the bytes. So at an `-o` link whose text holds U+FFFD,
-/// at the end or as a folder on the way, lsc2 stands aside (exit 2) and
+/// at the end or as a folder on the way, lsc stands aside (exit 2) and
 /// writes nothing, rather than write to another file than lsc writes to.
 #[test]
 fn an_output_link_whose_text_may_not_be_utf8_is_a_stand_aside() {
@@ -2620,7 +2620,7 @@ fn the_summary_line_says_what_the_caches_gave() {
         assert_eq!(refused.status.code(), Some(1), "{command:?}: {err}");
         assert!(
             err.contains(
-                "error: LSC_BUILD_SUMMARY=yes is not a mode of lsc2's build summary: write on or off,"
+                "error: LSC_BUILD_SUMMARY=yes is not a mode of lsc's build summary: write on or off,"
             ),
             "{command:?}: {err}"
         );

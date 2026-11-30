@@ -1286,7 +1286,7 @@ fn a_cache_mode_is_read_before_any_hit() {
         let output = case.run_in(lsc2(), &case.work, &["main.lsc"], extra);
         let said = text(&output.stderr);
         assert_eq!((output.status.code(), text(&output.stdout).as_str()), (Some(1), ""), "{name}: {said}");
-        assert!(said.contains(&format!("error: {name}=verfy is not a mode of lsc2's ")), "{name}: {said}");
+        assert!(said.contains(&format!("error: {name}=verfy is not a mode of lsc's ")), "{name}: {said}");
         no_hit(&said);
     };
     for name in ["LSC_LOWER_CACHE", "LSC_LINK_CACHE", "LSC_CHECK_CACHE", "LSC_SOURCES_CACHE"] {

@@ -31,7 +31,7 @@ pr: 1478
    construct:
 
    ```
-   prog.lsc: error: lsc2 stands aside: `const`
+   prog.lsc: error: lsc stands aside: `const`
    ```
 
    Where the typed path has no code yet, its error, at the place of the
@@ -39,7 +39,7 @@ pr: 1478
    first refusal, often another construct on another line:
 
    ```
-   prog.lsc:2:27: error: lsc2 has no `int128` to a float yet
+   prog.lsc:2:27: error: lsc has no `int128` to a float yet
    ```
 
    `lsc2 build` prints each line as shown. The bare
@@ -50,7 +50,7 @@ pr: 1478
    a `main` returns (errors-carry-a-trace-and-main-prints-it.md):
 
    ```
-   CompileError: prog.lsc:2:27: error: lsc2 has no `int128` to a float yet
+   CompileError: prog.lsc:2:27: error: lsc has no `int128` to a float yet
    ```
 
 4. Who it hits. Builds of such a program for Linux by `lsc2 run`, with

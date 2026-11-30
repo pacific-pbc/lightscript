@@ -313,7 +313,7 @@ fn an_unknown_value_is_refused() {
     let text = said(&out);
     assert!(!out.status.success(), "{text}");
     assert!(
-        text.contains("error: LSC_FIX_CARRIED=bogus is not a mode of lsc2's fix of carried libraries: write off or report, or leave it unset for off"),
+        text.contains("error: LSC_FIX_CARRIED=bogus is not a mode of lsc's fix of carried libraries: write off or report, or leave it unset for off"),
         "{text}"
     );
     let _ = std::fs::remove_dir_all(&dir);

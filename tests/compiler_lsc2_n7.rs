@@ -425,7 +425,7 @@ fn lsc2_verdict_of(binary: &Path, directory: &Path, path: &str) -> Verdict {
 /// a file once by its device and inode after links are followed, and takes
 /// an entry only where that is a file (src/sources.rs). A file named twice
 /// is lsc's error line, in lsc2 too. Where lsc refuses a file that
-/// is not UTF-8, its message is no error line, and lsc2 stands aside. A
+/// is not UTF-8, its message is no error line, and lsc stands aside. A
 /// link to a directory, or to nothing, is no source for either. A
 /// dependency's linked file and linked module folder are followed, a FIFO
 /// named `x.lsc` is no source, and a name that is not UTF-8 stands aside.
@@ -635,7 +635,7 @@ fn lsc2_never_writes_over_a_source_held_or_by_path() {
 
 /// lsc refused a source it could not read, or a module directory it could
 /// not list, with the system's reason; fs.readTextStrict and fs.list give
-/// one message for every failure, so lsc2 stands aside there.
+/// one message for every failure, so lsc stands aside there.
 /// Where the files stay readable
 /// after `chmod 000`, as they do for root, the test has nothing to check.
 #[test]
@@ -653,19 +653,19 @@ fn lsc2_stands_aside_at_a_source_it_cannot_read() {
             "root",
             vec![("main.lsc", "fn main(): pass\n")],
             "main.lsc",
-            "main.lsc: stands aside: a source that lsc2 cannot read",
+            "main.lsc: stands aside: a source that lsc cannot read",
         ),
         (
             "module-file",
             vec![("main.lsc", geo), ("geo/a.lsc", fa)],
             "geo/a.lsc",
-            "main.lsc: stands aside: a source that lsc2 cannot read",
+            "main.lsc: stands aside: a source that lsc cannot read",
         ),
         (
             "module-directory",
             vec![("main.lsc", geo), ("geo/a.lsc", fa)],
             "geo",
-            "main.lsc: stands aside: a module directory that lsc2 cannot list",
+            "main.lsc: stands aside: a module directory that lsc cannot list",
         ),
     ];
     for (case, files, locked, lsc2_says) in cases {
@@ -1012,7 +1012,7 @@ fn lsc2_keeps_must_use_paths_apart_by_their_value() {
                 match lsc2_verdict_in(&directory, &path) {
                     Verdict::Rejects(got) => assert_eq!(Some(got), want, "lsc2:\n{source}"),
                     Verdict::Passes => panic!("lsc2 passes it, so a path drops a task:\n{source}"),
-                    Verdict::StandsAside(form) => panic!("lsc2 stands aside: {form}\n{source}"),
+                    Verdict::StandsAside(form) => panic!("lsc stands aside: {form}\n{source}"),
                     Verdict::Broken(why) => panic!("lsc2 gives no verdict: {why}\n{source}"),
                 }
             }
@@ -1228,7 +1228,7 @@ fn lsc2_checks_ed25519_only_against_the_module_lsc_carries() {
                 assert_eq!(form, aside, "{case}: lsc2")
             }
             (_, Verdict::Passes) => panic!("{case}: lsc2 passes it"),
-            (_, Verdict::StandsAside(form)) => panic!("{case}: lsc2 stands aside: {form}"),
+            (_, Verdict::StandsAside(form)) => panic!("{case}: lsc stands aside: {form}"),
             (_, Verdict::Rejects(got)) => panic!("{case}: lsc2 rejects it with {got}"),
             (_, Verdict::Broken(why)) => panic!("{case}: lsc2 gives no verdict: {why}"),
         }
@@ -1285,7 +1285,7 @@ fn lsc2_links_proc_output() {
     let probe = "tests/compiler_lsc2_n7/probes/proc-output.lsc";
     match lsc2_verdict(probe) {
         Verdict::Passes => {}
-        Verdict::StandsAside(got) => panic!("lsc2 stands aside at {probe}: {got}"),
+        Verdict::StandsAside(got) => panic!("lsc stands aside at {probe}: {got}"),
         Verdict::Rejects(got) => panic!("lsc2 rejects {probe} with {got}"),
         Verdict::Broken(why) => panic!("lsc2 gives no verdict on {probe}: {why}"),
     }
@@ -1351,7 +1351,7 @@ fn lsc2_links_proc_output() {
     .unwrap();
     match lsc2_verdict_in(&project, "main.lsc") {
         Verdict::Passes => {}
-        Verdict::StandsAside(got) => panic!("lsc2 stands aside at main.lsc: {got}"),
+        Verdict::StandsAside(got) => panic!("lsc stands aside at main.lsc: {got}"),
         Verdict::Rejects(got) => panic!("lsc2 rejects main.lsc with {got}"),
         Verdict::Broken(why) => panic!("lsc2 gives no verdict on main.lsc: {why}"),
     }
@@ -1398,7 +1398,7 @@ fn lsc2_links_proc_output_for_node_as_lsc_does() {
     let source = grouped.to_str().unwrap();
     match lsc2_verdict(source) {
         Verdict::Passes => {}
-        Verdict::StandsAside(got) => panic!("lsc2 stands aside at {source}: {got}"),
+        Verdict::StandsAside(got) => panic!("lsc stands aside at {source}: {got}"),
         Verdict::Rejects(got) => panic!("lsc2 rejects {source} with {got}"),
         Verdict::Broken(why) => panic!("lsc2 gives no verdict on {source}: {why}"),
     }
@@ -1445,7 +1445,7 @@ fn lsc2_gives_each_call_its_place_as_lsc_does() {
     for (source, name, want) in cases {
         match lsc2_verdict(source) {
             Verdict::Passes => {}
-            Verdict::StandsAside(got) => panic!("lsc2 stands aside at {source}: {got}"),
+            Verdict::StandsAside(got) => panic!("lsc stands aside at {source}: {got}"),
             Verdict::Rejects(got) => panic!("lsc2 rejects {source} with {got}"),
             Verdict::Broken(why) => panic!("lsc2 gives no verdict on {source}: {why}"),
         }
@@ -1502,7 +1502,7 @@ fn lsc2_checks_a_stream_reader_against_the_module_lsc_carries() {
     let aside = "the hidden `stream` module, without lsc's own compiler/lsc2/carried/stream_reader.lsc here";
     match lsc2_verdict(probe) {
         Verdict::Passes => {}
-        Verdict::StandsAside(got) => panic!("lsc2 stands aside at {probe}: {got}"),
+        Verdict::StandsAside(got) => panic!("lsc stands aside at {probe}: {got}"),
         Verdict::Rejects(got) => panic!("lsc2 rejects {probe} with {got}"),
         Verdict::Broken(why) => panic!("lsc2 gives no verdict on {probe}: {why}"),
     }
@@ -1539,7 +1539,7 @@ fn lsc2_checks_a_stream_reader_against_the_module_lsc_carries() {
                 assert_eq!(got, aside, "{case}: lsc2 --check main.lsc")
             }
             (_, Verdict::Passes) => panic!("{case}: lsc2 passes main.lsc"),
-            (_, Verdict::StandsAside(got)) => panic!("{case}: lsc2 stands aside at {got}"),
+            (_, Verdict::StandsAside(got)) => panic!("{case}: lsc stands aside at {got}"),
             (_, Verdict::Rejects(got)) => panic!("{case}: lsc2 rejects main.lsc with {got}"),
             (_, Verdict::Broken(why)) => panic!("{case}: lsc2 gives no verdict on main.lsc: {why}"),
         }
@@ -1611,7 +1611,7 @@ fn lsc2_checks_a_stream_writer_and_a_prompt_against_the_module_lsc_carries() {
                 (Verdict::StandsAside(got), true) => assert_eq!(got, aside, "{at}: lsc2 --check main.lsc"),
                 (Verdict::Passes, false) => {}
                 (Verdict::Passes, true) => panic!("{at}: lsc2 passes main.lsc"),
-                (Verdict::StandsAside(got), false) => panic!("{at}: lsc2 stands aside at {got}"),
+                (Verdict::StandsAside(got), false) => panic!("{at}: lsc stands aside at {got}"),
                 (Verdict::Rejects(got), _) => panic!("{at}: lsc2 rejects main.lsc with {got}"),
                 (Verdict::Broken(why), _) => panic!("{at}: lsc2 gives no verdict on main.lsc: {why}"),
             }
@@ -1726,7 +1726,7 @@ struct PackageCase {
     /// lsc's first line on stderr, which lsc2 gives too, or "" where it
     /// accepts the package.
     lsc: &'static str,
-    /// The form lsc2 stands aside at, where it does.
+    /// The form lsc stands aside at, where it does.
     aside: Option<&'static str>,
 }
 

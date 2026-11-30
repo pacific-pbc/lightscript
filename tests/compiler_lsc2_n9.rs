@@ -1471,7 +1471,7 @@ fn lsc2_refuses_a_program_of_modules_it_cannot_lower() {
         ],
     );
     let program = directory.join("app");
-    let refusal = "store/store.lsc:2:21: error: lsc2 has no `int128` to a float yet [lsc2 gap]\n";
+    let refusal = "store/store.lsc:2:21: error: lsc has no `int128` to a float yet [lsc gap]\n";
     let out = directory.join("app.lsc2");
     for command in [&["--dev"][..], &["build", "--dev"][..]] {
         let built = Command::new(lsc2())
@@ -1645,7 +1645,7 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
     )
     .unwrap();
     let refusal =
-        "lsc2 has no closure that carries `mem` in a program that splits `mem` and may outlive its frame yet";
+        "lsc has no closure that carries `mem` in a program that splits `mem` and may outlive its frame yet";
     let lowered = Command::new(lsc2()).current_dir(root()).arg("--lower").arg(&source).checked_output();
     let said = String::from_utf8_lossy(&lowered.stdout);
     assert!(said.contains(refusal), "split escape: {said}");
@@ -1682,7 +1682,7 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
     .unwrap();
     let lowered = Command::new(lsc2()).current_dir(root()).arg("--lower").arg(&source).checked_output();
     let said = String::from_utf8_lossy(&lowered.stdout);
-    assert!(said.contains("lsc2 has no `mem.split` that a generator holds yet: `nums`"), "generator: {said}");
+    assert!(said.contains("lsc has no `mem.split` that a generator holds yet: `nums`"), "generator: {said}");
     // The shapes that reach `closureMayEscape`, with a `mem` closure in a
     // function that holds the split. The checker refuses the rest before
     // lowering: a function takes and gives no closure type (parser.lsc,
@@ -1726,7 +1726,7 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
         "fn later[fs.read](path: str) -> str:\n  r <= fs.readTextStrict(path)\n  if r is IoError: return \"refused\"\n  \"read \" + r\n\nfn lines[fs.read, task](paths: List<str>) -> Seq<str>:\n  f = p => (task later(p)).await\n  for p in paths:\n    yield f(p)\n\nfn main[fs, task, log]():\n  got = lines[fs.read.under(\"/tmp\"), task]([\"/tmp/none\"])\n  for line in got:\n    _ <= log.out(line)\n",
     )
     .unwrap();
-    let refusal = "lsc2 has no narrowed capability in a closure or a task yet";
+    let refusal = "lsc has no narrowed capability in a closure or a task yet";
     let lowered = Command::new(lsc2()).current_dir(root()).arg("--lower").arg(&source).checked_output();
     let said = String::from_utf8_lossy(&lowered.stdout);
     assert!(said.contains(refusal), "generator: {said}");
@@ -1750,7 +1750,7 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
         "struct Box:\n  n: int\n\n  fn equals[proc](self, other: Box) -> bool:\n    proc.umask(18) >= 0\n\nfn same[proc, log](a: Box, b: Box):\n  print(a == b)\n\nfn main[proc, log]():\n  await same[proc.only(\"/bin/true\"), log](Box(n: 1), Box(n: 1))\n  await same(Box(n: 1), Box(n: 1))\n",
     )
     .unwrap();
-    let refusal = "lsc2 has no narrowed capability in a method that an operator, a map key or a text piece calls yet: `Box.equals`";
+    let refusal = "lsc has no narrowed capability in a method that an operator, a map key or a text piece calls yet: `Box.equals`";
     let lowered = Command::new(lsc2()).current_dir(root()).arg("--lower").arg(&source).checked_output();
     let said = String::from_utf8_lossy(&lowered.stdout);
     assert!(said.contains(refusal), "equals: {said}");
@@ -2050,7 +2050,7 @@ fn lsc2_stands_aside_at_changes_through_a_family_narrowed_binding() {
             .checked_output();
         let stderr = String::from_utf8_lossy(&built.stderr);
         assert!(!built.status.success(), "lsc2 built {name}");
-        assert!(stderr.contains(&format!("error: lsc2 stands aside: {what}")), "{name}: {stderr}");
+        assert!(stderr.contains(&format!("error: lsc stands aside: {what}")), "{name}: {stderr}");
         assert!(!out.exists(), "lsc2 wrote {}", out.display());
     }
 }
@@ -2071,7 +2071,7 @@ fn lsc2_refuses_closures_it_cannot_lower_yet() {
         "through",
         "fn main[log]():\n  k = 4\n  outer = (a) => (b) => b.add(k, saturate)\n  inner = outer(2)\n  print(inner(3))\n",
         "3:18",
-        "lsc2 has no closure that captures `k` through the closure around it yet",
+        "lsc has no closure that captures `k` through the closure around it yet",
     );
 }
 
@@ -2225,7 +2225,7 @@ fn lsc2_refuses_a_main_error_field_it_cannot_write_yet() {
     let lowered = Command::new(lsc2()).current_dir(root()).arg("--lower").arg(&source).checked_output();
     succeeded(&format!("lsc2 --lower {name}"), &lowered);
     let said = String::from_utf8_lossy(&lowered.stdout);
-    let refusal = "lsc2 cannot write the `float64` field `ratio` of the error `main` returns yet";
+    let refusal = "lsc cannot write the `float64` field `ratio` of the error `main` returns yet";
     assert!(said.contains(&format!("{name}.lsc: {refusal}")), "{name}: {said}");
     let out = directory.join(name);
     let built = Command::new(lsc2())
@@ -2239,7 +2239,7 @@ fn lsc2_refuses_a_main_error_field_it_cannot_write_yet() {
     assert!(!built.status.success(), "lsc2 built {name}");
     assert!(
         before_trace(&stderr)
-            .ends_with(&format!("CompileError: {}: error: {refusal} [lsc2 gap]\n", source.display())),
+            .ends_with(&format!("CompileError: {}: error: {refusal} [lsc gap]\n", source.display())),
         "{name}: {stderr}"
     );
     assert!(!out.exists(), "lsc2 wrote {}", out.display());
@@ -2301,7 +2301,7 @@ fn lsc2_takes_no_n5_path_for_any_native_target() {
         assert!(!built.status.success(), "lsc2 built {name} for {target}");
         assert!(
             before_trace(&stderr).ends_with(&format!(
-                "{name}.lsc:2:27: error: lsc2 has no `int128` to a float yet [lsc2 gap]\n"
+                "{name}.lsc:2:27: error: lsc has no `int128` to a float yet [lsc gap]\n"
             )),
             "{target}: {stderr}"
         );
@@ -2352,7 +2352,7 @@ fn lsc2_stands_aside_with_no_n5_path_for_linux() {
             .checked_output();
         let stderr = String::from_utf8_lossy(&built.stderr);
         assert!(!built.status.success(), "lsc2 built {name} for {target}");
-        assert!(stderr.contains(": error: lsc2 stands aside: "), "{target}: {stderr}");
+        assert!(stderr.contains(": error: lsc stands aside: "), "{target}: {stderr}");
         assert!(!stderr.contains("N5"), "{target}: N5's path ran: {stderr}");
         assert!(!out.exists(), "lsc2 wrote {}", out.display());
     }
@@ -2931,19 +2931,19 @@ const DROPS_PASSED: &[(&str, &str, &str, &str)] = &[
         "runtime/maps.lsc",
         "rt.alloc",
         "if values != 0: valueDrop(map) else: keyDrop(map)",
-        "a map's key or value drop: null, or a function lsc2 made, which has an entry",
+        "a map's key or value drop: null, or a function lsc made, which has an entry",
     ),
     (
         "runtime/sequences.lsc",
         "rt.alloc",
         "drop",
-        "a list's element drop: null, or a function lsc2 made, which has an entry",
+        "a list's element drop: null, or a function lsc made, which has an entry",
     ),
     (
         "runtime/sequences.lsc",
         "rt.tryAlloc",
         "drop",
-        "a list's element drop: null, or a function lsc2 made, which has an entry",
+        "a list's element drop: null, or a function lsc made, which has an entry",
     ),
     ("runtime/tasks.lsc", "rt.alloc", "drop", "`stackAllocateRange`'s, which its callers pass"),
     ("runtime/tasks.lsc", "stackAllocateRange", "drop", "`stackAllocate`'s, which its callers pass"),
@@ -4682,7 +4682,7 @@ fn main[net, log]():
         let out = directory.join("refused");
         for (given, said) in [
             (&["--inline", "maybe"][..], "`--inline` takes `on` or `off`, not `maybe`, e.g. --inline off"),
-            (&["--inline", "off", "--inline", "on"][..], "usage: lsc2"),
+            (&["--inline", "off", "--inline", "on"][..], "usage: lsc "),
         ] {
             let output = build(&source, &out, given);
             let text = format!(
@@ -5622,7 +5622,7 @@ fn main[net, log]():
     /// by its receiver's type without null (lower_tasks.lsc, `taskFormsIn`
     /// and `mapsInTasks`), and that its workers read the list without its
     /// null and release what they make (`parallelShape`). With the
-    /// receiver's own type, lsc2 refused it: "lsc2 has no scheduler to run
+    /// receiver's own type, lsc2 refused it: "lsc has no scheduler to run
     /// tasks yet" (a review finding).
     #[test]
     fn lsc2_an_optional_parallel_map_alone_starts_its_tasks() {

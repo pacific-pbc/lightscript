@@ -13,7 +13,7 @@ pr: 26305
    matched exactly, case and all. Unset or empty gives its default, as
    before. Any other value stops lsc with exit 1 and one line naming the
    variable, the value and what it takes: `error: LSC_FIX_VERIFY=Off is
-   not a mode of lsc2's fix on build: write on or off, or leave it unset
+   not a mode of lsc's fix on build: write on or off, or leave it unset
    for on`.
 2. Before, most switches read a value they did not name as their default.
    So `LSC_NODE_GAPS=of` left node gaps on, and `LSC_FIX_VERIFY=Off`
