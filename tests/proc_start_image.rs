@@ -39,6 +39,7 @@
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -229,6 +230,10 @@ fn rewriting_or_removing_the_source_changes_nothing() {
     for mode in ["rewrite", "remove"] {
         let source = dir.join(format!("child-{mode}"));
         std::fs::copy(&built, &source).unwrap();
+        // The copy keeps `built`'s mode, 0555 where `-o` is a read-only
+        // link of the build cache's entry (LSC_OUTPUT_LINK); "rewrite"
+        // writes the source in place, so it needs the owner's write bit.
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
         let named = dir.join(format!("started-{mode}"));
         ran_as(&start(&dir, &starter, &source, &named, mode), &named);
     }

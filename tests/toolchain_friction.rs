@@ -1,6 +1,6 @@
 //! The friction log's toolchain items 5, 6, 12 and 13 (November 2026), each
-//! repro as an app met it, in small: a program `clip/messages_main.lsc`
-//! that imports the module `clip/messages/`, whose files use each other's
+//! repro as an app met it, in small: a program `app/messages_main.lsc`
+//! that imports the module `app/messages/`, whose files use each other's
 //! types, and tests of that module, some beside it and some in its own
 //! `tests/` folder, which import it as the dependency `messages`.
 
@@ -54,7 +54,7 @@ const VIEW: &str = "pub fn label(m: Message) -> str:\n  if m.unread: \"* \" + m.
 const MAIN: &str = "import messages\n\nfn main[log]():\n  _ <= log.out(messages.label(messages.Message(title: \"hi\", unread: true)))\n";
 /// A test of the module from inside it: `messages` is a dependency here.
 const INNER_TEST: &str = "import messages\n\nfn main[log]():\n  m = messages.Message(title: \"a\", unread: false)\n  _ <= log.out(messages.label(m) + \" ok\")\n";
-/// The folder's dependencies, as `--dep messages=clip/messages` gives them.
+/// The folder's dependencies, as `--dep messages=app/messages` gives them.
 const FOLDER_DEPS: &str =
     "// The module these tests import.\n[\n  Dep(name: \"messages\", path: \"..\")\n]\n";
 
@@ -62,14 +62,14 @@ fn program(name: &str) -> PathBuf {
     workspace(
         name,
         &[
-            ("clip/messages_main.lsc", MAIN),
-            ("clip/messages/model.lsc", MODEL),
-            ("clip/messages/view.lsc", VIEW),
-            ("clip/messages/tests/deps.lsc", FOLDER_DEPS),
-            ("clip/messages/tests/test_label.lsc", INNER_TEST),
+            ("app/messages_main.lsc", MAIN),
+            ("app/messages/model.lsc", MODEL),
+            ("app/messages/view.lsc", VIEW),
+            ("app/messages/tests/deps.lsc", FOLDER_DEPS),
+            ("app/messages/tests/test_label.lsc", INNER_TEST),
             // Beside the module, `messages` is the folder: `--dep messages=...`
             // would clash with it.
-            ("clip/test_messages.lsc", MAIN.replace("log.out(", "log.out(\"main: \" + ").as_str()),
+            ("app/test_messages.lsc", MAIN.replace("log.out(", "log.out(\"main: \" + ").as_str()),
         ],
     )
 }
@@ -82,10 +82,10 @@ fn program(name: &str) -> PathBuf {
 fn fmt_write_formats_each_named_file_on_its_own() {
     let dir = program("fmt");
     let messy = |text: &str| text.replace("-> str:", "->str:").replace("(m: Message)", "( m : Message )");
-    std::fs::write(dir.join("clip/messages/view.lsc"), messy(VIEW)).unwrap();
-    std::fs::write(dir.join("clip/messages/model.lsc"), MODEL.replace("title: str", "title :str")).unwrap();
-    std::fs::write(dir.join("clip/messages/tests/test_label.lsc"), INNER_TEST.replace(" + ", "+")).unwrap();
-    for path in ["clip/messages/view.lsc", "clip/messages/model.lsc", "clip/messages/tests/test_label.lsc"] {
+    std::fs::write(dir.join("app/messages/view.lsc"), messy(VIEW)).unwrap();
+    std::fs::write(dir.join("app/messages/model.lsc"), MODEL.replace("title: str", "title :str")).unwrap();
+    std::fs::write(dir.join("app/messages/tests/test_label.lsc"), INNER_TEST.replace(" + ", "+")).unwrap();
+    for path in ["app/messages/view.lsc", "app/messages/model.lsc", "app/messages/tests/test_label.lsc"] {
         let check = lsc(&dir, &["fmt", "--check", path]);
         assert!(!check.status.success(), "{path} starts unformatted");
         let said = stderr(&check);
@@ -94,33 +94,33 @@ fn fmt_write_formats_each_named_file_on_its_own() {
         assert_eq!(said.lines().count(), 2, "{said}");
     }
     // One module file, which alone names a type it does not declare.
-    let write = lsc(&dir, &["fmt", "--write", "clip/messages/view.lsc"]);
+    let write = lsc(&dir, &["fmt", "--write", "app/messages/view.lsc"]);
     assert!(write.status.success(), "{}", stderr(&write));
-    assert_eq!(read(&dir, "clip/messages/view.lsc"), VIEW);
+    assert_eq!(read(&dir, "app/messages/view.lsc"), VIEW);
     // A test that builds only with its dependency, and the module's folder
     // (deps.lsc is data, not source), named together.
-    let write = lsc(&dir, &["fmt", "--write", "clip/messages/tests/test_label.lsc", "clip/messages"]);
+    let write = lsc(&dir, &["fmt", "--write", "app/messages/tests/test_label.lsc", "app/messages"]);
     assert!(write.status.success(), "{}", stderr(&write));
-    assert_eq!(read(&dir, "clip/messages/tests/test_label.lsc"), INNER_TEST);
-    assert_eq!(read(&dir, "clip/messages/model.lsc"), MODEL);
-    assert_eq!(read(&dir, "clip/messages/tests/deps.lsc"), FOLDER_DEPS);
-    let check = lsc(&dir, &["fmt", "--check", "clip"]);
+    assert_eq!(read(&dir, "app/messages/tests/test_label.lsc"), INNER_TEST);
+    assert_eq!(read(&dir, "app/messages/model.lsc"), MODEL);
+    assert_eq!(read(&dir, "app/messages/tests/deps.lsc"), FOLDER_DEPS);
+    let check = lsc(&dir, &["fmt", "--check", "app"]);
     assert!(check.status.success(), "{}", stderr(&check));
     // `--dep` is refused, as an error line.
-    let dep = lsc(&dir, &["fmt", "--write", "--dep", "messages=clip/messages", "clip/messages/view.lsc"]);
+    let dep = lsc(&dir, &["fmt", "--write", "--dep", "messages=app/messages", "app/messages/view.lsc"]);
     assert!(!dep.status.success());
     assert_eq!(
         stderr(&dep),
         "error: `lsc fmt` formats each file on its own and reads no dependency: remove `--dep`\n"
     );
     // A file that does not parse is reported; the others are still written.
-    std::fs::write(dir.join("clip/broken.lsc"), "fn broken(:\n").unwrap();
-    std::fs::write(dir.join("clip/messages/view.lsc"), messy(VIEW)).unwrap();
-    let write = lsc(&dir, &["fmt", "--write", "clip/broken.lsc", "clip/messages/view.lsc"]);
+    std::fs::write(dir.join("app/broken.lsc"), "fn broken(:\n").unwrap();
+    std::fs::write(dir.join("app/messages/view.lsc"), messy(VIEW)).unwrap();
+    let write = lsc(&dir, &["fmt", "--write", "app/broken.lsc", "app/messages/view.lsc"]);
     assert!(!write.status.success());
-    assert!(stderr(&write).starts_with("clip/broken.lsc:1:"), "{}", stderr(&write));
-    assert_eq!(read(&dir, "clip/messages/view.lsc"), VIEW);
-    assert_eq!(read(&dir, "clip/broken.lsc"), "fn broken(:\n");
+    assert!(stderr(&write).starts_with("app/broken.lsc:1:"), "{}", stderr(&write));
+    assert_eq!(read(&dir, "app/messages/view.lsc"), VIEW);
+    assert_eq!(read(&dir, "app/broken.lsc"), "fn broken(:\n");
 }
 
 /// A folder's test file, `x.test.lsc`, is formatted with its folder, as
@@ -158,51 +158,50 @@ fn fmt_write_formats_a_folders_test_files() {
 fn check_takes_an_entry_with_the_files_of_the_modules_it_imports() {
     let dir = program("check");
     let entry_and_files =
-        ["check", "clip/messages_main.lsc", "clip/messages/model.lsc", "clip/messages/view.lsc"];
+        ["check", "app/messages_main.lsc", "app/messages/model.lsc", "app/messages/view.lsc"];
     let check = lsc(&dir, &entry_and_files);
     assert!(check.status.success(), "{}", stderr(&check));
     assert_eq!(stderr(&check), "");
-    let run =
-        lsc(&dir, &["run", "clip/messages_main.lsc", "clip/messages/model.lsc", "clip/messages/view.lsc"]);
+    let run = lsc(&dir, &["run", "app/messages_main.lsc", "app/messages/model.lsc", "app/messages/view.lsc"]);
     assert!(run.status.success(), "{}", stderr(&run));
     assert_eq!(run.stdout, b"* hi\n");
     // A broken call in a module file is that file's error.
-    std::fs::write(dir.join("clip/messages/view.lsc"), VIEW.replace("m.title else", "m.title.length() else"))
+    std::fs::write(dir.join("app/messages/view.lsc"), VIEW.replace("m.title else", "m.title.length() else"))
         .unwrap();
     let check = lsc(&dir, &entry_and_files);
     assert!(!check.status.success());
-    assert!(stderr(&check).starts_with("clip/messages/view.lsc:2:"), "{}", stderr(&check));
+    assert!(stderr(&check).starts_with("app/messages/view.lsc:2:"), "{}", stderr(&check));
     assert!(stderr(&check).lines().next().unwrap().contains(": error: "), "{}", stderr(&check));
     // A file named twice, and a missing one, are refusals: `error:` lines.
-    let twice = lsc(&dir, &["check", "clip/messages_main.lsc", "clip/messages_main.lsc"]);
+    let twice = lsc(&dir, &["check", "app/messages_main.lsc", "app/messages_main.lsc"]);
     assert!(!twice.status.success());
-    assert_eq!(stderr(&twice), "error: `clip/messages_main.lsc` is named twice\n");
-    let missing = lsc(&dir, &["check", "clip/no_such.lsc"]);
+    assert_eq!(stderr(&twice), "error: `app/messages_main.lsc` is named twice\n");
+    let missing = lsc(&dir, &["check", "app/no_such.lsc"]);
     assert!(!missing.status.success());
-    assert!(stderr(&missing).starts_with("error: cannot read clip/no_such.lsc: "), "{}", stderr(&missing));
+    assert!(stderr(&missing).starts_with("error: cannot read app/no_such.lsc: "), "{}", stderr(&missing));
     assert!(!stderr(&missing).contains("did you mean"), "{}", stderr(&missing));
     // A mistyped path gets a correction of its first missing component,
     // offered only when the complete corrected path resolves with symbolic
     // links followed (check_tool.lsc, `nearestPath`; Nov
     // 15 2026): a file, a folder on the way, through `lsc fmt` too, and an
     // absolute path. A closer name that is a file where a folder is needed
-    // is never the guess: `clip/message` is a file, so
-    // `clip/mesage/view.lsc` means `clip/messages/view.lsc`. Nor is a
-    // closer dangling link: `clip/message_main.lsc` links to
-    // nothing, so `clip/mesage_main.lsc` means `clip/messages_main.lsc`.
-    std::fs::write(dir.join("clip/message"), "not a folder\n").unwrap();
+    // is never the guess: `app/message` is a file, so
+    // `app/mesage/view.lsc` means `app/messages/view.lsc`. Nor is a
+    // closer dangling link: `app/message_main.lsc` links to
+    // nothing, so `app/mesage_main.lsc` means `app/messages_main.lsc`.
+    std::fs::write(dir.join("app/message"), "not a folder\n").unwrap();
     // A bare name in the folder lsc runs in.
     std::fs::write(dir.join("entry_point.lsc"), "fn main(): pass\n").unwrap();
-    std::os::unix::fs::symlink("nowhere.lsc", dir.join("clip/message_main.lsc")).unwrap();
-    std::os::unix::fs::symlink("nowhere.lsc", dir.join("clip/messages/dangling.lsc")).unwrap();
-    let absolute = dir.join("clip/mesages_main.lsc").to_str().unwrap().to_string();
-    let absolute_meant = dir.join("clip/messages_main.lsc").to_str().unwrap().to_string();
+    std::os::unix::fs::symlink("nowhere.lsc", dir.join("app/message_main.lsc")).unwrap();
+    std::os::unix::fs::symlink("nowhere.lsc", dir.join("app/messages/dangling.lsc")).unwrap();
+    let absolute = dir.join("app/mesages_main.lsc").to_str().unwrap().to_string();
+    let absolute_meant = dir.join("app/messages_main.lsc").to_str().unwrap().to_string();
     for (args, meant) in [
-        (vec!["check", "clip/mesages_main.lsc"], "clip/messages_main.lsc"),
-        (vec!["check", "clip/mesages/view.lsc"], "clip/messages/view.lsc"),
-        (vec!["check", "clip/mesage/view.lsc"], "clip/messages/view.lsc"),
-        (vec!["check", "clip/mesage_main.lsc"], "clip/messages_main.lsc"),
-        (vec!["fmt", "--check", "clip/messages/veiw.lsc"], "clip/messages/view.lsc"),
+        (vec!["check", "app/mesages_main.lsc"], "app/messages_main.lsc"),
+        (vec!["check", "app/mesages/view.lsc"], "app/messages/view.lsc"),
+        (vec!["check", "app/mesage/view.lsc"], "app/messages/view.lsc"),
+        (vec!["check", "app/mesage_main.lsc"], "app/messages_main.lsc"),
+        (vec!["fmt", "--check", "app/messages/veiw.lsc"], "app/messages/view.lsc"),
         (vec!["check", absolute.as_str()], absolute_meant.as_str()),
         (vec!["check", "entry_piont.lsc"], "entry_point.lsc"),
     ] {
@@ -214,7 +213,7 @@ fn check_takes_an_entry_with_the_files_of_the_modules_it_imports() {
     }
     // No name makes the path resolve: no guess, also where the only one
     // that would ends in a dangling link.
-    for path in ["clip/mesages/nope.lsc", "clip/mesages/dangling.lsc"] {
+    for path in ["app/mesages/nope.lsc", "app/mesages/dangling.lsc"] {
         let none = lsc(&dir, &["check", path]);
         assert!(!none.status.success());
         assert!(!stderr(&none).contains("did you mean"), "{path}: {}", stderr(&none));
@@ -363,36 +362,36 @@ fn allow_redundant_coalesce_quiets_one_file() {
 #[test]
 fn deps_lsc_lets_one_command_run_every_test() {
     let dir = program("deps");
-    let test = lsc(&dir, &["test", "clip"]);
+    let test = lsc(&dir, &["test", "app"]);
     assert!(test.status.success(), "{}{}", String::from_utf8_lossy(&test.stdout), stderr(&test));
     let out = String::from_utf8_lossy(&test.stdout);
-    assert!(out.contains("PASS clip/messages/tests"), "{out}");
-    assert!(out.contains("PASS clip/test_messages.lsc"), "{out}");
+    assert!(out.contains("PASS app/messages/tests"), "{out}");
+    assert!(out.contains("PASS app/test_messages.lsc"), "{out}");
     assert!(out.ends_with("2 passed, 0 failed\n") || out.contains("2 passed, 0 failed"), "{out}");
-    let run = lsc(&dir, &["run", "--dev", "clip/messages/tests/test_label.lsc"]);
+    let run = lsc(&dir, &["run", "--dev", "app/messages/tests/test_label.lsc"]);
     assert!(run.status.success(), "{}", stderr(&run));
     assert_eq!(run.stdout, b"a ok\n");
-    let run = lsc(&dir, &["run", "--dev", "clip/messages/tests"]);
+    let run = lsc(&dir, &["run", "--dev", "app/messages/tests"]);
     assert!(run.status.success(), "{}", stderr(&run));
     // The node target reads the list as native does (C7).
     if node_available() {
-        let test = lsc(&dir, &["test", "--target", "node", "clip"]);
+        let test = lsc(&dir, &["test", "--target", "node", "app"]);
         let out = String::from_utf8_lossy(&test.stdout);
         assert!(test.status.success(), "{out}{}", stderr(&test));
-        assert!(out.contains("PASS clip/messages/tests"), "{out}");
+        assert!(out.contains("PASS app/messages/tests"), "{out}");
         assert!(out.contains("2 passed, 0 failed"), "{out}");
-        let run = lsc(&dir, &["run", "--dev", "--target", "node", "clip/messages/tests/test_label.lsc"]);
+        let run = lsc(&dir, &["run", "--dev", "--target", "node", "app/messages/tests/test_label.lsc"]);
         assert!(run.status.success(), "{}", stderr(&run));
         assert_eq!(run.stdout, b"a ok\n");
     }
     // The same flag again is no conflict; another directory is.
-    let same = lsc(&dir, &["check", "--dep", "messages=clip/messages", "clip/messages/tests"]);
+    let same = lsc(&dir, &["check", "--dep", "messages=app/messages", "app/messages/tests"]);
     assert!(same.status.success(), "{}", stderr(&same));
-    let other = lsc(&dir, &["check", "--dep", "messages=clip", "clip/messages/tests"]);
+    let other = lsc(&dir, &["check", "--dep", "messages=app", "app/messages/tests"]);
     assert!(!other.status.success());
     assert_eq!(
         stderr(&other).lines().next().unwrap(),
-        "clip/messages/tests/deps.lsc:3:3: error: the dependency `messages` is `clip/messages` here and `clip` in `--dep`: give it once"
+        "app/messages/tests/deps.lsc:3:3: error: the dependency `messages` is `app/messages` here and `app` in `--dep`: give it once"
     );
 }
 
@@ -403,25 +402,25 @@ fn deps_lsc_lets_one_command_run_every_test() {
 #[test]
 fn deps_lsc_refuses_what_it_cannot_mean() {
     let dir = program("deps-refusals");
-    let deps = dir.join("clip/messages/tests/deps.lsc");
+    let deps = dir.join("app/messages/tests/deps.lsc");
     let refused = |text: &str| {
         std::fs::write(&deps, text).unwrap();
-        let check = lsc(&dir, &["check", "clip/messages/tests"]);
+        let check = lsc(&dir, &["check", "app/messages/tests"]);
         assert!(!check.status.success(), "{text}");
         stderr(&check).lines().next().unwrap().to_string()
     };
     assert_eq!(
         refused("[\n  Dep(name: \"messages\", path: \"../nope\")\n]\n"),
-        "clip/messages/tests/deps.lsc:2:3: error: the dependency `messages` names `../nope`, which is not a directory: a path in deps.lsc is relative to its folder"
+        "app/messages/tests/deps.lsc:2:3: error: the dependency `messages` names `../nope`, which is not a directory: a path in deps.lsc is relative to its folder"
     );
     assert_eq!(
         refused("[\n  Dep(name: \"messages\", path: \"..\")\n  Dep(name: \"messages\", path: \"..\")\n]\n"),
-        "clip/messages/tests/deps.lsc:3:3: error: the dependency `messages` is listed twice: list it once"
+        "app/messages/tests/deps.lsc:3:3: error: the dependency `messages` is listed twice: list it once"
     );
     let registry_row = refused("[Dep(name: \"http\", pkg: \"lsc/http\", version: \"1.0.0\")]\n");
     assert!(
         registry_row.contains(
-            "clip/messages/tests/deps.lock does not exist: run `lsc pkg lock clip/messages/tests` and review the diff"
+            "app/messages/tests/deps.lock does not exist: run `lsc pkg lock app/messages/tests` and review the diff"
         ),
         "{registry_row}"
     );
@@ -434,14 +433,14 @@ fn deps_lsc_refuses_what_it_cannot_mean() {
     );
     std::fs::write(&deps, FOLDER_DEPS).unwrap();
     std::fs::write(
-        dir.join("clip/messages/tests/package.lsc"),
+        dir.join("app/messages/tests/package.lsc"),
         "Package(name: \"tests\", version: \"0.1.0\")\n",
     )
     .unwrap();
-    let check = lsc(&dir, &["check", "clip/messages/tests"]);
+    let check = lsc(&dir, &["check", "app/messages/tests"]);
     assert!(!check.status.success());
     assert!(
-        stderr(&check).starts_with("error: `clip/messages/tests/deps.lsc` and package.lsc do not mix"),
+        stderr(&check).starts_with("error: `app/messages/tests/deps.lsc` and package.lsc do not mix"),
         "{}",
         stderr(&check)
     );
@@ -449,7 +448,7 @@ fn deps_lsc_refuses_what_it_cannot_mean() {
     // for a path row (here) and, below, for a registry row.
     let refusal = stderr(&check);
     assert!(
-        refusal.contains("`clip/messages/tests/deps.lsc` and `clip/messages/tests/package.lsc` are both here, and a folder takes one"),
+        refusal.contains("`app/messages/tests/deps.lsc` and `app/messages/tests/package.lsc` are both here, and a folder takes one"),
         "{refusal}"
     );
     assert!(
@@ -458,10 +457,10 @@ fn deps_lsc_refuses_what_it_cannot_mean() {
         "{refusal}"
     );
     std::fs::write(&deps, "[Dep(name: \"http\", pkg: \"lsc/http\", version: \"1.0.0\")]\n").unwrap();
-    let registry_row = lsc(&dir, &["check", "clip/messages/tests"]);
+    let registry_row = lsc(&dir, &["check", "app/messages/tests"]);
     assert!(!registry_row.status.success());
     assert!(
-        stderr(&registry_row).contains("`clip/messages/tests/package.lsc` are both here"),
+        stderr(&registry_row).contains("`app/messages/tests/package.lsc` are both here"),
         "{}",
         stderr(&registry_row)
     );
@@ -473,7 +472,7 @@ fn deps_lsc_refuses_what_it_cannot_mean() {
         advice.contains("a registry row as `Dep(name: \"...\", pkg: \"...\", version: \"...\")`")
             && advice.contains("for a registry row set the `registry:` of package.lsc to the `at:` of the `Registry(at: ...)` entry of deps.lsc, or to \"https://pkg.lightscript.org\" where it has none")
             && advice.contains("takes the place of the `lsc/json` built into lsc, and `import lsc/json` names it")
-            && advice.contains("then delete deps.lsc and deps.lock and run `lsc pkg lock clip/messages/tests`")
+            && advice.contains("then delete deps.lsc and deps.lock and run `lsc pkg lock app/messages/tests`")
             && advice
                 .trim_end()
                 .ends_with("so a library to publish keeps its publish manifest (`pkg:` rows only, no `registry:`) in a folder of its own"),
@@ -492,27 +491,27 @@ fn a_test_named_with_its_dependency_files_reads_its_own_deps_lsc() {
     let dir = workspace(
         "test-and-dependency",
         &[
-            ("clip/messages/model.lsc", MODEL),
-            ("clip/messages/view/types.lsc", "pub struct Row:\n  title: str\n"),
+            ("app/messages/model.lsc", MODEL),
+            ("app/messages/view/types.lsc", "pub struct Row:\n  title: str\n"),
             (
-                "clip/messages/view/render.lsc",
+                "app/messages/view/render.lsc",
                 "pub fn row(title: str, unread: bool) -> Row:\n  shown = if unread: \"* \" + title else: title\n  Row(title: shown)\n",
             ),
-            ("clip/messages/view/tests/deps.lsc", "[\n  Dep(name: \"messages\", path: \"../..\")\n]\n"),
+            ("app/messages/view/tests/deps.lsc", "[\n  Dep(name: \"messages\", path: \"../..\")\n]\n"),
             (
-                "clip/messages/view/tests/test_render.lsc",
+                "app/messages/view/tests/test_render.lsc",
                 "import messages\nimport messages/view\n\nfn main[log, args]():\n  m = messages.Message(title: \"a\", unread: true)\n  _ <= log.out(view.row(m.title, m.unread).title)\n  _ <= log.out(args.script() ?: \"none\")\n",
             ),
         ],
     );
-    let test = "clip/messages/view/tests/test_render.lsc";
+    let test = "app/messages/view/tests/test_render.lsc";
     let alone = lsc(&dir, &["check", test]);
     assert!(alone.status.success(), "{}", stderr(&alone));
-    let files = ["clip/messages/view/render.lsc", "clip/messages/view/types.lsc"];
+    let files = ["app/messages/view/render.lsc", "app/messages/view/types.lsc"];
     for args in [
         vec!["check", test, files[0], files[1]],
         vec!["check", files[0], files[1], test],
-        vec!["check", "--dep", "messages=clip/messages", test, files[0], files[1]],
+        vec!["check", "--dep", "messages=app/messages", test, files[0], files[1]],
     ] {
         let check = lsc(&dir, &args);
         assert!(check.status.success(), "{args:?}: {}", stderr(&check));
@@ -524,11 +523,11 @@ fn a_test_named_with_its_dependency_files_reads_its_own_deps_lsc() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), format!("* a\n{}\n", script.display()));
     // A `--dep` names the dependency outside the test's folder: the root
     // folder is still the test's, where its own `util/` module is.
-    std::fs::remove_file(dir.join("clip/messages/view/tests/deps.lsc")).unwrap();
-    std::fs::create_dir_all(dir.join("clip/messages/view/tests/util")).unwrap();
-    std::fs::write(dir.join("clip/messages/view/tests/util/u.lsc"), "pub fn n() -> int: 3\n").unwrap();
+    std::fs::remove_file(dir.join("app/messages/view/tests/deps.lsc")).unwrap();
+    std::fs::create_dir_all(dir.join("app/messages/view/tests/util")).unwrap();
+    std::fs::write(dir.join("app/messages/view/tests/util/u.lsc"), "pub fn n() -> int: 3\n").unwrap();
     std::fs::write(
-        dir.join("clip/messages/view/tests/test_util.lsc"),
+        dir.join("app/messages/view/tests/test_util.lsc"),
         "import messages/view\nimport util\n\nfn main[log]():\n  _ <= log.out(util.n())\n",
     )
     .unwrap();
@@ -537,8 +536,8 @@ fn a_test_named_with_its_dependency_files_reads_its_own_deps_lsc() {
         &[
             "check",
             "--dep",
-            "messages=clip/messages",
-            "clip/messages/view/tests/test_util.lsc",
+            "messages=app/messages",
+            "app/messages/view/tests/test_util.lsc",
             files[0],
             files[1],
         ],
@@ -558,18 +557,18 @@ fn an_error_in_a_test_named_with_its_dependency_files_is_its_own() {
     let dir = workspace(
         "errors-with-dependency-files",
         &[
-            ("clip/messages/model.lsc", MODEL),
-            ("clip/messages/view/render.lsc", render),
-            ("clip/messages/view/types.lsc", "pub struct Row:\n  title: str\n"),
-            ("clip/messages/view/tests/deps.lsc", deps),
-            ("clip/messages/view/tests/helper.lsc", "fn twice(s: str) -> str:\n  s + s\n"),
-            ("clip/messages/view/tests/test_render.lsc", test),
+            ("app/messages/model.lsc", MODEL),
+            ("app/messages/view/render.lsc", render),
+            ("app/messages/view/types.lsc", "pub struct Row:\n  title: str\n"),
+            ("app/messages/view/tests/deps.lsc", deps),
+            ("app/messages/view/tests/helper.lsc", "fn twice(s: str) -> str:\n  s + s\n"),
+            ("app/messages/view/tests/test_render.lsc", test),
         ],
     );
     let (t, h, v) = (
-        "clip/messages/view/tests/test_render.lsc",
-        "clip/messages/view/tests/helper.lsc",
-        "clip/messages/view/render.lsc",
+        "app/messages/view/tests/test_render.lsc",
+        "app/messages/view/tests/helper.lsc",
+        "app/messages/view/render.lsc",
     );
     let first = |output: &Output| stderr(output).lines().next().unwrap_or("").to_string();
     // `want` starts the first line of every check's error.
@@ -583,7 +582,7 @@ fn an_error_in_a_test_named_with_its_dependency_files_is_its_own() {
         for args in [
             vec!["check", t, h, v],
             vec!["check", v, t, h],
-            vec!["check", "--dep", "messages=clip/messages", t, h, v],
+            vec!["check", "--dep", "messages=app/messages", t, h, v],
             vec!["run", "--dev", t, h, v],
         ] {
             let output = lsc(&dir, &args);
@@ -597,36 +596,36 @@ fn an_error_in_a_test_named_with_its_dependency_files_is_its_own() {
         "a syntax error in the test",
         t,
         &test.replace("unread: true)))", "unread: true))"),
-        "clip/messages/view/tests/test_render.lsc:6:1: error: expected an expression, found end of file",
+        "app/messages/view/tests/test_render.lsc:6:1: error: expected an expression, found end of file",
     );
     std::fs::write(dir.join(t), test).unwrap();
     expect(
         "a syntax error in the dependency's file",
         v,
         &render.replace("(m: messages.Message)", "(m: messages.Message"),
-        "clip/messages/view/render.lsc:3:32: error: expected `,` or a new line, found `->`",
+        "app/messages/view/render.lsc:3:32: error: expected `,` or a new line, found `->`",
     );
     // Cut short, the file's error is its own, not the next file's.
     expect(
         "a dependency's file cut short",
         v,
         &render.replace("+ m.title", "+ (m.title"),
-        "clip/messages/view/render.lsc:",
+        "app/messages/view/render.lsc:",
     );
     std::fs::write(dir.join(v), render).unwrap();
     // A malformed or wrong deps.lsc: `--dep` names the same folder, so the
     // list is read either way, and the run with `--dep` gives its error too.
     expect(
         "a bad path in deps.lsc",
-        "clip/messages/view/tests/deps.lsc",
+        "app/messages/view/tests/deps.lsc",
         &deps.replace("../..", "../nope"),
-        "clip/messages/view/tests/deps.lsc:2:3: error: the dependency `messages` names `../nope`, which is not a directory: a path in deps.lsc is relative to its folder",
+        "app/messages/view/tests/deps.lsc:2:3: error: the dependency `messages` names `../nope`, which is not a directory: a path in deps.lsc is relative to its folder",
     );
     expect(
         "a malformed deps.lsc",
-        "clip/messages/view/tests/deps.lsc",
+        "app/messages/view/tests/deps.lsc",
         &deps.replace("\", path", "\" path"),
-        "clip/messages/view/tests/deps.lsc:2:24: error: expected `,` or a new line, found `path`",
+        "app/messages/view/tests/deps.lsc:2:24: error: expected `,` or a new line, found `path`",
     );
 }
 

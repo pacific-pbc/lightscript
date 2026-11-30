@@ -114,6 +114,25 @@ fn build_with(compiler: &Path, directory: &Path, args: &[&str]) -> Output {
     )
 }
 
+/// `build_with` with `LSC_OUTPUT_LINK=off`, for a test that changes the
+/// entry or `-o` in place: where no clone can be made (ext4) `-o` is
+/// otherwise a read-only hard link of the entry, which refuses the write
+/// (tests/build_cache.rs covers a change made through that link).
+fn build_copied(compiler: &Path, directory: &Path, args: &[&str]) -> Output {
+    output_of(
+        Command::new(compiler)
+            .current_dir(directory)
+            .env("XDG_CACHE_HOME", directory.join("cache"))
+            .env("LSC_BUILD_CACHE_LOG", "1")
+            .env("LSC_OUTPUT_LINK", "off")
+            .env_remove("LSC_BUILD_CACHE")
+            .env_remove("LSC_RUN_CACHE")
+            .env_remove("LSC_RUN_CACHE_MAX_BYTES")
+            .env_remove("LSC_BUILD_CACHE_MAX_BYTES")
+            .args(args),
+    )
+}
+
 /// `build_with`, with every hit renewing its entry's time
 /// (`LSC_CACHE_RENEW_AFTER=0`), as before the renew window: for the test of a killed renewal, whose hits must renew an entry used two minutes ago.
 fn build_renewing(compiler: &Path, directory: &Path, args: &[&str]) -> Output {
@@ -859,7 +878,7 @@ fn a_damaged_entry_is_a_miss() {
     let directory = scratch("damaged");
     program(&directory);
     let args = ["build", "main.lsc", "-o", "out"];
-    let build = || said(&build_with(lsc2(), &directory, &args));
+    let build = || said(&build_copied(lsc2(), &directory, &args));
     assert_eq!(build(), "miss");
     let fresh = std::fs::read(directory.join("out")).unwrap();
     let entry = entries(&directory).pop().unwrap();
@@ -1556,7 +1575,7 @@ fn an_unchanged_output_is_not_written_again() {
     program(&directory);
     let args = ["build", "main.lsc", "-o", "out"];
     let out = directory.join("out");
-    let build = || build_with(lsc2(), &directory, &args);
+    let build = || build_copied(lsc2(), &directory, &args);
     let unchanged =
         |output: &Output| text(&output.stderr).lines().any(|l| l.starts_with("lsc build: output unchanged"));
     let identity = || {
@@ -1626,6 +1645,95 @@ fn an_unchanged_output_is_not_written_again() {
     std::os::unix::fs::symlink("real/", &out).unwrap();
     let (code, _, err) = same_with_and_without(&directory, &args);
     assert_ne!(code, Some(0), "an output through `real/` built: {err}");
+}
+
+/// `an_unchanged_output_is_not_written_again` with `LSC_OUTPUT_LINK` on,
+/// the default: where no clone can be made (ext4) `-o` is a read-only hard
+/// link of the entry, so a change to `out` is a change to the entry. A
+/// write (after a chmod) or a new mtime makes the next build a miss; a
+/// `chmod 700` keeps it a hit, which links `out` again, and a file moved
+/// over `out` leaves the entry whole, a hit that links it again. Each ends
+/// with `out` the fresh program, 0555, current on the next build, and no
+/// temporary left beside it, with the swap and with the rename
+/// (`LSC_OUTPUT_EXCHANGE=off`: a rename of two names of one file does
+/// nothing, so the build removes its temporary itself).
+#[test]
+fn an_unchanged_linked_output_is_not_written_again() {
+    use std::os::unix::fs::PermissionsExt;
+    for exchange in ["on", "off"] {
+        let directory = scratch(&format!("linked-output-{exchange}"));
+        program(&directory);
+        let args = ["build", "main.lsc", "-o", "out"];
+        let out = directory.join("out");
+        let build = || {
+            output_of(
+                Command::new(lsc2())
+                    .current_dir(&directory)
+                    .env("XDG_CACHE_HOME", directory.join("cache"))
+                    .env("LSC_BUILD_CACHE_LOG", "1")
+                    .env("LSC_OUTPUT_LINK", "on")
+                    .env("LSC_OUTPUT_EXCHANGE", exchange)
+                    .env_remove("LSC_BUILD_CACHE")
+                    .env_remove("LSC_RUN_CACHE")
+                    .env_remove("LSC_RUN_CACHE_MAX_BYTES")
+                    .env_remove("LSC_BUILD_CACHE_MAX_BYTES")
+                    .args(args),
+            )
+        };
+        let unchanged = |output: &Output| {
+            text(&output.stderr).lines().any(|l| l.starts_with("lsc build: output unchanged"))
+        };
+        let first = build();
+        assert_eq!(said(&first), "miss");
+        if !text(&first.stderr).contains("output linked from the entry") {
+            // A clone (btrfs, xfs, APFS), or no entry (arm64 macOS):
+            // `an_unchanged_output_is_not_written_again` covers a file of
+            // its own.
+            return;
+        }
+        std::fs::create_dir_all(directory.join("fresh")).unwrap();
+        let fresh = uncached(lsc2(), &directory, &["build", "main.lsc", "-o", "fresh/out"], "fresh/out");
+        let again = build();
+        assert_eq!(said(&again), "hit");
+        assert!(unchanged(&again), "{}", text(&again.stderr));
+        let strays = || -> Vec<String> {
+            std::fs::read_dir(&directory)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(".out.lsc-"))
+                .collect()
+        };
+        let changes: [(&str, &str, &dyn Fn()); 4] = [
+            ("its bytes", "miss", &|| {
+                std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::write(&out, b"not the program").unwrap();
+            }),
+            ("its time", "miss", &|| {
+                let file = std::fs::File::open(&out).unwrap();
+                file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
+                    .unwrap();
+            }),
+            ("its mode", "hit", &|| {
+                std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700)).unwrap()
+            }),
+            ("a file moved over it", "hit", &|| {
+                std::fs::copy(&out, directory.join("copy")).unwrap();
+                std::fs::rename(directory.join("copy"), &out).unwrap();
+            }),
+        ];
+        for (what, expected, change) in changes {
+            change();
+            let rewritten = build();
+            let said_text = text(&rewritten.stderr);
+            assert_eq!(said(&rewritten), expected, "{exchange} {what}: {said_text}");
+            assert!(!unchanged(&rewritten), "{exchange} {what}: the output was taken as current");
+            assert!(std::fs::read(&out).unwrap() == fresh, "{exchange} {what}: the output holds other bytes");
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o555, "{exchange} {what}");
+            assert_eq!(strays(), Vec::<String>::new(), "{exchange} {what}: a temporary was left");
+            assert!(unchanged(&build()), "{exchange} {what}: the output written again is current again");
+        }
+    }
 }
 
 /// What a build printed and how it ended, without the build cache's own

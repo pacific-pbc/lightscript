@@ -701,6 +701,29 @@ fn help_and_version_are_words_too() {
     assert!(!log.exists() || records(&log).is_empty(), "{:?}", std::fs::read_to_string(&log));
 }
 
+/// A usage error is its message alone on stderr, with status 1: no
+/// `Usage: ` before a message that already says `usage: lsc`, and no trace
+/// line into lsc's own source (main.lsc, `usageReported`). Bare `lsc`
+/// printed `Usage: usage: lsc ...` and `  at mainCommand (main.lsc:309)`
+/// until Nov 30 2026.
+#[test]
+fn a_usage_error_is_its_message_alone() {
+    let dir = workspace("usage-alone");
+    let log = dir.join("log/d.jsonl");
+    let bare = lsc(&dir, &log, &[]);
+    let said = String::from_utf8_lossy(&bare.stderr);
+    assert_eq!(bare.status.code(), Some(1), "{said}");
+    assert!(said.starts_with("usage: lsc "), "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(!said.contains("Usage: ") && !said.contains("  at "), "{said}");
+    let worded = lsc(&dir, &log, &["version", "now"]);
+    assert_eq!(worded.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&worded.stderr),
+        "`lsc version` takes no words: write `lsc version`\n"
+    );
+}
+
 /// An unknown first word names the command it most likely means, before
 /// the usage, and still fails; a word that may be a secret is not echoed.
 #[test]

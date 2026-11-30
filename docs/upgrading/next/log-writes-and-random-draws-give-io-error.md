@@ -29,8 +29,8 @@ pr: 1346
 2. What they see:
 
    ```
-   main.lsc:3:3: error: `log.out` waits for I/O; write `_ <= log.out(...)`
-     help: write `_ <= log.out(n)` to drop the write's error on purpose, or `await log.out(n)!` to pass it up
+   main.lsc:3:3: error: `log.out` waits for I/O; write `log(...)`, a plain log line
+     help: write `log(n)`, a plain log line that never waits, or `await log.out(n)!` to pass a failed write up
    main.lsc:7:7: error: `random.int` waits for I/O; write `x <= random.int(...)`
      help: the function returns `IoError`, so `!` passes a failed draw up, as in `x <= random.int(1, 6)!` or `random.bytes(n).await!`
    ```

@@ -2360,14 +2360,15 @@ const NO_WAITS: &str = "fn main[fs, log]() -> int in 0..255:
 const WAITED: &str = "fn main[fs, log]() -> int in 0..255:
   text <= fs.readTextStrict(\"config.json\")
   if text is IoError:
-    _ <= log.err(\"bad config\")
+    log.error(\"bad config\")
     return 1
   0
 ";
 
 /// A build with `LSC_FIX=on` of a program whose `fs.readTextStrict` and
 /// `log.err` miss their waits fixes them and builds: the checker's help
-/// says `lsc fix` adds the wait, so the build runs its fix.
+/// says `lsc fix` adds the wait, and writes the log write as its plain
+/// call, `log.error(x)`, so the build runs its fix.
 #[test]
 fn a_build_writes_the_wait_of_a_capability_call_and_a_log_write() {
     let dir = workspace("builtin-waits", &[("main.lsc", NO_WAITS)]);
@@ -2376,7 +2377,7 @@ fn a_build_writes_the_wait_of_a_capability_call_and_a_log_write() {
     assert!(passed_after_fix(&out), "{}", said(&out));
     assert!(err.contains("`text = fs.readTextStrict(\"config.json\")` -> `text <= fs.readTextStrict(\"config.json\")`  [missing-wait]"), "{}", said(&out));
     assert!(
-        err.contains("`log.err(\"bad config\")` -> `_ <= log.err(\"bad config\")`  [missing-wait]"),
+        err.contains("`log.err(\"bad config\")` -> `log.error(\"bad config\")`  [missing-wait]"),
         "{}",
         said(&out)
     );
@@ -2398,7 +2399,10 @@ fn the_help_of_a_missing_wait_promises_only_the_waits_the_fix_writes() {
     assert!(err.starts_with("`lsc fix main.lsc` repairs 2 of these 2 errors"), "{}", said(&out));
     assert_eq!(err.matches("help: `lsc fix <file>` adds the wait").count(), 1, "{}", said(&out));
     assert_eq!(
-        err.matches("which drops a failed log write; write `await log.err(x)!` to pass it up").count(),
+        err.matches(
+            "`, a plain log line that never waits; write `await log.err(x)!` to pass a failed write up"
+        )
+        .count(),
         1,
         "{}",
         said(&out)
@@ -2648,13 +2652,14 @@ fn a_log_write_with_a_bang_promises_the_wait_and_no_drop() {
     assert!(err.starts_with("`lsc fix main.lsc` repairs"), "{}", said(&out));
     assert_eq!(err.matches("help: `lsc fix <file>` adds the wait").count(), 1, "{}", said(&out));
     assert!(!err.contains("drops a failed log write"), "{}", said(&out));
+    assert!(!err.contains("`lsc fix <file>` writes `log.error"), "{}", said(&out));
     let bare = "fn main[log]() -> null | IoError:
   log.err(\"x\")
   null
 ";
     let dir = workspace("log-bare-help", &[("main.lsc", bare)]);
     let out = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
-    assert!(text(&out.stderr).contains("writes `_ <= log.err(x)`, which drops a failed log write; write `await log.err(x)!` to pass it up"), "{}", said(&out));
+    assert!(text(&out.stderr).contains("writes `log.error(x)`, a plain log line that never waits; write `await log.err(x)!` to pass a failed write up"), "{}", said(&out));
 }
 
 /// The help of a log write that already ends in `!` (the tuning corpus's
@@ -2675,12 +2680,16 @@ fn the_help_of_a_log_write_that_ends_in_a_bang_has_no_doubled_bang() {
     let out = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
     let err = text(&out.stderr);
     assert!(
-        err.contains("help: write `_ <= log.err(\"invalid input: \" + line)` to drop the write's error on purpose, or `await log.err(\"invalid input: \" + line)!` to pass it up"),
+        err.contains("help: write `log.error(\"invalid input: \" + line)`, a plain log line that never waits, or `await log.err(\"invalid input: \" + line)!` to pass a failed write up"),
         "{}",
         said(&out)
     );
     assert!(!err.contains("!!"), "no doubled `!`:\n{}", said(&out));
-    assert!(!err.contains(")!` to drop"), "no `!` after a `_ <=` that drops:\n{}", said(&out));
+    assert!(
+        !err.contains(")!`, a plain log line"),
+        "no `!` after the plain call that drops:\n{}",
+        said(&out)
+    );
     assert_eq!(err.matches("help: `lsc fix <file>` adds the wait").count(), 1, "{}", said(&out));
     let fixed = lsc(&dir, &["fix", "main.lsc"], &[]);
     assert!(

@@ -202,8 +202,8 @@ fn lsc_flags_reads_the_test_tool_command_line_as_its_hand_written_loop_does() {
         &["--jobs=4"],
         &["--jobs=16", "--verbose", "--list"],
         &["--singleton-server=/tmp/singleton fixture"],
-        &["--cli-binary=/tmp/clip", "remote"],
-        &["clip/test_cli.lsc", "--jobs=2"],
+        &["--cli-binary=/tmp/app", "remote"],
+        &["app/test_cli.lsc", "--jobs=2"],
         &["--verbose", "é", "--cli-binary=/x=y"],
     ];
     for arguments in accepted {
@@ -310,7 +310,7 @@ fn the_test_tool_refusals_say_what_to_write_instead() {
     assert_eq!(help.status, Some(0));
     assert_eq!(
         help.stdout,
-        "Discovers direct clip/test_*.lsc, recordings/test_*.lsc and tools/test-*.lsc entrypoints.\n\
+        "Discovers direct app/test_*.lsc, recordings/test_*.lsc and tools/test-*.lsc entrypoints.\n\
          Native Linux-only suffixes _linux.lsc and -linux.lsc are skipped on Mac.\n\
          Tests default to one worker, with a five-minute process-group deadline each.\n\
          \n\
@@ -325,7 +325,7 @@ fn the_test_tool_refusals_say_what_to_write_instead() {
          -v, --verbose                  print every test's output\n  \
          -j, --jobs <n>                 how many tests run at once (default: 1; at least 1)\n      \
          --singleton-server <path>  a prebuilt singleton server\n      \
-         --cli-binary <path>        a prebuilt clip binary\n"
+         --cli-binary <path>        a prebuilt app binary\n"
     );
 }
 
@@ -387,7 +387,7 @@ fn cli() -> flags.Command:
     .arg(flags.restArgs(\"prompt\", \"the prompt\"))
   )
   program = (
-    flags.command(\"clip\", \"An agent runtime.\")
+    flags.command(\"app\", \"An example app.\")
     .flag(flags.boolFlag(\"json\", false, \"write JSON\").short(\"j\"))
     .subcommand(run)
   )
@@ -432,10 +432,10 @@ fn a_script_imports_lsc_flags_on_native_and_node() {
         assert_eq!(refused.status.code(), Some(2), "{target:?}");
         assert_eq!(
             String::from_utf8_lossy(&refused.stderr),
-            "unknown command `rnu`: did you mean `clip run`?\n",
+            "unknown command `rnu`: did you mean `app run`?\n",
             "{target:?}"
         );
-        assert!(succeeded(with(&["run", "--help"])).starts_with("Run a prompt.\n\nusage: clip run "));
+        assert!(succeeded(with(&["run", "--help"])).starts_with("Run a prompt.\n\nusage: app run "));
     }
 }
 

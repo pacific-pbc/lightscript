@@ -2298,7 +2298,22 @@ fn buildCommand[args, clock, env, fs.read, fs.write, log, proc, stdio, task](
       // after the cache, which keeps it unnamed.
       bytes = signedFor(carried, target, out, home is Bytes)
       if bytes is str: return await noted(mut notes, f'cannot sign ${out}: ${bytes}', false)
-      placed <= writeProgramPlaced(out, bytes, outputExchangeOn(), swap_fail: outputSwapTestFail())
+      // Where the bytes are the cache entry's own (no `--home`, no macOS
+      // signature, the entry stored), `-o` is made from the entry's file
+      // (`writeNew`: a clone, a read-only hard link or a copy), not a second
+      // write of the bytes.
+      entry_file = if home is null and target != "arm64-macos" and built.key != "":
+        outputEntryFile(built.dir, built.key)
+      else:
+        ""
+      placed <= writeProgramPlaced(
+        out
+        bytes
+        outputExchangeOn()
+        swap_fail: outputSwapTestFail()
+        entry: entry_file
+        link: outputLinkOn()
+      )
       if placed is Diagnostic:
         _ <= log.out(f'${paths.get(0) ?: ""}: stands aside: ${placed.message}')
         return 2
@@ -2309,6 +2324,7 @@ fn buildCommand[args, clock, env, fs.read, fs.write, log, proc, stdio, task](
       // test can tell the swap from the rename.
       if placed.swapped:
         await buildCacheLog("output swapped")
+      if placed.how != "written": await buildCacheLog(f'output ${placed.how} from the entry')
       await recordOutput(built.dir, built.key, flags.out, placed.identity)
   took = clock.monoMs().sub(started, saturate)
   if timings.count == 1: _ <= log.err(f'lsc timing: build ${took} ms')
@@ -2366,6 +2382,9 @@ struct Placed:
   aside: str
   swapped: bool = false
   aside_info: FileInfo | null = null
+  // How the new program was made (`writeNew`): "cloned", "linked",
+  // "copied" from the cache entry's file, or "written".
+  how: str = "written"
 
 // `LSC_OUTPUT_EXCHANGE`: on, the default, a native build puts its program
 // at `out` by swapping it with the old one (`fs.swap`, RENAME_EXCHANGE),
@@ -2492,6 +2511,9 @@ fn writeProgramPlaced[fs.read, fs.write, proc](
   bytes: Bytes
   exchange: bool
   swap_fail: bool = false
+  entry: str = ""
+  // `writeNew`'s hard link of the entry (`LSC_OUTPUT_LINK`).
+  link: bool = false
 ) -> Placed | CompileError | Diagnostic:
   through <= throughLinks(out)
   if through is CompileError or through is Diagnostic: return through
@@ -2531,10 +2553,12 @@ fn writeProgramPlaced[fs.read, fs.write, proc](
   base = f'.${name}.lsc-${proc.selfPid()}'
   let temporary = under(folder, base)
   let made = false
+  let how = "written"
   let attempt = 0
   while attempt < 16 and not made:
     now temporary = under(folder, if attempt == 0: base else: f'${base}-${attempt}')
-    wrote <= fs.writeBytes(temporary, bytes, createNew: true, mode: 0o755)
+    wrote <= writeNew(temporary, bytes, entry, link)
+    if wrote is str: now how = wrote
     if wrote is IoError:
       if ioKindWord(wrote) != "exists":
         _ <= fs.remove(temporary)
@@ -2547,14 +2571,25 @@ fn writeProgramPlaced[fs.read, fs.write, proc](
     return CompileError(
       message: f'cannot write ${through}: ${under(folder, base)} and the 15 names after it are taken; remove those no build is writing'
     )
-  // `mode:` applies only when the write creates the file.
-  executable <= fs.chmod(temporary, mode: 0o755)
-  if executable is IoError:
-    _ <= fs.remove(temporary)
-    return CompileError(
-      message: f'cannot write ${through}: cannot make ${temporary} executable: ${executable.message}'
-    )
+  // `mode:` applies only when the write creates the file. A hard link of
+  // the entry keeps the entry's 0555, which is its own (`writeNew`).
+  if how != "linked":
+    executable <= fs.chmod(temporary, mode: 0o755)
+    if executable is IoError:
+      _ <= fs.remove(temporary)
+      return CompileError(
+        message: f'cannot write ${through}: cannot make ${temporary} executable: ${executable.message}'
+      )
   identity <= outputIdentity(temporary)
+  // A link of the entry where `out` already is one (a hit after `chmod 700
+  // out`, say): the two are one file, so rename(2) would do nothing and
+  // leave the temporary as a third name of the entry, and the swap too
+  // would gain nothing. The temporary goes and `out` stays.
+  if how == "linked" and there is FileInfo and there.kind == "file":
+    made_now <= fs.info(temporary)
+    if made_now is FileInfo and made_now.device == there.device and made_now.inode == there.inode:
+      _ <= fs.remove(temporary)
+      return Placed(identity: identity ?: "", aside: "", how: how)
   // A swap leaves `out` naming a whole program at every moment, the old
   // or the new, as the rename does; the old one is then at `temporary`,
   // and goes to its own name (`asideName`) for the caller to remove.
@@ -2570,18 +2605,115 @@ fn writeProgramPlaced[fs.read, fs.write, proc](
         // whoever owns it.
         aside_read <= fs.info(aside)
         made_info = if aside_read is FileInfo: aside_read else: null
-        return Placed(identity: identity ?: "", aside: aside, swapped: true, aside_info: made_info)
+        return Placed(
+          identity: identity ?: ""
+          aside: aside
+          swapped: true
+          aside_info: made_info
+          how: how
+        )
       // Where the old program can't take its own name, it is removed from
       // the temporary name now, which no sweep would remove.
       _ <= fs.remove(temporary)
-      return Placed(identity: identity ?: "", aside: "", swapped: true)
+      return Placed(identity: identity ?: "", aside: "", swapped: true, how: how)
   moved <= fs.rename(temporary, through)
   if moved is IoError:
     _ <= fs.remove(temporary)
     return CompileError(
       message: f'cannot write ${through}: cannot rename ${temporary} to it: ${moved.message}'
     )
-  Placed(identity: identity ?: "", aside: "")
+  Placed(identity: identity ?: "", aside: "", how: how)
+
+// `LSC_OUTPUT_FROM_ENTRY`: on, the default, a native build whose program is
+// the build cache's entry's own bytes makes `-o` from the entry's file
+// (`writeNew`): a clone on a file system that shares blocks (APFS, btrfs,
+// xfs), else, with `LSC_OUTPUT_LINK` on, a read-only (0555) hard link of
+// the entry, else a copy inside the kernel (`copy_file_range`), instead of
+// writing the 199 MB program a second time from memory. A clone or a copy
+// is a file of its own; a link is the entry itself, which its 0555 keeps a
+// non-root writer out of, and a build serves only while its size, inode
+// and mtime hold (cache.lsc, `cacheHitAt`). `off` writes the bytes, as
+// before, the kill switch.
+fn outputFromEntryOn[env]() -> bool:
+  lscSwitchMode("LSC_OUTPUT_FROM_ENTRY") != "off"
+
+// The file of the entry `key` in the build cache at `dir` (build_cache.lsc,
+// `storeBuild`) for `writeProgramPlaced` to copy, or "" where
+// `LSC_OUTPUT_FROM_ENTRY=off`.
+fn outputEntryFile[env](dir: str, key: str) -> str:
+  if dir == "" or key == "" or not outputFromEntryOn(): return ""
+  under(dir, key)
+
+// A new file at `temporary` holding `bytes` (created new: an existing name
+// is an `exists` error, which `writeProgramPlaced` meets with the next
+// name), and how it was made. Where `entry` names the build cache's entry
+// holding these bytes, each way in turn, the first that gives a file of
+// the bytes' size (the LightScript lead's ruling, Nov 29 2026):
+// - "cloned": `fs.clone`, a file of its own sharing the entry's blocks
+//   (APFS, btrfs, xfs), which writes none of the bytes;
+// - "linked": where `link` (`LSC_OUTPUT_LINK`) is on, the entry made read-only
+//   (0555: strip, patchelf and objcopy fail with EACCES rather than write
+//   through the link, and binutils' strip copies into the existing file
+//   when it has two names) and `fs.link`, a second name of the entry,
+//   which on ext4 is the only way to write none of the bytes; a hit serves
+//   the entry only while its size, inode and mtime hold (cache.lsc,
+//   `cacheHitAt`), so an `-o` changed in place is a miss unless its mtime
+//   is also set back (`objcopy -p`, `touch -r`);
+// - "copied": `fs.copyFile`, copy_file_range inside the kernel;
+// - "written": the bytes written, as before, also where there is no entry
+//   or each way above failed, so a missing, pruned or replaced entry costs
+//   only the tries.
+// A way that made a file of another size removes it (the create is
+// exclusive, so the file is the way's own).
+fn writeNew[fs.read, fs.write](
+  temporary: str
+  bytes: Bytes
+  entry: str
+  link: bool
+) -> str | IoError:
+  if entry != "":
+    cloned <= fs.clone(entry, temporary)
+    if cloned is null:
+      whole <= madeWhole(temporary, bytes)
+      if whole is null: return "cloned"
+      _ <= fs.remove(temporary)
+    elif ioKindWord(cloned) == "exists":
+      return cloned
+    if link:
+      sealed <= fs.chmod(entry, mode: 0o555)
+      if sealed is null:
+        linked <= fs.link(entry, temporary)
+        if linked is null:
+          whole <= madeWhole(temporary, bytes)
+          if whole is null: return "linked"
+          _ <= fs.remove(temporary)
+        elif ioKindWord(linked) == "exists":
+          return linked
+    copied <= fs.copyFile(entry, temporary)
+    if copied is null:
+      whole <= madeWhole(temporary, bytes)
+      if whole is null: return "copied"
+      _ <= fs.remove(temporary)
+    elif ioKindWord(copied) == "exists":
+      return copied
+  wrote <= fs.writeBytes(temporary, bytes, createNew: true, mode: 0o755)
+  if wrote is IoError: return wrote
+  "written"
+
+// Null where `path` is a regular file of `bytes`' size, else why not.
+fn madeWhole[fs.read](path: str, bytes: Bytes) -> str | null:
+  made <= fs.info(path)
+  if made is FileInfo and made.kind == "file" and made.size == bytes.length(): return null
+  "not the program's size"
+
+// `LSC_OUTPUT_LINK`: `on` lets `writeNew` make `-o` a hard link of the
+// build cache's entry, read-only, where no clone can be made (ext4); `off`,
+// the default, leaves that way out (clone, then copy, then write). Off by
+// default until the scripts in our repos that copy an lsc output and then
+// write into the copy (which keeps the 0555) are swept: the LightScript
+// lead's ruling, Nov 29 2026, condition 5.
+fn outputLinkOn[env]() -> bool:
+  lscSwitchMode("LSC_OUTPUT_LINK") == "on"
 
 // Why `writeProgram` could not create `temporary` in `folder` (`failed`),
 // from what is at the folder now (`writeFailureLine`).

@@ -28,6 +28,9 @@ fn command(dir: &Path, args: &[&str]) -> Command {
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("LSC_RUN_CACHE_LOG", "1")
         .env("LSC_DIAGNOSTICS_LOG", "off")
+        // The tests below of `-o` from the entry by a hard link set it on;
+        // the rest hold an `-o` of its own (mode 0755), as before it.
+        .env("LSC_OUTPUT_LINK", "off")
         .env_remove("LSC_RUN_CACHE")
         .env_remove("LSC_RUN_CACHE_MAX_BYTES");
     command
@@ -402,6 +405,221 @@ fn a_failed_swap_falls_back_to_the_rename() {
         !two_builds("swap-fail", &[("LSC_TEST_OUTPUT_SWAP_FAIL", "1")], &[]),
         "a failed swap said it swapped"
     );
+}
+
+/// The files under `root`, recursively, that hold exactly `bytes`.
+fn files_holding(root: &Path, bytes: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap()) {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file()
+                && entry.metadata().unwrap().len() == bytes.len() as u64
+                && std::fs::read(entry.path()).unwrap() == bytes
+            {
+                found.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+/// `LSC_OUTPUT_FROM_ENTRY`, on by default, with `LSC_OUTPUT_LINK=off` (as
+/// `command` sets): a build makes `-o` a clone or a copy of the build
+/// cache's entry (a miss's, and a hit's) instead of writing the program
+/// again, and the bytes are the ones `LSC_OUTPUT_FROM_ENTRY=off` writes.
+/// `-o` is a file of its own: changing, stripping or truncating it leaves the
+/// entry's bytes whole, so the next hit copies the program that was built.
+#[test]
+fn a_builds_output_is_a_copy_of_the_cache_entry_and_changing_it_leaves_the_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // An arm64 macOS program is signed under `-o`'s name after the
+        // cache, so `-o` is never made from the entry (driver.lsc).
+        return;
+    }
+    let dir = workspace("output-copy");
+    std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+    let miss = build_out(&dir, &[]);
+    let said = text(&miss.stderr);
+    assert!(miss.status.success(), "{said}");
+    // A clone where the file system can (btrfs, xfs), else a copy: either
+    // is a file of its own.
+    let from_entry = |said: &str| {
+        said.contains("lsc build: output copied from the entry")
+            || said.contains("lsc build: output cloned from the entry")
+    };
+    assert!(from_entry(&said), "a miss did not copy: {said}");
+    let program = std::fs::read(dir.join("out")).unwrap();
+    assert_eq!(run(&dir.join("out")), "hello\n");
+    assert_eq!(std::fs::metadata(dir.join("out")).unwrap().permissions().mode() & 0o777, 0o755);
+    let entries = files_holding(&dir.join("cache"), &program);
+    assert_eq!(entries.len(), 1, "the build cache's entry: {entries:?}");
+    let entry = entries[0].clone();
+    let entry_mode = std::fs::metadata(&entry).unwrap().permissions().mode() & 0o777;
+    // A hit to another output copies it too.
+    let hit = command(&dir, &["build", "main.lsc", "-o", "out2"])
+        .env("LSC_BUILD_CACHE_LOG", "1")
+        .env("LSC_CHILD_WAIT", "on")
+        .output()
+        .unwrap();
+    assert!(hit.status.success(), "{}", text(&hit.stderr));
+    assert!(from_entry(&text(&hit.stderr)), "{}", text(&hit.stderr));
+    assert_eq!(std::fs::read(dir.join("out2")).unwrap(), program);
+    // Changing, stripping and truncating the outputs leaves the entry.
+    let mut changed = program.clone();
+    changed.extend_from_slice(b"appended by a user");
+    std::fs::write(dir.join("out"), &changed).unwrap();
+    std::fs::set_permissions(dir.join("out"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(dir.join("out2"), b"").unwrap();
+    assert_eq!(std::fs::read(&entry).unwrap(), program, "the entry's bytes changed with the output's");
+    assert_eq!(std::fs::metadata(&entry).unwrap().permissions().mode() & 0o777, entry_mode);
+    // The kill switch writes the same bytes, and says nothing of a copy.
+    let off = build_out(&dir, &[("LSC_OUTPUT_FROM_ENTRY", "off")]);
+    let said = text(&off.stderr);
+    assert!(off.status.success(), "{said}");
+    assert!(!said.contains("from the entry"), "the switch off still copied: {said}");
+    assert_eq!(std::fs::read(dir.join("out")).unwrap(), program, "the switch off wrote other bytes");
+    assert_eq!(run(&dir.join("out")), "hello\n");
+}
+
+/// The entry's mode bits, inode and link count.
+fn entry_facts(path: &Path) -> (u32, u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).unwrap();
+    (m.mode() & 0o777, m.ino(), m.nlink())
+}
+
+/// `-o` from the cache entry by a hard link (`LSC_OUTPUT_LINK`, on by
+/// default; the LightScript lead's ruling, Nov 29 2026): where no clone can be made, as
+/// on ext4, `-o` is a second name of the entry, read-only (0555), so the
+/// program is written once. A clone (btrfs, xfs, APFS) is a file of its
+/// own, which the test reads as such. Then (the ruling's 4d) a build
+/// of an edit replaces `-o` by a temporary and a rename although the old
+/// `-o` has two names, and leaves the old entry's bytes as they were.
+#[test]
+fn a_builds_output_is_a_read_only_link_of_the_entry_where_no_clone_can_be_made() {
+    use std::os::unix::fs::MetadataExt;
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // An arm64 macOS program is signed under `-o`'s name after the
+        // cache, so `-o` is never made from the entry (driver.lsc).
+        return;
+    }
+    let dir = workspace("output-link");
+    std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+    let miss = build_out(&dir, &[("LSC_OUTPUT_LINK", "on")]);
+    let said = text(&miss.stderr);
+    assert!(miss.status.success(), "{said}");
+    let program = std::fs::read(dir.join("out")).unwrap();
+    assert_eq!(run(&dir.join("out")), "hello\n");
+    let entries = files_holding(&dir.join("cache"), &program);
+    assert_eq!(entries.len(), 1, "the build cache's entry: {entries:?}");
+    let entry = entries[0].clone();
+    let out_meta = std::fs::metadata(dir.join("out")).unwrap();
+    if said.contains("lsc build: output cloned from the entry") {
+        assert_ne!(out_meta.ino(), std::fs::metadata(&entry).unwrap().ino(), "a clone is a file of its own");
+        return;
+    }
+    assert!(said.contains("lsc build: output linked from the entry"), "neither a clone nor a link: {said}");
+    let (mode, inode, links) = entry_facts(&entry);
+    assert_eq!((mode, links), (0o555, 2), "the entry is read-only, with `out` its second name");
+    assert_eq!(out_meta.ino(), inode, "`out` is the entry's own file");
+    // A second build of the same sources is a hit that serves it.
+    let hit = build_out(&dir, &[("LSC_OUTPUT_LINK", "on")]);
+    assert!(text(&hit.stderr).contains("lsc build: cache hit"), "{}", text(&hit.stderr));
+    assert_eq!(run(&dir.join("out")), "hello\n");
+    // An edit's build replaces `out`, which has two names, by a temporary
+    // and a rename: the old entry keeps its bytes, and `out` is the new
+    // program.
+    std::fs::write(dir.join("main.lsc"), HELLO.replace("hello", "again")).unwrap();
+    let edited = build_out(&dir, &[("LSC_OUTPUT_LINK", "on")]);
+    assert!(edited.status.success(), "{}", text(&edited.stderr));
+    assert_eq!(run(&dir.join("out")), "again\n");
+    assert_eq!(std::fs::read(&entry).unwrap(), program, "the old entry's bytes changed");
+    assert_ne!(std::fs::metadata(dir.join("out")).unwrap().ino(), inode, "`out` is still the old entry");
+    assert!(!names_beside(&dir).iter().any(|n| n.starts_with('.')), "{:?}", names_beside(&dir));
+}
+
+/// The ruling's 4a and 4c: `out`, a link of the entry, made writable
+/// and changed in place as patchelf changes a file (an open for writing, no
+/// truncation, bytes written over): the next build of the same sources is
+/// a miss, never a hit that serves the changed bytes, and `out` is then the
+/// program a fresh build gives. 4b: `strip` of a linked `out` either fails
+/// (0555) or leaves the next build serving the fresh program.
+#[test]
+fn an_output_changed_in_place_through_the_link_is_never_served_from_the_cache() {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::PermissionsExt;
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // An arm64 macOS program is signed under `-o`'s name after the
+        // cache, so `-o` is never made from the entry (driver.lsc).
+        return;
+    }
+    let dir = workspace("output-link-changed");
+    std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+    let first = build_out(&dir, &[("LSC_OUTPUT_LINK", "on")]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    if !text(&first.stderr).contains("output linked from the entry") {
+        // A clone (btrfs, xfs) or a copy: `out` is a file of its own, whose
+        // changes a_builds_output_is_a_copy_of_the_cache_entry_... covers
+        // (it accepts a clone or a copy).
+        return;
+    }
+    let program = std::fs::read(dir.join("out")).unwrap();
+    // 4a: patchelf-style, through the link.
+    std::fs::set_permissions(dir.join("out"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut file = std::fs::OpenOptions::new().write(true).open(dir.join("out")).unwrap();
+    file.seek(SeekFrom::Start(program.len() as u64 - 4)).unwrap();
+    file.write_all(b"XXXX").unwrap();
+    drop(file);
+    let next = build_out(&dir, &[("LSC_OUTPUT_LINK", "on")]);
+    let said = text(&next.stderr);
+    assert!(next.status.success(), "{said}");
+    assert!(said.contains("lsc build: cache miss"), "the changed entry was served: {said}");
+    assert_eq!(std::fs::read(dir.join("out")).unwrap(), program, "`out` is not the fresh program");
+    assert_eq!(run(&dir.join("out")), "hello\n");
+    // 4b: strip, where the host has it.
+    let stripped = Command::new("strip").arg(dir.join("out")).output();
+    if let Ok(stripped) = stripped {
+        let after = build_out(&dir, &[("LSC_OUTPUT_LINK", "on")]);
+        assert!(after.status.success(), "{}", text(&after.stderr));
+        if stripped.status.success() {
+            assert!(text(&after.stderr).contains("lsc build: cache miss"), "a stripped entry was served");
+        }
+        assert_eq!(
+            std::fs::read(dir.join("out")).unwrap(),
+            program,
+            "after strip, `out` is not the fresh program"
+        );
+    }
+}
+
+/// `LSC_OUTPUT_LINK=off`, the kill switch: `out` is a file of its own,
+/// mode 0755, and the entry keeps 0700 and one name.
+#[test]
+fn the_output_link_switch_off_keeps_out_a_file_of_its_own() {
+    use std::os::unix::fs::MetadataExt;
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // An arm64 macOS program is signed under `-o`'s name after the
+        // cache, so `-o` is never made from the entry (driver.lsc).
+        return;
+    }
+    let dir = workspace("output-link-off");
+    std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+    let built = build_out(&dir, &[("LSC_OUTPUT_LINK", "off")]);
+    let said = text(&built.stderr);
+    assert!(built.status.success(), "{said}");
+    assert!(!said.contains("output linked"), "{said}");
+    let program = std::fs::read(dir.join("out")).unwrap();
+    let entry = files_holding(&dir.join("cache"), &program)[0].clone();
+    let (mode, inode, links) = entry_facts(&entry);
+    assert_eq!((mode, links), (0o700, 1));
+    let out = std::fs::metadata(dir.join("out")).unwrap();
+    assert_ne!(out.ino(), inode);
+    assert_eq!(out.mode() & 0o777, 0o755);
 }
 
 /// `-o` naming a symlink writes the program to the file the link leads to,

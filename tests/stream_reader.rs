@@ -725,7 +725,7 @@ fn talk[net](path: str) -> null | IoError:
     }
 }
 
-/// A chat driver (`chatDrive`, in an app's clip/cli/entry/chat.lsc) polls standard input
+/// A chat driver (`chatDrive`, in an app's cli/entry/chat.lsc) polls standard input
 /// with `input.read(max: 4096, timeout_ms: 25)`, keeps the bytes in a
 /// `pending` buffer, finds each `\n` byte by byte, caps a line at 1 MiB,
 /// decodes it as UTF-8 and sends each line that is not blank, doing its

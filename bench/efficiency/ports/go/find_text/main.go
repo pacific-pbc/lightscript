@@ -65,7 +65,7 @@ func main() {
 		"fixtures/data5.json",
 		"fixtures/data1000.json",
 		"lib/testrunner/affected.lsc",
-		"project-2/clip/main.lsc",
+		"project-a/apps/main.lsc",
 		"日本語",
 		"compute(v0,",
 		"import lib/pkg42/mod.lsc",

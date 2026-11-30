@@ -302,6 +302,89 @@ fn runs_kept(output: &Output) -> (usize, usize) {
     (kept, total)
 }
 
+/// How many type names a build took from the memo and made
+/// (`lowering cache types: ... (N names from the memo, M made; memo read ...)`).
+fn names_from_memo(output: &Output) -> (usize, usize) {
+    let err = text(&output.stderr);
+    let line = err
+        .lines()
+        .find(|line| line.contains(" names from the memo, "))
+        .unwrap_or_else(|| panic!("no memo line: {err}"));
+    let inside = &line[line.rfind('(').unwrap() + 1..];
+    let mut numbers = inside.split(|c: char| !c.is_ascii_digit()).filter(|piece| !piece.is_empty());
+    let hits = numbers.next().unwrap().parse().unwrap();
+    let made = numbers.next().unwrap().parse().unwrap();
+    (hits, made)
+}
+
+/// Whether the build stored the type-name memo (`... memo read ... ms of N
+/// names, stored K names in S ms` or `..., not stored`).
+fn memo_stored(output: &Output) -> bool {
+    let err = text(&output.stderr);
+    let line = err
+        .lines()
+        .find(|line| line.contains(" names from the memo, "))
+        .unwrap_or_else(|| panic!("no memo line: {err}"));
+    if line.contains(", not stored)") {
+        false
+    } else {
+        assert!(line.contains(", stored "), "{line}");
+        true
+    }
+}
+
+/// How many runs the build left out for a type of a name another type has
+/// (`lowering runs skipped for an ambiguous type: N`), 0 where it says none.
+fn runs_left_out(output: &Output) -> usize {
+    text(&output.stderr)
+        .lines()
+        .find_map(|line| line.strip_prefix("lsc build: lowering runs skipped for an ambiguous type: "))
+        .map(|n| n.parse().unwrap())
+        .unwrap_or(0)
+}
+
+/// The runs the build named as left out, one line each.
+fn left_out_named(output: &Output) -> Vec<String> {
+    text(&output.stderr)
+        .lines()
+        .filter_map(|line| line.strip_prefix("lsc build: lowering run left out for an ambiguous type: "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// How many times the build warned that G holds an id form.
+fn g_warnings(output: &Output) -> usize {
+    text(&output.stderr).lines().filter(|line| line.contains("warning: G holds an id form")).count()
+}
+
+/// A program for the tests of types that share a name: `program`, with an
+/// interface and a struct that implements it (which G holds), and two structs
+/// in util that code uses, so the last two declarations are types some runs
+/// reach (`LSC_LOWER_TEST_TWIN`).
+fn twin_program(directory: &Path) {
+    program(directory);
+    let append = |file: &str, text: &str| {
+        let path = directory.join(file);
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(text);
+        std::fs::write(&path, source).unwrap();
+    };
+    append(
+        "shapes/shapes.lsc",
+        "\npub interface Area:\n  fn area(self) -> int\n\npub struct Sq impl Area:\n  side: int\n\n  fn area(self) -> int:\n    self.side.mul(self.side, saturate)\n\npub fn areaOf(s: Sq) -> int:\n  s.area()\n",
+    );
+    append(
+        "util/util.lsc",
+        "\npub struct Marker:\n  m: int\n\npub struct Other:\n  o: int\n\npub fn mark() -> int:\n  Marker(m: 1).m.add(Other(o: 2).o, saturate)\n",
+    );
+    edit(
+        directory,
+        "main.lsc",
+        "  _ <= log.out(util.twice(3))\n",
+        "  _ <= log.out(util.twice(3))\n  _ <= log.out(util.mark())\n  _ <= log.out(shapes.areaOf(shapes.Sq(side: 2)))\n",
+    );
+}
+
 /// What the lowering cache said of the instances' and codecs' runs, one
 /// line for all of them: `hit (instances)` where every one was kept, else
 /// `miss (instances)`, or nothing where the program has none.
@@ -540,6 +623,174 @@ fn an_edit_keeps_the_other_modules_lowering() {
         assert_eq!(printed, fresh_printed);
         assert_eq!(lower_entries(&directory).len(), 5);
     }
+}
+
+/// The type-name memo is kept per target in a shared cache: after another
+/// target is built in it, an edit that interns no type takes the first target's
+/// names from its memo, makes only the names of types with no short key
+/// (`LSC_LOWER_TEST_TWIN=later`), and stores nothing.
+#[test]
+fn the_type_name_memo_is_kept_per_target_in_a_shared_cache() {
+    let directory = scratch("memo-per-target");
+    program(&directory);
+    let build = |target: &str| ["build", "--target", target, "main.lsc", "-o", "out"].map(String::from);
+    let run = |target: &str| {
+        let args = build(target);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        // `later` adds a type whose part is interned after it: its name has no
+        // short key, so a build makes it every time (a miss) and is still not
+        // reason to write the memo.
+        outcome(&directory, &refs, &[("LSC_LOWER_TEST_TWIN", "later")]).2
+    };
+    let cold = run(TARGETS[0]);
+    assert_eq!(names_from_memo(&cold).0, 0, "a cold build took names from no memo");
+    assert!(memo_stored(&cold), "the cold build did not store the memo");
+    run(TARGETS[1]);
+    edit(&directory, "util/util.lsc", "\"hello\"", "\"hello, world\"");
+    let warm = run(TARGETS[0]);
+    let (hits, made) = names_from_memo(&warm);
+    assert!(hits > 0, "hits {hits}, made {made}: the first target's memo was replaced");
+    assert!(made > 0, "no type lacked a short key, so the test proves nothing");
+    assert!(!memo_stored(&warm), "a build that made no keyed name stored the memo");
+}
+
+/// Two programs built for one target in one cache each keep their own type
+/// names: after the other is built, an edit that interns no type takes every
+/// name from the memo and makes none. The programs differ by a file, which
+/// the memo's key holds.
+#[test]
+fn two_programs_in_one_cache_keep_their_own_type_names() {
+    let args = ["build", "--target", TARGETS[0], "main.lsc", "-o", "out"];
+    let one = scratch("memo-two-a");
+    let two = scratch("memo-two-b");
+    program(&one);
+    program(&two);
+    let add = |directory: &Path, text: &str| {
+        let util = directory.join("util/util.lsc");
+        let mut source = std::fs::read_to_string(&util).unwrap();
+        source.push_str(text);
+        std::fs::write(&util, source).unwrap();
+    };
+    add(&one, "\nstruct OnlyOne:\n  one: int\n\nfn only_one() -> int:\n  [OnlyOne(one: 1)].length()\n");
+    std::fs::create_dir_all(two.join("other")).unwrap();
+    std::fs::write(
+        two.join("other/other.lsc"),
+        "pub struct OnlyTwo:\n  two: int\n\npub fn onlyTwo() -> int:\n  [OnlyTwo(two: 2)].length()\n",
+    )
+    .unwrap();
+    edit(&two, "main.lsc", "import util\n", "import util\nimport other\n");
+    edit(
+        &two,
+        "main.lsc",
+        "  _ <= log.out(util.twice(3))\n",
+        "  _ <= log.out(util.twice(3))\n  _ <= log.out(other.onlyTwo())\n",
+    );
+    let cache = one.join("cache");
+    outcome_in(&one, &cache, &args, &[]);
+    outcome_in(&two, &cache, &args, &[]);
+    edit(&one, "util/util.lsc", "\"hello\"", "\"hello, world\"");
+    let (hits, made) = names_from_memo(&outcome_in(&one, &cache, &args, &[]).2);
+    assert!(hits > 0 && made == 0, "hits {hits}, made {made}: the other program's build replaced the memo");
+}
+
+/// A type of a name another type has, in G: the build lowers under ids and
+/// warns once, and after a comment edit the next build misses only the edited
+/// module's run.
+#[test]
+fn a_twin_in_g_lowers_under_ids_and_the_next_build_hits() {
+    let directory = scratch("twin-g");
+    twin_program(&directory);
+    let args = ["build", "--target", TARGETS[0], "main.lsc", "-o", "out"];
+    let twin = [("LSC_LOWER_TEST_TWIN", "g")];
+    let (cold_bytes, _, cold) = outcome(&directory, &args, &twin);
+    assert_eq!(g_warnings(&cold), 1, "{}", text(&cold.stderr));
+    // The runs left out are counted whichever way the build is keyed.
+    assert!(text(&cold.stderr).contains("lowering runs skipped for an ambiguous type: "));
+    let (fresh, _, _) = outcome(&directory, &args, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(cold_bytes == fresh, "the build under ids gave other bytes");
+    // Under id keys, a comment after the last item moves only its own
+    // module's run's key.
+    edit(&directory, "util/util.lsc", "xs.get(0)\n", "xs.get(0)\n// after the last item\n");
+    let (warm_bytes, _, warm) = outcome(&directory, &args, &twin);
+    assert_eq!(g_warnings(&warm), 1, "one warning a build");
+    let (fresh_after, _, _) = outcome(&directory, &args, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(warm_bytes == fresh_after);
+    let (kept, total) = runs_kept(&warm);
+    assert_eq!(runs_left_out(&warm), 0);
+    assert_eq!(runs_missed(&warm), ["util greeting"], "{}", text(&warm.stderr));
+    assert_eq!(kept + 1, total);
+}
+
+/// A run whose key holds a type of a shared name has no key: nothing is read
+/// for it and nothing is stored under it, so the build lowers it afresh each
+/// time, and its name is logged.
+#[test]
+fn a_run_holding_a_twin_reads_and_stores_nothing() {
+    let directory = scratch("twin-run");
+    twin_program(&directory);
+    let args = ["build", "--target", TARGETS[0], "main.lsc", "-o", "out"];
+    let twin = [("LSC_LOWER_TEST_TWIN", "last")];
+    let (_, _, cold) = outcome(&directory, &args, &twin);
+    let (_, total) = runs_kept(&cold);
+    let left_out = runs_left_out(&cold);
+    assert!(left_out > 0, "no run held the twin: {}", text(&cold.stderr));
+    assert_eq!(left_out_named(&cold).len(), left_out);
+    assert_eq!(lower_entries(&directory).len(), total - left_out, "an entry was stored for a held run");
+    edit(&directory, "util/util.lsc", "xs.get(0)\n", "xs.get(0)\n// after the last item\n");
+    let (_, _, warm) = outcome(&directory, &args, &twin);
+    assert_eq!(runs_kept(&warm), (total - left_out, total), "{}", text(&warm.stderr));
+    assert_eq!(lower_entries(&directory).len(), total - left_out, "a held run was stored by the next build");
+}
+
+/// Under the G fallback, a run that holds a pair outside G is still left out:
+/// named in the log, with no entry stored; and a second build in the same
+/// cache with another pair outside G, verified against fresh lowerings, replays
+/// nothing wrong.
+#[test]
+fn under_the_g_fallback_a_run_holding_a_pair_outside_g_is_left_out() {
+    let directory = scratch("twin-g-and-run");
+    twin_program(&directory);
+    let args = ["build", "--target", TARGETS[0], "main.lsc", "-o", "out"];
+    let (_, _, first) = outcome(&directory, &args, &[("LSC_LOWER_TEST_TWIN", "g+last")]);
+    assert_eq!(g_warnings(&first), 1, "{}", text(&first.stderr));
+    let (_, total) = runs_kept(&first);
+    let held_first = runs_left_out(&first);
+    assert!(held_first > 0, "no run held the pair outside G: {}", text(&first.stderr));
+    assert_eq!(left_out_named(&first).len(), held_first);
+    assert_eq!(lower_entries(&directory).len(), total - held_first, "a held run was stored");
+    let (fresh, _, _) = outcome(&directory, &args, &[("LSC_BUILD_CACHE", "off")]);
+    let vars = [("LSC_LOWER_TEST_TWIN", "g+before_last"), ("LSC_LOWER_CACHE", "verify")];
+    let (bytes, _, second) = outcome(&directory, &args, &vars);
+    assert!(bytes == fresh, "the verified build gave other bytes");
+    assert_eq!(g_warnings(&second), 1);
+    let held_second = runs_left_out(&second);
+    assert!(held_second > 0, "{}", text(&second.stderr));
+    assert_eq!(left_out_named(&second).len(), held_second);
+}
+
+/// A pair outside G across two builds that share a cache, as another type
+/// shares its name in each: no kept run replays for a run that holds the
+/// pair (verify compares each kept run with a fresh lowering).
+#[test]
+fn a_twin_outside_g_across_two_builds_gives_no_wrong_hit() {
+    let directory = scratch("twin-swap");
+    twin_program(&directory);
+    let args = ["build", "--target", TARGETS[0], "main.lsc", "-o", "out"];
+    let (_, _, first) = outcome(&directory, &args, &[("LSC_LOWER_TEST_TWIN", "last")]);
+    let (_, total) = runs_kept(&first);
+    let held_first = runs_left_out(&first);
+    assert_eq!(g_warnings(&first), 0, "{}", text(&first.stderr));
+    assert_eq!(lower_entries(&directory).len(), total - held_first, "the first build stored a held run");
+    let (fresh, _, _) = outcome(&directory, &args, &[("LSC_BUILD_CACHE", "off")]);
+    let second_vars = [("LSC_LOWER_TEST_TWIN", "before_last"), ("LSC_LOWER_CACHE", "verify")];
+    let (bytes, _, second) = outcome(&directory, &args, &second_vars);
+    assert!(bytes == fresh, "the verified build gave other bytes");
+    assert_eq!(g_warnings(&second), 0);
+    let held_second = runs_left_out(&second);
+    assert!(held_first > 0 && held_second > 0, "{held_first} and {held_second} runs held a twin");
+    assert_eq!(left_out_named(&second).len(), held_second);
+    let (kept, _) = runs_kept(&second);
+    assert!(kept + held_second <= total, "{kept} kept and {held_second} held of {total}");
 }
 
 /// Under `--reached-only` (reach.lsc), an edit to what the cut leaves out

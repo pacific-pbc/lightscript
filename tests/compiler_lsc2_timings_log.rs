@@ -535,6 +535,28 @@ fn a_usage_error_and_a_refusal_before_the_command_record_the_status_seen() {
     assert_eq!(number(&records[1], "exit") as i32, refused.status.code().unwrap(), "{:?}", records[1]);
 }
 
+/// A timed command's usage error, a bare `lsc check`, is its message alone
+/// on stderr with status 1, as an untimed one's is
+/// (tests/a2_diagnostics_log.rs, `a_usage_error_is_its_message_alone`),
+/// and its record is still written, with that status: main.lsc reports it
+/// (`usageReported`) after `timingsRecord`, on the timed branch too. Until
+/// Nov 30 2026 it printed `Usage: usage: lsc check ...` and a trace line,
+/// `  at checkTool (check_tool.lsc:<line>)`. A line before it, such as the
+/// load warning on a busy host, may come.
+#[test]
+fn a_timed_usage_error_is_its_message_alone_and_still_recorded() {
+    let dir = workspace("usage-alone");
+    let output = lsc(&dir, &["check"]);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(said.lines().last().is_some_and(|l| l.starts_with("usage: lsc check ")), "{said}");
+    assert!(!said.contains("Usage: ") && !said.contains("  at "), "{said}");
+    let records = records(&log_path(&dir));
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(text(&records[0], "command"), "check");
+    assert_eq!(number(&records[0], "exit"), 1, "{:?}", records[0]);
+}
+
 #[test]
 fn a_fifo_or_a_huge_file_in_git_is_not_read() {
     let dir = workspace("fifo");

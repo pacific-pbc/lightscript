@@ -79,8 +79,8 @@ fn the_check_says_what_to_write() {
     for line in [
         "error: `random.int` waits for I/O; write `x <= random.int(...)`",
         "help: the function returns `IoError`, so `!` passes a failed draw up, as in `x <= random.int(1, 6)!` or `random.bytes(n).await!`",
-        "error: `log.out` waits for I/O; write `_ <= log.out(...)`",
-        "help: write `_ <= log.out(n)` to drop the write's error on purpose, or `await log.out(n)!` to pass it up",
+        "error: `log.out` waits for I/O; write `log(...)`, a plain log line",
+        "help: write `log(n)`, a plain log line that never waits, or `await log.out(n)!` to pass a failed write up",
     ] {
         assert!(said.contains(line), "missing {line:?} in:\n{said}");
     }

@@ -8869,6 +8869,7 @@ const KEY_INPUTS: &[KeyFunction] = &[
             ("l.bodies", Own),
             ("l.checked", Own),
             ("l.traces", Own),
+            ("names.ambiguous", Flag),
             ("names.on", Flag),
             ("program.funcs", Own),
             ("program.linked_nodes", Own),
@@ -8937,6 +8938,7 @@ const KEY_INPUTS: &[KeyFunction] = &[
         &[
             ("l.parents", Own),
             ("l.traces", Own),
+            ("names.ambiguous", Flag),
             ("names.on", Flag),
             ("np.base", Flag),
             ("np.on", Flag),

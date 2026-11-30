@@ -9355,7 +9355,7 @@ A `deps.lsc`, one with a registry row, then a `package.lsc`:
 ```
 
 ```text
-// clip/deps.lsc: a folder, and a package from the registry, locked in clip/deps.lock.
+// app/deps.lsc: a folder, and a package from the registry, locked in app/deps.lock.
 [
   Dep(name: "messages", path: "../messages")
   Dep(name: "hostpick", pkg: "acme/hostpick", version: "0.1")
@@ -12321,8 +12321,12 @@ lsc test                         # run every test under this folder
       (docs/upgrading/next/a-macos-program-is-signed-under-its-file-name.md).
       When `-o` names a symlink, the program goes to the file the link
       leads to. The path names a whole program at every moment: lsc
-      writes the new one beside it and, where a file is there, swaps the
-      two in one step (`fs.swap`: `renameat2` with `RENAME_EXCHANGE` on
+      writes the new one beside it (from the build cache's entry where
+      the program is the entry's own bytes: a block-sharing clone where the
+      file system can, else a read-only (0555) hard link of the entry where
+      `LSC_OUTPUT_LINK` is on, else a copy; `LSC_OUTPUT_FROM_ENTRY=off`
+      writes the bytes) and, where a file is
+      there, swaps the two in one step (`fs.swap`: `renameat2` with `RENAME_EXCHANGE` on
       Linux, `renameatx_np` with `RENAME_SWAP` on macOS). The old program
       waits at `.<name>.lsc-old-<pid>` beside it, a hidden name of lsc's
       own, as its temporary `.<name>.lsc-<pid>` is, until the build's
@@ -13433,6 +13437,7 @@ itself stays: it is the neutral name for running under a host reservation.
 | `LSC_LOAD_WARNING_HINT=<text>` (a `pick-host` on PATH) | turns the busy-host warning on and is the advice it prints (Commands, item 18) |
 | the file `/etc/lsc/no-server` (`/etc/pr-exec/state`) | its presence forbids a resident build server on the host |
 | `LSC_PKG_MIRRORS=<base>,<base>` | the by-hash package mirror's base URLs, tried in order: `http://`, `https://` and `file://` only, such as `https://mirror.example/pkg-mirror`. Plain `http://` is fine, because deps.lock's `tar` and `tree` hashes pin the bytes. Only `lsc pkg fetch <dir>` reads it, and then reads no registry; `lsc check`, `build`, `test` and `run` stay offline and name `lsc pkg fetch <dir>` on a cache miss (deps.lsc, item 5.6) |
+| `LSC_CACHE=<dir>` | the package cache: where `lsc pkg lock` and `lsc pkg fetch` put each release by its tree hash, and where `lsc check`, `build`, `test` and `run` read it. Unset, it is `$HOME/.cache/lsc/pkg`; with `HOME` unset too, a command that needs the cache fails and names `LSC_CACHE`. `XDG_CACHE_HOME` does not move it. A fetch and the build that reads it must see the same value (deps.lsc, item 3) |
 
 ### Switches
 
@@ -13524,10 +13529,13 @@ here.
 | `LSC_LOWER_KEY` | `slot`, `reach` | `reach` | How a kept lowering run is keyed: `reach` by the nodes its functions reach, cutting runs at file edges; `slot` by its module's whole slot, as before. |
 | `LSC_LOWER_RELOCATE` | `off`, `on` | `on` | Whether kept lowering runs are placed at this build's callees and node ids; `off` merges them at the kept indices, as before, the kill switch. |
 | `LSC_LOWER_TYPES` | `names`, `ids` | `names` | How the lowering cache writes types: `names` writes each by what it is, so an edit that adds a type keeps unrelated runs; `ids` writes type ids, as before, the kill switch. |
+| `LSC_LOWER_TEST_TWIN` | `off`, `g`, `last`, `before_last`, `g+last`, `g+before_last`, `later` | `off` | Test only: appends a twin of one type (`g` a type G holds, `last` or `before_last` the last or second to last declaration's) to the types the lowering cache's keys name, so the tests of types that share a name have a pair, or, joined by `+`, two pairs, and `later` adds two types, one with a part interned after it; `off` adds none. |
 | `LSC_MODULE_KEYS_SAMPLE` | `16`, `all` | `16` | Under the check's module keys' verify, which hits' unchained keys are made again and compared with the pack's: `all` every one, as the nightly verify build sets it; `16` one in 16. It enters no key and changes no output. |
 | `LSC_MODULE_INTERFACES` | `off`, `verify` | off, verify in CI and on our runners | Whether a build also works out what each module reads of its imports and logs each place that disagrees with the check's module stamp; it keys nothing and changes no output; `off` works out nothing, the kill switch. |
 | `LSC_NODE_GAPS` | `on`, `off` | `on` | Whether a native `lsc check` or `lsc run` of a program whose `// targets:` line names node warns of constructs `--target node` cannot build; `off` keeps quiet. |
 | `LSC_OUTPUT_EXCHANGE` | `on`, `off` | `on` | How a native build puts its program at `-o`: `on` swaps it with the old file in one step; `off` renames it over the old one, as before, the kill switch. |
+| `LSC_OUTPUT_FROM_ENTRY` | `on`, `off` | `on` | Whether a native build makes `-o` from the build cache's entry (a block-sharing clone where the file system has one, or, where `LSC_OUTPUT_LINK` is on and no clone can be made, a read-only hard link, else a copy) rather than writing the program a second time; `off` writes the bytes again, as before, the kill switch. |
+| `LSC_OUTPUT_LINK` | `on`, `off` | `off` | Whether a native build may make `-o` a hard link of the build cache's entry, made read-only (0555), where no clone can be made (ext4), so the program is written once; the cache serves the entry only while its recorded size, inode and mtime hold. `off`, the default until scripts that write into a copy of `-o` are swept, leaves the link out (clone, copy, then write). |
 | `LSC_PACKAGE_ONLY` | `on`, `off` | `on` | Whether `lsc fix` writes `pub(package)`, narrowing, under `--rule package-only`, the `pub` items that only their package's modules use (from the repo's `lightscript.package-uses`) and declaring a new sibling use `pub(package)`; `off` writes `pub` as before and narrows nothing, the kill switch. |
 | `LSC_QUOTE_NEXT` | `on`, `off` | `on` | Whether a one-file build or check stopped by a single-quoted string also shows the first error the quote hides; `off` shows only the quote's error, the kill switch. |
 | `LSC_REACHED_CHECK` | `auto`, `reached`, `full` | `auto` | Which type check a reached-only build (`lsc test`, `lsc run --dev`) runs: `auto` takes the kept full check where most library bodies are reached; `reached` always checks only the reached bodies; `full` always takes the full check. |

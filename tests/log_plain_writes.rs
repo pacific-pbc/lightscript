@@ -284,6 +284,27 @@ fn only_a_bare_call_of_the_modules_own_log_gets_the_log_info_help() {
     assert!(!text(&out.stderr).contains(help), "{}", text(&out.stderr));
 }
 
+/// In a module other than the root, a function of that module named
+/// `log` takes a bare `log(x)` there too, so `lsc fix` writes a plain
+/// `log.out(x)` as `log.info(x)`, which still writes the line.
+#[test]
+fn lsc_fix_writes_log_info_in_a_module_with_its_own_log() {
+    let dir = fresh("module-own-log");
+    std::fs::create_dir_all(dir.join("util")).unwrap();
+    std::fs::write(dir.join("main.lsc"), "import util\n\nfn main[log]():\n  util.run()\n").unwrap();
+    std::fs::write(
+        dir.join("util/u.lsc"),
+        "fn log(s: str) -> int:\n  s.length()\n\npub fn run[log]():\n  log.out(\"hi\")\n",
+    )
+    .unwrap();
+    let out = lsc(&dir, &["fix", "."]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let fixed = std::fs::read_to_string(dir.join("util/u.lsc")).unwrap();
+    assert!(fixed.contains("  log.info(\"hi\")\n"), "{fixed}");
+    let run = lsc(&dir, &["run", "."]);
+    assert_eq!(text(&run.stdout), "hi\n", "{}", text(&run.stderr));
+}
+
 /// A closed stdout or stderr is /dev/null to the program (the native
 /// runtime opens it there at its start), so a plain call to it
 /// loses nothing it could keep: the run goes to its end, the other stream
