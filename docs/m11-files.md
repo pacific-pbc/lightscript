@@ -1,5 +1,7 @@
 # M11: the file operations app G needs
 
+Issue and pull request numbers here (#N) are from the project's earlier tracker, which is not public; they are not this repository's issues.
+
 Source: the design of app G, a downstream app. Its `attach` command
 creates its folder under `~` with mode 0700, checks its owner and mode on
 every start, and finds its own executable on `PATH`; its `session`
@@ -623,9 +625,9 @@ Source: task 1973. `bench/corpus/verify/common.sh`'s sandbox path check
 
 ## Safe writes, appends, modes, renames and temporary names
 
-Source: [#346](https://github.com/pacific-pbc/lightscript/issues/346) (closed
+Source: #346 (closed
 by this change) and items 2 and 3 of
-[#353](https://github.com/pacific-pbc/lightscript/issues/353). Scripts that
+#353. Scripts that
 replace bash used `mv -f`, `mv -n`, `tee -a`, `chmod` and `mktemp` through
 `proc`. Each operation below needs `fs.write` and returns `IoError` on
 failure. Each resolves the parent of a path and checks it as `makeDir` does;

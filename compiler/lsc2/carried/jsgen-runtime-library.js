@@ -1147,6 +1147,7 @@ const $envList = $noCapability;
 const $envFact = $noCapability;
 const $argsList = $noCapability;
 const $argsExecutable = $noCapability;
+const $argsExecutableIdentity = $noCapability;
 const $argsScript = $noCapability;
 const $signalsNext = $noCapability;
 const $signalsStop = $noCapability;

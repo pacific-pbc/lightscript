@@ -497,11 +497,11 @@ are signed.
       revoked (<name>), so lsc refuses it: no release that trusts a
       revoked key installs ...`). A key is revoked only by a reviewed PR,
       in the release that the recovery key signs.
-6. **The keys.** lsc carries two keys, both AWS KMS Ed25519 keys whose
+6. **The keys.** lsc carries three keys, all AWS KMS Ed25519 keys whose
    private halves never leave KMS:
    1. `lsc-release-20261111`, fingerprint
       `SHA256:bG9rAT+aqZTFxRFOtg76GHYLTWNiGzNxOo+TRmGwLKE`, in us-east-2:
-      the release bot signs every release with it;
+      the release bot signs every internal release with it;
    2. `lsc-release-recovery-20261111`, fingerprint
       `SHA256:MHnW24wqtEMPl6j7N9I1C0SDL4ghpWGmC8MLYgTBIcY`, in
       ca-central-1: no host's credential may sign with it, and it signs
@@ -512,6 +512,9 @@ are signed.
       manifests, which number nothing. Any other
       use is not allowed without an amendment approved per
       the decision process.
+   3. `lsc-release-oss-20261128`, fingerprint
+      `SHA256:vKbipdpHp1bjgXdLjST5A+8sOp8PKpdE/3jxVLXSLwc`, in us-east-2:
+      the release bot signs the public repository's releases with it.
 
    The revoked list is empty. Once its config carries `release_signing`
    (on a build host since 12:45 AM ET Nov 15, the HOLD's step d), the
@@ -1198,7 +1201,7 @@ and `ok` for `run`. The acceptance tests map to these:
     name, beside the recovery key's line, installs. In
     `tests/compiler_lsc2_update.rs`,
     `the_release_keys_are_the_kms_release_and_recovery_keys` holds
-    `compiler/lsc2/release-keys` and lsc2's copy to the two keys and their
+    `compiler/lsc2/release-keys` and lsc2's copy to the three keys and their
     fingerprints, which `ssh-keygen -l` prints.
 
 14. Release assets on S3 ("Release assets on S3"), with a fake aws CLI

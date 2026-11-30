@@ -3837,7 +3837,7 @@ pub enum ReplayError {
 
 /// `verify_log`, under a budget for the whole replay, with no TP1 check
 /// (an oracle's own check, which applies uncharged). It gives the replay's
-/// tree at the last entry. The `.note` reader's replay (mirror/note's tests/note_files.rs).
+/// tree at the last entry. The `.note` reader's replay (a separate app's tests).
 #[allow(dead_code)]
 pub fn verify_log_capped(
     note: &str,

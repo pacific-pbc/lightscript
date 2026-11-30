@@ -668,6 +668,7 @@ fn a_program_runs_under_nodes_permission_model() {
   two <= random.int(2, 2)
   if two is int: print(two)
   print((args.executable() ?: \"\").length() > 1)
+  print(args.executableIdentity() is null)
   while chunk <:= stdio.input.read(max: 4096):
     if chunk:
       | is IoError: return
@@ -679,7 +680,7 @@ fn a_program_runs_under_nodes_permission_model() {
     cmd.arg("--permission").arg(format!("--allow-fs-read={script}")).arg(&script).arg("x");
     let out = run(cmd, &[("GREETING", "hi")], b"in\n");
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), "1\ntrue\nhi\n2\ntrue\nin\n");
+    assert_eq!(text(&out.stdout), "1\ntrue\nhi\n2\ntrue\ntrue\nin\n");
 }
 
 /// Runs `cmd`, reads the first `keep` bytes of its standard output, then

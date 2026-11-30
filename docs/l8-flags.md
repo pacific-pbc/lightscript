@@ -485,7 +485,7 @@ Each likely misuse in a program has an error that names the fix
    (src/modules.rs, `ITEM_GUESSES`).
 2. A flag reader on `args`: `args.flag(...)`, `args.parse()`,
    `args.option(...)`, `args.has(...)` and the like add
-   `` help: `args` has `args.list`, `args.executable`, `args.script`; for flags such as `--verbose`, `import lsc/flags` and parse `args.list()` with it (`lsc doc flags`) ``
+   `` help: `args` has `args.list`, `args.executable`, `args.executableIdentity`, `args.script`; for flags such as `--verbose`, `import lsc/flags` and parse `args.list()` with it (`lsc doc flags`) ``
    (src/check/capabilities.rs, `args_help`).
 3. A constructor or method with too few or too many arguments, as
    Python's `add_argument("--v", help=...)` habit gives:

@@ -276,6 +276,9 @@ fn the_build_cache_prunes_past_a_name_that_is_not_utf8() {
             .current_dir(&dir)
             .env("XDG_CACHE_HOME", &cache)
             .env("LSC_BUILD_CACHE_MAX_BYTES", limit)
+            // Every entry here is fresh, so the prune's renew-window keep
+            // would hold them all: this test is of the prune's walk.
+            .env("LSC_CACHE_RENEW_AFTER", "0")
             .env_remove("LSC_BUILD_CACHE")
             .args(args)
             .output()

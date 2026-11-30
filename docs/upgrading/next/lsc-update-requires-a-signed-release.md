@@ -4,9 +4,9 @@ fix: none
 pr: 5398
 ---
 
-# `lsc update` and `lsc pin upgrade` require a release signed by one of lsc's two release keys
+# `lsc update` and `lsc pin upgrade` require a release signed by one of lsc's release keys
 
-1. What changed. lsc carries two release keys, in
+1. What changed. lsc carries its release keys in
    `compiler/lsc2/release-keys` and lsc2's `updateReleaseKeys`: the release
    bot's AWS KMS key, `lsc-release-20261111`
    (`SHA256:bG9rAT+aqZTFxRFOtg76GHYLTWNiGzNxOo+TRmGwLKE`), and the
@@ -15,7 +15,7 @@ pr: 5398
    (docs/update.md, "Signed manifests", item 6). Before, its list was empty, so it warned on every release and
    installed it. Now `lsc update` (`--check`, `--dry-run`, `--auto` and
    `--version` too), `lsc update --verify-manifest` and `lsc pin upgrade`
-   refuse a release whose manifest has no signature that one of the two
+   refuse a release whose manifest has no signature that one of them
    verifies, before any download, and the ordering rules apply
    (docs/upgrading/next/lsc-update-signed-order.md): an install refuses a
    release signed lower in the order than the current one, and every
@@ -25,9 +25,12 @@ pr: 5398
    records each only once its desk signature is attached with route B's
    `outside_signing`; a bot with neither field publishes them unsigned,
    and this lsc refuses those.
+   PR 35703 adds a third key, `lsc-release-oss-20261128`
+   (docs/upgrading/next/lsc-trusts-the-public-release-key.md).
+
 2. What they see, for a release with no signature:
    ```
-   error: release lsc-1a2b3c4d is not signed: main has no release-hashes/releases/lsc-1a2b3c4d.json.sig, and this lsc requires a signature by one of its release keys (lsc-release-20261111, lsc-release-recovery-20261111) ...
+   error: release lsc-1a2b3c4d is not signed: main has no release-hashes/releases/lsc-1a2b3c4d.json.sig, and this lsc requires a signature by one of its release keys (lsc-release-20261111, lsc-release-recovery-20261111, lsc-release-oss-20261128) ...
    ```
 3. Who it hits. An lsc from this release on, asked for a release made
    before it: none of those is signed, so `lsc update --version` and `lsc

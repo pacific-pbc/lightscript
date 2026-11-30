@@ -1,5 +1,7 @@
 # L3: the `lsc/jsonpath` package
 
+Issue and pull request numbers here (#N) are from the project's earlier tracker, which is not public; they are not this repository's issues.
+
 A JSON query package, written in LightScript, in `lib/jsonpath/`. It is the
 second package for the ask of Oct 4 2026: rewrite the fleet's bash
 scripts in LightScript, with first-class regex, JSONPath/jq and rg-style
@@ -21,7 +23,7 @@ what it constructs (`{...}`, `[...]`, arithmetic, strings).
 
 1. Coverage. On origin/main the subset compiled 213 of the 457 fleet
    calls, and 167 (36.5%) also had their flags; weighted by runs a day,
-   49.7%. With variables, flags and the builtins ([#341](https://github.com/pacific-pbc/lightscript/issues/341)), 436 calls (95.4%),
+   49.7%. With variables, flags and the builtins (#341), 436 calls (95.4%),
    99.8% weighted. With `def` too, 452 calls (98.9%), 99.99% weighted. What
    is still out is `include` with `-L` (5 calls, 4 weighted).
 2. Semantics follow jq 1.7.1 as it runs on the Mac mini (`jq-1.7.1-apple`).
@@ -191,7 +193,7 @@ what it constructs (`{...}`, `[...]`, arithmetic, strings).
    `)`, an open class, an unescaped `[` inside a class (`[[:alpha:]]`),
    and a `{` that does not start a count (`a{,2}`). Where `lsc/regex`
    still differs from I-Regexp:
-   1. `\p{..}` and `\P{..}` are refused (L2, "Language gaps" item 6, [#325](https://github.com/pacific-pbc/lightscript/issues/325)),
+   1. `\p{..}` and `\P{..}` are refused (L2, "Language gaps" item 6, #325),
       so a pattern with them is false;
    2. `\d`, `\w`, `\s` and their complements are accepted, with ASCII
       meanings; I-Regexp has no multi-character escapes;
@@ -452,7 +454,7 @@ it, since the scripts handle finance, AWS and other private data.
       (23 runs). Standard output and exit status agree on 168 of the 170
       runs, and every one of the 16 calls compiles. The 2 that differ are
       one filter's runs that reach a `\p{..}` class in `gsub`, which
-      `lsc/regex` refuses (L2, "Language gaps" item 6, [#325](https://github.com/pacific-pbc/lightscript/issues/325)); the rest of
+      `lsc/regex` refuses (L2, "Language gaps" item 6, #325); the rest of
       that filter agrees.
 
 ## Limits and errors
@@ -654,24 +656,24 @@ it, since the scripts handle finance, AWS and other private data.
 
 Already filed, met again here:
 
-1. [#322](https://github.com/pacific-pbc/lightscript/issues/322): `x = now p.m()!` was refused, so a `mut self` parser method that
+1. #322: `x = now p.m()!` was refused, so a `mut self` parser method that
    returns `T | QueryError` took two lines (it checks since a later fix).
    The jq parser does this over 60 times.
-2. [#329](https://github.com/pacific-pbc/lightscript/issues/329): imports are per module; `jqeval.lsc` and `jqlib.lsc` use `json`
+2. #329: imports are per module; `jqeval.lsc` and `jqlib.lsc` use `json`
    and `regex` unseen.
-3. [#331](https://github.com/pacific-pbc/lightscript/issues/331): `lsc fmt --write` cannot format a library file alone. Each file
+3. #331: `lsc fmt --write` cannot format a library file alone. Each file
    was formatted with `lsc fmt <file>` into a scratch file, copied back,
    and checked with `lsc fmt --check`.
-4. [#330](https://github.com/pacific-pbc/lightscript/issues/330): a keyword as a name. `now` cannot be a field name (the clock field
+4. #330: a keyword as a name. `now` cannot be a field name (the clock field
    is `clock`), and `fits` cannot be a local name; nor can `fn` and `error`
    be field names (`JqClosure.func`, `JqPending.failure`).
-5. [#253](https://github.com/pacific-pbc/lightscript/issues/253): no tuple destructuring in `for`; the bounds table uses a struct.
-6. [#324](https://github.com/pacific-pbc/lightscript/issues/324): no code-point type: `explode`, `implode` and `ascii_downcase`
+5. #253: no tuple destructuring in `for`; the bounds table uses a struct.
+6. #324: no code-point type: `explode`, `implode` and `ascii_downcase`
    decode and encode UTF-8 by hand.
-7. [#336](https://github.com/pacific-pbc/lightscript/issues/336): `String.indexOf` has no start offset; `indices` slices the string
+7. #336: `String.indexOf` has no start offset; `indices` slices the string
    for each search.
-8. [#328](https://github.com/pacific-pbc/lightscript/issues/328): strings have no `<`; ordering uses `compare`.
-9. [#283](https://github.com/pacific-pbc/lightscript/issues/283): integer facts from conditions. `x.abs()` on an `int` cannot be
+8. #328: strings have no `<`; ordering uses `compare`.
+9. #283: integer facts from conditions. `x.abs()` on an `int` cannot be
    proved in range (`int.min`), so `%` and the number formatting negate
    with `0.sub(x, saturate)`; a divisor taken from a list literal needs an
    `if divisor > 0` guard.

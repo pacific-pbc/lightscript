@@ -392,10 +392,10 @@ impl Device {
 }
 
 // Signed CRDT ops (docs/identity/formats.md, "Signed CRDT ops", in
-// pacific-pbc/foundry at commit 44a9777e): the canonical text and hash of
+// a separate, private repository at commit 44a9777e): the canonical text and hash of
 // an op, the version set of a forked id, its resolution (`resolve.rs`),
 // the proof (`fork.rs`) and the cut (`cut.rs`). Test oracles for
-// lib/crdt/fork.lsc, checked against foundry's vectors in
+// lib/crdt/fork.lsc, checked against the reference implementation's vectors in
 // tests/crdt_vectors.rs.
 
 /// SHA-256 (FIPS 180-4). The crate keeps no outside dependencies, so the
@@ -579,7 +579,7 @@ pub fn sort_versions(versions: &[Version]) -> Vec<Version> {
 }
 
 /// What a set of versions resolves to (formats.md, "What a device does
-/// with a proof"; foundry `resolve.rs`).
+/// with a proof"; the reference implementation's `resolve.rs`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ForkResolution {
     MapWinner { winner: String, needs_rebuild_if_applied: Vec<String> },
@@ -693,7 +693,8 @@ pub fn resolve_fork(versions: &[Version]) -> Result<ForkResolution, String> {
 }
 
 /// Two versions of one id, `a` the lower (`fork.rs`). Signatures are the
-/// caller's business here: the vectors' proofs were verified by foundry.
+/// caller's business here: the vectors' proofs were verified by the
+/// reference implementation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ForkProof {
     pub id: Id,

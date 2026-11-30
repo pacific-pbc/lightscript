@@ -1,5 +1,7 @@
 # M8: processes, byte streams, and sockets
 
+Issue and pull request numbers here (#N) are from the project's earlier tracker, which is not public; they are not this repository's issues.
+
 The plan is
 "LightScript v2: the state, the plan, and the stage 1 choices",
 milestone M7 item 2 ("C interop for libc: processes, pipes, sockets, Unix
@@ -506,7 +508,7 @@ fn main[proc, log]() -> null | IoError:
 ## Ports from bash
 
 Each item closes part of
-[#326](https://github.com/pacific-pbc/lightscript/issues/326). Native and
+#326. Native and
 node behave the same; tests/proc_env.rs runs each on both.
 
 1. `env.list() -> List<String>` returns every `NAME=value` entry of the

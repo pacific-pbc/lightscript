@@ -1,5 +1,7 @@
 # L4: the `lsc/search` package
 
+Issue and pull request numbers here (#N) are from the project's earlier tracker, which is not public; they are not this repository's issues.
+
 Glob matching, a directory walk, and an rg-style text search, written in
 LightScript, in `lib/search/`. It is the third package for the ask of
 Oct 4 2026: rewrite the fleet's bash scripts in LightScript, with
@@ -389,12 +391,12 @@ literal's occurrences, it took 761 to 2,408 ms (Nov 5 2026). See
 
 ## Language and runtime gaps
 
-New gaps only. Issues [#283](https://github.com/pacific-pbc/lightscript/issues/283) (range narrowing), [#322](https://github.com/pacific-pbc/lightscript/issues/322) to [#325](https://github.com/pacific-pbc/lightscript/issues/325) (`now ...!`,
-`List.clear`, a code-point type, Unicode data) and [#326](https://github.com/pacific-pbc/lightscript/issues/326) (environment,
+New gaps only. Issues #283 (range narrowing), #322 to #325 (`now ...!`,
+`List.clear`, a code-point type, Unicode data) and #326 (environment,
 `PATH`, stderr bytes, single-file imports; `for` over `Bytes` landed in
 S1-19) apply here
-as they do to `lsc/regex`; [#319](https://github.com/pacific-pbc/lightscript/issues/319) (`fs.info` gives no modification time)
-blocks an rg-style `--sort modified`; [#253](https://github.com/pacific-pbc/lightscript/issues/253) (tuple destructuring in `for`)
+as they do to `lsc/regex`; #319 (`fs.info` gives no modification time)
+blocks an rg-style `--sort modified`; #253 (tuple destructuring in `for`)
 made the glob-kind table a struct list.
 
 1. Chunked file reads are available through `fs.open` and

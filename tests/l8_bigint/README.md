@@ -8,7 +8,9 @@ under lsc2, and checks every answer.
 It was written by a Python script, `cases.py`, with Python's `int` as the
 oracle and a fixed seed (`random.Random(0x8E5C)`), so it is the same each
 run. The script is no longer in the tree, since the repo keeps no Python
-tooling; `git show 3823222b:tests/l8_bigint/cases.py` has it. To add cases,
+tooling; the private repository's history has it (`git show
+3823222b:tests/l8_bigint/cases.py`), which the public history does not
+reach. To add cases,
 run that script from history, or append lines by hand and check their
 answers with another big-integer implementation. Never edit an answer to
 make a test pass.

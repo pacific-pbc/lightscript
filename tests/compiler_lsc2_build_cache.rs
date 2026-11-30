@@ -114,6 +114,23 @@ fn build_with(compiler: &Path, directory: &Path, args: &[&str]) -> Output {
     )
 }
 
+/// `build_with`, with every hit renewing its entry's time
+/// (`LSC_CACHE_RENEW_AFTER=0`), as before the renew window: for the test of a killed renewal, whose hits must renew an entry used two minutes ago.
+fn build_renewing(compiler: &Path, directory: &Path, args: &[&str]) -> Output {
+    output_of(
+        Command::new(compiler)
+            .current_dir(directory)
+            .env("XDG_CACHE_HOME", directory.join("cache"))
+            .env("LSC_BUILD_CACHE_LOG", "1")
+            .env("LSC_CACHE_RENEW_AFTER", "0")
+            .env_remove("LSC_BUILD_CACHE")
+            .env_remove("LSC_RUN_CACHE")
+            .env_remove("LSC_RUN_CACHE_MAX_BYTES")
+            .env_remove("LSC_BUILD_CACHE_MAX_BYTES")
+            .args(args),
+    )
+}
+
 /// What the build cache said about the build: `hit`, `miss` or `off`.
 fn said(output: &Output) -> &'static str {
     let err = text(&output.stderr);
@@ -1052,6 +1069,9 @@ fn the_cache_keeps_to_its_size() {
                 .env("XDG_CACHE_HOME", directory.join("cache"))
                 .env("LSC_BUILD_CACHE_LOG", "1")
                 .env("LSC_BUILD_CACHE_MAX_BYTES", limit)
+                // Every entry here is fresh, so the prune's renew-window
+                // keep would hold them all: this test is of the size limit.
+                .env("LSC_CACHE_RENEW_AFTER", "0")
                 .env_remove("LSC_BUILD_CACHE")
                 .args(args),
         )
@@ -1080,6 +1100,36 @@ fn the_cache_keeps_to_its_size() {
     assert_eq!(unit_entries(&directory).len(), 1, "the units entry the build read was pruned");
 }
 
+/// The renew window's keep, through a build's own prune (build_cache.lsc,
+/// the store's `cachePrune` with `cacheRenewKeptNs()`): with the switch
+/// unset, a build under a one-byte limit keeps the entries the builds
+/// just before it stored, as they were stored inside twice the window. Without
+/// the keep at that prune it removes them, as `the_cache_keeps_to_its_size`
+/// does with the window off.
+#[test]
+fn the_prune_keeps_what_the_renew_window_holds() {
+    let directory = scratch("prune-window");
+    program(&directory);
+    let run = |args: &[&str], limit: &str| {
+        output_of(
+            Command::new(lsc2())
+                .current_dir(&directory)
+                .env("XDG_CACHE_HOME", directory.join("cache"))
+                .env("LSC_BUILD_CACHE_LOG", "1")
+                .env("LSC_BUILD_CACHE_MAX_BYTES", limit)
+                .env_remove("LSC_CACHE_RENEW_AFTER")
+                .env_remove("LSC_BUILD_CACHE")
+                .args(args),
+        )
+    };
+    assert_eq!(said(&run(&["build", "main.lsc", "-o", "out"], "1000000000")), "miss");
+    assert_eq!(said(&run(&["build", "--dev", "main.lsc", "-o", "out"], "1000000000")), "miss");
+    assert_eq!(entries(&directory).len(), 2);
+    let small = ["build", "--memory", "128_mib", "main.lsc", "-o", "out"];
+    assert_eq!(both_said(&run(&small, "1")), ("miss", "miss"));
+    assert_eq!(entries(&directory).len(), 3, "the prune removed an entry used inside the renew window");
+}
+
 /// A renewal of an entry's time that a killed process left
 /// (`.build-renew-<key>`, cache.lsc `cacheHit`) stops that entry's time
 /// from being renewed while it is there. A store's prune removes one a
@@ -1092,7 +1142,7 @@ fn a_store_removes_a_killed_renewal() {
     let directory = scratch("renew");
     program(&directory);
     let args = ["build", "main.lsc", "-o", "out"];
-    assert_eq!(said(&build_with(lsc2(), &directory, &args)), "miss");
+    assert_eq!(said(&build_renewing(lsc2(), &directory, &args)), "miss");
     let entry = entries(&directory).pop().unwrap();
     let meta = entry.with_extension("meta");
     let cache = entry.parent().unwrap().to_path_buf();
@@ -1108,15 +1158,18 @@ fn a_store_removes_a_killed_renewal() {
     set_time(&meta);
     let renewed =
         || std::fs::metadata(&meta).unwrap().modified().unwrap() > ago + std::time::Duration::from_secs(60);
-    assert_eq!(said(&build_with(lsc2(), &directory, &args)), "hit");
+    assert_eq!(said(&build_renewing(lsc2(), &directory, &args)), "hit");
     assert!(!renewed(), "a hit renewed the entry beside another's renewal");
     // One begun just now, as the store runs, stays.
     std::fs::write(&begun, "").unwrap();
     std::fs::write(cache.join(".prune-ledger"), "walked 1\n").unwrap();
-    assert_eq!(said(&build_with(lsc2(), &directory, &["build", "--dev", "main.lsc", "-o", "dev"])), "miss");
+    assert_eq!(
+        said(&build_renewing(lsc2(), &directory, &["build", "--dev", "main.lsc", "-o", "dev"])),
+        "miss"
+    );
     assert!(!killed.exists(), "the store's prune left a renewal two minutes old");
     assert!(begun.exists(), "the store's prune removed a renewal just begun");
-    assert_eq!(said(&build_with(lsc2(), &directory, &args)), "hit");
+    assert_eq!(said(&build_renewing(lsc2(), &directory, &args)), "hit");
     assert!(renewed(), "a hit did not renew the entry's time");
 }
 
@@ -2767,7 +2820,13 @@ fn link_times_print_each_section_and_change_no_byte() {
         "linkReadingFor",
         "hiddenScansSideBySide",
         "codec tree take",
-        "link join",
+        "link setup (hidden push, passes 0 to 3)",
+        "join loop (pass 4)",
+        "link digest and shadow",
+        "linkRoutes",
+        "linkCodecs (with its mode and prekey)",
+        "link renames",
+        "link after join (package rules, result)",
         "link stores",
         "remainder",
     ];
@@ -2817,4 +2876,97 @@ fn link_times_print_each_section_and_change_no_byte() {
     }
     assert_eq!(outputs[0], outputs[1], "the executable with the switch on and off");
     assert_eq!(outputs[1], outputs[2]);
+}
+
+/// `LSC_LINK_TIMES=on` where the link gives no probe back: a program with a
+/// local named `uuid` links again without the unreached library module,
+/// untimed inside (modules.lsc, `unreachedLibrary`), so `buildLinked` prints
+/// the whole link as one `link join` section, none of the inner ones, and
+/// the sections still add up to the total within the lap.
+#[test]
+fn link_times_give_one_link_join_section_where_the_link_gives_no_probe() {
+    let directory = scratch("link-times-relink");
+    program(&directory);
+    std::fs::write(
+        directory.join("util/util.lsc"),
+        "pub fn greeting() -> str:\n  uuid = \"u\"\n  uuid + \"hello\"\n",
+    )
+    .unwrap();
+    link_join_alone(&directory);
+}
+
+/// The same for the second link without `writeSecret`'s half (link.lsc,
+/// `linkLoadedReusing`), which a program that spells
+/// `stdio.output.writeSecret` and shadows every `stdio` makes.
+#[test]
+fn link_times_give_one_link_join_section_for_the_second_link_of_a_shadowed_write_secret() {
+    let directory = scratch("link-times-secret");
+    program(&directory);
+    std::fs::write(
+        directory.join("main.lsc"),
+        "import util
+
+struct Out:
+  tag: str
+
+  fn writeSecret(self, s: Secret<Bytes>) -> str:
+    f'${self.tag} ${s}'
+
+struct Io:
+  output: Out
+
+fn main[log]():
+  stdio = Io(output: Out(tag: \"local\"))
+  _ <= log.out(stdio.output.writeSecret(Secret(\"x\".bytes())))
+  _ <= log.out(util.greeting())
+",
+    )
+    .unwrap();
+    link_join_alone(&directory);
+}
+
+/// Builds the program in `directory` with `LSC_LINK_TIMES=on`: one `link
+/// join` section, none of the link's inner ones, and sections that add up
+/// to the total within the lap.
+fn link_join_alone(directory: &Path) {
+    let mut command = Command::new(lsc2());
+    command
+        .current_dir(directory)
+        .env("XDG_CACHE_HOME", directory.join("cache"))
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_RUN_CACHE")
+        .env("LSC_LINK_TIMES", "on")
+        .args(["build", "--timings", "main.lsc", "-o", "out"]);
+    let output = output_of(&mut command);
+    let err = text(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    let ms_of = |prefix: &str| -> Option<i64> {
+        err.lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .map(|rest| rest.strip_suffix(" ms").unwrap().parse().unwrap())
+    };
+    for inner in [
+        "link setup (hidden push, passes 0 to 3)",
+        "join loop (pass 4)",
+        "linkRoutes",
+        "linkCodecs (with its mode and prekey)",
+    ] {
+        assert!(ms_of(&format!("lsc link times: {inner} ")).is_none(), "{inner}: {err}");
+    }
+    let sections = [
+        "setup",
+        "tree read",
+        "before link",
+        "linkReadingFor",
+        "hiddenScansSideBySide",
+        "codec tree take",
+        "link join",
+        "link stores",
+        "remainder",
+    ];
+    let sum: i64 = sections.iter().map(|name| ms_of(&format!("lsc link times: {name} ")).expect(name)).sum();
+    let total = ms_of("lsc link times: total ").expect("total");
+    let parse = ms_of("lsc timing: parse ").expect("parse lap");
+    assert!((total - sum).abs() <= sections.len() as i64, "{sum} vs {total}: {err}");
+    assert!(total <= parse + 5 && parse - total <= 5, "{total} vs lap {parse}: {err}");
 }

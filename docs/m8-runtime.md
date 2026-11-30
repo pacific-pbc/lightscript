@@ -279,7 +279,7 @@ establish an all-pass result.
 ### Review fixes and handoff
 
 On September 26, 2026, the project lead addressed the
-[M8 review](https://github.com/pacific-pbc/lightscript/pull/25): bounded,
+M8 review (#25 in the earlier tracker): bounded,
 fallible read buffers; Unix bind-path symlink rejection; Linux M5 close-on-exec
 flags; port-zero rejection; and explicit child environments that default to
 empty. The Processes section of the M8 specification records the environment

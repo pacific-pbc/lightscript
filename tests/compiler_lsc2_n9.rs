@@ -2651,6 +2651,10 @@ const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     ("runtime/io.lsc", "diskStatsCall", OffSegment),
     ("runtime/io.lsc", "dropNames", Entry),
     ("runtime/io.lsc", "executableCall", OffSegment),
+    // args.executableIdentity(), on `systemCall`'s stack; on macOS it also
+    // takes its own address, only as a number, to ask proc_info for the
+    // region of the program's code (never called through it).
+    ("runtime/io.lsc", "executableIdentityCall", OffSegment),
     ("runtime/io.lsc", "factCall", OffSegment),
     ("runtime/io.lsc", "fifoCall", OffSegment),
     ("runtime/io.lsc", "heldAliveCall", OffSegment),

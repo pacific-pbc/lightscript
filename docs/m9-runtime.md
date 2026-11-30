@@ -1,6 +1,6 @@
 # M9 runtime and compiler
 
-M9 implements the five features in [the specification](https://github.com/pacific-pbc/steady-mirror/blob/main/docs/m9-steady-features.md) (now in a separate repository).
+M9 implements the five features in the specification (now in a separate, private repository).
 Existing fixtures and harnesses remain unchanged.
 
 ## Startup capabilities

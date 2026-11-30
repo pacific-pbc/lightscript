@@ -1,5 +1,5 @@
 //! Every committed `.lsc` file is formatted as `lsc fmt` writes it (AGENTS.md
-//! example 17: one formatter, "use it everywhere!", Nov 4). A file that is
+//! example 17: one formatter, used everywhere). A file that is
 //! not fails this test, which names it and the command that formats it:
 //!
 //! ```text

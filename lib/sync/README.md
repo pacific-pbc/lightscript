@@ -76,8 +76,8 @@ p.lossLines()                 // "lossy_remote_value:record:rec-1:title", ...
   `Rules.body: MergedBody()` (one side is an OT server, NoteDB), a body
   whose digest changed on either side is a `SyncBody` op the program
   merges through that server, never a conflict or a loss. First user:
-  `notedb notion` (a notes program's bridge), Manager Chat's notes as
-  Notion pages.
+  a notes program's Notion bridge, which keeps its notes as Notion
+  pages.
 - Intents stay the program's (step A); step B moves them onto
   `lsc/outbox`.
 

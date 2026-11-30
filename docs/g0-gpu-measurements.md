@@ -68,7 +68,7 @@ Condition 2 of the project's ruling on GPU compute as a runtime capability asks 
 
 ## CI
 
-1. The probe was a throwaway draft PR, https://github.com/pacific-pbc/lightscript/pull/263, closed unmerged. Its test ran a 64-thread Metal kernel through `swift` on each CI runner.
+1. The probe was a throwaway draft PR, #263 in the earlier tracker, closed unmerged. Its test ran a 64-thread Metal kernel through `swift` on each CI runner.
 2. The result: yes. `macos-latest` ran the kernel on a device named "Apple Paravirtual device" and got the right value, `o[63] = 127` (run 36916809736, Oct 1 2026).
 3. So kernel tests can run in CI. A paravirtual device may round differently from the Mac mini's GPU, and that was not measured. G1 should run `tools/gpu-g0/measure.swift` in CI once, and compare.
 

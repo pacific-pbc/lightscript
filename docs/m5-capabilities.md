@@ -30,8 +30,8 @@ does not change then.
       The path may name a file not made yet, as `fs.write.under(path)`
       for the file a call then writes (docs/m11-files.md, "Narrowing",
       item 6).
-      Added Sep 30 2026 for `apps/diagnostics-api`, now in the Catalog
-      repository (https://github.com/pacific-pbc/catalog-mirror).
+      Added Sep 30 2026 for `apps/diagnostics-api`, now in a separate
+      repository.
 4. `fn main[fs, log, clock, random]()` receives the root capabilities it
    lists. `main` may list any subset.
 5. The OS can hold a program to that list too, Linux only (`lsc doc sandbox`):

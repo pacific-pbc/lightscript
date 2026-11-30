@@ -69,9 +69,10 @@ fn the_key_lists_have_one_place() {
 
 /// Signed release manifests:
 /// compiler/lsc2/release-keys and lsc2's copy each list exactly the
-/// release bot's KMS key and the recovery key (update::RELEASE_KEYS), in
-/// that order, and `ssh-keygen -l` gives each key the fingerprint
-/// the keys' own receipt gives. The revoked list stays empty.
+/// release bot's KMS key, the recovery key and the release bot's key for
+/// public releases (update::RELEASE_KEYS), in that order, and
+/// `ssh-keygen -l` gives each key the fingerprint the keys' own receipt
+/// gives. The revoked list stays empty.
 #[test]
 fn the_release_keys_are_the_kms_release_and_recovery_keys() {
     let want: Vec<String> =

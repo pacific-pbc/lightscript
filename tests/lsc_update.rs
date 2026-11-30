@@ -29,9 +29,10 @@ fn lsc_under_test() -> PathBuf {
 /// The release keys lsc carries, in compiler/lsc2/release-keys's order: each
 /// one's name, public key, and fingerprint as `ssh-keygen -l` prints it.
 /// They are AWS KMS keys whose private halves never leave KMS: the
-/// release bot's, then the recovery key. tests/compiler_lsc2_update.rs
+/// release bot's, the recovery key, then the release bot's key for public
+/// releases. tests/compiler_lsc2_update.rs
 /// holds compiler/lsc2/release-keys and lsc2's copy to them.
-pub(crate) const RELEASE_KEYS: [(&str, &str, &str); 2] = [
+pub(crate) const RELEASE_KEYS: [(&str, &str, &str); 3] = [
     (
         "lsc-release-20261111",
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKfJ8aodSmbyP12iLRxuZkMCCu3Vl8TEIphLqVMh+5N7",
@@ -41,6 +42,11 @@ pub(crate) const RELEASE_KEYS: [(&str, &str, &str); 2] = [
         "lsc-release-recovery-20261111",
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFbRS9rgY/pkIKnGkAR0NMiWmbDi82h/lVTXgXMHNGSr",
         "SHA256:MHnW24wqtEMPl6j7N9I1C0SDL4ghpWGmC8MLYgTBIcY",
+    ),
+    (
+        "lsc-release-oss-20261128",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF0Gh2fHZfgX9So8wAXuOwVkvPA8ZzeDo4ou4iuKF1FP",
+        "SHA256:vKbipdpHp1bjgXdLjST5A+8sOp8PKpdE/3jxVLXSLwc",
     ),
 ];
 
@@ -1046,7 +1052,7 @@ fn an_lsc_with_its_own_release_keys_requires_a_signature() {
     let own =
         |args: &[&str]| finish(setup.command(args).env_remove("LSC_UPDATE_RELEASE_KEYS").spawn().unwrap());
     let (release_name, recovery) = (RELEASE_KEYS[0].0, RELEASE_KEYS[1]);
-    let names = format!("{release_name}, {}", recovery.0);
+    let names = RELEASE_KEYS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>().join(", ");
     let see = "(docs/update.md, \"Signed manifests\")";
     let a = Release::fake(A);
     setup.publish(&[&a], Some(&a));

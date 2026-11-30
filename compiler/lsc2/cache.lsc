@@ -424,14 +424,19 @@ struct CacheHit:
 // first line is `version`, and its second names the program that is
 // there. Where there is none and `read` names a read layer
 // (`cacheReadLayer`), the same key there (`cacheLayerHit`).
-fn cacheHit[fs.read, fs.write](dir: str, key: str, version: str, read: str = "") -> CacheHit | null:
+fn cacheHit[fs.read, fs.write, clock, env](
+  dir: str
+  key: str
+  version: str
+  read: str = ""
+) -> CacheHit | null:
   hit <= cacheHitWith(dir, key, version, read, false)
   hit
 
 // `cacheHit`, with `own_files` as `cacheLayerHitWith` takes it: only
 // tests pass true, cache_layer.test.lsc and check_regions_held.test.lsc
 // (directly, and through check_cache.lsc's `checkRegionsOwn`).
-fn cacheHitWith[fs.read, fs.write](
+fn cacheHitWith[fs.read, fs.write, clock, env](
   dir: str
   key: str
   version: str
@@ -584,10 +589,50 @@ fn cacheMetaParts(text: str) -> CacheMeta | null:
     now warnings.pop()
   CacheMeta(version: given_version, identity: recorded, warnings: warnings)
 
+// `cachePrune` of the build cache at `dir` (the build's and the check's
+// stores, build_cache.lsc and check_cache.lsc): `keep` kept and the cache
+// pruned to `max`, keeping every entry stored or renewed within twice the
+// renew window (`cacheRenewKeptNs`), as their hits leave a meta file
+// renewed within the window as it is (`cacheHitAt`). Every build and check
+// cache prune goes through here, so the window's keep can't be left out at
+// one of them; compiler_lsc2_build_cache.rs's
+// `the_prune_keeps_what_the_renew_window_holds` tests it through a build.
+fn buildCachePrune[clock, env, fs.read, fs.write](dir: str, keep: List<str>, max: int) -> Pruned:
+  pruned <= cachePrune(dir, keep, max, false, false, cacheRenewKeptNs())
+  pruned
+
+// How long a hit leaves an entry's meta file as it is before it renews
+// it (`LSC_CACHE_RENEW_AFTER`, in seconds: 600 unless `0`, which renews on
+// every hit, as before, the kill switch), in ms. With no `env`, 600 s.
+fn cacheRenewAfterMs[env?]() -> int:
+  if env != null: return cacheRenewAfterMsOf(lscSwitchMode("LSC_CACHE_RENEW_AFTER"))
+  cacheRenewAfterMsOf("")
+
+// `cacheRenewAfterMs` of the switch's value `mode` ("" where unset).
+fn cacheRenewAfterMsOf(mode: str) -> int:
+  if mode == "0": 0 else: 600000
+
+// How recent an entry's time must be for the prune to keep it whatever
+// the cache holds (`cachePruneScanned`), in ns: twice the renew window, as
+// an entry used within the window was renewed at most a window before
+// that use; 0 where every hit renews.
+fn cacheRenewKeptNs[env?]() -> int:
+  window_ms = cacheRenewAfterMs()
+  window_ms.mul(2000000, saturate)
+
 // `cacheHit` of the entry for `key` whose program is at `program`, as
 // `lsc run` keeps it in its key's folder (run.lsc, `runEntryPath`); its
 // meta file is `<key>.meta` in `dir` wherever the program is.
-fn cacheHitAt[fs.read, fs.write](dir: str, key: str, program: str, version: str) -> CacheHit | null:
+fn cacheHitAt[clock, env, fs.read, fs.write](
+  dir: str
+  key: str
+  program: str
+  version: str
+  // Whether a hit may leave a meta file renewed within the window as it
+  // is: the build and check caches', whose prunes keep what is that young
+  // (`cachePrune`'s `recent_ns`); not the run cache's, whose prune does not.
+  renew_window: bool = true
+) -> CacheHit | null:
   meta = under(dir, key) + ".meta"
   found <= fs.info(program)
   if found is IoError: return null
@@ -601,9 +646,27 @@ fn cacheHitAt[fs.read, fs.write](dir: str, key: str, program: str, version: str)
   parsed = cacheMetaParts(text) ?: return null
   identity <= programIdentity(program)
   if parsed.version != version or identity == null or parsed.identity != identity: return null
-  // The meta file's time is when the entry was last used: written again
-  // under a `.build-` name and moved over it, it is now, and a hit at the
-  // same moment reads one whole meta file or the other. Where another hit
+  // A meta file renewed within the window (`cacheRenewAfterMs`) is left as
+  // it is: its time already says the entry was used lately, and a warm
+  // build of a large program hits about 3,400 entries, each renew a
+  // create, write, chmod and rename (about 80 ms of its check, Nov 29
+  // 2026). The prune keeps every entry renewed within twice the window
+  // (`cacheRenewKeptNs`), so an entry used within the window is never one
+  // it removes.
+  window_ms = if renew_window: cacheRenewAfterMs() else: 0
+  if window_ms > 0:
+    now_ns = clock.nowMs().mul(1000000, saturate)
+    age_ns = now_ns.sub(meta_info.modifiedNs, saturate)
+    // A meta file stored this millisecond reads a little ahead of
+    // `clock.nowMs()`, which is whole milliseconds; one ahead by less than
+    // the window is fresh too, so a clock set back far renews it again.
+    window_ns = window_ms.mul(1000000, saturate)
+    if age_ns > 0.sub(window_ns, saturate) and age_ns < window_ns:
+      return CacheHit(program: program, warnings: parsed.warnings)
+  // The meta file's time is when the entry was last renewed, at most the
+  // window before its last use (above); renewed, it is written again under
+  // a `.build-` name and moved over it, so it is now, and a hit at the same
+  // moment reads one whole meta file or the other. Where another hit
   // is renewing it, this one leaves it.
   renewing = under(dir, f'.build-renew-${key}')
   wrote <= fs.writeText(renewing, text, createNew: true, mode: 0o600)
@@ -1129,12 +1192,17 @@ fn cachePrune[fs.read, fs.write, clock](
   max: int
   foreign_counts: bool
   leases: bool
+  // How recent an entry's time must be for the prune to keep it, in ns:
+  // the build and check caches pass `cacheRenewKeptNs()`, through
+  // `buildCachePrune`, as their hits leave a meta file renewed within the
+  // window as it is (`cacheHitAt`); 0 keeps none for its age.
+  recent_ns: int = 0
 ) -> Pruned:
   let objects = ObjectsScan(entries: [], total: 0)
   if foreign_counts:
     scanned <= runObjectsScan(dir, clock.nowMs().mul(1000000, saturate))
     now objects = scanned
-  pruned <= cachePruneScanned(dir, keep, max, foreign_counts, leases, objects)
+  pruned <= cachePruneScanned(dir, keep, max, foreign_counts, leases, objects, recent_ns)
   pruned
 
 // The bytes of the entries of `keys` in the cache at `dir` written at or
@@ -1146,7 +1214,8 @@ fn cachePrune[fs.read, fs.write, clock](
 // (`cachePruneScanned`). An empty key, as a run with no manifest passes
 // (run.lsc, `runMiss`), counts nothing: it is no entry, and `under(dir,
 // "")` is the cache itself. An entry only read counts
-// only its `<key>.meta`, which a hit renews (`cacheHit`). One another
+// only its `<key>.meta`, where a hit renews it (`cacheHitAt`: a build or
+// check cache hit renews only a meta file older than the window). One another
 // lsc wrote at the same time counts too, which makes
 // the next walk come sooner, never later.
 // `since_ns` is the file system's own time, as `fileClockNs` reads it at the
@@ -1291,6 +1360,7 @@ fn cachePruneScanned[fs.read, fs.write, clock](
   foreign_counts: bool
   leases: bool
   objects: ObjectsScan
+  recent_ns: int = 0
 ) -> Pruned:
   // `projectNames`, so a name that is not UTF-8 is passed over alone, as
   // its U+FFFD was; `fs.list` would fail the folder and prune nothing.
@@ -1408,8 +1478,14 @@ fn cachePruneScanned[fs.read, fs.write, clock](
   let freed = 0
   let newest = 0
   let objects_removed = 0
+  // An entry renewed within twice the renew window may have been used
+  // within the window without a renew (`cacheHitAt`), so it is kept, as a
+  // key of `keep` is: the cache may stay over `max` by what the last
+  // minutes used, never lose an entry a build just read.
+  kept_ns = recent_ns
   for e in byTimeThenKey(entries):
     if total <= max: break
+    if not e.object and kept_ns > 0 and now_ns.sub(e.time, saturate) < kept_ns: continue
     if e.object:
       // Removed by its name in the folder the scan opened and holds
       // (`ObjectsScan.held`), never by a path: a link or another folder

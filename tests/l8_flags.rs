@@ -483,7 +483,7 @@ fn a_flag_operation_on_args_names_lsc_flags() {
         let stderr = refused("args", &format!("fn main[args, log]():\n  x = args.{operation}\n"));
         assert!(
             stderr.contains(
-                "\n  help: `args` has `args.list`, `args.executable`, `args.script`; for flags such as `--verbose`, `import lsc/flags` and parse `args.list()` with it (`lsc doc flags`)\n"
+                "\n  help: `args` has `args.list`, `args.executable`, `args.executableIdentity`, `args.script`; for flags such as `--verbose`, `import lsc/flags` and parse `args.list()` with it (`lsc doc flags`)\n"
             ),
             "{operation}: {stderr}"
         );

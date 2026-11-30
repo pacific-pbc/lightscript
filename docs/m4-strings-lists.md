@@ -1,5 +1,7 @@
 # M4: strings, lists, proven indexing, and the memory budget
 
+Issue and pull request numbers here (#N) are from the project's earlier tracker, which is not public; they are not this repository's issues.
+
 The plan is the LightScript v2 stage 1 plan, milestone M4. The memory
 model is LightScript v2's memory model;
 M4 builds on its Option 3 (mutable value semantics), which was approved on Sep 27 2026.
@@ -366,7 +368,7 @@ and `T | null` where M4 first had `Option[T]`.
    zero-filled page on its first write, so resident memory follows what
    the program uses. A `print(1)` built with `--memory 2_gib` peaks at about
    2.4 MB resident on an arm64 Mac (it was about 2.2 GB when every page
-   was written before `main`; issue [#353](https://github.com/pacific-pbc/lightscript/issues/353), item 4). The `--stack`
+   was written before `main`; issue #353, item 4). The `--stack`
    reservation works the same way. A program can therefore start on a
    machine with too little free memory for its whole budget and meet
    memory pressure later, at a first touch; the runtime does not pin

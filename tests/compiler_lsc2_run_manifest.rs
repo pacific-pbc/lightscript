@@ -418,7 +418,7 @@ fn a_lowering_switch_never_takes_the_manifest_of_a_run_without_it() {
     case.age();
     case.expect(&["main.lsc"], "hi\n", "cache miss");
     case.expect(&["main.lsc"], "hi\n", "manifest hit");
-    for switch in [("LSC_REUSE_VALUES", "off"), ("LSC_ZERO_AREAS", "on"), ("LSC_RUNTIME_FIRST", "off")] {
+    for switch in [("LSC_REUSE_VALUES", "off"), ("LSC_ZERO_AREAS", "on"), ("LSC_RUNTIME_FIRST", "on")] {
         let output = case.run_in(lsc2(), &case.work, &["main.lsc"], &[switch]);
         let said = text(&output.stderr);
         assert_eq!(
@@ -446,7 +446,7 @@ fn a_run_under_a_lowering_switch_never_takes_a_default_builds_executable() {
     build.args(["build", "main.lsc", "-o", "out"]);
     let built = case.run_command(build, &case.work, &[], &["build"]);
     assert_eq!(built.status.code(), Some(0), "{}", text(&built.stderr));
-    for switch in [("LSC_REUSE_VALUES", "off"), ("LSC_RUNTIME_FIRST", "off")] {
+    for switch in [("LSC_REUSE_VALUES", "off"), ("LSC_RUNTIME_FIRST", "on")] {
         let output = case.run_in(lsc2(), &case.work, &["main.lsc"], &[switch]);
         let said = text(&output.stderr);
         assert_eq!(

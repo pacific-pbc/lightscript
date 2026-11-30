@@ -893,9 +893,9 @@ fn symbols_keeps_the_symbol_table_without_no_traps() {
 
 /// An x86_64 Linux build lays heap.lsc's helpers and the runtime units'
 /// functions before the program's own in its text (compiler/lsc2/units.lsc,
-/// `RuntimeFirst`), so an edit to the program moves none of them, with
-/// inlining on or off (`--inline off`), and `LSC_RUNTIME_FIRST=off` keeps
-/// the program first. Each is built plain and with `--checked-heap`, whose
+/// `RuntimeFirst`) under `LSC_RUNTIME_FIRST=on`, so an edit to the program
+/// moves none of them, with inlining on or off (`--inline off`); by
+/// default, and under `off`, the program comes first. Each is built plain and with `--checked-heap`, whose
 /// drops check and heap stop read the code's bounds for the order
 /// (compiler/lsc2/heap.lsc, `StopPlace`), and each runs.
 #[test]
@@ -948,13 +948,13 @@ fn runtime_comes_first_in_x86_64_linux_text() {
     for inline_off in [false, true] {
         for checked in [false, true] {
             let name = format!("first-{inline_off}-{checked}");
-            let [alloc, worker, main] = order(&build(&name, None, inline_off, checked));
+            let [alloc, worker, main] = order(&build(&name, Some("on"), inline_off, checked));
             assert!(
                 alloc < worker && worker < main,
                 "{name}: alloc {alloc:#x}, tasks.workerMain {worker:#x}, main {main:#x}"
             );
             let name = format!("last-{inline_off}-{checked}");
-            let [alloc, worker, main] = order(&build(&name, Some("off"), inline_off, checked));
+            let [alloc, worker, main] = order(&build(&name, None, inline_off, checked));
             assert!(
                 main < alloc && alloc < worker,
                 "{name}: main {main:#x}, alloc {alloc:#x}, tasks.workerMain {worker:#x}"

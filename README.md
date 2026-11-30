@@ -11,9 +11,6 @@ Start with [docs/reference.md](docs/reference.md): the language, capabilities, l
 
 New to LightScript, or a coding agent? Read [docs/lightscript.md](docs/lightscript.md) first: the language by example, under 10,000 tokens.
 
-Note, which lived here until Oct 7 2026, is now its own repository on the forge,
-`mirror/note`.
-
 ## Use
 
 1. Get a release: `lsc update` from any lsc, or the release the

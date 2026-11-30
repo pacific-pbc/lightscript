@@ -1074,6 +1074,14 @@ function $argsExecutable() {
   return $executablePath;
 }
 
+// `args.executableIdentity()`: null on node. The program node runs is a
+// module file node read, not a mapped image the system can name, and a
+// stat of that file's path now would be a guess, not the running code's.
+function $argsExecutableIdentity() {
+  $grant($capArgs, "args");
+  return null;
+}
+
 function $argsScript() {
   $grant($capArgs, "args");
   return $scriptPath;

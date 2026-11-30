@@ -3712,6 +3712,69 @@ fn verify_fails_on_a_module_key_that_hits_other_code() {
     assert!(err.contains("op difference c "), "{err}");
 }
 
+/// `c` as `WAITS_C`, with an element local that `LSC_BORROW_ELEMENTS=check`
+/// copies and checks: its stop line, a data item of `c`'s run, names where
+/// the local is (borrow_fields.lsc, `checkElement`).
+const CHECKED_C: &str = "struct E:
+  name: str
+
+pub fn label() -> str:
+  xs = [E(name: \"c-label\")]
+  e = xs.get(0) ?: return \"\"
+  e.name
+";
+
+/// Another file of `c`, before `c.lsc` in its module's joined text.
+const CHECKED_C_FIRST: &str = "pub fn first() -> int:
+  1
+";
+
+/// 300 lines put after `c/aa.lsc`'s code: past its spare lines
+/// (modules.lsc, `fileLineSlot`), so `c.lsc`'s lines in the joined program
+/// move, and none of its lines in its own file, nor any node of `aa.lsc`.
+fn many_comment_lines() -> String {
+    (0..300).map(|i| format!("// line {i}\n")).collect()
+}
+
+/// A borrow check's stop line, a data item of its run, names the line in
+/// its file, which every lowering key holds, never the joined program's
+/// line, which none does (borrow_fields.lsc, `borrowCheckPlace`). Under
+/// CI's verify, `a` is made to wait (so today's key misses every module)
+/// and 300 comment lines end `c`'s other file, moving `c.lsc`'s lines in
+/// the joined program; `c`'s module key hits the first build's entry, and its
+/// fresh lowering must hold the same data. Before the fix its stop line
+/// said `line <joined line>`, and verify failed with "op difference c
+/// label: its data", as CI did once for a module whose other file grew.
+#[test]
+fn a_borrow_check_line_moved_by_another_file_keeps_its_module_key_entry() {
+    let args = ["build", "main.lsc", "-o", "out"];
+    let ci = [
+        ("LSC_MODULE_KEYS", "verify"),
+        ("CI", "1"),
+        ("LSC_CI_RUN_KIND", ""),
+        ("LSC_BORROW_ELEMENTS", "check"),
+    ];
+    let directory = scratch("module-keys-borrow-line");
+    waits_program(&directory);
+    std::fs::write(directory.join("c/c.lsc"), CHECKED_C).unwrap();
+    std::fs::write(directory.join("c/aa.lsc"), CHECKED_C_FIRST).unwrap();
+    outcome(&directory, &args, &ci);
+    let c: Vec<PathBuf> = lower_entries(&directory)
+        .into_iter()
+        .filter(|path| std::fs::read(path).unwrap().windows(25).any(|w| w == b"changed under its borrowe"))
+        .collect();
+    assert_eq!(c.len(), 1, "one entry holds `c`'s borrow check stop line");
+    edit(&directory, "a/a.lsc", AREA_WAITS.0, AREA_WAITS.1);
+    std::fs::write(directory.join("c/aa.lsc"), format!("{CHECKED_C_FIRST}{}", many_comment_lines())).unwrap();
+    let output = build_with(&directory, &args, &ci);
+    let err = text(&output.stderr);
+    assert!(output.status.success(), "verify refused `c`'s kept entry: {err}");
+    let new_only = module_keys_new_only(&output);
+    assert!(new_only.iter().any(|run| run.starts_with("c ")), "{new_only:?}: {err}");
+    let (hits, differences, _) = module_keys_said(&output).unwrap_or_else(|| panic!("no verify line: {err}"));
+    assert_eq!((hits, differences), (new_only.len(), 0), "{err}");
+}
+
 /// `off` keeps no module key and says nothing of them; `verify` keeps them
 /// and says what it found, with today's key deciding; `on` lets the module
 /// key decide. Unset, the switch is `verify` wherever a build fails as in CI

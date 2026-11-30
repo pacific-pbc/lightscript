@@ -176,7 +176,7 @@ The backward move and zero-fill loops remain byte-wise. The helper remains
 `noinline`, with no calls, allocation, or suspension. Apple clang 21 `-O2`
 emits vector instructions with no stack frame for arm64 and x86-64.
 
-The [M7 commit](https://github.com/pacific-pbc/lightscript/commit/8d16ff913eba60624929abe0ae051195416f25e4)
+The M7 commit (8d16ff91 in the earlier history)
 introduced the original volatile byte loop to prevent libc
 calls on small task stacks. The same commit required bounded helpers that
 never suspend with a runtime lock held. Its history gives no separate reason

@@ -240,7 +240,7 @@ is the record of the review.
 [[override]]
 op = "orders.rate"
 effects = "read"
-review = "https://github.com/pacific-pbc/lightscript/pull/210"
+review = "https://forge.example/your-project/pulls/210"
 ```
 
 1. The file is `catalog-read-overrides.toml` in the package root: the

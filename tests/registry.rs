@@ -1723,21 +1723,20 @@ fn mirror_writes_to_s3_through_the_aws_cli_with_no_tags() {
     let w = deps_published("mirror_writes_to_s3_through_the_aws_cli_with_no_tags");
     let bin = stand_in(&w, "aws", FAKE_AWS);
     let store = w.path("s3");
-    std::fs::create_dir_all(store.join("pny-test-bucket")).unwrap();
+    std::fs::create_dir_all(store.join("ex-test-bucket")).unwrap();
     let log = w.path("aws.log");
     let vars = [("FAKE_S3", store.as_path()), ("FAKE_S3_LOG", log.as_path())];
-    let to = "s3://pny-test-bucket/pkg-mirror";
+    let to = "s3://ex-test-bucket/pkg-mirror";
     let out = w.lsc_env(&["pkg", "mirror", "app", "--to", to], &bin, &vars);
     assert!(out.status.success(), "{}", stderr(&out));
     let name = format!("sha256-{}.tar", greet_tree(&w));
-    assert_eq!(sha256_file(&store.join("pny-test-bucket/pkg-mirror").join(&name)), greet_tar(&w));
+    assert_eq!(sha256_file(&store.join("ex-test-bucket/pkg-mirror").join(&name)), greet_tar(&w));
     let calls = std::fs::read_to_string(&log).unwrap();
     let copies = |calls: &str| calls.lines().filter(|l| l.starts_with("s3 cp ")).count();
     // The bucket, a read that finds nothing, the put, and the read back.
     assert!(
-        calls.starts_with(
-            "s3api list-objects-v2 --bucket pny-test-bucket --max-keys 1 --prefix pkg-mirror/\n"
-        ),
+        calls
+            .starts_with("s3api list-objects-v2 --bucket ex-test-bucket --max-keys 1 --prefix pkg-mirror/\n"),
         "{calls}"
     );
     assert_eq!(copies(&calls), 3, "{calls}");
@@ -1752,32 +1751,32 @@ fn mirror_writes_to_s3_through_the_aws_cli_with_no_tags() {
     assert!(out.status.success(), "{}", stderr(&out));
     // A bucket-only `--to` lists the bucket with no `--prefix`.
     std::fs::remove_file(&log).unwrap();
-    let out = w.lsc_env(&["pkg", "mirror", "app", "--to", "s3://pny-test-bucket", "--check"], &bin, &vars);
+    let out = w.lsc_env(&["pkg", "mirror", "app", "--to", "s3://ex-test-bucket", "--check"], &bin, &vars);
     assert!(
         std::fs::read_to_string(&log)
             .unwrap()
-            .starts_with("s3api list-objects-v2 --bucket pny-test-bucket --max-keys 1\n"),
+            .starts_with("s3api list-objects-v2 --bucket ex-test-bucket --max-keys 1\n"),
         "{}",
         stderr(&out)
     );
     // A misspelled bucket is named, and nothing is read or put.
     std::fs::remove_file(&log).unwrap();
-    let out = w.lsc_env(&["pkg", "mirror", "app", "--to", "s3://pny-tset-bucket/pkg-mirror"], &bin, &vars);
+    let out = w.lsc_env(&["pkg", "mirror", "app", "--to", "s3://ex-tset-bucket/pkg-mirror"], &bin, &vars);
     assert!(!out.status.success());
     assert!(
         stderr(&out)
-            .contains("the bucket `pny-tset-bucket` of `s3://pny-tset-bucket/pkg-mirror` cannot be read")
+            .contains("the bucket `ex-tset-bucket` of `s3://ex-tset-bucket/pkg-mirror` cannot be read")
     );
     assert_eq!(copies(&std::fs::read_to_string(&log).unwrap()), 0);
     // An access error is an error, not a missing object, so no put follows.
-    std::fs::remove_dir_all(store.join("pny-test-bucket/pkg-mirror")).unwrap();
+    std::fs::remove_dir_all(store.join("ex-test-bucket/pkg-mirror")).unwrap();
     let deny = w.path("deny");
     let denied =
         [("FAKE_S3", store.as_path()), ("FAKE_S3_LOG", log.as_path()), ("FAKE_S3_DENY", deny.as_path())];
     let out = w.lsc_env(&["pkg", "mirror", "app", "--to", to], &bin, &denied);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("(403)"), "{}", stderr(&out));
-    assert!(!store.join("pny-test-bucket/pkg-mirror").exists());
+    assert!(!store.join("ex-test-bucket/pkg-mirror").exists());
 }
 
 /// `lsc pkg mirror --check` against an `http://` base URL, through a
@@ -2172,6 +2171,83 @@ fn mirror_tar_refuses_a_mode_that_is_not_octal() {
         "mirror_tar_refuses_a_mode_that_is_not_octal",
         &tar,
         "its tar header's mode field is not an octal number",
+    );
+}
+
+#[test]
+fn mirror_tar_refuses_an_owner_that_is_not_octal() {
+    let tar = tar_of(&[tar_entry(b"a.lsc", b'0', b"x\n", |h| h[108..116].copy_from_slice(b"000000x\0"))]);
+    refused_tar(
+        "mirror_tar_refuses_an_owner_that_is_not_octal",
+        &tar,
+        "its tar header's owner field is not an octal number",
+    );
+}
+
+#[test]
+fn mirror_tar_refuses_a_group_that_is_not_octal() {
+    let tar = tar_of(&[tar_entry(b"a.lsc", b'0', b"x\n", |h| h[116..124].copy_from_slice(b"000000x\0"))]);
+    refused_tar(
+        "mirror_tar_refuses_a_group_that_is_not_octal",
+        &tar,
+        "its tar header's group field is not an octal number",
+    );
+}
+
+#[test]
+fn mirror_tar_refuses_a_time_that_is_not_octal() {
+    let tar = tar_of(&[tar_entry(b"a.lsc", b'0', b"x\n", |h| h[136..148].copy_from_slice(b"0000000000x\0"))]);
+    refused_tar(
+        "mirror_tar_refuses_a_time_that_is_not_octal",
+        &tar,
+        "its tar header's time field is not an octal number",
+    );
+}
+
+/// `tar_entry` writes the checksum after its edit, so the bad checksum
+/// field is written over the finished header.
+#[test]
+fn mirror_tar_refuses_a_checksum_that_is_not_octal() {
+    let mut entry = tar_entry(b"a.lsc", b'0', b"x\n", |_| {});
+    entry[148..156].copy_from_slice(b"00x000\0 ");
+    refused_tar(
+        "mirror_tar_refuses_a_checksum_that_is_not_octal",
+        &tar_of(&[entry]),
+        "its tar header's checksum field is not an octal number",
+    );
+}
+
+/// An octal checksum that is not the sum of the header's bytes.
+#[test]
+fn mirror_tar_refuses_a_wrong_checksum() {
+    let mut entry = tar_entry(b"a.lsc", b'0', b"x\n", |_| {});
+    entry[148..156].copy_from_slice(b"000001\0 ");
+    refused_tar(
+        "mirror_tar_refuses_a_wrong_checksum",
+        &tar_of(&[entry]),
+        "its tar header's checksum field holds 000001, but the header's bytes sum to 010120 (octal)",
+    );
+}
+
+/// A GNU header's magic and version, `ustar` and a space, then a space
+/// and a NUL, in place of POSIX ustar's.
+#[test]
+fn mirror_tar_refuses_a_header_without_the_ustar_magic() {
+    let tar = tar_of(&[tar_entry(b"a.lsc", b'0', b"x\n", |h| h[257..265].copy_from_slice(b"ustar  \0"))]);
+    refused_tar(
+        "mirror_tar_refuses_a_header_without_the_ustar_magic",
+        &tar,
+        "its tar header lacks the ustar magic and version",
+    );
+}
+
+#[test]
+fn mirror_tar_refuses_a_nul_inside_a_prefix() {
+    let tar = tar_of(&[tar_entry(b"b.lsc", b'0', b"x\n", |h| h[345..348].copy_from_slice(b"a\0x"))]);
+    refused_tar(
+        "mirror_tar_refuses_a_nul_inside_a_prefix",
+        &tar,
+        "its tar header's prefix field holds a NUL inside its text",
     );
 }
 
