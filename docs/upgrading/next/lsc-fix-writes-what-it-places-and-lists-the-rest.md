@@ -53,4 +53,4 @@ stood aside at such a site sees the written edits and the list, and a run
 whose edits would give a function it set aside a new error now stands aside
 (exit 2) instead of writing them; and a run, set aside or not, whose edits
 give the program a new error puts the file back (exit 1) or, for a lone
-file, stands aside (exit 2) (compiler/lsc2/fix_unplaced.test.lsc holds the new behaviour).
+file, stands aside (exit 2) (compiler/lsc/fix_unplaced.test.lsc holds the new behaviour).

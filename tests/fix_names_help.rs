@@ -1,6 +1,6 @@
 //! Where the help under a missing `!` on an error value or a `let`
 //! reassigned without `now` says "`lsc fix <file>` makes this edit"
-//! (compiler/lsc2/typer_fix_names.lsc), `lsc fix` makes it: for each
+//! (compiler/lsc/typer_fix_names.lsc), `lsc fix` makes it: for each
 //! tests/help program of those errors whose help lines say so, `lsc fix`
 //! names `missing-bang` or `reassign-now` and the program then checks
 //! clean. A build outside CI runs the fix where this line is
@@ -33,7 +33,7 @@ fn each_help_that_names_lsc_fix_for_these_errors_is_kept() {
             continue;
         }
         // `missing-bang` writes `!` for any error a method's receiver may
-        // be (compiler/lsc2/fix_missing_bang.lsc, case 1), as
+        // be (compiler/lsc/fix_missing_bang.lsc, case 1), as
         // `flags.FlagError`, so its line is the error's, whichever.
         let rule = if source.lines().any(|l| l.starts_with("// help: the value may be the error `")) {
             "missing-bang"

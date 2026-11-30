@@ -1,4 +1,4 @@
-//! lsc2's diagnostics log (compiler/lsc2/diag_log.lsc,
+//! lsc2's diagnostics log (compiler/lsc/diag_log.lsc,
 //! docs/a2-diagnostics-log.md): each case runs lsc2 in a directory set up
 //! for it and holds what it prints and the log it leaves to what the case
 //! expects. Its comparisons with the Rust lsc's log, byte for byte, went
@@ -339,7 +339,7 @@ fn an_unlocked_appender_beside_lsc2_loses_no_record() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The rotation's lock, `<log>.lock` (compiler/lsc2/diag_log.lsc,
+/// The rotation's lock, `<log>.lock` (compiler/lsc/diag_log.lsc,
 /// `diagRotate`), against a log already full: a FIFO at its name, a lock
 /// another process holds and lets go, and one it never lets go. Linux
 /// only: lsc2 holding the lock file open is read from /proc.

@@ -97,7 +97,7 @@ fn not_formatted(path: &std::path::Path, difference: &str) -> String {
     format!("{shown}: not formatted\n  {difference}; to format it in place: lsc fmt --write {word}\n")
 }
 
-/// `path` as one shell word, as lsc2's `shellWord` (compiler/lsc2/
+/// `path` as one shell word, as lsc2's `shellWord` (compiler/lsc/
 /// node_tools.lsc) writes it: as it is when every byte is plain, else in
 /// single quotes.
 fn shell_word(path: &str) -> String {
@@ -190,7 +190,7 @@ fn check_shows_the_first_differing_line_and_the_fix() {
 }
 
 /// `--check` and `--write` format many files at once, in up to 16 tasks
-/// (compiler/lsc2/fmt_tool.lsc, `parallelMap`); each line still comes in
+/// (compiler/lsc/fmt_tool.lsc, `parallelMap`); each line still comes in
 /// the files' order, each file gets its own result, a file that doesn't
 /// parse stays as it was, and one that can't be read is its own error line
 /// and stays as it was (tooling sprint, Nov 15 2026). Each

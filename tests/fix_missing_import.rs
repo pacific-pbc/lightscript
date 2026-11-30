@@ -1,4 +1,4 @@
-//! `lsc fix`'s `missing-import` rule (compiler/lsc2/fix_missing_import.lsc):
+//! `lsc fix`'s `missing-import` rule (compiler/lsc/fix_missing_import.lsc):
 //! a package lsc carries, used as `X.y` with no import of it, is the error
 //! "`X` in `X.y` is not an imported module: add `import lsc/X`", whose help
 //! promises the edit; `lsc fix` writes `import lsc/X` among the file's

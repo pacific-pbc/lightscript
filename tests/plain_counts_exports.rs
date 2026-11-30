@@ -1,5 +1,5 @@
 //! A program counts its buffers plainly only where it links no export that makes a task
-//! (compiler/lsc2/lower_lists.lsc, `plainCounts`). That list must name every runtime export that
+//! (compiler/lsc/lower_lists.lsc, `plainCounts`). That list must name every runtime export that
 //! reaches `taskCreate` (runtime/tasks.lsc), or a program with a second task would count plainly
 //! and race. This test finds each such export from the runtime's sources, following calls within a
 //! file and across `@extern` names, and fails when one is missing from `taskMakingExports`, so a
@@ -153,7 +153,7 @@ fn exports_reaching(target: &str) -> BTreeSet<String> {
 
 /// The strings in lower_lists.lsc's `taskMakingExports`.
 fn listed() -> BTreeSet<String> {
-    let text = std::fs::read_to_string(root().join("compiler/lsc2/lower_lists.lsc")).unwrap();
+    let text = std::fs::read_to_string(root().join("compiler/lsc/lower_lists.lsc")).unwrap();
     let start = text.find("fn taskMakingExports()").expect("lower_lists.lsc: no taskMakingExports");
     let rest = &text[start..];
     let end = rest.find("\n\n").unwrap_or(rest.len());
@@ -182,13 +182,13 @@ fn every_export_that_makes_a_task_turns_plain_counts_off() {
         found.iter().filter(|s| !listed.contains(*s)).map(|s| (s.clone(), ())).collect();
     assert!(
         missing.is_empty(),
-        "exports that make a task but leave plain counts on (add each to taskMakingExports in compiler/lsc2/lower_lists.lsc): {:?}",
+        "exports that make a task but leave plain counts on (add each to taskMakingExports in compiler/lsc/lower_lists.lsc): {:?}",
         missing.keys().collect::<Vec<_>>()
     );
 }
 
 /// The runtime exports that start an OS thread, as the thread audit (and the comment on
-/// `plainCounts` in compiler/lsc2/lower_lists.lsc) knows them: the
+/// `plainCounts` in compiler/lsc/lower_lists.lsc) knows them: the
 /// scheduler's workers and I/O threads, the readiness thread, the signal
 /// thread and the cleanup thread. The keychain thread is macOS's alone
 /// (`@target("macos-arm64")`), where every count stays atomic.
@@ -219,7 +219,7 @@ fn the_exports_that_start_a_thread_are_the_audited_ones() {
     let audited: BTreeSet<String> = THREAD_STARTING_EXPORTS.iter().map(|s| s.to_string()).collect();
     assert_eq!(
         found, audited,
-        "the runtime exports that start an OS thread changed. A thread that counts a program buffer while the program's one task runs would race with plain counts. Check the new or gone thread against the thread audit in `plainCounts`' comment (compiler/lsc2/lower_lists.lsc), update that comment, then set THREAD_STARTING_EXPORTS here to what this test found"
+        "the runtime exports that start an OS thread changed. A thread that counts a program buffer while the program's one task runs would race with plain counts. Check the new or gone thread against the thread audit in `plainCounts`' comment (compiler/lsc/lower_lists.lsc), update that comment, then set THREAD_STARTING_EXPORTS here to what this test found"
     );
 }
 
@@ -315,7 +315,7 @@ fn argument(args: &str, n: usize) -> String {
 }
 
 /// The threads the thread audit covers (`plainCounts`'
-/// comment in compiler/lsc2/lower_lists.lsc).
+/// comment in compiler/lsc/lower_lists.lsc).
 const AUDITED_THREADS: &[(&str, &str, &str)] = &[
     // The scheduler's workers and I/O threads, which the supervisor starts
     // when work needs them (`startWanted`; `startIo` for an I/O thread).
@@ -360,11 +360,11 @@ fn every_thread_the_runtime_starts_is_audited() {
     audited.sort();
     assert_eq!(
         found, audited,
-        "the runtime's threadCreate sites changed. A thread that counts a program buffer while the program's one task runs would race with plain counts. Check each new site's thread against the audit in `plainCounts`' comment (compiler/lsc2/lower_lists.lsc), update that comment, then set AUDITED_THREADS here to what this test found"
+        "the runtime's threadCreate sites changed. A thread that counts a program buffer while the program's one task runs would race with plain counts. Check each new site's thread against the audit in `plainCounts`' comment (compiler/lsc/lower_lists.lsc), update that comment, then set AUDITED_THREADS here to what this test found"
     );
     // Program code never starts a thread of its own: lsc2 emits no call of
     // the runtime's thread export.
-    let mut stack = vec![root().join("compiler/lsc2")];
+    let mut stack = vec![root().join("compiler/lsc")];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();

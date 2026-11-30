@@ -406,8 +406,8 @@ fn the_compilers_bytes_key_the_build() {
 #[test]
 fn each_input_changes_the_key() {
     let root = fresh("inputs");
-    std::fs::create_dir_all(root.join("compiler/lsc2")).unwrap();
-    std::fs::write(root.join("compiler/lsc2/main.lsc"), "a").unwrap();
+    std::fs::create_dir_all(root.join("compiler/lsc")).unwrap();
+    std::fs::write(root.join("compiler/lsc/main.lsc"), "a").unwrap();
     std::fs::write(root.join("Cargo.toml"), "a").unwrap();
     let command = |_: &Path| -> Command { unreachable!("a key runs no build") };
     let key = |compiler: &str, inputs: &[&str]| {
@@ -442,11 +442,11 @@ fn each_input_changes_the_key() {
     differs("other arguments", key(compiler, &["build", "--release"]));
     std::fs::write(root.join("Cargo.toml"), "b").unwrap();
     differs("a source that is a file", key(compiler, &["build"]));
-    std::fs::write(root.join("compiler/lsc2/main.lsc"), "b").unwrap();
+    std::fs::write(root.join("compiler/lsc/main.lsc"), "b").unwrap();
     differs("a file in a source folder", key(compiler, &["build"]));
-    std::fs::write(root.join("compiler/lsc2/new.lsc"), "").unwrap();
+    std::fs::write(root.join("compiler/lsc/new.lsc"), "").unwrap();
     differs("a file added to a source folder", key(compiler, &["build"]));
-    std::fs::rename(root.join("compiler/lsc2/new.lsc"), root.join("compiler/lsc2/renamed.lsc")).unwrap();
+    std::fs::rename(root.join("compiler/lsc/new.lsc"), root.join("compiler/lsc/renamed.lsc")).unwrap();
     differs("a file renamed in a source folder", key(compiler, &["build"]));
     std::fs::remove_dir_all(&root).ok();
     std::fs::remove_dir_all(&compilers).ok();
@@ -456,7 +456,7 @@ fn each_input_changes_the_key() {
 /// into its code (`lsc-home-digest`), each of `codes` after
 /// `lsc-code-digest `, where `lsc2 build --home` writes its code's own
 /// digest, and the head of the home it carries, naming `commit`
-/// (compiler/lsc2/home_file.lsc, `bindHome`).
+/// (compiler/lsc/home_file.lsc, `bindHome`).
 fn release_bytes(commit: &str, bound: &str, codes: &[&str]) -> Vec<u8> {
     let mut text = format!("\x7fELF code lsc-home-digest {bound}\0");
     for code in codes {
@@ -510,7 +510,7 @@ fn key_of(compilers: &Path, root: &Path, bytes: &[u8], seed: bool) -> u64 {
 }
 
 /// A release lsc2 keys the build by its code digest, which leaves its
-/// commit out, as lsc2's own build cache keys it (compiler/lsc2/
+/// commit out, as lsc2's own build cache keys it (compiler/lsc/
 /// build_cache.lsc, `ownIdentity`). So the release bot's move of
 /// the bootstrap pin to the next release of the same code,
 /// which changes only the seed's commit, no longer builds lsc2 again on
@@ -649,7 +649,7 @@ fn the_key_is_the_sha256_of_the_text_lsc_ci_writes() {
         name: "lsc2",
         compiler: compiler_path.to_str().unwrap(),
         sources: &["compiler", "lib"],
-        inputs: &["build", "compiler/lsc2", "--stack", "1_gib"],
+        inputs: &["build", "compiler/lsc", "--stack", "1_gib"],
         limit: LIMIT,
         command: &command,
     };
@@ -659,11 +659,11 @@ fn the_key_is_the_sha256_of_the_text_lsc_ci_writes() {
         file 73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac compiler/a/x.lsc\n\
         file e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 lib/z\n\
         input 5 build\n\
-        input 13 compiler/lsc2\n\
+        input 12 compiler/lsc\n\
         input 7 --stack\n\
         input 5 1_gib\n";
     assert_eq!(shared_build::key_text(&root, &program), want);
-    assert_eq!(format!("{:016x}", shared_build::key_under(&root, &program)), "7073655f745c75ea");
+    assert_eq!(format!("{:016x}", shared_build::key_under(&root, &program)), "9d4af20497fd3637");
     // A compiler with no code digest: the sha256 of its bytes.
     std::fs::write(&compiler_path, "abc").unwrap();
     let text = shared_build::key_text(&root, &program);
@@ -720,7 +720,7 @@ fn a_seeds_semantic_digest_keys_the_build_before_its_code_digest() {
             name: "lsc2",
             compiler: path.to_str().unwrap(),
             sources: &["compiler", "lib"],
-            inputs: &["build", "compiler/lsc2", "--stack", "1_gib"],
+            inputs: &["build", "compiler/lsc", "--stack", "1_gib"],
             limit: LIMIT,
             command: &command,
         };
@@ -728,7 +728,7 @@ fn a_seeds_semantic_digest_keys_the_build_before_its_code_digest() {
             shared_build::key_text(&vector, &program).lines().nth(1),
             Some(format!("compiler sem-digest {sem_a1}").as_str())
         );
-        assert_eq!(format!("{:016x}", shared_build::key_under(&vector, &program)), "933b8ed4eda1b0c4");
+        assert_eq!(format!("{:016x}", shared_build::key_under(&vector, &program)), "e52363e1a4764240");
         std::fs::remove_dir_all(&vector).ok();
     }
     assert_eq!(

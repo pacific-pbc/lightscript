@@ -228,7 +228,7 @@ rendered as the number it is, not a new bigint, where its range fits a
 number (`Ctx::safe_for` in src/jsgen.rs); and `b.get(i)` passes its
 index in its own representation, as `xs.get(i)` already did
 (src/jsgen/bytes.rs). lsc2's node target makes the same two changes
-(`safe` and `bytesMethod` in compiler/lsc2/js_gen.lsc), so it still
+(`safe` and `bytesMethod` in compiler/lsc/js_gen.lsc), so it still
 writes lsc's JavaScript byte for byte.
 
 ## The cost of hostile input
@@ -286,7 +286,7 @@ decode time for comparison:
    package uses.
 4. Since round 3, `lsc2 check` prints lsc's help line for a label on a
    call that takes none, a type's literal and a method of a value
-   included (compiler/lsc2/parser.lsc, `labelHelp`, which typer.lsc
+   included (compiler/lsc/parser.lsc, `labelHelp`, which typer.lsc
    gives a call's refused labels; six cases in
    tests/compiler_lsc2_n13_tools.rs,
    `lsc2_check_prints_the_help_lines_lsc_prints`).

@@ -1,4 +1,4 @@
-//! lsc2's checker for the runtime's own units (compiler/lsc2/runtime_check.lsc): `Addr`, its methods, `rt.*` and `@export`.
+//! lsc2's checker for the runtime's own units (compiler/lsc/runtime_check.lsc): `Addr`, its methods, `rt.*` and `@export`.
 //!
 //! 1. A program is never a runtime unit: lsc2 refuses `Addr`, `rt.*` and
 //!    `@export` in one with lsc's error, and writes nothing; where the

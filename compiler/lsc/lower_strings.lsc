@@ -1,0 +1,1694 @@
+// The typed path's code for strings (heap.lsc lays them out): literals,
+// `+`, interpolation, `==` and the order, `length`, `text`, and `print`.
+// Each is the Rust `lsc`'s sequence: the
+// parts' bytes and lengths, then one buffer
+// for the result, then each part copied in.
+
+import codegen
+
+// A run of bytes: its address and its length.
+struct TextPart:
+  data: codegen.Operand
+  length: codegen.Operand
+
+// A new temporary that is `a op b`.
+fn temp(mut l: Lowering, op: str, a: codegen.Operand, b: codegen.Operand) -> int:
+  v = now l.value()
+  now l.add(codegen.Arith(dst: v, op: op, a: a, b: b))
+  v
+
+// The bytes of the string at `s`: its buffer's data plus its offset, and
+// its length. A string's second word is `(offset << 32) | length`, each at
+// most 2^31 - 1. Both targets are little-endian, so the
+// length is the 4 bytes at 8 and the offset the 4 bytes at 12: each is one
+// zero-extending load, with no shift or mask, and the offset costs one add.
+fn stringPiece(mut l: Lowering, s: codegen.Operand) -> TextPart:
+  data = textData(mut l, s)
+  TextPart(data: data, length: stringLength(mut l, s))
+
+// The data of the string at `s`, as `stringPiece` computes it. A compare
+// that branches on the lengths first takes it only for strings of the same
+// length.
+fn textData(mut l: Lowering, s: codegen.Operand) -> int:
+  data = textDataLessHeader(mut l, s)
+  now l.add(codegen.Arith(dst: data, op: "+", a: data, b: codegen.Lit(value: headerBytes())))
+  data
+
+// A new temporary that is the data of the string at `s` less the buffer's
+// header: its buffer (the first word) plus its offset (the 4 bytes at 12).
+// The one place that decodes the offset: `textData` adds the header to
+// it, and `literalAffix` adds it in each load's own offset.
+fn textDataLessHeader(mut l: Lowering, s: codegen.Operand) -> int:
+  data = now l.value()
+  now l.add(codegen.Load(dst: data, addr: s, offset: 0, width: 8, signed: false))
+  offset = now l.value()
+  now l.add(codegen.Load(dst: offset, addr: s, offset: 12, width: 4, signed: false))
+  now l.add(codegen.Arith(dst: data, op: "+", a: data, b: offset))
+  data
+
+// A new temporary that is the length of the string at `s`: the low half
+// of its second word (`stringPiece`).
+fn stringLength(mut l: Lowering, s: codegen.Operand) -> int:
+  length = now l.value()
+  now l.add(codegen.Load(dst: length, addr: s, offset: 8, width: 4, signed: false))
+  length
+
+// The bytes of node `id` where it is a string literal, which
+// `stringLiteral` lowers; null for another node. An append reads them as
+// a data item of their own (`literalPiece`), with no 16-byte value around
+// them, and a constant length, so its copy moves words with no loop
+// (codegen/ops.lsc, `unrolledCopy`).
+fn literalText(l: Lowering, id: int) -> Bytes | null:
+  node = l.nodes.get(id) ?: return null
+  if node.kind != "string": return null
+  node.data
+
+// S1-17: `env.platform` or `env.machine` (`name`) on `target`, as the
+// Rust lsc's `env_constant` gives them for the host it builds for: the OS,
+// "darwin" or "linux", and the CPU, "arm64" or "x86_64". Null for another
+// name or a target with no OS (arm64-none).
+fn envConstant(target: str, name: str) -> str | null:
+  parts = target.split("-")
+  machine = parts.get(0) ?: return null
+  os = parts.get(1) ?: return null
+  if os != "macos" and os != "linux": return null
+  if name == "platform": return (if os == "macos": "darwin" else: "linux")
+  if name == "machine" and (machine == "arm64" or machine == "x86_64"): return machine
+  null
+
+// A string literal: a 16-byte area that holds its buffer, a data item, and
+// its length. Under `--text-offset` the data item holds the canary first,
+// and the text starts after it (text_offset.lsc).
+fn stringLiteral(mut l: Lowering, facts: TypeFacts, text: Bytes) -> codegen.Operand:
+  index = dataIndex(l)
+  offset = l.budgets.text_offset
+  mut data = l.data
+  now l.data = []
+  now data.push(literalBuffer(offsetText(offset, text)))
+  now l.data = data
+  v = areaFor(mut l, facts, tyString())
+  buffer = now l.value()
+  now l.add(codegen.DataAddr(dst: buffer, index: index))
+  now l.add(codegen.Store(addr: v, offset: 0, value: buffer, width: 8))
+  word1 = text.length().bitOr(offset.shiftLeft(32, wrap))
+  now l.add(codegen.Store(addr: v, offset: 8, value: codegen.Lit(value: word1), width: 8))
+  now l.release(v.add(1, saturate))
+  v
+
+// The decimal digits of `value`, an integer of type `ty`, in a 24-byte
+// frame area.
+fn intPiece(mut l: Lowering, facts: TypeFacts, value: codegen.Operand, ty: int) -> TextPart:
+  buffer = now l.value()
+  area(mut l, buffer, 24)
+  signed = facts.env.info(ty).signed
+  start = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: start
+      callee: l.helpers.add(textHelper(), saturate)
+      args: [value, buffer, codegen.Lit(value: if signed: 1 else: 0)]
+    )
+  )
+  end = temp(mut l, "+", buffer, codegen.Lit(value: 24))
+  now l.add(codegen.Arith(dst: end, op: "-", a: end, b: start))
+  TextPart(data: start, length: end)
+
+// `true` or `false`, from the data items lower() adds.
+fn boolPiece(mut l: Lowering, value: codegen.Operand) -> TextPart:
+  yes = now l.value()
+  now l.add(codegen.DataAddr(dst: yes, index: trueData()))
+  no = now l.value()
+  now l.add(codegen.DataAddr(dst: no, index: falseData()))
+  now l.add(codegen.Select(dst: yes, cond: value, a: yes, b: no))
+  now l.add(
+    codegen.Select(dst: no, cond: value, a: codegen.Lit(value: 4), b: codegen.Lit(value: 5))
+  )
+  TextPart(data: yes, length: no)
+
+// The text of `value`, of type `ty`: a String's bytes, an integer's
+// digits, a 128-bit one's through the strings unit (lower_int128.lsc), a
+// bool's word, a float's shortest text, or what the `text` method of a
+// struct or an interface value gives (lower_interfaces.lsc).
+fn piece(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  ty: int
+) -> TextPart | codegen.CodegenError:
+  k = kindOf(facts, ty)
+  if:
+    | k == "String": stringPiece(mut l, value)
+    | isInt128(facts, ty): int128Piece(mut l, facts, value, ty)
+    | k == "int": intPiece(mut l, facts, value, ty)
+    | k == "bool": boolPiece(mut l, value)
+    | k == "float": floatPiece(mut l, facts, value, ty)
+    | k == "adt" or k == "interface": textPiece(mut l, facts, value, ty)
+    | else:
+      codegen.CodegenError(message: gapText(f'lsc has no text for a `${facts.env.text(ty)}` yet'))
+
+// M27: the text of `value`, of type `ty`, as pieces: a count with a
+// unit, `3 mb`, is its
+// number then ` mb`.
+fn pieces(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  ty: int
+) -> List<TextPart> | codegen.CodegenError:
+  unit = facts.env.unitOf(ty)
+  if places := facts.env.measures.placesOf(unit):
+    return moneyPieces(mut l, facts, value, unit, places)
+  first = piece(mut l, facts, value, ty)!
+  if unit == "": return [first]
+  [first, literalPiece(mut l, (" " + unit).bytes())]
+
+// M28: the text of `value`, money of the currency `code` of `places`
+// decimal places, as pieces: `100000.00 usd`, `-0.05 usd`,
+// `500 jpy`. The sign, the whole part's magnitude, then the
+// fraction's, which `10^places` more writes with its leading
+// zeros after a `1` that the piece skips, and the code.
+fn moneyPieces(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  code: str
+  places: int
+) -> List<TextPart>:
+  tail = literalPiece(mut l, (" " + code).bytes())
+  if places < 1: return [intPiece(mut l, facts, value, tyInt()), tail]
+  one = codegen.Lit(value: currencyScale(places))
+  count = now l.value()
+  now l.add(codegen.Copy(dst: count, src: value))
+  negative = now l.value()
+  now l.add(codegen.Compare(dst: negative, op: "<", a: count, b: codegen.Lit(value: 0)))
+  // A whole part below zero is at most 2^63 / 10, so its magnitude fits.
+  whole = temp(mut l, "/", count, one)
+  part = temp(mut l, "%", count, one)
+  flipped = temp(mut l, "-", codegen.Lit(value: 0), whole)
+  now l.add(codegen.Select(dst: whole, cond: negative, a: flipped, b: whole))
+  now l.add(codegen.Arith(dst: flipped, op: "-", a: codegen.Lit(value: 0), b: part))
+  now l.add(codegen.Select(dst: part, cond: negative, a: flipped, b: part))
+  now l.add(codegen.Arith(dst: part, op: "+", a: part, b: one))
+  minus = literalPiece(mut l, "-".bytes())
+  digits = intPiece(mut l, facts, whole, tyInt())
+  dot = literalPiece(mut l, ".".bytes())
+  padded = intPiece(mut l, facts, part, tyInt())
+  fraction = TextPart(
+    data: temp(mut l, "+", padded.data, codegen.Lit(value: 1))
+    length: temp(mut l, "-", padded.length, codegen.Lit(value: 1))
+  )
+  [TextPart(data: minus.data, length: negative), digits, dot, fraction, tail]
+
+// The `bytes`, a data item, as a piece.
+fn literalPiece(mut l: Lowering, bytes: Bytes) -> TextPart:
+  index = dataIndex(l)
+  mut data = l.data
+  now l.data = []
+  now data.push(bytes)
+  now l.data = data
+  at = now l.value()
+  now l.add(codegen.DataAddr(dst: at, index: index))
+  TextPart(data: at, length: codegen.Lit(value: bytes.length()))
+
+// A new string of `pieces`, one after the other, in a buffer from the
+// heap; a 16-byte area that holds it. Under `--text-offset` the text
+// starts after a canary word (text_offset.lsc, `offsetBuffer`). `cause`
+// is the line of the stop past the longest String: an interpolation's,
+// or `a + b`'s for that caller.
+fn joined(
+  mut l: Lowering
+  facts: TypeFacts
+  pieces: List<TextPart>
+  cause: str = "String interpolation: the result would be longer than 2147483647 bytes"
+) -> codegen.Operand:
+  total = now l.value()
+  now l.add(codegen.Copy(dst: total, src: codegen.Lit(value: 0)))
+  for p in pieces:
+    now l.add(codegen.Arith(dst: total, op: "+", a: total, b: p.length))
+  // A total past the longest String, 2^31 - 1 bytes, stops the program
+  // with a line that names it (`cause`), as `a + b` past it does
+  // (`appendedText`): the result's word holds its length in 32 bits, so a
+  // longer one would be a String past the limit, and from 2^32 bytes on a
+  // shifted, shortened one. Each piece is at most 2^31 - 1, so the sum of
+  // a literal's pieces never wraps 64 bits.
+  stopUnlessNamed(mut l, total, lit(2147483647), cause)
+  made = offsetBuffer(mut l, total, total)
+  at = made.data
+  for p in pieces:
+    now l.add(codegen.CopyBytes(to: at, from: p.data, bytes: p.length))
+    now l.add(codegen.Arith(dst: at, op: "+", a: at, b: p.length))
+  v = areaFor(mut l, facts, tyString())
+  now l.add(codegen.Store(addr: v, offset: 0, value: made.buffer, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 8, value: made.word, width: 8))
+  v
+
+// The result `v` of a string op, moved down to `mark`, the first
+// temporary the op used, and the rest freed.
+fn settle(mut l: Lowering, mark: int, v: codegen.Operand) -> codegen.Operand:
+  now l.release(mark)
+  out = now l.value()
+  now l.add(codegen.Copy(dst: out, src: v))
+  out
+
+// `f'...'`: each part's text, joined.
+fn lowerInterpolation(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  kids: List<int>
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  mut parts: List<TextPart> = []
+  for kid in kids:
+    node = l.nodes.get(kid) ?: noNode()
+    if node.kind == "string":
+      // A literal part: its bytes, as a data item.
+      index = dataIndex(l)
+      mut data = l.data
+      now l.data = []
+      now data.push(node.data)
+      now l.data = data
+      at = now l.value()
+      now l.add(codegen.DataAddr(dst: at, index: index))
+      now parts.push(TextPart(data: at, length: codegen.Lit(value: node.data.length())))
+      continue
+    value = lowerNode(mut l, f, kid)!
+    ty = facts.types.get(kid) ?: tyNever()
+    for p in pieces(mut l, facts, value, ty)!:
+      now parts.push(p)
+  settle(mut l, mark, joined(mut l, facts, parts))
+
+// `a + b`, `a == b`, `a < b` and the rest, for strings; null for another
+// operator.
+fn lowerStringBinary(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  op = node.text
+  if op != "+" and not isComparison(op): return null
+  mark = l.values
+  left_id = node.kids.get(0) ?: -1
+  left = kindOf(facts, facts.types.get(left_id) ?: tyNever())
+  appends = op == "+" and (left == "String" or left == "Bytes")
+  // `now p = p + a + b`, `now self.text = self.text + a`: the chain takes
+  // `p`'s place (`chainTakes`, `appendedChain`).
+  if op == "+" and left == "String":
+    if chain := chainTakes(l, facts, id):
+      taken = lowerAppendChain(mut l, f, id, chain)
+      if taken is codegen.CodegenError: return taken
+      if taken is int: return taken
+      if taken is codegen.Lit: return taken
+  // A literal on the right of an append is its data item, read in place,
+  // with its length known (`literalPiece`).
+  literal = if appends: literalText(l, node.kids.get(1) ?: -1) else: null
+  kids = if literal is Bytes: [left_id] else: [left_id, node.kids.get(1) ?: -1]
+  operands = lowerOperands(mut l, f, kids)!
+  a = operands.get(0) ?: nothing()
+  if appends:
+    grow = appendsTo(l, id)
+    take = grow and takesBinding(l, facts, id, a)
+    right = if literal is Bytes:
+      literalPiece(mut l, literal)
+    else:
+      stringPiece(mut l, operands.get(1) ?: nothing())
+    appended = if take:
+      appendedInPlace(mut l, a, right, left == "Bytes")
+    else:
+      appendedText(mut l, facts, a, right, grow, left == "Bytes")
+    if take: now l.in_place = id
+    return settle(mut l, mark, appended)
+  b = operands.get(1) ?: nothing()
+  if op == "+":
+    pair = [stringPiece(mut l, a), stringPiece(mut l, b)]
+    return settle(mut l, mark, joined(mut l, facts, pair, plusCause(false)))
+  settle(mut l, mark, stringCompare(mut l, op, a, b))
+
+// `a op b` for the strings at `a` and `b`, `op` a comparison: by length,
+// then bytes, for `==` and `!=`; by the bytes, then length, for the order.
+// UTF-8's byte order is code point order.
+fn stringCompare(
+  mut l: Lowering
+  op: str
+  a_string: codegen.Operand
+  b_string: codegen.Operand
+) -> int:
+  v = now l.value()
+  if op != "==" and op != "!=":
+    a = stringPiece(mut l, a_string)
+    b = stringPiece(mut l, b_string)
+    now l.add(
+      codegen.Call(
+        dst: v
+        callee: l.helpers.add(compareHelper(), saturate)
+        args: [a.data, a.length, b.data, b.length]
+      )
+    )
+    now l.add(codegen.Compare(dst: v, op: op, a: v, b: codegen.Lit(value: 0)))
+    return v
+  // `==` and `!=` compare the lengths first, and only strings of the
+  // same length add their offsets (`textData`).
+  a_length = stringLength(mut l, a_string)
+  b_length = stringLength(mut l, b_string)
+  done = now l.fresh()
+  now l.add(codegen.Compare(dst: v, op: "==", a: a_length, b: b_length))
+  now l.add(codegen.Branch(cond: v, label: done, when: false))
+  // Two empty strings are equal, `v` 1 already: the helper takes a
+  // length of 1 or more (heap.lsc, `equalOps`).
+  now l.add(codegen.Branch(cond: a_length, label: done, when: false))
+  a_data = textData(mut l, a_string)
+  b_data = textData(mut l, b_string)
+  now l.add(
+    codegen.Call(
+      dst: v
+      callee: l.helpers.add(equalHelper(), saturate)
+      args: [a_data, b_data, a_length]
+    )
+  )
+  now l.add(codegen.Place(label: done))
+  if op == "!=": now l.add(codegen.Arith(dst: v, op: "^", a: v, b: codegen.Lit(value: 1)))
+  v
+
+// `a op b`, `op` a comparison, for values of type `ty`: strings by their
+// bytes, 128-bit integers by their words (lower_int128.lsc), `uint64`
+// unsigned, and the rest as 64-bit signed words, which holds every
+// narrower integer exactly.
+fn typedCompare(
+  mut l: Lowering
+  facts: TypeFacts
+  op: str
+  a: codegen.Operand
+  b: codegen.Operand
+  ty: int
+) -> codegen.Operand:
+  t = facts.env.info(ty)
+  if t.kind == "String": return stringCompare(mut l, op, a, b)
+  if isInt128Info(t): return int128Compare(mut l, facts, op, a, b, ty)
+  let machine = op
+  if t.kind == "int" and not t.signed and t.bits >= 64 and op != "==" and op != "!=":
+    now machine = op + "u"
+  v = now l.value()
+  now l.add(codegen.Compare(dst: v, op: machine, a: a, b: b))
+  v
+
+// `s.length()` of a String, Bytes or a list, and `x.text()` of a String,
+// an integer or a bool; null for another method.
+fn lowerSeqMethod(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  receiver_id = node.kids.get(0) ?: -1
+  receiver_ty = facts.types.get(receiver_id) ?: return null
+  k = kindOf(facts, receiver_ty)
+  m = node.text
+  sequence = k == "String" or k == "Bytes" or k == "List"
+  // `s.bytes().length()` of a String `s` that is not new is `s.length()`:
+  // both count bytes, and no `Bytes` is made, where one takes a reference
+  // and, for a String with an offset, copies its bytes (`textBytes`,
+  // lower_bytes.lsc). A new `s` gives its reference to the
+  // `Bytes`, which lets it go, so it keeps that path, as does `s?.bytes()`,
+  // whose receiver may be null.
+  // Only a String that lowering cannot make new takes it: a binding, a
+  // literal, or a field of one. A field of a new struct (`f().name`) or an
+  // element of a new list is not new to `freshIn` before it is lowered,
+  // but its value takes a reference of its own as its operand's pin ends
+  // (`ownResult`, lower_frees.lsc), which only the `Bytes` path lets go.
+  if m == "length" and k == "Bytes" and node.kids.length() == 1:
+    text = stringBytesReceiver(l, facts, receiver_id)
+    plain = (
+      (l.nodes.get(receiver_id) ?: noNode()).kind == "method"
+      and not l.given.has(receiver_id)
+      and not l.checked.callees.has(receiver_id)
+      and text >= 0
+      and cannotPin(l, text)
+    )
+    if plain and not freshIn(l, facts, text):
+      mark = l.values
+      s = lowerNode(mut l, f, text)!
+      now l.release(mark)
+      return stringLength(mut l, s)
+  if m == "length" and sequence and node.kids.length() == 1:
+    mark = l.values
+    s = lowerNode(mut l, f, receiver_id)!
+    now l.release(mark)
+    if k == "String": return stringLength(mut l, s)
+    if k == "Bytes": return stringLength(mut l, s)
+    v = now l.value()
+    now l.add(codegen.Load(dst: v, addr: s, offset: 8, width: 8, signed: false))
+    return v
+  textual = k == "String" or k == "int" or k == "bool" or k == "float"
+  if m == "text" and textual and node.kids.length() == 1:
+    mark = l.values
+    value = lowerNode(mut l, f, receiver_id)!
+    if k == "String": return value
+    return settle(mut l, mark, joined(mut l, facts, pieces(mut l, facts, value, receiver_ty)!))
+  null
+
+// Whether node `id` is a binding, a string literal, or a field of one,
+// whose lowering pins nothing and so gives no value a reference of its own.
+fn cannotPin(l: Lowering, id: int) -> bool:
+  node = l.nodes.get(id) ?: return false
+  if node.kind == "name" or node.kind == "string": return true
+  if node.kind == "field": return cannotPin(l, node.kids.get(0) ?: -1)
+  false
+
+// `print(x)` of a String, a float, a `uint64`, which `PrintInt` would
+// print signed, a 128-bit integer, which it cannot hold, or a value whose
+// form lower_show.lsc writes; null for what `lowerPrint` prints itself.
+fn lowerTypedPrint(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  arg: int
+) -> codegen.Operand | codegen.CodegenError | null:
+  if l.strings.has(arg): return null
+  ty = facts.types.get(arg) ?: return null
+  if printsForm(facts, ty): return printForm(mut l, f, facts, arg)
+  t = facts.env.info(ty)
+  string = t.kind == "String"
+  wide_unsigned = t.kind == "int" and not t.signed and t.bits >= 64
+  if not string and not wide_unsigned and not isInt128Info(t) and t.kind != "float": return null
+  mark = l.values
+  value = lowerNode(mut l, f, arg)!
+  p = piece(mut l, facts, value, ty)!
+  now l.add(codegen.PrintBytes(addr: p.data, length: p.length))
+  now l.release(mark)
+  nothing()
+
+// A String method that the strings runtime
+// unit does (units.lsc): the export, and
+// the `kind` it takes, or -1 for none.
+struct TextCall:
+  symbol: str
+  kind: int
+
+fn textCallOf(method: str) -> TextCall | null:
+  find = "lsc_string_find"
+  list = "lsc_string_list"
+  transform = "lsc_string_transform"
+  if:
+    | method == "slice": TextCall(symbol: "lsc_string_slice", kind: -1)
+    | method == "replace": TextCall(symbol: "lsc_string_replace", kind: -1)
+    | method == "indexOf": TextCall(symbol: find, kind: 0)
+    | method == "startsWith": TextCall(symbol: find, kind: 1)
+    | method == "endsWith": TextCall(symbol: find, kind: 2)
+    | method == "contains": TextCall(symbol: find, kind: 3)
+    | method == "lastIndexOf": TextCall(symbol: find, kind: 4)
+    | method == "split": TextCall(symbol: list, kind: 0)
+    | method == "chars": TextCall(symbol: "lsc_string_chars", kind: -1)
+    | method == "graphemes": TextCall(symbol: list, kind: 2)
+    | method == "lower": TextCall(symbol: transform, kind: 0)
+    | method == "upper": TextCall(symbol: transform, kind: 1)
+    | method == "nfc": TextCall(symbol: transform, kind: 2)
+    | method == "nfd": TextCall(symbol: transform, kind: 3)
+    // A call of its own, whose ASCII walks take no dispatch through the
+    // transforms (runtime/strings.lsc, `stringTrim`).
+    | method == "trim":
+      TextCall(symbol: "lsc_string_trim", kind: 0)
+    | method == "trimStart": TextCall(symbol: "lsc_string_trim", kind: 1)
+    | method == "trimEnd": TextCall(symbol: "lsc_string_trim", kind: 2)
+    // Stdlib S2-07's: the parser names `s.indexOf(t, from: n)` and
+    // `s.split(sep, limit: n)` `$indexOf:from` and `$split:limit`.
+    | method == "$indexOf:from":
+      TextCall(symbol: "lsc_string_find_from", kind: -1)
+    | method == "$split:limit": TextCall(symbol: "lsc_string_split_limit", kind: -1)
+    | method == "lines": TextCall(symbol: list, kind: 4)
+    | method == "fields": TextCall(symbol: list, kind: 5)
+    | method == "codePoints": TextCall(symbol: "lsc_string_code_points", kind: -1)
+    | method == "stripPrefix": TextCall(symbol: "lsc_string_strip", kind: 0)
+    | method == "stripSuffix": TextCall(symbol: "lsc_string_strip", kind: 1)
+    | method == "cut": TextCall(symbol: "lsc_string_cut", kind: -1)
+    | method == "tryConcat": TextCall(symbol: "lsc_string_try_concat", kind: -1)
+    // `takeChars(n)` is
+    // `sliceChars(0, n)`.
+    | method == "takeBytes":
+      TextCall(symbol: "lsc_string_take_bytes", kind: -1)
+    | method == "repeat": TextCall(symbol: "lsc_string_repeat", kind: -1)
+    | method == "charCount": TextCall(symbol: "lsc_string_char_count", kind: -1)
+    // The UTF-16 units, counted in place.
+    | method == "utf16Count":
+      TextCall(symbol: "lsc_string_utf16_count", kind: -1)
+    | method == "takeChars" or method == "sliceChars":
+      TextCall(symbol: "lsc_string_slice_chars", kind: -1)
+    | method == "lastChar": TextCall(symbol: "lsc_string_last_char", kind: -1)
+    // (runtime/strings.lsc, `stringCompact`): Compact returns
+    // the empty text with no block for empty input; otherwise it retains a
+    // whole text starting at offset 0, or at the build's offset after the
+    // canary under --text-offset, and ending at the buffer's used length,
+    // and copies other texts.
+    | method == "compact":
+      TextCall(symbol: "lsc_string_compact", kind: -1)
+    | else: null
+
+// The strings unit's export that method call `node` makes, if it makes
+// one: a method of a `String` that `textCallOf` names, or one of S1-19's
+// searches and `split` of a `Bytes`, whose 16 bytes the unit reads as a
+// String's. Its `split` is kind 3, whose
+// empty separator gives each byte alone.
+fn textCallAt(facts: TypeFacts, nodes: List<Node>, node: Node) -> TextCall | null:
+  receiver_ty = methodReceiverType(facts, node) ?: return null
+  k = kindOf(facts, receiver_ty)
+  if k == "Bytes":
+    m = node.text
+    if m == "split": return TextCall(symbol: "lsc_string_list", kind: 3)
+    // `b.indexOf(needle, from: n)`: at any byte, not only where a code
+    // point starts, as a String's `lsc_string_find_from` searches.
+    if m == "$indexOf:from":
+      return TextCall(symbol: "lsc_string_find_bytes_from", kind: -1)
+    if not searchesBytes(m): return null
+    return textCallOf(m)
+  if k != "String": return null
+  textCallOf(node.text)
+
+// Whether method call `id`, or a `?.` call's value where it is not null,
+// is a new String, whose reference moves to the place it fills
+// (lower_lists.lsc, `isFresh`): `text` of an integer, a bool or a float
+// (`lowerSeqMethod`), a number's labeled `text`, or a strings unit's export
+// that gives a text with a reference of its own, a copy (`lower`) or a
+// share of its receiver's buffer (`slice`, `trim`: runtime/strings.lsc,
+// `partOf`), or makes a list of them, `split` and the rest
+// (`lowerTextMethod`), or a list's `join` (`listJoin`). `text` of a
+// String gives the String, and `s.to(String in lo..hi)` gives `s`
+// (`stringTo`). The searches, `charCount` and `utf16Count` give a number.
+fn makesText(l: Lowering, facts: TypeFacts | null, id: int) -> bool:
+  if facts is null: return false
+  node = l.nodes.get(id) ?: return false
+  if node.kind != "method" and node.kind != "optional-method-call": return false
+  if l.checked.callees.has(id): return false
+  receiver = kindOf(facts, methodReceiverType(facts, node) ?: tyNever())
+  if node.text == "text" and node.kids.length() == 1:
+    return receiver == "int" or receiver == "bool" or receiver == "float"
+  // S1-08's labeled `text` (lower_floats.lsc, `textFormat`).
+  if node.text.startsWith("$text:"):
+    return receiver == "int" or receiver == "float"
+  // `c.codePointText()` of an integer: a String with a reference of its
+  // own, or an ASCII one's static text (lower_typed.lsc,
+  // `lowerCodePointText`), as `s.chars()` gives them.
+  if node.text == "codePointText" and node.kids.length() == 1:
+    return receiver == "int"
+  // `xs.join(sep)` of a list (`listJoinCall`) gives a String in a buffer
+  // that `listJoin` makes with one reference (lower_list_methods.lsc), or,
+  // for a `List<never>`, a literal's, which no release frees. Before, it
+  // was not new, so the place it filled retained it and no reader released
+  // it: every join leaked its String, 1 block a call (our
+  // probes, Nov 13 2026; frees-new-string-inputs.lsc).
+  if listJoinCall(l, facts, id, node):
+    return true
+  call = textCallAt(facts, l.nodes, node) ?: return false
+  counts = call.symbol == "lsc_string_char_count" or call.symbol == "lsc_string_utf16_count"
+  searches = (
+    call.symbol == "lsc_string_find"
+    or call.symbol == "lsc_string_find_from"
+    or call.symbol == "lsc_string_find_bytes_from"
+  )
+  not searches and not counts
+
+// The type of method call `node`'s receiver, as the method reads it: an
+// optional call's without null. Null for another node.
+fn methodReceiverType(facts: TypeFacts, node: Node) -> int | null:
+  ty = facts.types.get(node.kids.get(0) ?: -1) ?: return null
+  if node.kind == "method": return ty
+  if node.kind == "optional-method-call": return nonNull(facts.env, ty)
+  null
+
+// `s.to(String in lo..hi)`: `s` when its length in bytes is in lo..hi,
+// else null, as the Rust lsc's `Method::StringTo` checks it. The bounds
+// are the range of the result's String member.
+fn stringTo(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  ty = facts.types.get(id) ?: tyNever()
+  let range = rangeEmpty()
+  for part in facts.env.parts(ty):
+    if kindOf(facts, part.ty) == "String": now range = part.range
+  lo = (range.min() ?: boundZero()).toInt() ?: 0
+  hi = (range.max() ?: boundOf(2147483647)).toInt() ?: 2147483647
+  s = lowerNode(mut l, f, node.kids.get(0) ?: -1)!
+  out = now l.value()
+  absent = now l.fresh()
+  end = now l.fresh()
+  length = stringLength(mut l, s)
+  test = compared(mut l, "<u", length, lit(lo))
+  now l.add(codegen.Branch(cond: test, label: absent, when: true))
+  now l.add(codegen.Compare(dst: test, op: ">u", a: length, b: lit(hi)))
+  now l.add(codegen.Branch(cond: test, label: absent, when: true))
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, s, tyString(), ty)!))
+  now l.release(out.add(1, saturate))
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: absent))
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  now l.add(codegen.Place(label: end))
+  settle(mut l, mark, out)
+
+// `s.slice(from, to)`, `s.indexOf(t)`, `s.split(t)`, `s.lower()` and the
+// rest: a call of the strings unit's export. Each String goes by the
+// address of its 16 bytes, and one that the export makes goes to `out`, a
+// zeroed area of its own. And `s.to(String in lo..hi)`, which needs no
+// call (`stringTo`).
+fn lowerTextMethod(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  if node.text == "to" and node.kids.length() == 2:
+    receiver_ty = methodReceiverType(facts, node) ?: return null
+    if kindOf(facts, receiver_ty) == "String": return stringTo(mut l, f, facts, id, node)
+  // A program's own function called in method syntax on a String with no
+  // built-in method of its name (typer.lsc, `ownFunctionOrder`).
+  if l.checked.callees.has(id):
+    return null
+  affix = literalAffix(mut l, f, facts, node)
+  if affix is codegen.CodegenError: return affix
+  if affix is int: return affix
+  if affix is codegen.Lit: return affix
+  call = textCallAt(facts, l.nodes, node) ?: return null
+  callee = (
+    l.exports.get(call.symbol)
+    ?: return codegen.missing(f'the runtime export `${call.symbol}`')
+  )
+  mark = l.values
+  ty = facts.types.get(id) ?: tyNever()
+  m = node.text
+  operands = lowerOperands(mut l, f, node.kids)!
+  source = operands.get(0) ?: nothing()
+  first = operands.get(1) ?: codegen.Lit(value: 0)
+  let second = operands.get(2) ?: nothing()
+  // S2-07: `s.slice(from)` ends at `s`'s length.
+  if m == "slice" and node.kids.length() == 2:
+    now second = stringLength(mut l, source)
+  // `s.takeChars(n)` is `s.sliceChars(0, n)`.
+  let from = first
+  if m == "takeChars":
+    now from = lit(0)
+    now second = first
+  // `s.repeat(n)` past 2147483647 bytes stops the program with a line that
+  // says why: `n` may come from input. A negative `n` counts as
+  // 0, so it gives "", as the runtime's `lsc_string_repeat` and
+  // node give it: before, one so far below 0 that its
+  // product with the length wrapped past 2147483647 stopped it.
+  if call.symbol == "lsc_string_repeat":
+    length = stringLength(mut l, source)
+    some = compared(mut l, "!=", length, lit(0))
+    many = compared(mut l, ">", first, lit(2147483647))
+    negative = compared(mut l, "<", first, lit(0))
+    empty = computed(mut l, "|", many, negative)
+    capped = now l.value()
+    now l.add(codegen.Select(dst: capped, cond: empty, a: lit(0), b: first))
+    total = computed(mut l, "*", length, capped)
+    long = compared(mut l, ">", total, lit(2147483647))
+    past = computed(mut l, "|", many, long)
+    refused = computed(mut l, "&", some, past)
+    stopWithLine(mut l, refused, "String.repeat: the result would be longer than 2147483647 bytes")
+  // `s.cut(sep)`'s two Strings go to a pair's area, as the tuple lays
+  // them out; every other result String or List to a String's.
+  let made = tyString()
+  if m == "cut":
+    for part in facts.env.parts(ty):
+      if kindOf(facts, part.ty) == "tuple": now made = part.ty
+  out = areaFor(mut l, facts, made)
+  kind = codegen.Lit(value: call.kind)
+  args = if call.symbol:
+    | == "lsc_string_chars": [out, source]
+    | == "lsc_string_slice": [out, source, first, second]
+    | == "lsc_string_replace": [out, source, first, second]
+    | == "lsc_string_find": [source, first, kind]
+    | == "lsc_string_list": [out, source, first, kind]
+    | == "lsc_string_find_from": [source, first, second]
+    | == "lsc_string_find_bytes_from": [source, first, second]
+    | == "lsc_string_split_limit": [out, source, first, second]
+    | == "lsc_string_code_points": [out, source]
+    | == "lsc_string_strip": [out, source, first, kind]
+    | == "lsc_string_cut": [out, source, first]
+    | == "lsc_string_try_concat": [out, source, first]
+    | == "lsc_string_take_bytes": [out, source, first]
+    | == "lsc_string_repeat": [out, source, first]
+    | == "lsc_string_char_count": [source]
+    | == "lsc_string_utf16_count": [source]
+    | == "lsc_string_slice_chars": [out, source, from, second]
+    | == "lsc_string_last_char": [out, source]
+    | == "lsc_string_compact": [out, source]
+    | else: [out, source, kind]
+  result = now l.value()
+  now l.add(codegen.Call(dst: result, callee: callee, args: args))
+  // Each of the three makes a list with the strings unit's drop callback,
+  // which lsc2's heap does not run (heap.lsc, `releaseFrontOps`):
+  // unadopted, a limited split's list and its pieces were never freed.
+  // `adoptTextList` drops the callback.
+  if (
+    call.symbol == "lsc_string_list"
+    or call.symbol == "lsc_string_split_limit"
+    or call.symbol == "lsc_string_chars"
+  ):
+    adoptTextList(mut l, facts, out, tyString())
+  if m == "contains" or m == "startsWith" or m == "endsWith":
+    found = now l.value()
+    now l.add(codegen.Compare(dst: found, op: "!=", a: result, b: codegen.Lit(value: 0)))
+    return settle(mut l, mark, found)
+  // `s.charCount()` and `s.utf16Count()` are the count the call gives.
+  if m == "charCount" or m == "utf16Count":
+    return settle(mut l, mark, result)
+  // `slice`, `stripPrefix`, `stripSuffix`, `cut` and `lastChar` give 0 for
+  // none.
+  zero_none = ["slice", "stripPrefix", "stripSuffix", "cut", "lastChar", "tryConcat"].contains(m)
+  searches = m == "indexOf" or m == "lastIndexOf" or m == "$indexOf:from"
+  if not zero_none and not searches: return settle(mut l, mark, out)
+  // A result or null: `slice` gives 0 for a bound out of range or inside a
+  // code point, and the searches a negative index for none.
+  v = now l.value()
+  absent = now l.fresh()
+  end = now l.fresh()
+  missing = now l.value()
+  if zero_none:
+    now l.add(codegen.Compare(dst: missing, op: "==", a: result, b: codegen.Lit(value: 0)))
+  else:
+    now l.add(codegen.Compare(dst: missing, op: "<", a: result, b: codegen.Lit(value: 0)))
+  now l.add(codegen.Branch(cond: missing, label: absent, when: true))
+  present = if zero_none:
+    coerce(mut l, facts, out, made, ty)!
+  else:
+    coerce(mut l, facts, result, tyInt(), ty)!
+  now l.add(codegen.Copy(dst: v, src: present))
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: absent))
+  now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  now l.add(codegen.Place(label: end))
+  settle(mut l, mark, v)
+
+// The longest literal `literalAffix` compares inline: four words, so a
+// site's code stays short. A longer one calls the strings unit.
+fn affixLimit() -> int:
+  32
+
+// One load of `literalAffix`'s: `width` bytes at `offset` into the
+// literal.
+struct AffixLoad:
+  offset: int
+  width: int
+
+// The loads that cover a literal of `n` bytes, 1 to `affixLimit()`: each
+// word of 8, then, for a tail, the last 8 bytes again, overlapping the
+// word before. Under 8 bytes, the widest load of 4, 2 or 1 bytes that
+// fits, and, if bytes are left, the same width again at the end. No load
+// reads a byte outside the `n`.
+fn affixLoads(n: int) -> List<AffixLoad>:
+  mut out: List<AffixLoad> = []
+  if n >= 8:
+    let at = 0
+    while at.add(8, saturate) <= n:
+      now out.push(AffixLoad(offset: at, width: 8))
+      now at = at.add(8, saturate)
+    if at < n: now out.push(AffixLoad(offset: n.sub(8, saturate), width: 8))
+    return out
+  width = if n >= 4: 4 elif n >= 2: 2 else: 1
+  now out.push(AffixLoad(offset: 0, width: width))
+  if n > width: now out.push(AffixLoad(offset: n.sub(width, saturate), width: width))
+  out
+
+// The `width` bytes of `text` at `at` as the zero-extending load of them
+// gives them on a little-endian target: the first byte lowest.
+fn affixWord(text: Bytes, at: int, width: int) -> int:
+  let v = 0
+  let i = width.sub(1, saturate)
+  while i >= 0:
+    b = text.get(at.add(i, saturate)) ?: 0
+    now v = v.shiftLeft(8, wrap).bitOr(int(b))
+    now i = i.sub(1, saturate)
+  v
+
+// The literal of `s.startsWith("...")` or `s.endsWith("...")`, method
+// call `node` of `nodes`, where `s` is a String and the literal is at
+// most `affixLimit()` bytes: the calls `literalAffix` compares inline.
+// Null for any other node. units.lsc's `stringsTextCalls` asks it too,
+// so a program whose only finds are these links no `lsc_string_find`.
+fn inlineAffixText(facts: TypeFacts, nodes: List<Node>, node: Node) -> Bytes | null:
+  m = node.text
+  // `lowerTextMethod` sees only "method" nodes: `lowerOptionalCall`
+  // (lower_typed.lsc) lowers a `?.` call's present branch as one, so the
+  // non-null side of `maybe?.startsWith("...")` takes this path too.
+  if node.kids.length() != 2:
+    return null
+  if m != "startsWith" and m != "endsWith": return null
+  receiver_ty = methodReceiverType(facts, node) ?: return null
+  if kindOf(facts, receiver_ty) != "String": return null
+  needle = nodes.get(node.kids.get(1) ?: -1) ?: return null
+  if needle.kind != "string": return null
+  text = needle.data
+  if text.length() > affixLimit(): return null
+  text
+
+// `s.startsWith("...")` and `s.endsWith("...")` of a String with a literal
+// of at most `affixLimit()` bytes (`inlineAffixText`), with no call: false
+// when `s` is shorter than the literal, else the literal's bytes, as
+// constant words, against `s`'s first or last bytes (`affixLoads`). The
+// bytes compare exactly, as `lsc_string_find`'s kinds 1 and 2 do, and the
+// empty literal is true. bench/efficiency/testrunner_affected's
+// `line.startsWith("import ")` spent about 117 instructions a call in the
+// strings unit's two functions (Nov 15). Null for any other call, which
+// `lowerTextMethod` makes as before.
+fn literalAffix(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  m = node.text
+  text = inlineAffixText(facts, l.nodes, node) ?: return null
+  n = text.length()
+  mark = l.values
+  s = (lowerOperands(mut l, f, [node.kids.get(0) ?: -1])!).get(0) ?: nothing()
+  if n == 0: return settle(mut l, mark, lit(1))
+  out = now l.value()
+  done = now l.fresh()
+  now l.add(codegen.Copy(dst: out, src: lit(0)))
+  length = stringLength(mut l, s)
+  short = compared(mut l, "<u", length, lit(n))
+  now l.add(codegen.Branch(cond: short, label: done, when: true))
+  // The bytes' start less the header, which each load's offset adds back
+  // (`textDataLessHeader`); for `endsWith`, the end's less the literal's
+  // length.
+  data = textDataLessHeader(mut l, s)
+  let base = headerBytes()
+  if m == "endsWith":
+    now l.add(codegen.Arith(dst: data, op: "+", a: data, b: length))
+    now base = base.sub(n, saturate)
+  word = now l.value()
+  for load in affixLoads(n):
+    now l.add(
+      codegen.Load(
+        dst: word
+        addr: data
+        offset: base.add(load.offset, saturate)
+        width: load.width
+        signed: false
+      )
+    )
+    differ = compared(mut l, "!=", word, lit(affixWord(text, load.offset, load.width)))
+    now l.add(codegen.Branch(cond: differ, label: done, when: true))
+  now l.add(codegen.Copy(dst: out, src: lit(1)))
+  now l.add(codegen.Place(label: done))
+  settle(mut l, mark, out)
+
+// The list of strings at `list`, which the strings unit or the io unit
+// made (`adoptListed`, lower_io.lsc), as one of lsc2's own: without the
+// unit's drop callback, which the stopgap heap does not run (heap.lsc,
+// `releaseOps`), and with `drops.T`, which releases each String as the
+// buffer is freed (`setDrops`, lower_lists.lsc) through heap.lsc's
+// `dropBlocks` (lower_frees.lsc, `lowerDrops`). Each element is an
+// `item`: a String, or `fs.listRaw`'s `Bytes` (L2.4).
+fn adoptTextList(mut l: Lowering, facts: TypeFacts, list: codegen.Operand, item: int):
+  if not l.frees: return
+  mark = l.values
+  skip = now l.fresh()
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: list, offset: 0, width: 8, signed: false))
+  absent = compared(mut l, "==", buffer, lit(0))
+  now l.add(codegen.Branch(cond: absent, label: skip, when: true))
+  now l.add(codegen.Store(addr: buffer, offset: 24, value: lit(0), width: 8))
+  setDrops(mut l, facts, buffer, item)
+  now l.add(codegen.Place(label: skip))
+  now l.release(mark)
+
+// `a + b` for the strings or the `Bytes` at `a` and `b`. Where `a` is the
+// last string made in its buffer and the buffer has room for `b`, `b`'s
+// bytes go in place after `a`'s, and the result counts the buffer once
+// more: its used length, `a`'s end (`a`'s offset plus its length), becomes that end plus `b`'s length in one atomic step, so
+// another string that ends where `a` ends copies instead, as does one that
+// ends before the buffer's used bytes do, and a literal's buffer has no
+// room. The result keeps `a`'s offset. A string reads only its own length's bytes, so no other
+// holder sees them. Where `unique`, for `Bytes`, the buffer is also `a`'s
+// alone (one reference), as the Rust lsc's `lsc.concat_owned` copies a
+// shared one (runtime/sequences.lsc). A String's chain, such as
+// `now s = s + a + b`, so appends in place, though its first `+`'s result
+// shares `s`'s buffer. A data item (`dataCount`, heap.lsc) takes no bytes,
+// as if it had no room: the runtime's io texts have room, and each error
+// that `fail` makes (runtime/io.lsc) reads its text's length from the
+// header. Else a new buffer holds both. Before rounding, a new buffer
+// requests the sum unless `grow` reaches `full`; that path requests room
+// for twice the lesser of `a`'s buffer and twice `a`'s length, or for the
+// sum if more. Static String buffers
+// reach `full` even when the append would fit. Shared `Bytes` and a
+// failed used-length CAS go directly to `copy`. `grow` is `appendsTo`;
+// its doubling grows a String as `concat_owned` does. Either room is
+// then raised to all the bytes its block holds (`blockRoom`), up
+// to 15 more. A shared buffer that grew would double at each append.
+//
+// This is the copy-on-write step of a leaf buffer, a String's or a
+// `Bytes`', for `+`: its bytes hold
+// no buffer, so a copy has nothing to retain, and it never lets go of
+// `a`'s buffer. A `Bytes` push or index write is a list's step
+// (lower_lists.lsc, `unshareList`), and the bytes unit's edits are its
+// own (runtime/sequences.lsc, `uniqueWith`).
+//
+// An append that takes its binding's buffer (`takesBinding`), as in
+// `now s = s + x`, is `appendedInPlace`'s, not this. `right` is `b`'s
+// bytes: a literal's are its data item, of a known length
+// (`literalPiece`).
+fn appendedText(
+  mut l: Lowering
+  facts: TypeFacts
+  a: codegen.Operand
+  right: TextPart
+  grow: bool
+  unique: bool
+) -> codegen.Operand:
+  // `a`'s buffer, offset and length (`stringPiece`): its
+  // bytes start `offset` bytes into the buffer's data and end at its
+  // `end`, the offset plus its length. A `Bytes`' offset is always 0.
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: a, offset: 0, width: 8, signed: false))
+  offset = now l.value()
+  now l.add(codegen.Load(dst: offset, addr: a, offset: 12, width: 4, signed: false))
+  data = temp(mut l, "+", buffer, offset)
+  now l.add(codegen.Arith(dst: data, op: "+", a: data, b: lit(headerBytes())))
+  left = TextPart(data: data, length: stringLength(mut l, a))
+  total = temp(mut l, "+", left.length, right.length)
+  // A sum past the longest String or `Bytes`, 2^31 - 1 bytes, stops the
+  // program before any allocation, with a line that names it, as
+  // `s.repeat(n)`'s stop does (`plusCause`).
+  stopUnlessNamed(mut l, total, lit(2147483647), plusCause(unique))
+  // The buffer's used length after an append in place: `a`'s end plus
+  // `b`'s length.
+  used = temp(mut l, "+", total, offset)
+  v = areaFor(mut l, facts, tyString())
+  copy = now l.fresh()
+  full = if grow: now l.fresh() else: copy
+  done = now l.fresh()
+  check = now l.value()
+  room = now l.value()
+  now l.add(codegen.Copy(dst: room, src: total))
+  now l.add(codegen.Branch(cond: buffer, label: copy, when: false))
+  // The count, with an acquire load, as the runtime's uniqueness tests
+  // read it (runtime/sequences.lsc, `lsc.unique`): `Bytes` appends in
+  // place where it is 1, after the last read by a thread that just let
+  // go of the buffer.
+  now l.add(codegen.LoadAcquire(dst: check, addr: buffer, width: 8))
+  if unique:
+    now l.add(codegen.Compare(dst: check, op: "!=", a: check, b: lit(1)))
+    now l.add(codegen.Branch(cond: check, label: copy, when: true))
+  else:
+    now l.add(codegen.Compare(dst: check, op: "<u", a: check, b: lit(dataCount())))
+    now l.add(codegen.Branch(cond: check, label: full, when: false))
+  // Room past `a`'s end, as above; and only the text that ends where the
+  // buffer's used bytes end appends in place: the swap expects `a`'s end,
+  // its offset plus its length, and sets `used`.
+  now l.add(codegen.Load(dst: check, addr: buffer, offset: 8, width: 8, signed: false))
+  now l.add(codegen.Arith(dst: check, op: "-", a: check, b: offset))
+  now l.add(codegen.Compare(dst: check, op: "<u", a: check, b: total))
+  now l.add(codegen.Branch(cond: check, label: full, when: true))
+  ends = temp(mut l, "+", offset, left.length)
+  length = temp(mut l, "+", buffer, lit(32))
+  now l.add(codegen.CompareSwap(dst: check, addr: length, expected: ends, new: used, width: 8))
+  now l.add(codegen.Branch(cond: check, label: copy, when: false))
+  after = temp(mut l, "+", left.data, left.length)
+  now l.add(codegen.CopyBytes(to: after, from: right.data, bytes: right.length))
+  // The value holds a reference of its own, as a new one does: `a`'s
+  // offset, and the sum as its length.
+  countBuffer(mut l, buffer, 1)
+  now l.add(codegen.Store(addr: v, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 8, value: total, width: 4))
+  now l.add(codegen.Store(addr: v, offset: 12, value: offset, width: 4))
+  now l.add(codegen.Jump(label: done))
+  if grow:
+    // The `full` path requests growth capacity: twice the lesser of `a`'s
+    // buffer and twice `a`'s length, or the sum if more, so a piece
+    // grows from its own length, not its whole text's block: a line
+    // of a 1 GB file grows to a few times the line.
+    // It handles insufficient room and static String buffers.
+    now l.add(codegen.Place(label: full))
+    now l.add(codegen.Load(dst: check, addr: buffer, offset: 8, width: 8, signed: false))
+    own = temp(mut l, "+", left.length, left.length)
+    less = compared(mut l, "<u", own, check)
+    now l.add(codegen.Select(dst: check, cond: less, a: own, b: check))
+    now l.add(codegen.Arith(dst: check, op: "+", a: check, b: check))
+    more = now l.value()
+    now l.add(codegen.Compare(dst: more, op: ">u", a: check, b: total))
+    now l.add(codegen.Select(dst: room, cond: more, a: check, b: total))
+  // A new buffer: `a`'s bytes, then `b`'s. The copy path rounds room with
+  // blockRoom, then offsetBuffer, for a `Bytes` too;
+  // offsetBuffer adds the test offset after rounding.
+  now l.add(codegen.Place(label: copy))
+  blockRoom(mut l, room)
+  made = offsetBuffer(mut l, room, total)
+  at = made.data
+  now l.add(codegen.CopyBytes(to: at, from: left.data, bytes: left.length))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: left.length))
+  now l.add(codegen.CopyBytes(to: at, from: right.data, bytes: right.length))
+  now l.add(codegen.Store(addr: v, offset: 0, value: made.buffer, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 8, value: made.word, width: 8))
+  now l.add(codegen.Place(label: done))
+  v
+
+// `a + b` where it takes its binding's buffer (`takesBinding`), as in
+// `now s = s + x`: `a` is the place of the binding that the `now` sets,
+// and the result is written there, in place. A buffer that `a` alone
+// holds (count 1) with room past `a`'s end takes `b`'s bytes there, its
+// used length becomes that end plus `b`'s length and `a`'s length the
+// sum, with plain stores, whatever the used length was. No other value
+// holds the buffer, so nothing reads the used length or the bytes past
+// `a`'s length, and no atomic step is needed: an append in a loop costs
+// no locked update, where it took three (bench/efficiency/concat.lsc,
+// 3.5 times Rust's `push_str` on Nov 13), and the length stays in `a`'s
+// place, with no copy through a new value and back. A sum past the
+// longest String or `Bytes` stops first, with `plusCause`'s line
+// (`stopUnlessNamed`). Every other case is one call of `appendRest`
+// (heap.lsc, `appendRestHelper`; `appendRestOps`), which writes the result into `a`'s place and, where it
+// makes a new buffer, lets go of `a`'s reference to the old one. Either way the `now` has
+// nothing left to do (`Lowering.in_place`).
+//
+// Nothing but `a`, the binding's place, and the function's own values is
+// live across that call, so the fast path's temporaries need no
+// callee-saved register, and a loop's own values, such as its counter,
+// keep theirs: with the slow paths inline, their temporaries were live
+// into the calls of `alloc` and `extend`, took the callee-saved registers, and the
+// loop's counter and `s`'s place went to the frame
+// (bench/efficiency/concat.lsc, 1.61 times Rust's time, Nov 14). No new
+// value's area is made: the helper writes `a`'s place itself.
+fn appendedInPlace(
+  mut l: Lowering
+  a: codegen.Operand
+  right: TextPart
+  unique: bool
+) -> codegen.Operand:
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: a, offset: 0, width: 8, signed: false))
+  offset = now l.value()
+  now l.add(codegen.Load(dst: offset, addr: a, offset: 12, width: 4, signed: false))
+  length = stringLength(mut l, a)
+  total = temp(mut l, "+", length, right.length)
+  rest = now l.fresh()
+  placed = now l.fresh()
+  // A sum past the longest String or `Bytes` stops with `appendedText`'s
+  // line, before any allocation or copy (`stopUnlessNamed`).
+  stopUnlessNamed(mut l, total, lit(2147483647), plusCause(unique))
+  now l.add(codegen.Branch(cond: buffer, label: rest, when: false))
+  // The count, with an acquire load, as above: only a count of 1, `a`'s
+  // own reference, appends here.
+  check = now l.value()
+  now l.add(codegen.LoadAcquire(dst: check, addr: buffer, width: 8))
+  alone = compared(mut l, "==", check, lit(1))
+  now l.add(codegen.Branch(cond: alone, label: rest, when: false))
+  // Room when the capacity less `a`'s offset holds the sum; the used
+  // length becomes `a`'s end plus `b`'s length, whatever it was.
+  space = now l.value()
+  now l.add(codegen.Load(dst: space, addr: buffer, offset: 8, width: 8, signed: false))
+  now l.add(codegen.Arith(dst: space, op: "-", a: space, b: offset))
+  short = compared(mut l, "<u", space, total)
+  now l.add(codegen.Branch(cond: short, label: rest, when: true))
+  end = temp(mut l, "+", buffer, offset)
+  now l.add(codegen.Arith(dst: end, op: "+", a: end, b: length))
+  now l.add(codegen.Arith(dst: end, op: "+", a: end, b: lit(headerBytes())))
+  now l.add(codegen.CopyBytes(to: end, from: right.data, bytes: right.length))
+  used = temp(mut l, "+", total, offset)
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: used, width: 8))
+  // The low half of `a`'s second word, its length; its offset stays.
+  now l.add(codegen.Store(addr: a, offset: 8, value: total, width: 4))
+  now l.add(codegen.Jump(label: placed))
+  now l.add(codegen.Place(label: rest))
+  done = now l.value()
+  flag = if unique: 1 else: 0
+  now l.add(
+    codegen.Call(
+      dst: done
+      callee: l.helpers.add(appendRestHelper(), saturate)
+      args: [a, right.data, right.length, lit(flag)]
+    )
+  )
+  now l.add(codegen.Place(label: placed))
+  a
+
+// The line of `a + b`'s stop past the longest String, or `Bytes` where
+// `bytes`.
+fn plusCause(bytes: bool) -> str:
+  if bytes: return "Bytes +: the result would be longer than 2147483647 bytes"
+  "String +: the result would be longer than 2147483647 bytes"
+
+// A chain of String appends that takes its place (`chainTakes`): `first`,
+// the node of the place's read, the chain's first operand, and `pieces`,
+// the nodes of the later operands, left to right.
+struct AppendChain:
+  first: int
+  pieces: List<int>
+
+// Whether `+` node `id` is the whole value of a `now` that sets a String
+// binding or a String field of one, as `now p = p + a + b` or
+// `now self.output = self.output + ",\"" + key + "\":"`, and the
+// chain's first operand reads that place, so the chain may take the place:
+// its pieces go past the
+// place's end with plain stores where its buffer is its alone and has
+// room, as `appendedInPlace`'s one piece does, or through `appendRest`
+// one piece at a time (`appendedChain`). The place's value is moved, not
+// retained: nothing is let go after the store. `now s = s + x` alone, on
+// a binding, stays `appendedInPlace`'s (`appendTakes`). Null for any
+// other `+`, which lowers each `+` as before.
+//
+// It refuses, and the chain lowers as before, unless every later operand
+// is a literal, a binding or a field path of a binding other than the
+// place's, read as a String, or a builtin text that `chainBuiltinText`
+// takes, which may read the place. Such a piece cannot stop the task, wait,
+// bubble (`!`) or write the place, so evaluating the pieces before the
+// place (step 1) changes nothing, and the place is never left empty. A
+// piece that writes the place or its root, as `now self.m()` or a `mut`
+// argument, must keep today's lowering; a piece
+// that reads it, as `p.output + p.output`, `s + "a" + s` or a call, may
+// take the place with its own reference, but this pass keeps it
+// on today's lowering too, where the in-place design releases the old
+// value after the store; only a builtin text such as
+// `p.length().text()`, which holds no reference to the place's buffer,
+// takes it (`chainBuiltinText`). A binding may not be borrowed from the place:
+// a `let` binding or a struct that a field assignment changes is never
+// borrowed (lower_moves.lsc, `borrowsBinding`). A field's place must be
+// a struct's field all the way down from its binding (`pathRoot`), with no
+// narrowing, in a binding that the function owns or a parameter it takes
+// `mut`, with no field taken out (stop_takes.lsc), outside a service, a
+// kernel, a generator and a region. Off under
+// `LSC_APPEND_CHAINS=off` (lower.lsc, `appendChainsWanted`).
+fn chainTakes(l: Lowering, facts: TypeFacts, id: int) -> AppendChain | null:
+  if not l.budgets.append_chains or not frees(l): return null
+  parent = l.parents.get(id) ?: return null
+  target = l.nodes.get(parent) ?: return null
+  if target.kind != "assign" or (target.kids.get(0) ?: -1) != id: return null
+  string = facts.types.get(id) ?: return null
+  if kindOf(facts, string) != "String": return null
+  // The later operands, from the last back to the second.
+  mut later: List<int> = []
+  let first = id
+  while (l.nodes.get(first) ?: noNode()).kind == "binary":
+    node = l.nodes.get(first) ?: return null
+    if node.text != "+" or (facts.types.get(first) ?: -1) != string: return null
+    now later.push(node.kids.get(1) ?: -1)
+    now first = node.kids.get(0) ?: -1
+  path = l.paths.get(parent) ?: []
+  if path.length() == 0 and later.length() < 2: return null
+  if (facts.types.get(first) ?: -1) != string: return null
+  // The fields the first operand reads, innermost last, down to its
+  // binding, as the `now`'s path names them (`appendsTo`).
+  let at = first
+  let k = path.length()
+  while k > 0:
+    field = l.nodes.get(at) ?: return null
+    if field.kind != "field" or field.text != (path.get(k - 1) ?: ""): return null
+    now at = field.kids.get(0) ?: -1
+    now k = k - 1
+  root = l.nodes.get(at) ?: return null
+  if root.kind != "name" or not l.checked.slots.has(at) or l.given.has(at): return null
+  slot = l.slotOf(at)
+  if slot != l.slotOf(parent): return null
+  declared = facts.declared.get(at) ?: return null
+  if (facts.types.get(at) ?: -1) != declared: return null
+  if (facts.declared.get(parent) ?: -1) != declared: return null
+  if path.length() > 0:
+    if (pathRoot(l, facts, first) ?: -1) != at: return null
+    if l.taken_out.length() > 0: return null
+    // A service's or a kernel's parameters and a generator's or a region's
+    // frame hold their places otherwise (`borrowsBinding`): as before.
+    if facts.services.has(l.func) or facts.kernels.has(l.func):
+      return null
+    if l.gen is GenState or l.region != 0: return null
+    if not l.owned.has(slot):
+      params = l.takes.get(l.func) ?: return null
+      if not (params.get(slot) ?: false): return null
+  let i = later.length()
+  mut pieces: List<int> = []
+  while i > 0:
+    now i = i - 1
+    piece = later.get(i) ?: return null
+    if not chainPiece(l, facts, piece, slot): return null
+    now pieces.push(piece)
+  AppendChain(first: first, pieces: pieces)
+
+// Whether node `id`, a later operand of a chain that takes the place of
+// binding `slot` (`chainTakes`), cannot read that place: a String literal,
+// or a binding other than `slot`, or a field path of one, read as a String.
+// Or a fresh text of a builtin that writes nothing (`chainBuiltinText`),
+// such as `n.text()` or `s.length().text()`, which may read the place,
+// since every piece is evaluated before the place is read and its
+// result holds no reference to the place's buffer (per the Nov 26, 2026 design).
+// Anything else, a call of a function, an
+// `if`, a `+` in brackets or an index among them, may, so it refuses.
+fn chainPiece(l: Lowering, facts: TypeFacts, id: int, slot: int) -> bool:
+  if literalText(l, id) is Bytes: return true
+  node = l.nodes.get(id) ?: return false
+  if kindOf(facts, facts.types.get(id) ?: tyNever()) != "String": return false
+  if node.kind == "method": return chainBuiltinText(l, facts, id)
+  let root = id
+  if node.kind == "field":
+    now root = pathRoot(l, facts, id) ?: return false
+  elif node.kind != "name":
+    return false
+  named = l.nodes.get(root) ?: return false
+  if named.kind != "name" or not l.checked.slots.has(root) or l.given.has(root): return false
+  l.slotOf(root) != slot
+
+// Whether method node `id` is `x.text()` of an int, a bool or a float,
+// lowered in place (`lowerSeqMethod`, `pieces`), whose receiver is a
+// `chainBuiltinValue`: a new String that reads its operands and writes
+// nothing, so it cannot stop, wait, bubble or write any place, and holds
+// no reference to its operands' buffers. A built-in method always wins
+// over the program's own function of its name (tests/own_methods.rs), so
+// `text` of these kinds is never a user call; the `checked.callees` test
+// only guards that rule.
+fn chainBuiltinText(l: Lowering, facts: TypeFacts, id: int) -> bool:
+  node = l.nodes.get(id) ?: return false
+  if node.kind != "method" or node.text != "text" or node.kids.length() != 1: return false
+  if l.checked.callees.has(id) or l.given.has(id): return false
+  receiver = node.kids.get(0) ?: return false
+  k = kindOf(facts, facts.types.get(receiver) ?: tyNever())
+  if k != "int" and k != "bool" and k != "float": return false
+  chainBuiltinValue(l, facts, receiver)
+
+// Whether node `id`, read by a `chainBuiltinText`, writes nothing and
+// cannot stop, wait or bubble: an int, bool or float literal, a binding or
+// a field path of one (any binding, the place's own included: it is only
+// read), or `x.length()` of a String, Bytes or list that is a binding or a
+// field path of one.
+fn chainBuiltinValue(l: Lowering, facts: TypeFacts, id: int) -> bool:
+  node = l.nodes.get(id) ?: return false
+  if node.kind == "int" or node.kind == "bool" or node.kind == "float": return true
+  if node.kind == "name": return l.checked.slots.has(id) and not l.given.has(id)
+  if node.kind == "field":
+    root = pathRoot(l, facts, id) ?: return false
+    named = l.nodes.get(root) ?: return false
+    return named.kind == "name" and l.checked.slots.has(root) and not l.given.has(root)
+  if node.kind != "method" or node.text != "length" or node.kids.length() != 1: return false
+  if l.checked.callees.has(id) or l.given.has(id): return false
+  receiver = node.kids.get(0) ?: return false
+  k = kindOf(facts, facts.types.get(receiver) ?: tyNever())
+  if k != "String" and k != "Bytes" and k != "List": return false
+  chainBuiltinValue(l, facts, receiver)
+
+// The chain `chain` of `+` node `id` (`chainTakes`), lowered: the place's
+// address, then each piece, then `appendedChain`, which writes the result
+// into the place; `Lowering.in_place` tells the `now` there is nothing
+// left to store or release (lower_typed.lsc). Null where a binding's read
+// did not lower to its own place, as `takesBinding` checks: the `+` then
+// lowers as before.
+fn lowerAppendChain(
+  mut l: Lowering
+  f: Frame
+  id: int
+  chain: AppendChain
+) -> codegen.Operand | codegen.CodegenError | null:
+  mark = l.values
+  // The pieces first, left to right, then the place.
+  // `chainPiece` takes only pieces that
+  // cannot stop, wait or bubble, so the place is whole whatever happens.
+  mut parts: List<TextPart> = []
+  for piece in chain.pieces:
+    literal = literalText(l, piece)
+    if literal is Bytes:
+      now parts.push(literalPiece(mut l, literal))
+    else:
+      value = lowerNode(mut l, f, piece)!
+      now parts.push(stringPiece(mut l, value))
+  a = lowerNode(mut l, f, chain.first)!
+  first = l.nodes.get(chain.first) ?: noNode()
+  if first.kind == "name" and not (a is int and a == l.slotOf(chain.first)):
+    now l.release(mark)
+    return null
+  appended = appendedChain(mut l, a, parts)
+  now l.in_place = id
+  settle(mut l, mark, appended)
+
+// `p + a + b + ...` where the chain takes `p`'s place (`chainTakes`): `a`
+// is the address of `p`'s 16-byte value, a binding's slot or a field
+// inside one, and the result is written there. The pieces' lengths are
+// summed once. Where the buffer is `p`'s alone (count 1, read with an
+// acquire load, as `appendedInPlace` reads it) and has room past `p`'s
+// end for the sum, each piece's bytes go there, one after the other, its
+// used length becomes `p`'s end plus the sum and `p`'s length the sum
+// with plain stores: no atomic step, no retain of the buffer for a new
+// value and no release of the old one, where each `+` through
+// `appendedText` took a compare-and-swap, a retain and a release, and
+// copied each value through a temporary. Else each piece in turn is one
+// call of `appendRest` (`appendRestOps`), which writes the place, grows
+// it (the first call's growth doubles, so the rest usually fit), appends
+// to a shared buffer with its swap, as `appendedText` does, and lets go
+// of the old buffer only after its copy. The pieces cannot hold `p`'s
+// buffer uncounted: `chainPiece` refuses the place's own binding, and a
+// lent parameter was copied, with references of its own, beside any `mut`
+// argument of its caller (lower.lsc, `reachedByWrites`), so no later piece
+// reads a buffer an earlier call let go of.
+fn appendedChain(mut l: Lowering, a: codegen.Operand, parts: List<TextPart>) -> codegen.Operand:
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: a, offset: 0, width: 8, signed: false))
+  offset = now l.value()
+  now l.add(codegen.Load(dst: offset, addr: a, offset: 12, width: 4, signed: false))
+  length = stringLength(mut l, a)
+  // Each length is at most 2^31 - 1, so the sum of a chain's fits a word.
+  total = now l.value()
+  now l.add(codegen.Copy(dst: total, src: length))
+  for p in parts:
+    now l.add(codegen.Arith(dst: total, op: "+", a: total, b: p.length))
+  rest = now l.fresh()
+  placed = now l.fresh()
+  // As `appendedInPlace`'s: a chain past the longest String stops with
+  // `a + b`'s line, before any piece goes past its end.
+  stopUnlessNamed(mut l, total, lit(2147483647), plusCause(false))
+  now l.add(codegen.Branch(cond: buffer, label: rest, when: false))
+  check = now l.value()
+  now l.add(codegen.LoadAcquire(dst: check, addr: buffer, width: 8))
+  alone = compared(mut l, "==", check, lit(1))
+  now l.add(codegen.Branch(cond: alone, label: rest, when: false))
+  space = now l.value()
+  now l.add(codegen.Load(dst: space, addr: buffer, offset: 8, width: 8, signed: false))
+  now l.add(codegen.Arith(dst: space, op: "-", a: space, b: offset))
+  short = compared(mut l, "<u", space, total)
+  now l.add(codegen.Branch(cond: short, label: rest, when: true))
+  end = temp(mut l, "+", buffer, offset)
+  now l.add(codegen.Arith(dst: end, op: "+", a: end, b: length))
+  now l.add(codegen.Arith(dst: end, op: "+", a: end, b: lit(headerBytes())))
+  let i = 0
+  for p in parts:
+    now l.add(codegen.CopyBytes(to: end, from: p.data, bytes: p.length))
+    now i = i.add(1, saturate)
+    if i < parts.length(): now l.add(codegen.Arith(dst: end, op: "+", a: end, b: p.length))
+  used = temp(mut l, "+", total, offset)
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: used, width: 8))
+  now l.add(codegen.Store(addr: a, offset: 8, value: total, width: 4))
+  now l.add(codegen.Jump(label: placed))
+  now l.add(codegen.Place(label: rest))
+  for p in parts:
+    done = now l.value()
+    now l.add(
+      codegen.Call(
+        dst: done
+        callee: l.helpers.add(appendRestHelper(), saturate)
+        args: [a, p.data, p.length, lit(0)]
+      )
+    )
+  now l.add(codegen.Place(label: placed))
+  a
+
+// `appendRest(place, data, length, unique, site)` (heap.lsc,
+// `appendRestHelper`): the rest of an append in place, `now s = s + x`,
+// whose fast path `appendedInPlace` keeps inline. `place` is `s`'s
+// place, `data` and `length` `x`'s bytes, `unique` 1 for `Bytes`, and
+// `site` the site `alloc` takes (lower_traces.lsc, `allocSite`). It
+// reloads all it needs from the place and writes the result into the
+// place. Its length stop, shared swap and copy (room rule, `blockRoom`,
+// buffer placement, copy order) match `appendedText`'s with `grow`; the
+// sole-owner and extend paths are its own:
+//
+// 0. A sum past the longest String or `Bytes`, 2^31 - 1 bytes, stops the
+//    program (`stop`, the index of heap.lsc's `heapStopOps`) before any
+//    allocation or copy. Its callers stop first, with `appendedText`'s
+//    line (`plusCause`), so this one, with no line, is a backstop.
+// 1. A buffer that `s` alone holds with room (which the fast path takes
+//    first) takes `x`'s bytes past `s`'s end.
+// 2. Out of room, where `extend` moves blocks (`extend`, its index, or
+//    -1: heap.lsc, `extends`): a large buffer whose text starts at the
+//    build's offset (`text_offset`: 0, or the canary's under
+//    `--text-offset`; a piece past its block's start goes to 3) moves to
+//    a larger mapping at twice its capacity, or the new used length if
+//    more, raised to whole pages (heap.lsc, `pagedCapacityOps`), unless
+//    `x`'s bytes lie inside it, as in `now s = s + s`; where it cannot
+//    move, 3. From 2 MiB on, the larger mapping is a whole number of 2
+//    MiB (heap.lsc, `hugeCapacityOps`), and `extend` gives it huge-page
+//    advice (`hugeMoveOps`).
+// 3. Insufficient capacity or a static String buffer (a data item's
+//    count): use twice the lesser of the old capacity and twice `s`'s
+//    length, or the sum if larger (raised to whole pages where blocks
+//    move), for a copy.
+// 4. A shared buffer of a `String` (count above 1, not a data item's),
+//    with room, whose used bytes end where `s` ends, appends in place
+//    with a compare-and-swap of its used length, as `appendedText` does;
+//    the new value would take a reference and `s`'s old one would be let
+//    go, so the count stays as it is and nothing is released. Without
+//    room it is 3. No buffer, a `Bytes`' shared buffer or a swap that
+//    fails requests the sum for a copy.
+// 5. A copy (3 or 4) is a new buffer, with all the room its block holds
+//   (`blockRoom`'s ops), of `s`'s bytes, then `x`'s; `s`'s reference to
+//    the old buffer is let go after the copy, which may read `x`'s bytes
+//    from it, and the new buffer goes into the place: its text at offset
+//    0, or, for a String under `--text-offset`, after the canary, as
+//    text_offset.lsc's `offsetBuffer` places `appendedText`'s.
+//
+// Each read of the count is an acquire load, as `appendedText`'s.
+fn appendRestOps(
+  index: int
+  labels: int
+  alloc: int
+  release: int
+  extend: int
+  stop: int
+  text_offset: int
+) -> HelperOps:
+  copy = labels
+  full = labels.add(1, saturate)
+  shared = labels.add(2, saturate)
+  room = labels.add(3, saturate)
+  bounded = labels.add(4, saturate)
+  plain = labels.add(5, saturate)
+  filled = labels.add(6, saturate)
+  // 0: place; 1: data; 2: length; 3: unique; 4: site; 5: the buffer;
+  // 6: the offset; 7: the left length; 8: the total; 9: the used length;
+  // 10: scratch; 11: the new room; 12: the new or moved buffer;
+  // 13: scratch; 14: the count, then a copy's second word.
+  let mut ops: List<codegen.Op> = [
+    codegen.Enter(index: index, params: 5, values: 15, kept: 15, noinline: false)
+    codegen.Load(dst: 5, addr: 0, offset: 0, width: 8, signed: false)
+    codegen.Load(dst: 6, addr: 0, offset: 12, width: 4, signed: false)
+    codegen.Load(dst: 7, addr: 0, offset: 8, width: 4, signed: false)
+    codegen.Arith(dst: 8, op: "+", a: 7, b: 2)
+    codegen.Compare(dst: 10, op: "<=u", a: 8, b: word(2147483647))
+    codegen.Branch(cond: 10, label: bounded, when: true)
+    codegen.Call(dst: 10, callee: stop, args: [])
+    codegen.Place(label: bounded)
+    codegen.Arith(dst: 9, op: "+", a: 8, b: 6)
+    codegen.Copy(dst: 11, src: 8)
+    codegen.Branch(cond: 5, label: copy, when: false)
+    codegen.LoadAcquire(dst: 14, addr: 5, width: 8)
+    codegen.Compare(dst: 10, op: "!=", a: 14, b: word(1))
+    codegen.Branch(cond: 10, label: shared, when: true)
+    codegen.Load(dst: 10, addr: 5, offset: 8, width: 8, signed: false)
+    codegen.Arith(dst: 10, op: "-", a: 10, b: 6)
+    codegen.Compare(dst: 13, op: "<u", a: 10, b: 8)
+    codegen.Branch(cond: 13, label: room, when: false)
+  ]
+  if extend >= 0:
+    moving: List<codegen.Op> = [
+      // A piece past its block's start would carry the
+      // bytes before it into the move, so any offset but the build's (0,
+      // or the canary's under `--text-offset`) copies, as in
+      // `appendedText`.
+      codegen.Compare(dst: 13, op: "!=", a: 6, b: word(text_offset))
+      codegen.Branch(cond: 13, label: full, when: true)
+      codegen.Load(dst: 12, addr: 5, offset: 8, width: 8, signed: false)
+      codegen.Arith(dst: 13, op: "-", a: 1, b: 5)
+      codegen.Arith(dst: 10, op: "+", a: 12, b: word(headerBytes()))
+      codegen.Compare(dst: 13, op: "<=u", a: 13, b: 10)
+      codegen.Branch(cond: 13, label: full, when: true)
+      codegen.Arith(dst: 12, op: "+", a: 12, b: 12)
+      codegen.Compare(dst: 13, op: ">u", a: 12, b: 9)
+      codegen.Select(dst: 12, cond: 13, a: 12, b: 9)
+    ]
+    now ops = ops.concat(moving).concat(hugeCapacityOps(12, 13, 10))
+    moved: List<codegen.Op> = [
+      codegen.Call(dst: 10, callee: extend, args: [5, 12])
+      codegen.Branch(cond: 10, label: full, when: false)
+      codegen.Copy(dst: 5, src: 10)
+      codegen.Store(addr: 0, offset: 0, value: 5, width: 8)
+      codegen.Jump(label: room)
+    ]
+    now ops = ops.concat(moved)
+  else:
+    now ops.push(codegen.Jump(label: full))
+  sharing: List<codegen.Op> = [
+    codegen.Place(label: shared)
+    codegen.Branch(cond: 3, label: copy, when: true)
+    codegen.Compare(dst: 10, op: "<u", a: 14, b: word(dataCount()))
+    codegen.Branch(cond: 10, label: full, when: false)
+    codegen.Load(dst: 10, addr: 5, offset: 8, width: 8, signed: false)
+    codegen.Arith(dst: 10, op: "-", a: 10, b: 6)
+    codegen.Compare(dst: 10, op: "<u", a: 10, b: 8)
+    codegen.Branch(cond: 10, label: full, when: true)
+    codegen.Arith(dst: 13, op: "+", a: 6, b: 7)
+    codegen.Arith(dst: 10, op: "+", a: 5, b: word(32))
+    codegen.CompareSwap(dst: 10, addr: 10, expected: 13, new: 9, width: 8)
+    codegen.Branch(cond: 10, label: copy, when: false)
+    codegen.Arith(dst: 13, op: "+", a: 5, b: 6)
+    codegen.Arith(dst: 13, op: "+", a: 13, b: 7)
+    codegen.Arith(dst: 13, op: "+", a: 13, b: word(headerBytes()))
+    codegen.CopyBytes(to: 13, from: 1, bytes: 2)
+    codegen.Store(addr: 0, offset: 8, value: 8, width: 4)
+    codegen.Return(value: word(0))
+    // Insufficient capacity or a static String buffer: twice the lesser
+    // of the old capacity and twice `s`'s length, or the sum if more, so
+    // a piece grows from its own length (`appendedText`'s `full`).
+    codegen.Place(label: full)
+    codegen.Load(dst: 10, addr: 5, offset: 8, width: 8, signed: false)
+    codegen.Arith(dst: 12, op: "+", a: 7, b: 7)
+    codegen.Compare(dst: 13, op: "<u", a: 12, b: 10)
+    codegen.Select(dst: 10, cond: 13, a: 12, b: 10)
+    codegen.Arith(dst: 10, op: "+", a: 10, b: 10)
+    codegen.Compare(dst: 13, op: ">u", a: 10, b: 8)
+    codegen.Select(dst: 11, cond: 13, a: 10, b: 8)
+  ]
+  now ops = ops.concat(sharing)
+  if extend >= 0: now ops = ops.concat(pagedCapacityOps(11, 13, 10))
+  rounding: List<codegen.Op> = [
+    codegen.Place(label: copy)
+    // `blockRoom`.
+    codegen.Arith(dst: 11, op: "+", a: 11, b: word(headerBytes().add(15, saturate)))
+    codegen.Arith(dst: 11, op: "&", a: 11, b: word(-16))
+    codegen.Arith(dst: 11, op: "-", a: 11, b: word(headerBytes()))
+  ]
+  now ops = ops.concat(rounding)
+  if text_offset > 0:
+    // Under `--text-offset`, a String's copy starts after the canary, as
+    // `offsetBuffer` (text_offset.lsc) places `appendedText`'s; so is a
+    // `Bytes`'.
+    offsetting: List<codegen.Op> = [
+      codegen.Arith(dst: 11, op: "+", a: 11, b: word(text_offset))
+      codegen.Call(dst: 12, callee: alloc, args: [11, 4])
+      codegen.Arith(dst: 10, op: "+", a: 8, b: word(text_offset))
+      codegen.Store(addr: 12, offset: 32, value: 10, width: 8)
+      codegen.Store(addr: 12, offset: headerBytes(), value: word(textCanary()), width: 8)
+      codegen.Arith(dst: 13, op: "+", a: 12, b: word(headerBytes().add(text_offset, saturate)))
+      codegen.Arith(dst: 14, op: "+", a: 8, b: word(text_offset.shiftLeft(32, wrap)))
+      codegen.Jump(label: filled)
+      codegen.Place(label: plain)
+    ]
+    now ops = ops.concat(offsetting)
+  copying: List<codegen.Op> = [
+    codegen.Call(dst: 12, callee: alloc, args: [11, 4])
+    codegen.Store(addr: 12, offset: 32, value: 8, width: 8)
+    codegen.Arith(dst: 13, op: "+", a: 12, b: word(headerBytes()))
+    codegen.Copy(dst: 14, src: 8)
+    codegen.Place(label: filled)
+    codegen.Arith(dst: 10, op: "+", a: 5, b: 6)
+    codegen.Arith(dst: 10, op: "+", a: 10, b: word(headerBytes()))
+    codegen.CopyBytes(to: 13, from: 10, bytes: 7)
+    codegen.Arith(dst: 13, op: "+", a: 13, b: 7)
+    codegen.CopyBytes(to: 13, from: 1, bytes: 2)
+    codegen.Call(dst: 10, callee: release, args: [5])
+    codegen.Store(addr: 0, offset: 0, value: 12, width: 8)
+    // The whole second word: the sum, at offset 0 (at `--text-offset`'s
+    // offset for a String under that test build).
+    codegen.Store(addr: 0, offset: 8, value: 14, width: 8)
+    codegen.Return(value: word(0))
+    // Room past `s`'s end in a buffer that `s` alone holds.
+    codegen.Place(label: room)
+    codegen.Arith(dst: 13, op: "+", a: 5, b: 6)
+    codegen.Arith(dst: 13, op: "+", a: 13, b: 7)
+    codegen.Arith(dst: 13, op: "+", a: 13, b: word(headerBytes()))
+    codegen.CopyBytes(to: 13, from: 1, bytes: 2)
+    codegen.Store(addr: 5, offset: 32, value: 9, width: 8)
+    codegen.Store(addr: 0, offset: 8, value: 8, width: 4)
+    codegen.Return(value: word(0))
+  ]
+  HelperOps(ops: ops.concat(copying), labels: 7)
+
+// `room`, the capacity asked of `alloc` for an append's new buffer, raised
+// to all the bytes its block holds. `alloc` rounds a small block, its
+// 40-byte header and the bytes, up to a multiple of 16 (heap.lsc,
+// `allocOps`) and sets the capacity to the bytes asked for, so the rest
+// of the block was room no append could use. In a growable heap, a
+// block allocated through a size-class path already exposes the class
+// size minus its 40-byte header as capacity. Before rounding, a
+// non-growing copy requests the sum. A growing append (`grow`, and every
+// append in place's `appendRest`) requests twice the lesser of the old
+// capacity and twice the left text's length, or the sum if larger, when
+// capacity is insufficient or a String has a static buffer. No-buffer,
+// shared-`Bytes` and failed-CAS copies request the sum. Raising it
+// costs no memory, as the block is the same size, and gives a String
+// built a byte or a character at a time room from its first buffer: its
+// first `+` onto `""` asks for 1 byte and gets 8, as Rust's
+// `String::push` starts at 8, so an ASCII word of 5 to 8 bytes takes one
+// buffer where it took four, of 1, 2, 4 and 8 bytes (3 for a word of 3
+// or 4 bytes; bench/efficiency/long_label.lsc's `words` and `ascii`).
+// `appendRestOps` emits equivalent rounding for binding appends, after a
+// paged room (heap.lsc, `pagedCapacityOps`), which is already whole: it
+// leaves that as it is.
+fn blockRoom(mut l: Lowering, room: int):
+  now l.add(codegen.Arith(dst: room, op: "+", a: room, b: lit(headerBytes().add(15, saturate))))
+  now l.add(codegen.Arith(dst: room, op: "&", a: room, b: lit(-16)))
+  now l.add(codegen.Arith(dst: room, op: "-", a: room, b: lit(headerBytes())))
+
+// Whether `+` node `id` appends to a binding or a field of one: it is the
+// value of a `now` that sets it, or the left operand of such a `+`, and the
+// first operand of its chain of `+` reads the place the `now` sets, as in
+// `now s = s + a + b` or `now self.text = self.text + a`. Its new buffer then has
+// room to grow (`appendedText`): without it, each append to a field made
+// a buffer of exactly the sum, a copy of the whole string, and the freed
+// buffers, each of a size no later append asks for, piled up on the free
+// lists: 20,000 appends held 484 MB (tests/programs/append-to-field.lsc).
+// Room only sizes the new buffer, so a place read otherwise costs no more
+// than room it does not use.
+fn appendsTo(l: Lowering, id: int) -> bool:
+  let at = id
+  let parent = l.parents.get(at) ?: -1
+  while (l.nodes.get(parent) ?: noNode()).kind == "binary":
+    node = l.nodes.get(parent) ?: noNode()
+    if node.text != "+" or (node.kids.get(0) ?: -1) != at: return false
+    now at = parent
+    now parent = l.parents.get(at) ?: -1
+  target = l.nodes.get(parent) ?: return false
+  if target.kind != "assign": return false
+  let first = id
+  while (l.nodes.get(first) ?: noNode()).kind == "binary":
+    now first = (l.nodes.get(first) ?: noNode()).kids.get(0) ?: -1
+  // The fields the first operand reads, innermost last, down to its
+  // binding, as the `now`'s path names them.
+  path = l.paths.get(parent) ?: []
+  let k = path.length()
+  while k > 0:
+    field = l.nodes.get(first) ?: return false
+    if field.kind != "field" or field.text != (path.get(k - 1) ?: ""): return false
+    now first = field.kids.get(0) ?: -1
+    now k = k - 1
+  name = l.nodes.get(first) ?: return false
+  name.kind == "name" and l.checked.slots.has(first) and l.slotOf(first) == l.slotOf(parent)
+
+// Whether `+` node `id`, whose left operand lowered to `a`, may take the
+// buffer of the binding it appends to (`appendedInPlace`): it is the
+// whole value of a `now` that sets the binding, with no field path, as in
+// `now s = s + x`, not a part of a longer chain, whose later operands could
+// read the binding again; its left operand is that binding by name, read as
+// its own type, so `a` is the binding's place itself; and the function's
+// places release what they hold.
+//
+// Such a `+` writes its result into the binding's place, releases the
+// old reference only when it allocates a replacement buffer, and sets
+// `Lowering.in_place`: the `now` that
+// lowers it must then store and release nothing (lower_typed.lsc), or it
+// would release the buffer the binding still holds. A new lowering of an
+// `assign` that lowers such a `+` must make the same check.
+fn takesBinding(l: Lowering, facts: TypeFacts, id: int, a: codegen.Operand) -> bool:
+  (
+    appendTakes(l, facts, id)
+    and a is int
+    and a == l.slotOf((l.nodes.get(id) ?: noNode()).kids.get(0) ?: -1)
+  )
+
+// `takesBinding`, by node alone: whether node `id` is a `+` of strings or
+// `Bytes` that may take its binding's buffer, as its `now` lowers it.
+fn appendTakes(l: Lowering, facts: TypeFacts, id: int) -> bool:
+  if not frees(l): return false
+  parent = l.parents.get(id) ?: return false
+  target = l.nodes.get(parent) ?: return false
+  if target.kind != "assign" or (l.paths.get(parent) ?: []).length() > 0: return false
+  if (target.kids.get(0) ?: -1) != id: return false
+  node = l.nodes.get(id) ?: return false
+  if node.kind != "binary" or node.text != "+": return false
+  k = kindOf(facts, facts.types.get(id) ?: tyNever())
+  if k != "String" and k != "Bytes": return false
+  left = node.kids.get(0) ?: return false
+  name = l.nodes.get(left) ?: return false
+  if name.kind != "name" or not l.checked.slots.has(left) or l.given.has(left): return false
+  slot = l.slotOf(left)
+  if slot != l.slotOf(parent): return false
+  declared = facts.declared.get(left) ?: return false
+  if (facts.types.get(left) ?: -1) != declared: return false
+  (facts.declared.get(parent) ?: -1) == declared

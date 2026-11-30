@@ -18,7 +18,7 @@ From the fast start design, F1.
    source in a folder the load read none from cannot change the load
    while every name and state is the same, so it is not opened). The next run lists those folders and, where
    each name and state is the same, runs the kept program
-   (compiler/lsc2/run_manifest.lsc). Any change loads the sources and
+   (compiler/lsc/run_manifest.lsc). Any change loads the sources and
    keys them as before. A program of packages (package.lsc), and a run
    under `--unstable-os-sandbox` or `--target node`, keeps no manifest.
 2. What they see. The same output, sooner: a cached Claude hook of

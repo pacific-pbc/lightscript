@@ -532,7 +532,7 @@ fn node_refuses_nice_by_name() {
         let (ok, stderr) = node_built(name, &source);
         assert!(!ok && stderr.contains(refusal) && stderr.contains(help), "{name}: {stderr}");
         // The error points at the user's call on line 2, not into
-        // `proc.output`'s hidden module (compiler/lsc2/js.lsc,
+        // `proc.output`'s hidden module (compiler/lsc/js.lsc,
         // `jsFlaggedOutput`).
         assert!(stderr.contains("main.lsc:2:"), "{name}: {stderr}");
     }

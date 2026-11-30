@@ -93,7 +93,7 @@ const RAISED: &str = r#"fn main[log, mem]():
 /// A request raises the budget, not the first reserve, which lsc maps
 /// before `main` from the build's budget (runtime/heap.lsc, `mapReserve`):
 /// 64 KiB under `--memory 1_mib`, too small for the 3 MiB buffer, so the
-/// program stops there, under lsc2 too (compiler/lsc2/heap.lsc,
+/// program stops there, under lsc2 too (compiler/lsc/heap.lsc,
 /// `reserveSizeOps`), rather than spend a reserve sized from the raised
 /// budget and hold more than the budget and lsc's reserve.
 #[test]

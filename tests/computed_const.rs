@@ -26,7 +26,7 @@
 //!    get equal values, and 48 that change copies of reads at once leave it
 //!    as it was (`first-reads.lsc`); and `kept-shapes.lsc` changes a copy of
 //!    a read of each shape in each place that holds one
-//!    (compiler/lsc2/lower_constants.lsc, "The hazard").
+//!    (compiler/lsc/lower_constants.lsc, "The hazard").
 //! 5. U3b: natively, the kept value's buffers are static, deep.
 //!    `static-shapes.lsc` changes a copy of a read of each shape
 //!    `kept-shapes.lsc` leaves out (Bytes, a Set, a Map of lists, a struct
@@ -37,10 +37,10 @@
 //!    src/codegen/kept_tests.rs checked the mark's place in the read, and
 //!    src/heap_runtime_tests.rs `lsc.mark_static`; they went with its
 //!    sources (14f0e75ac9), and nothing checks either apart from these runs
-//!    (lsc2 marks a kept buffer in compiler/lsc2/lower_constants.lsc,
+//!    (lsc2 marks a kept buffer in compiler/lsc/lower_constants.lsc,
 //!    `markStatic`).
 //!
-//! lsc2's half of U1 (compiler/lsc2) runs these with `LSC_TEST_COMPILER`
+//! lsc2's half of U1 (compiler/lsc) runs these with `LSC_TEST_COMPILER`
 //! set to its `lsc`, and must give the same text. What lsc2 matches, as the
 //! Rust lsc does it:
 //!
@@ -298,7 +298,7 @@ fn node_works_out_each_constant_once() {
 }
 
 /// U3a: natively, each computed constant's value runs once, at its first
-/// read (compiler/lsc2/lower_constants.lsc). native/kept-once.lsc holds 64 more reads of a
+/// read (compiler/lsc/lower_constants.lsc). native/kept-once.lsc holds 64 more reads of a
 /// 4 MiB constant and prints whether `mem.taken()` grew by less than the
 /// value's 4 MiB. It builds once under a `--memory` budget, which counts
 /// each block exactly, so even one more run of the value shows, and once

@@ -292,7 +292,7 @@ fn split_imported_by_name_says_the_string_method_wins() {
     assert_eq!(
         stderr,
         "main.lsc:5:14: error: `.split(...)` is `str`'s built-in method `split`, not your function `split`, which takes this receiver too\n  \
-         help: a built-in method wins over your own function of its name, and lsc will not switch a call from yours to it unannounced: to call yours, write `split(x, ...)`; `lsc migrate` writes it so in code written for an earlier lsc\n  \
+         help: a built-in method wins over your own function of its name, and lsc will not switch a call from yours to it unannounced: to call yours, write `split(x, ...)`; lsc-89a37e35's `lsc migrate` wrote it so in code written for an earlier lsc\n  \
          help: or, to call `str`'s method `split` here, rename your function (`lsc doc names`, \"Methods and your own functions\")\n\
          the language reference on this error: `lsc doc names`; all topics: `lsc doc`\n"
     );

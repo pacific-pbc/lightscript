@@ -1530,7 +1530,7 @@ fn an_option_on_object_prototype_never_reaches_a_socket_or_a_server() {
 }
 
 /// The node releases whose sources `$sockCopiedNames` and
-/// `$serverCopiedNames` come from (compiler/lsc2/carried/jsgen-runtime-net.js). A name a later
+/// `$serverCopiedNames` come from (compiler/lsc/carried/jsgen-runtime-net.js). A name a later
 /// release reads from its copy of the options would be read through
 /// `Object.prototype` again, and the test above poisons only four. So on
 /// any other release this fails until that release's net.js and stream
@@ -1542,11 +1542,11 @@ fn the_copied_option_names_were_read_from_this_node() {
     if !node_available() {
         return;
     }
-    let runtime = include_str!("../compiler/lsc2/carried/jsgen-runtime-net.js");
+    let runtime = include_str!("../compiler/lsc/carried/jsgen-runtime-net.js");
     for version in OPTION_NAMES_FROM {
         assert!(
             runtime.contains(version),
-            "{version}: not named in compiler/lsc2/carried/jsgen-runtime-net.js"
+            "{version}: not named in compiler/lsc/carried/jsgen-runtime-net.js"
         );
     }
     let version = node_version();
@@ -1554,28 +1554,28 @@ fn the_copied_option_names_were_read_from_this_node() {
         OPTION_NAMES_FROM.contains(&version.as_str()),
         "node {version}: the copied option names come from {OPTION_NAMES_FROM:?}. Read this \
          release's lib/net.js and stream constructors for the names they read from the options \
-         copy, add any new one to compiler/lsc2/carried/jsgen-runtime-net.js, and name {version} \
+         copy, add any new one to compiler/lsc/carried/jsgen-runtime-net.js, and name {version} \
          there and in \
          OPTION_NAMES_FROM"
     );
 }
 
-/// A program build's runtime, in the order compiler/lsc2/js.lsc's
+/// A program build's runtime, in the order compiler/lsc/js.lsc's
 /// `jsProgramRuntimeFiles` carries it, with no program after it.
 const PROGRAM_RUNTIME: [&str; 13] = [
-    include_str!("../compiler/lsc2/carried/jsgen-runtime.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-values.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-bytes.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-strings.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-tasks.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-timers.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-host.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-caps.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-fs.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-net.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-watch.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-proc.js"),
-    include_str!("../compiler/lsc2/carried/jsgen-runtime-freeze.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-values.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-bytes.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-strings.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-tasks.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-timers.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-host.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-caps.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-fs.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-net.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-watch.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-proc.js"),
+    include_str!("../compiler/lsc/carried/jsgen-runtime-freeze.js"),
 ];
 
 /// A socket write whose peer has gone is a broken pipe (EPIPE, so a

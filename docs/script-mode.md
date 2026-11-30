@@ -31,8 +31,8 @@ and the other packages under `lib/` with no `--dep` flag and no
 `package.lsc`, since lsc carries `lib/` in its own binary.
 
 1. A release lsc carries the `.lsc` sources of each `lib/<package>/`
-   that compiler/lsc2/carried.lsc lists, packed into its binary by
-   compiler/lsc2/home_file.lsc; an lsc built in a checkout without
+   that compiler/lsc/carried.lsc lists, packed into its binary by
+   compiler/lsc/home_file.lsc; an lsc built in a checkout without
    `--home` reads the same files from its home folder. They leave out
    `package.lsc`, `package.lock`, `tests/` and `harness/` (the programs
    that only a test runs). The packages, which
@@ -48,7 +48,7 @@ and the other packages under `lib/` with no `--dep` flag and no
    `tls`, `tls_client`, `tls_roots`, `toml`, `tzdata`, `ui`, `url`,
    `utf8`, `wasm`, `web`, `websocket`, `which`, `yaml` and `zoneinfo`.
    <!-- /docs-packages: list -->
-   1. tests/compiler_lsc2_n7.rs fails while compiler/lsc2/carried.lsc
+   1. tests/compiler_lsc2_n7.rs fails while compiler/lsc/carried.lsc
       is stale, and writes it again from these files with
       `LSC2_WRITE_CARRIED=1`, so a package added under `lib/` is carried
       once that file is written again.
@@ -139,7 +139,7 @@ and the other packages under `lib/` with no `--dep` flag and no
    `run`; for `build`, `load`, `cache`, then on a miss `parse`,
    `typecheck`, `prepare`, `instantiate`, `bind`, `units`, `lower`,
    `encode`, `link` and `store`, and last `build`; with the cache off or unusable, no
-   `cache` or `store` (compiler/lsc2/timings.lsc). Historical:
+   `cache` or `store` (compiler/lsc/timings.lsc). Historical:
    the Rust lsc also took `--opt-level 0|1|2`, clang's optimization level;
    lsc runs no clang and refuses it (docs/upgrading).
 
@@ -158,7 +158,7 @@ and the other packages under `lib/` with no `--dep` flag and no
    `lsc build` keeps its executables in a cache of its own,
    `lsc/build/` beside `lsc/run/`, with the runtime units' ops and each
    module's check, lowering and link that a later build reuses
-   (compiler/lsc2/build_cache.lsc); a build takes a run's kept program
+   (compiler/lsc/build_cache.lsc); a build takes a run's kept program
    where the two key alike, and a run a build's. Its limit is item 9.1's.
    1. An `XDG_CACHE_HOME` that is not an absolute path is ignored.
    2. With no `HOME` and no `XDG_CACHE_HOME`, `lsc run` builds in a temporary
@@ -170,13 +170,13 @@ and the other packages under `lib/` with no `--dep` flag and no
    4. lsc writes native code itself, with no linker (Toolchain 8). It
       keeps the program the cache holds unnamed, and signs a macOS program
       for its output's file name as it writes it, as Apple's linker does
-      (compiler/lsc2/home_file.lsc, `signedFor`): there the same file
+      (compiler/lsc/home_file.lsc, `signedFor`): there the same file
       name, in any folder, gives the same bytes, and lsc's own release
       binaries do not depend on that name. On Linux the output's name
       changes no byte.
-2. The key is the sha256 of length-prefixed fields (compiler/lsc2/run.lsc,
+2. The key is the sha256 of length-prefixed fields (compiler/lsc/run.lsc,
    `runKey`):
-   1. lsc's own identity (compiler/lsc2/build_cache.lsc, `ownBuildIdentity`):
+   1. lsc's own identity (compiler/lsc/build_cache.lsc, `ownBuildIdentity`):
       for a release lsc, the semantic digest its build wrote into it, the
       sha256 of its sources' and carried files' tokens without plain
       comments or spacing within a line, with each carried file's line
@@ -195,7 +195,7 @@ and the other packages under `lib/` with no `--dep` flag and no
       stack budgets, whether the sources are `linked` or `one file`, each
       `--stamp`, each `--grant`, the read-overrides list beside
       the program and each `--dep`; the cut, lowering and verify switches
-      in force (compiler/lsc2/run.lsc, `runSwitchWords`: `LSC_REUSE_VALUES=off`
+      in force (compiler/lsc/run.lsc, `runSwitchWords`: `LSC_REUSE_VALUES=off`
       and the other lowering switches, the reached-only cut's words, and
       each verify mode, such as `LSC_CHECK_OWNERS=verify`, which CI sets
       when unset), each only where it applies;
@@ -234,7 +234,7 @@ and the other packages under `lib/` with no `--dep` flag and no
       metadata and can overwrite a concurrently added warning set.
    3. A hit of a run of one source, file or folder, also skips
       the load: no source is read, parsed or hashed
-      (compiler/lsc2/run_manifest.lsc). Each run
+      (compiler/lsc/run_manifest.lsc). Each run
       that finds or builds its entry keeps a manifest beside it,
       `<name>.manifest`, named by a sha256 of the key's fields that no
       source gives (lsc itself, the folder of its runtime files, the
@@ -393,7 +393,7 @@ and the other packages under `lib/` with no `--dep` flag and no
       1 GiB. The Rust lsc's was a tenth of the disk space free to the cache
       (`statvfs`), counting the bytes the cache holds as free, from 1 GiB
       to 8 GiB. lsc reads no free disk yet, so it takes the top of that
-      range until it does (compiler/lsc2/run.lsc, `runCacheLimit`). Its
+      range until it does (compiler/lsc/run.lsc, `runCacheLimit`). Its
       limit was 1 GiB until this change, which evicted a build host's kept
       hook within about 90 seconds and turned a host's cache over every
       6 minutes.
@@ -402,7 +402,7 @@ and the other packages under `lib/` with no `--dep` flag and no
       this user's regular files there counts, each `<key>.o` goes in its
       turn by its last use, oldest first, with the program folders, while
       the cache is past its limit, and a `.write-` file a day old is
-      removed (compiler/lsc2/cache.lsc, `runObjectsScan`). The
+      removed (compiler/lsc/cache.lsc, `runObjectsScan`). The
       initial open of `objects/` rejects a symlink, so an `objects/` that
       is a link is passed over. Metadata checks and deletions use the held
       directory, never a path. If its listing fails, fallback enumeration
@@ -506,7 +506,7 @@ and the other packages under `lib/` with no `--dep` flag and no
 11. `lsc run --target node` is not cached: it compiles to JavaScript, which
     is fast, and runs `node` as before.
 12. lsc keeps the runtime units' ops that a build lowered with the build
-    cache, in `lsc/build/` (compiler/lsc2/units_cache.lsc), under its limit
+    cache, in `lsc/build/` (compiler/lsc/units_cache.lsc), under its limit
     (item 9.1); `LSC_BUILD_CACHE=off` builds without it. Historical, the
     Rust lsc's: it kept the units' IR in `lsc/units/`, with its own
     switches `LSC_UNIT_CACHE=off`, `LSC_UNIT_CACHE_LOG=1` and
@@ -555,7 +555,7 @@ and the other packages under `lib/` with no `--dep` flag and no
        module clang can fold such a call to an internal function, and the
        bound that the stack check uses counts on it.
     7. docs/build-speed.md has the times.
-14. Runs that miss on the same key at once build it once (compiler/lsc2/cache.lsc,
+14. Runs that miss on the same key at once build it once (compiler/lsc/cache.lsc,
     `cacheFlight`). A miss takes an exclusive flock(2) on `<key>.flight`
     in the run cache, then checks the entry again: the first run builds,
     and the others wait, then run the program it kept.
@@ -572,7 +572,7 @@ and the other packages under `lib/` with no `--dep` flag and no
     4. Ten concurrent cold runs of a downstream forge tool took 122.5
        CPU-s and 4.5 GB, against 724.2 CPU-s and 14.3 GB before.
     5. `lsc test` takes the same flight for each native test it builds
-       (compiler/lsc2/tester.lsc, `buildNativeTest`), so `lsc test`s of
+       (compiler/lsc/tester.lsc, `buildNativeTest`), so `lsc test`s of
        one test by one spelling build it once between them; a program
        test with warnings run by another spelling builds again (item
        3.2). A program test, a file with
@@ -599,7 +599,7 @@ and the other packages under `lib/` with no `--dep` flag and no
 3. Under this repository's Rust tests (`cargo test`, `cargo nextest`),
    cargo sets `CARGO_PKG_NAME=lsc`, which the lsc they run inherits;
    there `lsc run` uses only an explicit `XDG_CACHE_HOME`, never
-   `~/.cache` (compiler/lsc2/cache.lsc), so tests write nothing to the
+   `~/.cache` (compiler/lsc/cache.lsc), so tests write nothing to the
    user's cache. tests/script_mode.rs sets its own `XDG_CACHE_HOME`.
 4. A cache shared by two machines reuses an entry only where every field
    of item 2 matches: the same inputs, and the same lsc identity (item

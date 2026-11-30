@@ -7,7 +7,7 @@
 //! reading of assignments went with tests/node_bits_parity.rs, its only
 //! reader, when the Rust lsc's sources were deleted.
 
-/// The runtime helpers (compiler/lsc2/carried/jsgen-runtime.js) that pick their result by an
+/// The runtime helpers (compiler/lsc/carried/jsgen-runtime.js) that pick their result by an
 /// integer's value: the clamps of `saturate`, the range tests of
 /// `checked`, and `min`, `max` and `abs`. A call of one is a select.
 /// `$roundInt`, `$satInt` and `$checkedInt` round a value to a width by
@@ -31,7 +31,7 @@ pub const SELECTING_HELPERS: [&str; 12] = [
 
 /// The runtime helpers the code generators call with an overflow mode, a
 /// string argument, and that round their result by value under any mode
-/// but the ones listed (compiler/lsc2/js_gen.lsc writes `$shiftLeft(a, n,
+/// but the ones listed (compiler/lsc/js_gen.lsc writes `$shiftLeft(a, n,
 /// bits, signed, "<mode>", safe)`, `$intPow(x, n, bits, signed, "<mode>",
 /// safe)` and `$listSumInt(xs, bits, signed, "<mode>", safe)`): each
 /// helper's name, the index of its mode argument, and the modes under

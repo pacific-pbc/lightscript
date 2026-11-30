@@ -13,7 +13,7 @@ and `ProtectHome=read-only`).
    folder there (a read-only home whose cache folders an earlier run made),
    `lsc run` and `lsc test` said "cannot create a build directory: ..." and
    failed. Now they build once in a scratch folder and keep nothing, as with
-   the cache off (compiler/lsc2/run.lsc, `runUnkept`; tester.lsc,
+   the cache off (compiler/lsc/run.lsc, `runUnkept`; tester.lsc,
    `testBuildUnkept`). And a confined `lsc run --os-sandbox` whose
    `/var/tmp/lsc-<uid>` is missing and can't be made (a fresh `/var/tmp`
    that an older lsc's confined program closed to new entries) builds once

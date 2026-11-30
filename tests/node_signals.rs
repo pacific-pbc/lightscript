@@ -249,7 +249,7 @@ fn a_term_during_a_sleep_begun_in_an_io_callback_ends_the_program_by_the_signal(
     if !node_available() {
         return;
     }
-    let source = "fn main[log, clock, stdio]():\n  _ <= log.errBytes(\"held \".bytes())\n  _ <= stdio.input.read(max: 16)\n  print(\"ready\")\n  <= clock.sleepMs(3000)\n";
+    let source = "fn main[clock, stdio]():\n  _ <= stdio.error.write(\"held \".bytes())\n  _ <= stdio.input.read(max: 16)\n  print(\"ready\")\n  <= clock.sleepMs(3000)\n";
     let module = build("term-sleep-after-read", source);
     let native = build_native("term-sleep-after-read", source);
     for (label, mut program) in [("node", Command::new("node")), ("native", Command::new(&native))] {
@@ -277,7 +277,7 @@ fn a_term_during_a_last_sleep_with_a_held_line_ends_the_program_by_the_signal() 
     if !node_available() {
         return;
     }
-    let source = "fn main[log, clock]():\n  _ <= log.errBytes(\"held \".bytes())\n  print(\"ready\")\n  <= clock.sleepMs(3000)\n";
+    let source = "fn main[stdio.error, clock]():\n  _ <= stdio.error.write(\"held \".bytes())\n  print(\"ready\")\n  <= clock.sleepMs(3000)\n";
     let module = build("term-sleep-held", source);
     let native = build_native("term-sleep-held", source);
     for (label, mut program) in [("node", Command::new("node")), ("native", Command::new(&native))] {

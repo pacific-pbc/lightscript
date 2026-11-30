@@ -16,7 +16,7 @@
 //!    the captures, the refusals, a nested narrowing, a leaf callee, and
 //!    writes through an interface, a generator and a block call.
 //! 5. A program with no `log.into` passing `log` as no value, as before,
-//!    is compiler/lsc2/log_into.test.lsc's (the hidden parameters' counts).
+//!    is compiler/lsc/log_into.test.lsc's (the hidden parameters' counts).
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

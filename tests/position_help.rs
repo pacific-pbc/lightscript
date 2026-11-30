@@ -1,5 +1,5 @@
 //! The help under an `int | null` position from `indexOf` or
-//! `lastIndexOf` used where an `int` goes (compiler/lsc2/typer_positions.lsc)
+//! `lastIndexOf` used where an `int` goes (compiler/lsc/typer_positions.lsc)
 //! names code to write. tests/help_lines.rs checks that `lsc check` prints
 //! each `tests/help/position-*.lsc` program's help lines exactly, and
 //! builds and runs its `.fixed.lsc` twin. This test ties the two, so the

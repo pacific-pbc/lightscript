@@ -1,7 +1,7 @@
 //! lsc2 writes typed JSON's codecs (step 4 of the typed decode errors work). Each
 //! `json.encode<T>(value)` and `json.decode<T>(text)` becomes, at link time,
 //! a call of a codec written as LightScript source for `T`, by
-//! compiler/lsc2/json_codec.lsc.
+//! compiler/lsc/json_codec.lsc.
 //!
 //! A codec's functions record no location in a trace, native or node
 //! (`a_codec_records_no_location`). The comparisons with the Rust lsc's
@@ -83,7 +83,7 @@ fn codec_places(bytes: &[u8]) -> Vec<String> {
 }
 
 /// A codec's functions record no location
-/// (compiler/lsc2/lower_traces.lsc, `tracedName`), as the hidden built-in
+/// (compiler/lsc/lower_traces.lsc, `tracedName`), as the hidden built-in
 /// modules' do not. Their lines are the codecs' generated text's, so read
 /// as the program's they named another file's line, one that moved with
 /// the modules' slots. The native

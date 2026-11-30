@@ -165,7 +165,7 @@ fn mode(path: &Path) -> u32 {
 }
 
 /// The kept programs of the cache under `home`: each file in a folder
-/// named by a 64-digit key, `<key>/<name>` (compiler/lsc2/run.lsc,
+/// named by a 64-digit key, `<key>/<name>` (compiler/lsc/run.lsc,
 /// `runEntryPath`).
 fn entries(home: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
@@ -299,7 +299,7 @@ fn a_cut_or_replaced_entry_is_a_miss() {
     // later its binary can still be denied for writing then, so the
     // cut half goes to a new file, with the program's mode, renamed over
     // it. The cache compares the program's whole identity, its size, inode
-    // and modification time, as one line (compiler/lsc2/cache.lsc,
+    // and modification time, as one line (compiler/lsc/cache.lsc,
     // `programIdentity`), so the cut is a miss, here with a new inode as well
     // as a new size and time; this step can't say which made it. The next
     // step keeps the size and changes the inode, and the same-inode cut is
@@ -347,7 +347,7 @@ fn run_in(cwd: &Path, words: &[&str], home: &Path, input: &Path) -> Output {
 
 /// A kept program's warnings from a run of another spelling or working
 /// folder are moved to this run's folder, not checked again
-/// (compiler/lsc2/run.lsc, `runWarningsMoved`): the key is path-free, so
+/// (compiler/lsc/run.lsc, `runWarningsMoved`): the key is path-free, so
 /// the sets differ only in how each run wrote the program's folder. Each
 /// run prints the warnings a fresh build from its own folder prints, byte
 /// for byte, and logs the move. Harm: a hit from another folder re-checked
@@ -421,7 +421,7 @@ fn a_hit_from_another_folder_moves_the_kept_warnings() {
 /// A program `lsc run` keeps runs under its own name, not its key's 64
 /// digits, so `ps`, `top` and Activity Monitor name it, not just
 /// `lsc` (Nov 11): the cache keeps it as `<key>/<name>`
-/// (compiler/lsc2/run.lsc, `runName`, `runEntryPath`). `x.lsc` runs as
+/// (compiler/lsc/run.lsc, `runName`, `runEntryPath`). `x.lsc` runs as
 /// `x`, `x/main.lsc` as `x`, each character of a name outside A-Z, a-z,
 /// 0-9, `.`, `_` and `-` becomes `_`, and Linux keeps the name's first 15
 /// bytes. The program prints its own `/proc/self/comm`, the name the
@@ -501,7 +501,7 @@ fn comm_and_argv0(ran: &Output) -> (String, String) {
 /// after the program too, so that Activity Monitor shows something more
 /// specific than `lsc` for a program that lsc runs. With
 /// `LSC_RUN_CACHE=off`, the program runs from `<scratch>/named/<name>`,
-/// not `<scratch>/program` (compiler/lsc2/run.lsc, `namedScratchProgram`);
+/// not `<scratch>/program` (compiler/lsc/run.lsc, `namedScratchProgram`);
 /// with `--target node`, node sets `process.title` to the name before the
 /// module loads (`nodeTitleWords`), which Linux shows as the process's
 /// comm and argv[0] (on macOS, whether Activity Monitor shows it is not
@@ -1558,7 +1558,7 @@ fn a_cache_hit_under_the_os_sandbox_runs_with_the_sources_grants() {
     // program is in its key's folder, `<key>/<name>`.
     let (narrow_entry, wide_entry) = (&entries[0], &entries[1]);
     // The meta file's first warning names the sources it was built from as
-    // written (compiler/lsc2/run.lsc, `runSourcesWord`), and a hit with
+    // written (compiler/lsc/run.lsc, `runSourcesWord`), and a hit with
     // warnings takes only its own: the swap writes the narrow run's there,
     // as such a program could.
     let words = |meta: &Path| {
@@ -2148,7 +2148,7 @@ fn the_limit_leaves_room_on_a_loaded_smt_host() {
 /// it has no package.lsc (whose manifests' paths the key holds as written)
 /// (see `a_program_that_names_caller_location_keeps_an_entry_per_spelling`
 /// and `a_plain_failing_test_names_its_file_as_each_run_wrote_it`): its error traces
-/// name each file from the program's folder (compiler/lsc2/modules.lsc,
+/// name each file from the program's folder (compiler/lsc/modules.lsc,
 /// `programPlace`). Before, `lsc run
 /// tools/x.lsc` and `lsc run /home/.../tools/x.lsc` were two entries of
 /// different bytes, and every checkout run by its absolute path was one
@@ -2510,7 +2510,7 @@ fn a_build_by_either_path_writes_the_same_bytes() {
 
 /// `callerLocation()` gives a call's place as its file was written, which
 /// a program prints as it likes: a program whose code names it is keyed by
-/// its files as written too (compiler/lsc2/run.lsc, `namesCallerLocation`),
+/// its files as written too (compiler/lsc/run.lsc, `namesCallerLocation`),
 /// so each spelling keeps its own entry and prints its own places, called
 /// directly or through an imported helper. `lsc build` names an absolute
 /// spelling's files from the program's root (`main.lsc`), so it takes no
@@ -2560,7 +2560,7 @@ fn a_program_that_names_caller_location_keeps_an_entry_per_spelling() {
 }
 
 /// A comment naming `callerLocation` (`#`, `//` or a `###` block) doesn't
-/// key a program by its files as written (compiler/lsc2/run.lsc,
+/// key a program by its files as written (compiler/lsc/run.lsc,
 /// `namesCallerLocation`, which reads each module as the lexer does): it
 /// can't make the program print its own places, so the program keeps one
 /// path-free entry and another spelling hits it. Harm: one doc comment in
@@ -2654,7 +2654,7 @@ fn a_failing_check_names_the_test_file_as_each_run_wrote_it() {
 }
 
 /// A test build's harness gives each test its place by a `callerLocation()`
-/// call of its own (compiler/lsc2/test_blocks.lsc, `testMain`), which no
+/// call of its own (compiler/lsc/test_blocks.lsc, `testMain`), which no
 /// module's text holds: a plain failing `it`, with no lsc/testing, run by a
 /// relative and then an absolute path, under `lsc test`, `lsc run` and
 /// `lsc build`, names its own file each time (run.lsc: a test build is
@@ -2840,7 +2840,7 @@ fn an_edit_during_the_warning_check_keeps_no_set() {
 /// A line moved from the end of a module's first file to the start of its
 /// second leaves the module's text as it was, and, since each file starts
 /// at a line slot of its own, its files' first lines too: the run cache's key holds
-/// each file's lines (compiler/lsc2/run.lsc, `runKey`, `Loaded.sizes`), so
+/// each file's lines (compiler/lsc/run.lsc, `runKey`, `Loaded.sizes`), so
 /// the run misses and prints the moved call's new place, not the kept
 /// program's old one.
 #[test]
@@ -2998,7 +2998,7 @@ fn a_cut_run_that_narrows_only_in_unreached_code_runs() {
     assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "a");
 }
 
-/// `/var/tmp/lsc-<uid>` for this process's real uid (compiler/lsc2/run.lsc,
+/// `/var/tmp/lsc-<uid>` for this process's real uid (compiler/lsc/run.lsc,
 /// `confinedScratchRoot`).
 fn confined_scratch_root() -> PathBuf {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
@@ -3010,11 +3010,11 @@ fn confined_scratch_root() -> PathBuf {
 /// CI runs with a read-only home): it says it builds without the cache,
 /// builds once in a fresh folder in `/var/tmp/lsc-<uid>`, a fixed folder
 /// every confined start makes and leaves out, runs the program from it and removes it
-/// (compiler/lsc2/run.lsc, `buildScratchDir` and `confinedScratchIn`). It builds in `TMPDIR` only where `/var/tmp/lsc-<uid>` cannot be made
+/// (compiler/lsc/run.lsc, `buildScratchDir` and `confinedScratchIn`). It builds in `TMPDIR` only where `/var/tmp/lsc-<uid>` cannot be made
 /// (`a_fixed_folder_that_cannot_be_made_builds_once_in_tmpdir`). Before that change the run
 /// refused: "`--os-sandbox` builds in lsc's own folder, ...". Under cargo
 /// the confined run's cache home is the one `XDG_CACHE_HOME` names
-/// (compiler/lsc2/cache.lsc), so this test makes that one read-only.
+/// (compiler/lsc/cache.lsc), so this test makes that one read-only.
 /// Other runs on the host share `/var/tmp/lsc-<uid>`, so the check is
 /// that the run leaves nothing there: no entry that was not there before
 /// the run is there after it.

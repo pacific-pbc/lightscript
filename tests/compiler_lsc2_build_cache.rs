@@ -1,4 +1,4 @@
-//! lsc2's build cache (compiler/lsc2/build_cache.lsc): `lsc2 build`
+//! lsc2's build cache (compiler/lsc/build_cache.lsc): `lsc2 build`
 //! of a program it has built before gives back that executable, byte for
 //! byte, and never a stale one.
 //!
@@ -30,8 +30,8 @@
 //!     write to, or one that is not an absolute path to a folder, is not
 //!     used, with one warning line, and the build neither reads nor writes
 //!     it. A layer this user can't write to needs another user's files, so
-//!     its hits are tested in compiler/lsc2/cache_layer.test.lsc.
-//! 11. `LSC_FREE_OFF_PATH=off` (compiler/lsc2/drop_later.lsc), the kill
+//!     its hits are tested in compiler/lsc/cache_layer.test.lsc.
+//! 11. `LSC_FREE_OFF_PATH=off` (compiler/lsc/drop_later.lsc), the kill
 //!     switch for freeing the build's large dying values on a task's
 //!     thread, gives the bytes the default build gives, with the front end
 //!     kept and with it freed in a task.
@@ -744,7 +744,7 @@ fn each_set_of_grants_makes_an_entry_of_its_own() {
 }
 
 /// lsc2 at `bin/lsc2` under a home of its own, with a copy of runtime/
-/// (compiler/lsc2/home.lsc): its runtime units can change without
+/// (compiler/lsc/home.lsc): its runtime units can change without
 /// touching this checkout's.
 fn own_home(directory: &Path) -> PathBuf {
     let home = directory.join("home");
@@ -754,11 +754,11 @@ fn own_home(directory: &Path) -> PathBuf {
     for part in ["lib", "docs"] {
         std::os::unix::fs::symlink(std::fs::canonicalize(root.join(part)).unwrap(), home.join(part)).unwrap();
     }
-    // compiler/lsc2/carried/'s LightScript files, the hidden modules lsc
+    // compiler/lsc/carried/'s LightScript files, the hidden modules lsc
     // carries, copied.
-    let carried = home.join("compiler/lsc2/carried");
+    let carried = home.join("compiler/lsc/carried");
     std::fs::create_dir_all(&carried).unwrap();
-    for entry in std::fs::read_dir(root.join("compiler/lsc2/carried")).unwrap() {
+    for entry in std::fs::read_dir(root.join("compiler/lsc/carried")).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() && path.extension().is_some_and(|e| e == "lsc") {
             std::fs::copy(&path, carried.join(path.file_name().unwrap())).unwrap();
@@ -791,9 +791,9 @@ fn lsc_own_files_make_a_miss() {
     std::fs::write(&strings, &same).unwrap();
     assert_eq!(build(&compiler), "miss");
     assert_eq!(build(&compiler), "hit");
-    // A hidden module lsc carries (compiler/lsc2/carried/), rewritten with
+    // A hidden module lsc carries (compiler/lsc/carried/), rewritten with
     // the same text.
-    let hidden = compiler.parent().unwrap().parent().unwrap().join("compiler/lsc2/carried/hash.lsc");
+    let hidden = compiler.parent().unwrap().parent().unwrap().join("compiler/lsc/carried/hash.lsc");
     let same = std::fs::read(&hidden).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&hidden, &same).unwrap();
@@ -2093,7 +2093,7 @@ fn constructor<'a>(text: &'a str, name: &str) -> &'a str {
 fn the_units_cache_holds_every_op_field() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ops = std::fs::read_to_string(root.join("compiler/codegen/ops.lsc")).unwrap();
-    let cache = std::fs::read_to_string(root.join("compiler/lsc2/units_cache.lsc")).unwrap();
+    let cache = std::fs::read_to_string(root.join("compiler/lsc/units_cache.lsc")).unwrap();
     let kinds: Vec<String> = item(&ops, "pub type Op = (")
         .iter()
         .skip(1)
@@ -2510,7 +2510,7 @@ fn a_miss_ends_with_its_output_and_entry_whole() {
     let err = text(&first.stderr);
     assert!(err.lines().any(|line| line.starts_with("lsc build: cache store ")), "{err}");
     // The whole build's time, then the summary line, which `--timings`
-    // always prints (compiler/lsc2/timings.lsc, `buildSummaryWanted`).
+    // always prints (compiler/lsc/timings.lsc, `buildSummaryWanted`).
     let last: Vec<&str> = err.lines().rev().take(2).collect();
     assert!(last[0].starts_with("built out: "), "the build's last line: {err}");
     assert!(last[1].starts_with("lsc timing: build "), "the line before it: {err}");
@@ -2536,7 +2536,7 @@ fn a_miss_ends_with_its_output_and_entry_whole() {
     assert!(failed_err.contains("error"), "{failed_err}");
 }
 
-/// The summary line (compiler/lsc2/timings.lsc, `buildSummaryLine`;
+/// The summary line (compiler/lsc/timings.lsc, `buildSummaryLine`;
 /// docs/build-speed.md, "The summary line"): with `LSC_BUILD_SUMMARY=on`,
 /// `lsc build` and `lsc check` end with one line that counts the modules
 /// the check cache read back whole and the module runs the lowering cache
@@ -2885,7 +2885,7 @@ fn the_join_thread_has_no_entered_ops_left_to_free() {
     assert!(left[1] > 0, "LSC_FREE_OFF_PATH=off left the join thread nothing to free: {left:?}");
 }
 
-/// `LSC_LINK_TIMES=on` (compiler/lsc2/timings.lsc, `linkProbe`): a build
+/// `LSC_LINK_TIMES=on` (compiler/lsc/timings.lsc, `linkProbe`): a build
 /// that misses prints a `lsc link times:` line for each section of the
 /// `parse` phase, and a total that its sections add up to and that
 /// `lsc timing: parse` holds; off prints none; the executable is the

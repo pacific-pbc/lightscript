@@ -36,7 +36,7 @@ From the await review of Sep 27.
    `tests/programs`, 32 in other test fixtures, and 40 in 28 files of
    `tools` and `bench`. 75 hold `task` and start no task. The rest:
    `clock` 8, `fs` 7, `env` 6, `net` 5, `log` 4, and 4 others. lsc2's
-   own source has one more, in `compiler/lsc2/run.lsc`. The consumers
+   own source has one more, in `compiler/lsc/run.lsc`. The consumers
    were not scanned. A warning stops no build.
 4. What to do. Run `lsc fix` on the program. It removes each unused
    capability, then each that only passed one on, and a list left empty.

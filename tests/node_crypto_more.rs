@@ -4,8 +4,8 @@
 //! functions of their names alone, a million bytes hash as FIPS 180-4 says,
 //! and SHA-256 of every length to 300 bytes is tests/support/sha256.rs's.
 //!
-//! Node hashes with `node:crypto` (compiler/lsc2/carried/jsgen-runtime-hash.js), and, in a
-//! library on a host without it, with compiler/lsc2/carried/hash.lsc's LightScript: each
+//! Node hashes with `node:crypto` (compiler/lsc/carried/jsgen-runtime-hash.js), and, in a
+//! library on a host without it, with compiler/lsc/carried/hash.lsc's LightScript: each
 //! gives native's bytes for every form the hashes take.
 //!
 //! The whole file skips cleanly when `node` is not on PATH, except on CI.
@@ -165,8 +165,8 @@ fn node_crypto_hashes_as_native_does() {
 }
 
 /// A program build carries the hash runtime, which imports `node:crypto`,
-/// and starts each of compiler/lsc2/carried/hash.lsc's and
-/// compiler/lsc2/carried/hmac.lsc's public functions with the line that
+/// and starts each of compiler/lsc/carried/hash.lsc's and
+/// compiler/lsc/carried/hmac.lsc's public functions with the line that
 /// hands the call to it.
 #[test]
 fn a_program_hands_the_hashes_to_node_crypto() {
@@ -210,7 +210,7 @@ fn a_program_hands_the_hashes_to_node_crypto() {
 /// and hashes with it, handing it what a hasher holds at most twice however
 /// often it is copied and finished. On a host with no `process`, and on
 /// ones whose `node:crypto` gives other bytes for SHA-256 or for
-/// HMAC-SHA-512 alone, it hashes with compiler/lsc2/carried/hash.lsc's LightScript. All four
+/// HMAC-SHA-512 alone, it hashes with compiler/lsc/carried/hash.lsc's LightScript. All four
 /// give native's bytes.
 #[test]
 fn a_library_hashes_with_node_crypto_and_without_it() {

@@ -1392,7 +1392,7 @@ fn lsc_run_with_the_flag_removes_each_second_name_of_lscs_files() {
 }
 
 /// `lsc run --os-sandbox` takes the run cache's lease too
-/// (compiler/lsc2/cache.lsc, `cacheLease`), and the sweep of second
+/// (compiler/lsc/cache.lsc, `cacheLease`), and the sweep of second
 /// names finds none of lsc's own: the lock file and the kept program have
 /// one name each, so the confined run is a hit, and nothing it keeps is
 /// removed. The previous test holds the other half: a kept program given a
@@ -1496,7 +1496,7 @@ fn lsc_run_with_the_flag_leaves_lscs_own_files_out_of_fs_write() {
 
 /// `/var/tmp/lsc-<uid>` for this process's real uid: where a confined
 /// `lsc run` builds when it can't use the account's lsc folder
-/// (compiler/lsc2/run.lsc, `confinedScratchRoot`), and which every
+/// (compiler/lsc/run.lsc, `confinedScratchRoot`), and which every
 /// confined start makes where missing and leaves out where it is this
 /// uid's, mode 0700 (runtime/sandbox.lsc, `confinedScratchReady`).
 fn confined_scratch_root() -> PathBuf {
@@ -1895,7 +1895,7 @@ fn listen_with_write_paths_makes_a_socket_outside_them() {
 
 /// `proc.grantsOf` takes `fs.under=<path>`, `fs.read.under=<path>` and
 /// `fs.write.under=<path>` into `fs_read_under` and `fs_write_under`
-/// (compiler/lsc2/carried/proc_grants.lsc); a whole grant of the same
+/// (compiler/lsc/carried/proc_grants.lsc); a whole grant of the same
 /// capability beside a path wins; and a path that is not absolute is an
 /// `InvalidError`.
 #[test]
@@ -1943,7 +1943,7 @@ const SPAWN: &str = "fn main[proc, fs, args, log]() -> null | IoError:
 ";
 
 /// `lsc run --os-sandbox --grant fs.under=inside` gives the program rules beneath `inside` only,
-/// resolved once at the start (compiler/lsc2/run.lsc, `osPathNames`), on the run that builds it and
+/// resolved once at the start (compiler/lsc/run.lsc, `osPathNames`), on the run that builds it and
 /// on a cache hit. The language holds the program's own calls to the narrowing already, so the
 /// child it starts, `touch`, stands for code that gets past the language: it makes a file in
 /// `inside` and is refused one in a folder beside the workspace. On main the outside `touch`
@@ -2980,13 +2980,13 @@ fn a_confine_failure_in_the_image_start_is_worded_as_a_path_starts() {
 }
 
 /// run.lsc's `imageRefusalMark` and `imageConfinedWords` match the runtime's
-/// refusal text (compiler/lsc2/lower_io.lsc, `proc_image_confined`), so a
+/// refusal text (compiler/lsc/lower_io.lsc, `proc_image_confined`), so a
 /// rewording there can't leave `startChosen` without its one case.
 #[test]
 fn run_lsc_holds_the_runtimes_image_refusal_words() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let lower = std::fs::read_to_string(root.join("compiler/lsc2/lower_io.lsc")).unwrap();
-    let run = std::fs::read_to_string(root.join("compiler/lsc2/run.lsc")).unwrap();
+    let lower = std::fs::read_to_string(root.join("compiler/lsc/lower_io.lsc")).unwrap();
+    let run = std::fs::read_to_string(root.join("compiler/lsc/run.lsc")).unwrap();
     let words = "a start from bytes is refused in a process that is already confined";
     assert!(lower.contains(&format!("\"\\\": image: {words}")), "lower_io.lsc's proc_image_confined changed");
     assert!(run.contains(&format!("\"{words}\"")), "run.lsc's imageConfinedWords changed");

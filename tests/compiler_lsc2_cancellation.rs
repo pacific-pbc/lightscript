@@ -1,9 +1,9 @@
 //! S1-13 with lsc2 (L6.3): tests/cancellation.rs's programs, built by lsc2,
 //! the self-hosted compiler, natively, give the `.out` beside each program,
 //! the output the Rust lsc's builds gave. lsc2's code for them is
-//! compiler/lsc2/lower_cancel.lsc,
+//! compiler/lsc/lower_cancel.lsc,
 //! and for the Readers', Writers' and prompts' calls
-//! compiler/lsc2/lower_streams.lsc. The stream programs run on arm64 Linux
+//! compiler/lsc/lower_streams.lsc. The stream programs run on arm64 Linux
 //! too, through QEMU (`on_arm64`).
 //!
 //! One program is not here. unrun.lsc needs `main` to run while another
@@ -303,7 +303,7 @@ fn a_stop_during_a_waits_values_releases_their_tasks() {
 /// A service's helper that changes a field of the `mut` state's struct
 /// through the field and stops at a wait before the change leaves the
 /// field in place: the service serves the next call with the whole list.
-/// A take with no wait between still moves the field (compiler/lsc2/
+/// A take with no wait between still moves the field (compiler/lsc/
 /// lower_moves.lsc, item 3). A take across the wait is an error in both
 /// compilers (tests/errors/mut-field-taken-across-a-wait.lsc).
 #[test]
@@ -316,7 +316,7 @@ fn a_stop_leaves_a_mut_parameters_field_in_place() {
 /// `p = v.items`, then stored into with a value that waits, where the
 /// method stops. Neither check refuses the shape (it isn't the narrow
 /// take), so lowering must copy the field rather than take it
-/// (compiler/lsc2/lower_moves.lsc, `takesField`'s `mayStop` through the
+/// (compiler/lsc/lower_moves.lsc, `takesField`'s `mayStop` through the
 /// store), and the service serves the next call with the whole list.
 #[test]
 fn a_stop_in_a_wide_takes_store_leaves_the_field_in_place() {
@@ -329,7 +329,7 @@ fn a_stop_in_a_wide_takes_store_leaves_the_field_in_place() {
 /// closure by its name and a `collect` of a waiting sequence, in programs
 /// that start no task, and a wait in the operands of a call that `task`
 /// starts. lsc2's check passes each, and its native build refuses each,
-/// as lsc's did (compiler/lsc2/stop_takes.lsc, `stopTakeBuildCheck` and
+/// as lsc's did (compiler/lsc/stop_takes.lsc, `stopTakeBuildCheck` and
 /// `refuseTakenOut`); and it builds a call of a closure that does not
 /// wait, though an earlier block bound its name to one that does.
 #[test]
@@ -415,7 +415,7 @@ fn a_task_waits_on_a_watch() {
 /// `r.lines()` that `h.cancel()` ends, give the Reader back with the bytes
 /// it read, so the next calls read the line the child ends 2 s later.
 /// The hidden `stream` module's calls make no stop check of their own, and
-/// its `stopping()` reads the task's request (compiler/lsc2/lower_streams.lsc).
+/// its `stopping()` reads the task's request (compiler/lsc/lower_streams.lsc).
 /// Before, lsc2 stood aside at any Reader in a program that starts a task.
 #[test]
 fn a_stopped_read_gives_its_reader_back() {
@@ -427,7 +427,7 @@ fn a_stopped_read_gives_its_reader_back() {
 /// Writer's call that a stop ends while it waits for its Stream gives the
 /// Reader or the Writer back, as tests/cancellation.rs's test of the same
 /// name has lsc do. A Writer's write of the Stream that the stop ends gives
-/// how many bytes it wrote (compiler/lsc2/lower_streams.lsc,
+/// how many bytes it wrote (compiler/lsc/lower_streams.lsc,
 /// `writeSomeBody`). Before, lsc2 stood aside at a Writer in a program
 /// that starts a task.
 #[test]
@@ -463,7 +463,7 @@ fn a_stopped_writer_write_keeps_the_bytes_it_did_not_write() {
 /// (main_stop_error.lsc). The
 /// function that stands for `main` clears the stop request before the
 /// exit flush, so the flush's writes wait for the reader rather than give
-/// up (compiler/lsc2/lower_streams.lsc, `flushAfterStop`).
+/// up (compiler/lsc/lower_streams.lsc, `flushAfterStop`).
 #[test]
 fn a_main_that_stops_still_writes_what_its_writers_hold() {
     for (name, stderr) in MAIN_STOPS {

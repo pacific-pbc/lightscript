@@ -12,7 +12,7 @@ pr: 9068
    named `pick-host`, lsc prints one line on standard error, `warning:
    this host is at <load> on <n> online CPUs; run `lsc <command> <paths>`
    on a PR-isolated build host instead, started from a trusted checkout
-   of main, never from the candidate checkout` (compiler/lsc2/load_warning.lsc;
+   of main, never from the candidate checkout` (compiler/lsc/load_warning.lsc;
    docs/reference.md, "Commands", item 18).
 2. What they see. That line, on standard error only, and nothing is
    refused. When writing the warning succeeds, standard output, the

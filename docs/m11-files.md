@@ -498,7 +498,7 @@ filter it, or shell out for `*` and `**`.
    sorted by bytes, each once. It needs `fs.read` and waits. The pattern
    language and the hidden-name rule are docs/reference.md's item 17.
 2. It is the hidden `fs` module's third file,
-   compiler/lsc2/carried/fs_glob.lsc, linked only into a program that
+   compiler/lsc/carried/fs_glob.lsc, linked only into a program that
    calls `fs.glob`. Each step is an `fs.listInfo` of a directory, or an
    `fs.info` for a segment with no wildcard, each checked against the
    caller's narrowing as `fs.walk`'s steps are, so native and node give
@@ -1567,7 +1567,7 @@ host where a watch must never hang or leak.
    tests/bounded_waits.rs runs `w.next()` and `w.next(timeout_ms:)`
    (S1-12), and tests/compiler_lsc2_bounded_waits.rs, on x86_64 Linux,
    runs the same programs built by lsc2, whose typed path links
-   runtime/watch.lsc as a scheduled unit (compiler/lsc2/lower_io.lsc,
+   runtime/watch.lsc as a scheduled unit (compiler/lsc/lower_io.lsc,
    units.lsc).
 8. tests/fs_exists.rs, on native, and tests/node_fs.rs on node: `exists`
    is `true` for a file, a directory, a link and a dangling link, `false`

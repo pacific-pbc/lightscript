@@ -2,7 +2,7 @@
 //! on x86_64 and arm64 Linux and arm64 macOS, `Sha256.update`'s whole blocks go to runtime/bytes.lsc's
 //! `lsc_sha256_blocks`, which folds them with the CPU's SHA-256
 //! instructions (SHA-NI, or arm64's SHA2) where it has them; the
-//! LightScript compression of compiler/lsc2/carried/hash.lsc runs where it
+//! LightScript compression of compiler/lsc/carried/hash.lsc runs where it
 //! has none, where the kill switch, `LSC_SHA256_SCALAR=1`, asks for it,
 //! and on every other target. On a Linux host and on an arm64 Mac both
 //! paths run here, through the switch, and give the same digests:
@@ -565,7 +565,7 @@ fn the_qemu_log_reader_matches_whole_words() {
 /// Item 4 for arm64 macOS, where the kill switch now reaches every
 /// program (runtime/bytes.lsc, `switchValue`). Three programs that name no `env`, each of whose arm64
 /// macOS builds must hold the SHA2 loop, wherever this runs. Since the scheduling change
-/// every arm64 macOS program is scheduled (compiler/lsc2/units.lsc,
+/// every arm64 macOS program is scheduled (compiler/lsc/units.lsc,
 /// `schedulesEveryProgram`), so all three run `lsc.start`, their `getenv`
 /// is the weak null function, and each reads the switch through
 /// `lsc.environment_value`, from what `lsc.start` recorded:

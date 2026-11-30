@@ -233,7 +233,7 @@ fn main[log]() -> null | tls.KeyScheduleError:
 ";
 
 /// The functions of lib/tls/keyschedule.lsc, and of the built-in SHA-256
-/// that lib/sha256 calls (compiler/lsc2/carried/hash.lsc), that handle a secret (a key, a
+/// that lib/sha256 calls (compiler/lsc/carried/hash.lsc), that handle a secret (a key, a
 /// traffic secret, or a block that holds one), each with code of its own.
 /// Each one's branches depend only on public lengths and counts. The check
 /// covers each function's own code, not the code it calls: `compress256`
@@ -290,7 +290,7 @@ const NODE_KEY_SCHEDULE_BRANCHES: [(&str, usize); 8] = [
 ];
 
 /// The node module's name of `function`, a linked name in which lib/tls's
-/// package is `tls`, as src/jsgen.rs's `js_name` and compiler/lsc2's node
+/// package is `tls`, as src/jsgen.rs's `js_name` and compiler/lsc's node
 /// target write it: lib/tls is the package `lsc/tls` in a build, and
 /// `::` is `_m`, `/` `_s`, `-` `_h`, `.` `_d` and `_` `__`.
 fn js_function_name(function: &str) -> String {
@@ -387,7 +387,7 @@ fn the_node_key_schedule_has_no_select() {
 /// wrote it before, a call of a clamp, an unspaced `?` before a clamp, a
 /// call of each width-rounding helper (written by hand: the generators
 /// emit none), and a `saturate` or `checked` shift, power and sum as
-/// compiler/lsc2/js_gen.lsc writes them, each fail it; the same three
+/// compiler/lsc/js_gen.lsc writes them, each fail it; the same three
 /// under `wrap` (and the sum with no mode) pass it. (Its control of a
 /// compression whose Ch picks by an `if`, which the Rust lsc's library
 /// linked, went with its sources.)

@@ -1,8 +1,8 @@
 //! Node's copies of native's error tables must not drift from them.
 //! - jsgen-runtime.js `$ioKindTexts`, the kind of each message, against
-//!   compiler/lsc2/io_kinds.lsc `ioMessageKinds`;
+//!   compiler/lsc/io_kinds.lsc `ioMessageKinds`;
 //! - jsgen-runtime-fs.js `$errnoWords`, the words of each errno, against
-//!   compiler/lsc2/lower_io.lsc's `errno_` rows ("words (NAME)").
+//!   compiler/lsc/lower_io.lsc's `errno_` rows ("words (NAME)").
 //!
 //! Either backend names an error by these, so a respelling or a kind changed
 //! on one side alone gives the two different text or a different member for
@@ -10,10 +10,10 @@
 
 use std::collections::BTreeMap;
 
-const IO_KINDS: &str = include_str!("../compiler/lsc2/io_kinds.lsc");
-const LOWER_IO: &str = include_str!("../compiler/lsc2/lower_io.lsc");
-const RUNTIME_JS: &str = include_str!("../compiler/lsc2/carried/jsgen-runtime.js");
-const RUNTIME_FS_JS: &str = include_str!("../compiler/lsc2/carried/jsgen-runtime-fs.js");
+const IO_KINDS: &str = include_str!("../compiler/lsc/io_kinds.lsc");
+const LOWER_IO: &str = include_str!("../compiler/lsc/lower_io.lsc");
+const RUNTIME_JS: &str = include_str!("../compiler/lsc/carried/jsgen-runtime.js");
+const RUNTIME_FS_JS: &str = include_str!("../compiler/lsc/carried/jsgen-runtime-fs.js");
 
 /// The lines of `text` from the one that starts with `start` up to the
 /// first after it that starts with `end`.

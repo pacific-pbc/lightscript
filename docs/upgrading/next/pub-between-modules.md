@@ -37,6 +37,6 @@ pr: 33398
    and readability boundary, not a security one: what code may do is
    still what its capabilities grant.
 4. Way back. The switch `lightscript/pub-between-modules`: a change that
-   makes `pubBetweenModulesOn()` (compiler/lsc2/fix_pub.lsc) false lets a
+   makes `pubBetweenModulesOn()` (compiler/lsc/fix_pub.lsc) false lets a
    module see every item of another module of its package again. The
    `pub`s the fix wrote stay valid either way.

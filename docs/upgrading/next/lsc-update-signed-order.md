@@ -20,7 +20,7 @@ pr: 2616
       docs/upgrading/next/lsc-update-requires-a-signed-release.md on, it refuses an
       install whose signed sequence is lower than the current version's,
       or the same for another commit, and any release signed by a key in
-      its new list of revoked keys, `compiler/lsc2/revoked-keys`, or whose
+      its new list of revoked keys, `compiler/lsc/revoked-keys`, or whose
       `keys` lists one. `lsc update [--version <commit>] --allow-older`
       and `--dry-run --allow-older` install or try an older one anyway;
       `--rollback` and `lsc pin upgrade --to` never make the order check.

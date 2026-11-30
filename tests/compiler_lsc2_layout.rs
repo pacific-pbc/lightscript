@@ -1,4 +1,4 @@
-//! lsc2's memory layout of each type (`compiler/lsc2/layout.lsc`; N9), which the Rust lsc's had to match (its `layout` was
+//! lsc2's memory layout of each type (`compiler/lsc/layout.lsc`; N9), which the Rust lsc's had to match (its `layout` was
 //! LLVM's natural layout of the IR type `llvm_type` gave). The runtime's
 //! files read values through `Addr` offsets, so the layout must not move
 //! under them.

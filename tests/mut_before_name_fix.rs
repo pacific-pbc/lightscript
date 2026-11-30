@@ -3,7 +3,7 @@
 //! open-model programs stopped there, in a parameter or a struct field,
 //! told that `mut` was a keyword used as a name, which no rule repairs.
 //! The parser now says where `mut` goes (parser.lsc, `mutBeforeName`), and
-//! `lsc fix`'s `mut-before-name` rule (compiler/lsc2/fix_mut_types.lsc)
+//! `lsc fix`'s `mut-before-name` rule (compiler/lsc/fix_mut_types.lsc)
 //! moves it there. A return type's `mut` and `for mut x in xs:` have no
 //! one right rewrite: each gets its own error, and `lsc fix` leaves them.
 

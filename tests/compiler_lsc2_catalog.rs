@@ -1,5 +1,5 @@
 //! `lsc2 catalog --dump` and `--serve` (the cut-over of lsc2 as `lsc`;
-//! compiler/lsc2/catalog_dump.lsc and catalog_serve.lsc):
+//! compiler/lsc/catalog_dump.lsc and catalog_serve.lsc):
 //!
 //! 1. the shop example of tests/catalog, run in its directory as
 //!    tests/catalog.rs runs it, dumps tests/catalog/shop.json;
@@ -239,7 +239,7 @@ const SERVE_EXAMPLES: [&str; 2] = ["tests/catalog/shop", "tests/catalog/diagnost
 
 /// An operation whose task's `stack:` and its call each call `proc.start`
 /// with no `env:` list, after `SERVE_ECHO_DOC`: `serveReach`
-/// (compiler/lsc2/catalog_serve.lsc) walks a task's `stack:` before its
+/// (compiler/lsc/catalog_serve.lsc) walks a task's `stack:` before its
 /// call (`serveVisitOrder`), as src/naming.rs's `visit_expr` did, so the
 /// refusal it reports is the `stack:`'s, at `TASK_STACK_ORDER_LINE`'s first
 /// `proc.start`, whose method node is at its `.`.

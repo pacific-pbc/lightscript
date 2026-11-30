@@ -192,7 +192,7 @@ fn spells(b: &[u8], from: i64, to: i64, word: &str) -> bool {
 }
 
 /// The size of the White_Space character that ends just before `b[end]`,
-/// after `b[from]`, or 0 (compiler/lsc2/lexer.lsc's `spaceBefore`).
+/// after `b[from]`, or 0 (compiler/lsc/lexer.lsc's `spaceBefore`).
 fn space_before(b: &[u8], from: i64, end: i64) -> i64 {
     if end <= from {
         return 0;

@@ -1,4 +1,4 @@
-//! `lsc2 schema` (compiler/lsc2/schema.lsc) on tests/json_schema/mixed,
+//! `lsc2 schema` (compiler/lsc/schema.lsc) on tests/json_schema/mixed,
 //! whose module is its schemas.lsc: printed, and written by `-o` over a
 //! module it wrote, through a link to one, and over no other file; a
 //! dependency's request the root makes too, a shortened and an ambiguous
@@ -166,7 +166,7 @@ fn module_of(directory: &Path, args: &[&str]) -> Vec<u8> {
 }
 
 /// A request that a dependency's module makes, which the root module then
-/// makes too, is promoted to a root request (compiler/lsc2/modules.lsc,
+/// makes too, is promoted to a root request (compiler/lsc/modules.lsc,
 /// the `root: true` copy of the earlier request): the module is the one
 /// the root's call alone gives, and a request only the dependency makes
 /// is no request of the program's.
@@ -205,7 +205,7 @@ fn lsc2_schema_promotes_a_dependency_request_the_root_makes_too() {
 /// `--type` takes a module by the last name of its folder, so `models.Item`
 /// names `api/models`'s `Item`, which the module shows by its whole path;
 /// where two imported modules end in `models`, the name is ambiguous and
-/// refused (compiler/lsc2/schema.lsc, `schemaLinkNamed`).
+/// refused (compiler/lsc/schema.lsc, `schemaLinkNamed`).
 #[test]
 fn lsc2_schema_takes_a_shortened_module_name_and_refuses_an_ambiguous_one() {
     let item = "pub struct Item:\n  name: str\n";

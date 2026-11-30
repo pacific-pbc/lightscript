@@ -16,7 +16,7 @@
 //!   writes one line at exit.
 //! - A task reading in a loop still lets the other tasks on its worker
 //!   run, though a direct read no longer hands the task off: the program
-//!   yields before each waited call that does I/O (compiler/lsc2's
+//!   yields before each waited call that does I/O (compiler/lsc's
 //!   lower_tasks.lsc, `lowerIoWait`), and the direct read gives way after
 //!   the call where another task waits (runtime/files.lsc, `readChunk`'s
 //!   `taskYield`). Measured on the worker-call path this replaced, with one

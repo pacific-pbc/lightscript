@@ -52,7 +52,7 @@ consumer sees; docs/script-mode.md, "The build cache", has the rules.
 ## Comparing two lsc builds
 
 On warm or edit builds, the check cutoff re-checks one kept run in 50
-(compiler/lsc2/check_cache.lsc, `checkCutoffSampled`). Before a
+(compiler/lsc/check_cache.lsc, `checkCutoffSampled`). Before a
 fix of Nov 26, the draw came from each run's key, so a change
 that moved keys, or the same tree built under another commit id,
 re-checked other runs: on the repository's merge tool the draw alone moved a no-edit
@@ -230,7 +230,7 @@ else was weighed.
    cache's own bytes, from 1 GiB to 8 GiB. `LSC_RUN_CACHE_MAX_BYTES` still
    sets it. lsc reads no free disk yet: until an `fs.freeBytes`
    operation (statfs) lands, it keeps a fixed 8 GiB, the top of that
-   range, as an interim (compiler/lsc2/run.lsc, `runCacheLimit`; Nov 14).
+   range, as an interim (compiler/lsc/run.lsc, `runCacheLimit`; Nov 14).
    1. Rejected: a fixed limit. 1 GiB, as before, holds about 40 builds
       of the application (an 11 MB program and 14 MB of objects), but `lsc test`
       keeps a program for each test file, and one machine's checkouts,
@@ -267,16 +267,16 @@ else was weighed.
 
 ## The self-hosted lsc
 
-The self-hosted lsc (compiler/lsc2) keeps both caches: `lsc run`
+The self-hosted lsc (compiler/lsc) keeps both caches: `lsc run`
 and `lsc test` keep programs in `lsc/run/`, and `lsc build` keeps its
 executables, with each module's check, lowering and link, in
-`lsc/build/` (compiler/lsc2/build_cache.lsc), so items 1 and 5 hold with
+`lsc/build/` (compiler/lsc/build_cache.lsc), so items 1 and 5 hold with
 their own limits (`lsc/run/` 8 GiB, `lsc/build/` 1 GiB), and it prints
 `lsc sources` (item 6). It writes its own executables with no clang, so
 items 2 and 3, the split link, its part cache and clang's `-O` levels,
 have no counterpart there. Item 4 holds for the output's folder: lsc's
 ELF writer names no file, but it signs an arm64 macOS program under its
-file name, as Apple's linker does (compiler/lsc2/home_file.lsc,
+file name, as Apple's linker does (compiler/lsc/home_file.lsc,
 `signedFor`), so there the bytes depend on the file name.
 
 ## The summary line
@@ -297,11 +297,11 @@ built build/app from the build cache in 0.1 s
    a run of its own (a module whose only function is the check's last one
    has none, and is not counted), and their "cached" the modules it read
    back whole: each of a module's runs (its body, and with `--tests` its
-   tests) was read back (compiler/lsc2/check_cache.lsc,
+   tests) was read back (compiler/lsc/check_cache.lsc,
    `checkModuleCount` and `checkModulesKept`). A module checked again
    because it warns is not cached. "runs" are the module runs the
    lowering cache keyed, and their "cached" the runs it read back
-   (compiler/lsc2/lower_cache.lsc, `reuseFor`): a count of runs, not of
+   (compiler/lsc/lower_cache.lsc, `reuseFor`): a count of runs, not of
    modules. A part whose cache did not run is left out. `built out in
    2.0 s` reports no check or lowering counts; unit or link caches may
    still have been used. Node, js and dom builds use this form and name

@@ -1,6 +1,6 @@
 //! `lsc code <file>`: the file with every comment and docstring blanked by
 //! the compiler's own lexer, every string literal and line break kept
-//! (compiler/lsc2/code_tool.lsc; for the comment flag
+//! (compiler/lsc/code_tool.lsc; for the comment flag
 //! day's text readers, as a consumer's scans that must tell a comment from
 //! a string).
 
@@ -87,7 +87,7 @@ fn a_raw_string_closes_by_its_hash_count() {
 fn every_repo_source_places_every_token() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut files: Vec<PathBuf> = Vec::new();
-    for dir in ["compiler/lsc2", "tests/programs"] {
+    for dir in ["compiler/lsc", "tests/programs"] {
         for entry in std::fs::read_dir(root.join(dir)).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|e| e == "lsc") {

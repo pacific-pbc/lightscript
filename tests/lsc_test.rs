@@ -908,7 +908,7 @@ fn misuse_says_what_to_write_instead() {
     assert!(usage.contains("[--verbose] [--dep <name>=<dir>]... [<file | dir>...]"), "{usage}");
 }
 
-/// `LSC_TEST_BUILD_POOL` (compiler/lsc2/build_pool.lsc) with `value`, and
+/// `LSC_TEST_BUILD_POOL` (compiler/lsc/build_pool.lsc) with `value`, and
 /// the test's other words, as `lsc_test` runs it.
 fn lsc_test_pooled(dir: &Path, value: &str, args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path())
@@ -1119,7 +1119,7 @@ fn main[proc, env]() -> null | IoError | NestedFailed:
 /// A stop reaches a build queued for a slot: SIGTERM ends `lsc test` by
 /// the same signal within 3 s, though the pool's one slot is still held
 /// from outside. The bound is under `watchStops`' 5 s backstop
-/// (compiler/lsc2/tester.lsc), after which lsc test ends by the signal
+/// (compiler/lsc/tester.lsc), after which lsc test ends by the signal
 /// whatever its workers do: so the wait itself must have ended on the
 /// stop. The test's cache flight, which it took before its slot, is left
 /// unmarked (no `f`, cache.lsc's `cacheFlightFailed`), as for a build a

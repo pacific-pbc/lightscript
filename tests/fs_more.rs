@@ -12,7 +12,7 @@
 //! must be what each test pins. Each tree is checked after its run: what a
 //! copy wrote, and that nothing outside a narrowing changed. The builds
 //! must not warn: `fs.listInfo` and `fs.walk` are a hidden module
-//! (compiler/lsc2/carried/fs_listing.lsc) whose warnings would point into the program. The
+//! (compiler/lsc/carried/fs_listing.lsc) whose warnings would point into the program. The
 //! compile errors for misusing each are here too.
 
 #[path = "support/comments.rs"]

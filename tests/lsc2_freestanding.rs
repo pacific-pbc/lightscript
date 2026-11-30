@@ -41,7 +41,7 @@ struct Flags {
     /// `--stack <bytes>`.
     stack: Option<u64>,
     /// `--reached-only`, which lowers only what the program reaches
-    /// (compiler/lsc2/reach.lsc).
+    /// (compiler/lsc/reach.lsc).
     reached: bool,
 }
 
@@ -57,7 +57,7 @@ fn try_build(name: &str, source: &str, flags: Flags) -> Result<PathBuf, String> 
     let mut command = Command::new(lsc_test_compiler::path());
     // `LSC_COMPILER=lsc2` takes lsc2 past its front door, so it builds the
     // image in this process and a stand-aside keeps lsc2's own line and
-    // status (compiler/lsc2/front.lsc, `frontDoor`).
+    // status (compiler/lsc/front.lsc, `frontDoor`).
     command.env("LSC_COMPILER", "lsc2");
     command.args(["build", "--target", "aarch64-none"]);
     if flags.dev {
@@ -161,7 +161,7 @@ fn the_image_carries_the_exit_line_prefix() {
 
 /// A follow-up: lsc2 scans each Image's code, its own and the
 /// runtime units', not the boot stub's, for what only a hosted program runs
-/// (compiler/lsc2/bare_scan.lsc): `svc`, `hvc` and `smc`, TPIDR_EL0 and
+/// (compiler/lsc/bare_scan.lsc): `svc`, `hvc` and `smc`, TPIDR_EL0 and
 /// FP/SIMD. Every build in this suite passes it; lsc2's `--plant-trap`
 /// adds a function that holds one of each kind, and the build is refused
 /// with the function's name, where a planted `brk` builds. The scan's unit
@@ -735,7 +735,7 @@ fn a_call_behind_a_check_of_random_is_refused_at_the_check() {
 }
 
 // The rest of the Rust lsc's freestanding refusals (src/check/freestanding.rs,
-// `refuse`), which lsc2 makes in compiler/lsc2/bare_check.lsc, in their
+// `refuse`), which lsc2 makes in compiler/lsc/bare_check.lsc, in their
 // order and with their messages. Each case compares the whole error line
 // with its place, as both compilers print it.
 
@@ -1335,7 +1335,7 @@ fn reached_only_keeps_os_main_and_each_handler() {
 
 /// Builds `source` with lsc2's own command line, `lsc2 --plant-trap <kind>
 /// --target arm64-none`, into `<dir>/<name>`: `--plant-trap` is a switch of
-/// lsc2's own build, for tests only (compiler/lsc2/no_traps.lsc,
+/// lsc2's own build, for tests only (compiler/lsc/no_traps.lsc,
 /// `plantKinds`), which `lsc build` does not take. Returns what it printed
 /// on standard error where the build failed, else `None`.
 fn lsc2_planted(name: &str, source: &str, kind: &str) -> Option<String> {
@@ -1353,7 +1353,7 @@ fn lsc2_planted(name: &str, source: &str, kind: &str) -> Option<String> {
 }
 
 /// A follow-up: lsc2's walk of what `[irq]` code reaches
-/// (compiler/lsc2/bare.lsc, `bareIrqCheck`) reads every op the arm64 target
+/// (compiler/lsc/bare.lsc, `bareIrqCheck`) reads every op the arm64 target
 /// turns into a call, as the Rust lsc's walk of the final IR saw every
 /// call, so it fails closed. The checker refuses `print` in `[irq]` code,
 /// so no source lowers to such an op there; lsc2's `--plant-trap irq-print`
@@ -1404,7 +1404,7 @@ fn wide_chain(depth: usize) -> String {
 /// build time that each handler's deepest chain of frames, from its own
 /// frame sizes, fits the 16 KiB exception stack less the entry's 272-byte
 /// frame and the 1,024 bytes below the `[irq]` bound
-/// (compiler/lsc2/bare_stack.lsc). The timer program and a chain of four
+/// (compiler/lsc/bare_stack.lsc). The timer program and a chain of four
 /// 1 KiB frames build; a chain of 24 is refused, naming the chain. The
 /// Rust lsc made no such check at build time.
 #[test]
@@ -1529,7 +1529,7 @@ fn a_withheld_optional_capability_is_refused_at_the_dependencys_check() {
 /// as the Rust lsc finds them by their linked names
 /// (src/check/freestanding.rs, `handler_shapes`; src/codegen.rs,
 /// `irq::HANDLERS`), never by a bare name in another module
-/// (compiler/lsc2/bare.lsc, `bareRootNode`). An imported module's `onIrq`,
+/// (compiler/lsc/bare.lsc, `bareRootNode`). An imported module's `onIrq`,
 /// of the wrong shape or the right one, is a plain function: the build
 /// takes it, and the boot stub's IRQ path still calls its own weak
 /// `lscbare_on_irq` ([on_irq_offset]), as with no `onIrq` at all. The
@@ -1924,7 +1924,7 @@ fn on_irq_offset(image: &[u8]) -> usize {
 /// bound (target_arm64.lsc, `emitArm64ExceptionBound`). Its safe points are the
 /// walk's (bare.lsc, `bareIrqCheck`): a safe point's call of
 /// `lscbare_safe_point` from `[irq]` code fails the build, which
-/// compiler/lsc2/bare.test.lsc checks. A program without `onIrq` keeps the
+/// compiler/lsc/bare.test.lsc checks. A program without `onIrq` keeps the
 /// stub's weak default, which panics with the slot's number.
 #[test]
 fn irq_functions_have_no_safe_point_and_no_checked_entry() {
@@ -2028,7 +2028,7 @@ fn bl_targets(image: &[u8], from: usize) -> Vec<usize> {
 
 /// How many of lsc2's safe points the code from `from` to `end` holds, by
 /// their address of the preempt word, the core's block's word 0
-/// (compiler/lsc2/lower_tasks.lsc, `safePoint`): `mrs x<r>, tpidr_el1`,
+/// (compiler/lsc/lower_tasks.lsc, `safePoint`): `mrs x<r>, tpidr_el1`,
 /// then `add x<r>, x<r>, #0` (target_arm64.lsc, `ThreadAddr`). `[irq]`
 /// code reads the block only at 40 and 56, and `arch.preempt.request()`
 /// stores to word 0 without that `add`.
@@ -2133,7 +2133,7 @@ const LARGE_FRAME_VALUES: usize = 2800;
 
 /// `source`, a dev build, built by lsc2 without its build-time check of the
 /// `[irq]` stack (`--plant-trap irq-stack-unchecked`, a switch of lsc2's
-/// own build for tests: compiler/lsc2/bare.lsc, `bareUncheckedStack`), so
+/// own build for tests: compiler/lsc/bare.lsc, `bareUncheckedStack`), so
 /// that a handler too deep for that check builds and its prologue's bound
 /// panics at run time. `lsc build` refuses the same source, naming the
 /// handler; the Image's path.
@@ -2167,7 +2167,7 @@ fn build_with_unchecked_irq_stack(name: &str, source: &str) -> PathBuf {
 /// exhausted", and `sp` at the panic's PSCI `SYSTEM_OFF` (QMP `info
 /// registers`) is still on the exception stack: the panic's own calls ran
 /// there. `lsc build` refuses such a handler at build time (a follow-up,
-/// compiler/lsc2/bare_stack.lsc), so the test builds it with
+/// compiler/lsc/bare_stack.lsc), so the test builds it with
 /// that check left out ([build_with_unchecked_irq_stack]).
 #[test]
 fn a_large_irq_frame_is_checked_before_it_is_taken() {

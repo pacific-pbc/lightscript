@@ -1,4 +1,4 @@
-//! `lsc2 test` (compiler/lsc2/tester.lsc): the environment a test gets;
+//! `lsc2 test` (compiler/lsc/tester.lsc): the environment a test gets;
 //! the builds share the run cache with `lsc2 run --dev`; the deadline
 //! kills a test's process group; a SIGTERM to lsc2 stops every test and
 //! ends lsc2 by the same signal; a process outside the test's group that
@@ -117,8 +117,8 @@ fn shown(output: &Output) -> String {
 /// `LSC_CLANG_JOBS` and `LSC_CLANG_WAIT_SECS`, which a developer's shell
 /// may set for the Rust lsc, and refuses `LSC_UNIT_CACHE`. Nor the
 /// discovery facts' switches (`LSC_TEST_FACTS`, `LSC_TEST_FACTS_READ`:
-/// compiler/lsc2/discovery_facts.lsc), nor `LSC_TEST_CONTAIN`, the test
-/// containment's kill switch (compiler/lsc2/tester.lsc, `testContainOff`),
+/// compiler/lsc/discovery_facts.lsc), nor `LSC_TEST_CONTAIN`, the test
+/// containment's kill switch (compiler/lsc/tester.lsc, `testContainOff`),
 /// which a CI part's environment may set, nor `LSC_TEST_FILES`, the kill
 /// switch of a folder's test files at once (`testFilesSwitchOn`); a test
 /// that wants one passes it.
@@ -513,7 +513,7 @@ fn test_without_workers(tree: &Path, words: &[&str], home: &Path, extra: &[(&str
 
 /// Where its caller sets no `LSC_CPU_WORKERS`, `lsc2 test` runs each test
 /// with it set to the CPUs `env.cpuCount()` counts, from 2 to 32
-/// (compiler/lsc2/tester.lsc, `testCpuWorkers`), however many tests run
+/// (compiler/lsc/tester.lsc, `testCpuWorkers`), however many tests run
 /// at once; a child the test starts with its environment gets the same,
 /// and its runtime takes that many workers; a caller's own value reaches
 /// the test as it is. Two test files run one at a time and two at once. Without it, a
@@ -2384,7 +2384,7 @@ fn a_run_s_load_turns_go_back_after_misses_and_hits() {
 }
 
 /// `lsc test` keeps discovery's parse facts between runs
-/// (compiler/lsc2/discovery_facts.lsc): over a folder build of four test
+/// (compiler/lsc/discovery_facts.lsc): over a folder build of four test
 /// files and two test programs, `--list --shard 1/2` lists the same with
 /// the facts off (`LSC_TEST_FACTS=off`, which leaves no facts folder),
 /// cold (which writes one facts file) and warm (which learns nothing and
@@ -2463,7 +2463,7 @@ fn claims_tmp(name: &str) -> String {
 }
 
 /// A folder whose deps.lsc says `// lsc test: parallel` runs its test
-/// files at once, each with a TMPDIR of its own (compiler/lsc2/tester.lsc,
+/// files at once, each with a TMPDIR of its own (compiler/lsc/tester.lsc,
 /// `testRunFilesParallel`): two files that each take one path under
 /// TMPDIR for 1.5 s pass, though lsc test's own TMPDIR is one folder, and
 /// leave nothing in it. Run one after another (`LSC_TEST_FILES=serial`,

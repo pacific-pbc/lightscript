@@ -1,9 +1,9 @@
-//! lsc's files carried inside lsc2's executable (compiler/lsc2/home.lsc and
+//! lsc's files carried inside lsc2's executable (compiler/lsc/home.lsc and
 //! home_file.lsc). Stage 1 is the lsc2 tests/support/lsc2.rs
 //! gives, which reads this checkout.
 //!
 //! 1. `lsc2 --write-home` writes the home file, and stage 1's `build
-//!    --home` of compiler/lsc2 is a stage 2 that carries it as an ELF
+//!    --home` of compiler/lsc is a stage 2 that carries it as an ELF
 //!    section `.lsc_home` in no loaded segment.
 //! 2. That stage 2, copied outside any checkout and run from another
 //!    folder outside one, builds programs that import `lsc/sha1` and that
@@ -15,7 +15,7 @@
 //!    stage is bound to its region (home.lsc, `boundRegion`): another
 //!    region in its file, as an update that puts another lsc at its path
 //!    gives it, is an error too.
-//! 4. Stage 2 builds compiler/lsc2 with the same `--home` to the same
+//! 4. Stage 2 builds compiler/lsc with the same `--home` to the same
 //!    bytes (stage 3), and writes the same home file from its region.
 //! 5. `build --home` refuses a file that is not a home or not this lsc2's
 //!    files, `--target node`, and a program that holds no place for the
@@ -68,7 +68,7 @@ fn target_tmpdir() -> std::path::PathBuf {
 /// The commit the test's home file names.
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
-/// The CPU time a stage's build of compiler/lsc2 may take: a stage built
+/// The CPU time a stage's build of compiler/lsc may take: a stage built
 /// itself in 135 s of user time at load 150 on a 48-core host (Nov 5), and in about
 /// 60 s on a quiet box.
 const STAGE_LIMIT: Duration = Duration::from_secs(600);
@@ -179,9 +179,9 @@ fn carried() -> &'static Carried {
         let built = run_in(
             lsc2(),
             &root(),
-            &["build", "--home", home.to_str().unwrap(), "compiler/lsc2", "-o", stage2.to_str().unwrap()],
+            &["build", "--home", home.to_str().unwrap(), "compiler/lsc", "-o", stage2.to_str().unwrap()],
         );
-        assert!(built.status.success(), "{}", shown("stage 1's build of compiler/lsc2 with --home", &built));
+        assert!(built.status.success(), "{}", shown("stage 1's build of compiler/lsc with --home", &built));
         let copy = outside("bin").join("lsc");
         std::fs::copy(&stage2, &copy).unwrap();
         Carried { home, stage2, copy }
@@ -304,7 +304,7 @@ fn the_region_is_a_section_no_segment_loads() {
     let file = std::fs::read(&carried.stage2).unwrap();
     let (at, size) = section(&file, ".lsc_home").expect("stage 2 has no .lsc_home section");
     // The home file, then the runtime units checked beside it
-    // (`<home>.units`, compiler/lsc2/embedded_units.lsc), which a stage
+    // (`<home>.units`, compiler/lsc/embedded_units.lsc), which a stage
     // carries after the home's last text.
     let home = std::fs::read(&carried.home).unwrap();
     assert!(size >= home.len(), "the section is shorter than the home file");
@@ -354,7 +354,7 @@ fn another_region(name: &str) -> Vec<u8> {
     let mut file = std::fs::read(&carried.copy).unwrap();
     let (at, size) = section(&file, ".lsc_home").expect("no .lsc_home section");
     // The home comes first in the section, the checked units after it
-    // (compiler/lsc2/embedded_units.lsc), which stay: the length of the
+    // (compiler/lsc/embedded_units.lsc), which stay: the length of the
     // home the code is bound to (`homeLength`) holds for the other home
     // only where it is as long.
     let home = std::fs::read(&carried.home).unwrap();
@@ -654,7 +654,7 @@ fn installed(name: &str, bytes: &[u8]) -> PathBuf {
 
 /// Lsc2's own build writes the
 /// reach digests of its lowering and encoding code into its image
-/// (compiler/lsc2/reach_digest.lsc, `withReachDigests`). Stage 2, built by
+/// (compiler/lsc/reach_digest.lsc, `withReachDigests`). Stage 2, built by
 /// this tree's lsc2, carries both, 64 lowercase hex digits each and not
 /// zeros; and it builds lsc2 again, through the build cache, to the same
 /// digests: the first build a cache miss and the second a hit (`cache_said`),
@@ -672,7 +672,7 @@ fn lsc2s_own_build_carries_its_reach_digests() {
         let encode = text(&file[at + 65..at + 129]);
         assert_eq!(file[at + 129], b' ', "no space before the checker's digest");
         // The checker's, which the check cache's cutoff keys by
-        // (compiler/lsc2/check_cache.lsc, `checkCutoffOf`).
+        // (compiler/lsc/check_cache.lsc, `checkCutoffOf`).
         let check = text(&file[at + 130..at + 194]);
         for (what, digest) in [("lowering", &lower), ("encoding", &encode), ("checking", &check)] {
             assert!(
@@ -691,10 +691,10 @@ fn lsc2s_own_build_carries_its_reach_digests() {
         let said = cache_said(
             &carried.stage2,
             &root(),
-            &["build", "compiler/lsc2", "-o", out.to_str().unwrap()],
+            &["build", "compiler/lsc", "-o", out.to_str().unwrap()],
             &cache,
         );
-        assert_eq!(said, *want, "stage 2's build {n} of compiler/lsc2: cache {said}, not {want}");
+        assert_eq!(said, *want, "stage 2's build {n} of compiler/lsc: cache {said}, not {want}");
         assert_eq!(
             digests(&std::fs::read(&out).unwrap()),
             stage2,
@@ -728,9 +728,9 @@ fn lsc2s_own_macos_build_is_signed_over_its_reach_digests() {
     let built = run_in(
         &carried.stage2,
         &root(),
-        &["build", "--target", "arm64-macos", "compiler/lsc2", "-o", out.to_str().unwrap()],
+        &["build", "--target", "arm64-macos", "compiler/lsc", "-o", out.to_str().unwrap()],
     );
-    assert!(built.status.success(), "{}", shown("stage 2's arm64-macos build of compiler/lsc2", &built));
+    assert!(built.status.success(), "{}", shown("stage 2's arm64-macos build of compiler/lsc", &built));
     let file = std::fs::read(&out).unwrap();
     let at = digest_place(&file, "lsc-reach-digest ");
     let encode = text(&file[at + 65..at + 129]);
@@ -1055,9 +1055,9 @@ fn stages_that_carry_the_home_reach_a_fixed_point() {
     let built = run_in(
         &carried.stage2,
         &root(),
-        &["build", "--home", carried.home.to_str().unwrap(), "compiler/lsc2", "-o", stage3.to_str().unwrap()],
+        &["build", "--home", carried.home.to_str().unwrap(), "compiler/lsc", "-o", stage3.to_str().unwrap()],
     );
-    assert!(built.status.success(), "{}", shown("stage 2's build of compiler/lsc2 with --home", &built));
+    assert!(built.status.success(), "{}", shown("stage 2's build of compiler/lsc with --home", &built));
     let two = std::fs::read(&carried.stage2).unwrap();
     let three = std::fs::read(&stage3).unwrap();
     let first = two.iter().zip(&three).position(|(a, b)| a != b).unwrap_or(two.len().min(three.len()));
@@ -1129,7 +1129,7 @@ fn build_home_refusals_and_a_program_that_carries_one() {
         (extra, "it holds lib/zz-not-lsc.lsc, which is not one of lsc's files\n".to_string()),
         (
             changed,
-            "its lib/sha1/sha1.lsc is not the text this lsc carries (compiler/lsc2/carried.lsc)".to_string(),
+            "its lib/sha1/sha1.lsc is not the text this lsc carries (compiler/lsc/carried.lsc)".to_string(),
         ),
     ];
     for (i, (files, message)) in wrong.into_iter().enumerate() {
@@ -1638,7 +1638,7 @@ fn a_carried_stage_reads_only_its_region() {
 /// A stage that carries its commit names its release in each diagnostics
 /// record, `"build":"lsc-<the commit's first 8 hex>"`, as
 /// release-hashes/releases/lsc-<8>.json names it, so a count can tell an
-/// older build's errors from a newer one's (compiler/lsc2/diag_log.lsc,
+/// older build's errors from a newer one's (compiler/lsc/diag_log.lsc,
 /// `diagBuild`; Nov 21).
 #[test]
 fn a_carried_stage_names_its_build_in_the_diagnostics_log() {
@@ -1668,7 +1668,7 @@ fn flipped(bytes: &[u8], at: usize) -> Vec<u8> {
     out
 }
 
-/// `--embedded-units required` (compiler/lsc2/embedded_units.lsc) refuses a build without `--home`, a
+/// `--embedded-units required` (compiler/lsc/embedded_units.lsc) refuses a build without `--home`, a
 /// home with no `<home>.units` beside it, one whose units differ from this
 /// lsc2's own check, and a program that holds no place for their sha256;
 /// without it, such a program carries the home alone.
@@ -1770,7 +1770,7 @@ fn embedded_units_required_refuses_what_it_cannot_carry() {
     assert_eq!(size, home_bytes.len(), "a program with no units place carries more than the home");
 }
 
-/// `LSC_EMBEDDED_UNITS` (compiler/lsc2/embedded_units.lsc) refuses a value
+/// `LSC_EMBEDDED_UNITS` (compiler/lsc/embedded_units.lsc) refuses a value
 /// that is not `off` or `verify`; `off` and `verify` build what the
 /// carried units build. A carried entry that does not match its sha256 is
 /// checked live, so the build is the same, and `--embedded-units-verify`

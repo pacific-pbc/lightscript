@@ -24,10 +24,10 @@ pr: lsc/stdlib-strings-more
       on a String names `for c in s.codePoints():` in its help.
 3. Who it hits. Beside a function of yours named `lines`, `fields`,
    `cut`, `stripPrefix`, `stripSuffix`, `codePoints` or a class name, as
-   `isDigit`, that takes the receiver, `s.lines()` or `c.isDigit()` is
-   an error where it is in scope, in any module, and `lsc migrate`
-   writes `lines(s)` (N4). The scans found such functions in every
-   consumer: project Q's six `fn fields`, project F's `isDigit`,
+   `isDigit`, that takes the receiver, `s.lines()` or `c.isDigit()` is an
+   error where it is in scope, in any module, and lsc-89a37e35's
+   `lsc migrate` writes `lines(s)` (N4). The scans found such functions in
+   every consumer: project Q's six `fn fields`, project F's `isDigit`,
    `isLetter`, `lines`, `fields` and `cut`, project P's `isDigit`,
    `isLower`, `lines` and `stripSuffix`, project N's `fields`, and lsc's own
    lib/flags, lib/url and tools. Each is called plainly, as

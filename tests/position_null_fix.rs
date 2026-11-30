@@ -1,4 +1,4 @@
-//! `lsc fix`'s `position-null` rule (compiler/lsc2/fix_position_null.lsc): a position from
+//! `lsc fix`'s `position-null` rule (compiler/lsc/fix_position_null.lsc): a position from
 //! `indexOf` or `lastIndexOf` compared with -1 takes the `null` test its error's help names,
 //! written in the comparison's place, where the help names the comparison as the source spells it
 //! and that text stands once on its line. Each other shape keeps its error, its file unchanged.

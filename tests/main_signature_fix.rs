@@ -1,4 +1,4 @@
-//! `lsc fix`'s `main-signature` rule (compiler/lsc2/fix_main_signature.lsc; Nov 24 2026): `main`'s
+//! `lsc fix`'s `main-signature` rule (compiler/lsc/fix_main_signature.lsc; Nov 24 2026): `main`'s
 //! declaration is written as its error's help names it. An error `!` passes up that `main` cannot
 //! return is added to its return type, and a leading `int` is the exit status `int in 0..255`; the
 //! program then checks and runs.

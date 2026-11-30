@@ -256,7 +256,7 @@ fn the_keep_holds_no_more_than_its_weight_bound() {
 /// or the group name `a_long_group_name` (17 units) cut from it, would
 /// hold up to eight of the strings, 64 MiB. Four other strings of more
 /// than 64 units are cut last, so that the runtime's records of the
-/// strings it cut last (`$unitIndex`, compiler/lsc2/carried/jsgen-runtime-strings.js) hold
+/// strings it cut last (`$unitIndex`, compiler/lsc/carried/jsgen-runtime-strings.js) hold
 /// none of the 8 MiB ones, which would hide a hit's pin.
 const CUT: &str = r#"import lsc/regex
 

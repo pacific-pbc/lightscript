@@ -1,6 +1,6 @@
 //! `lower()` and `upper()` fold all-ASCII text byte by
 //! byte, natively (`changeCase` in `runtime/strings.lsc`) and on node
-//! (`$uniCase` in `compiler/lsc2/carried/jsgen-runtime-unicode.js`), without the Unicode
+//! (`$uniCase` in `compiler/lsc/carried/jsgen-runtime-unicode.js`), without the Unicode
 //! tables. The timed test has a binary of its own, so no other test in it
 //! runs at the same time. Its results are checked against the full mapping
 //! in `tests/m23_strings.rs` and `tests/node_unicode.rs`.

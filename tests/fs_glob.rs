@@ -1,5 +1,5 @@
 //! Stdlib S2: `fs.glob(dir, pattern, follow: b)`, written in
-//! LightScript over `fs.listInfo` and `fs.info` (compiler/lsc2/carried/
+//! LightScript over `fs.listInfo` and `fs.info` (compiler/lsc/carried/
 //! fs_glob.lsc), so native and node give the same paths.
 //!
 //! 1. Patterns: `*`, `?`, sets, escapes, literal segments, `**` in the

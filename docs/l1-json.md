@@ -502,11 +502,12 @@ A large downstream project reads a struct from JSON by hand, with one `getString
       lsc/json, so a copy given with `--dep json=<dir>` still needed it.
       The next release dropped that special case: a literal without
       `path` is the checker's missing-field error, whose help says what
-      to write and that `lsc migrate` writes it in code written before
-      it was required, for any `JsonError` of a module named `json`
-      (`check::is_json_error`), and `lsc migrate` adds `path: ""` after
-      the literal's last field (`fix::add_json_error_path`; `lsc fix`
-      did until 2026-11-05) (docs/upgrading/2026-11.md, "Next release").
+      to write and that lsc-89a37e35's `lsc migrate` wrote it in code
+      written before it was required, for any `JsonError` of a module
+      named `json` (`check::is_json_error`), and lsc-89a37e35's
+      `lsc migrate` added `path: ""` after the literal's last field
+      (`fix::add_json_error_path`; `lsc fix` did until 2026-11-05)
+      (docs/upgrading/2026-11.md, "Next release").
 6. Encoding writes compact JSON, as `Writer` does, and fails only for a
    float that is not finite or nesting past 512, with the path of the
    value.
@@ -518,7 +519,7 @@ A large downstream project reads a struct from JSON by hand, with one `getString
    spells both the same way.
 8. lsc2. Its parser reads the typed call (node `typed-method`), and its
    dump matches lsc's. Its linker writes the codecs as lsc does
-   (compiler/lsc2/json_codec.lsc, a port of src/json_codec.rs):
+   (compiler/lsc/json_codec.lsc, a port of src/json_codec.rs):
    `tests/compiler_lsc2_codecs.rs` held `lsc2 ast --codecs`
    to `lsc ast --codecs`, byte for byte, for each program of
    `tests/json_typed/` and 20 typed calls at their edges, and runs the
@@ -705,7 +706,7 @@ its Takeaway 3 (every problem, with a path): `json.decode<T>(text)` gives
       and the agent tools; the two bots' configurations say
       `@wire(unknown: reject)`.
 7. `@wire` (B4) is checked by lsc (src/catalog.rs, `check_wire`) and lsc2
-   (compiler/lsc2/catalog.lsc, `checkWire`) with the same messages. Built:
+   (compiler/lsc/catalog.lsc, `checkWire`) with the same messages. Built:
    1. On a struct, `unknown: ignore | reject` and `case: snake | camel`.
       `case: camel` names each field's member in camelCase: each `_`
       after the name's first character is dropped and the character after
@@ -823,7 +824,7 @@ type Payment = Card | BankAccount | Cash
    (item 5).
 8. Checked where it is declared: a union with `@wire(tag:)` is checked by
    lsc and lsc2 (src/catalog.rs `check_wire_union`,
-   compiler/lsc2/catalog.lsc `checkWireUnion`) with the same messages at
+   compiler/lsc/catalog.lsc `checkWireUnion`) with the same messages at
    the same member: each member is a struct, `null` or another union
    whose tag, its own or the one it takes, is the same (the call checks
    the unions further in); no two members have one tag value; no member
@@ -1094,9 +1095,9 @@ pub fn newNoteSchema() -> str:
    dependency's calls left out, `--type`, and
    examples/web-notes/schemas/schemas.lsc, which must be what `lsc
    schema` writes for the example now.
-9. lsc2 has the command too (compiler/lsc2/schema.lsc): a
+9. lsc2 has the command too (compiler/lsc/schema.lsc): a
    port of src/json_codec/schema.rs over the shapes lsc2's codec writer
-   (compiler/lsc2/json_codec.lsc) interns, with `--type`, the doc
+   (compiler/lsc/json_codec.lsc) interns, with `--type`, the doc
    comments' descriptions, tagged unions' `oneOf` and secrets'
    `writeOnly`, and the same output, refusals and exit
    statuses. `tests/compiler_lsc2_schema.rs` holds it, and `lsc2
@@ -1184,7 +1185,7 @@ designed in the secret-type design (S8).
 3. `json.encode<T>` of a `T` that holds a secret outside any struct, as
    `json.encode<Secret<String>>(s)`, is a compile error: no struct says to
    send it. Encode `s.reveal()` instead.
-4. lsc (src/catalog.rs, `check_wire`) and lsc2 (compiler/lsc2/catalog.lsc,
+4. lsc (src/catalog.rs, `check_wire`) and lsc2 (compiler/lsc/catalog.lsc,
    `checkWire`) check `secrets:` with the same messages:
    `tests/errors/wire-secrets-word.lsc`.
 5. `lsc schema` (step 5) writes `T`'s schema for a secret, and marks a
@@ -1223,7 +1224,7 @@ tests/json_typed/codecs/).
    goes first: `@wire("lowest", omit: default)`. The default is a
    literal int (negative too), string or bool, `null`, `[]`, an empty
    `Map<K, V>()`, or a constant whose value is one of these, which the
-   codec compares with (`omitValueOf` in compiler/lsc2/catalog.lsc);
+   codec compares with (`omitValueOf` in compiler/lsc/catalog.lsc);
    any other default, `omit: default` with no default, `omit: null` on a
    field that is not `T | null`, and any other word are compile errors
    at the label.
@@ -1261,7 +1262,7 @@ tests/json_typed/codecs/).
    is a string literal or a constant whose value is one: any other, an
    `f'...'` or a `+` included, is a compile error at the argument, with
    help to name the rule, not the value, and no `lsc fix`
-   (`checkRefusalTexts` in compiler/lsc2/catalog.lsc, and for `now
+   (`checkRefusalTexts` in compiler/lsc/catalog.lsc, and for `now
    r.expected = x`, `mutateField` in typer_fields.lsc). The path is told
    only as far as it names a declared field or a place in the text read
    (`typedRefusal` and `TypedOut.outRefusal` in lib/json/typed.lsc): its
@@ -1327,7 +1328,7 @@ tests/json_typed/codecs/).
    holder's. The compiler writes a lenient decoder,
    `typedDecodeLenient{id}`, for each type in the field's subtree that
    reads differently (`codecLenientTypes` in
-   compiler/lsc2/json_codec.lsc), which `lsc expand` shows beside the
+   compiler/lsc/json_codec.lsc), which `lsc expand` shows beside the
    strict one under its model, and the label is in the holder's
    fingerprint (`member "health": Health | null = null, nested:
    lenient`). A label whose field holds no struct with `absent: reject`,
@@ -1393,7 +1394,7 @@ tests/json_typed/codecs/).
     lock names) that decodes or encodes one no `wire.lock` of its own package (the lock's
     rule: beside package.lsc, or beside the source) records, a lock or
     none, with help to write it
-    (`wireArrayFailure` in compiler/lsc2/fingerprint.lsc); a reorder then
+    (`wireArrayFailure` in compiler/lsc/fingerprint.lsc); a reorder then
     fails the lock's check, naming the moved members. A downstream watcher's
     `Mark` is the case. Tests: tests/json_typed/model_array.lsc on native
     and node, tests/errors/model-array-*.lsc and
@@ -1650,7 +1651,7 @@ tagged union those reach.
    each model's canonical text, everything that decides the bytes it
    writes or accepts, then a line `<type> <sha256>` of that text, the
    models sorted by name, the same bytes for the same program
-   (compiler/lsc2/fingerprint.lsc). A struct's text is its `@wire`
+   (compiler/lsc/fingerprint.lsc). A struct's text is its `@wire`
    labels (`absent`, `unknown`, `case`, `secrets`, `max_bytes`,
    `max_depth`, each with its default where not given) and one line per
    member in the order written: its JSON name as a string literal, so a
@@ -1711,7 +1712,7 @@ tagged union those reach.
    `a_lock_below_the_folder_named_is_found_from_a_test_beside_it`.
 3. **`lsc expand <file> [--type T] [--target wire|check]`** prints the code
    lsc derives from the program's models, the codecs `link` writes, the
-   same bytes for the same input (compiler/lsc2/expand_tool.lsc). It
+   same bytes for the same input (compiler/lsc/expand_tool.lsc). It
    opens with the aliases the code names (`type TypedJson0 = Release`)
    and the `@check` functions it calls by another name, then each target:
    `wire`, each model's entry, decoder and encoder, then the readers and
@@ -1797,7 +1798,7 @@ type parameter is refused. Generic code takes a codec value instead.
    Since Nov 24 2026, `json.codec<T>().decode(x)` or `.encode(v)` written
    as one chain is a warning at the module's name, and `lsc fix` (rule
    `codec-direct`) rewrites it to `json.decode<T>(x)` or
-   `json.encode<T>(v)`. compiler/lsc2/codec_direct.lsc reads the chain
+   `json.encode<T>(v)`. compiler/lsc/codec_direct.lsc reads the chain
    from each file's tokens, as `allowedLints` reads its `// allow:`
    lines, since the linker turns `json.codec<T>()` into a call and a
    kept link runs no walk; a chain inside an `f'...'` string's `${...}`
@@ -1923,4 +1924,4 @@ The encode-sure design, phase 1.
    `a_dead_check_on_a_sure_encode_is_an_error_and_lsc_fix_takes_it_out`;
    tests/fix_encode_bridge.rs; tests/fix_left_counts.rs;
    tests/node_json_typed.rs, `a_sure_encode_on_node`; and
-   compiler/lsc2/codec_sure.test.lsc, the emitter's own check.
+   compiler/lsc/codec_sure.test.lsc, the emitter's own check.

@@ -135,6 +135,34 @@ fn the_items_only_siblings_use_are_narrowed() {
     assert!(check.status.success(), "{}", stderr(&check));
 }
 
+/// `--rule package-only` runs in the ordinary fix: a mode that makes only its
+/// own rewrite, `--saturate` and `--errors-only` would each drop it without a
+/// word, so `lsc fix` refuses the mix and writes nothing.
+#[test]
+fn the_rule_does_not_mix_with_a_mode_that_would_drop_it() {
+    let modes =
+        ["--log-lines", "--docstrings", "--str", "--flag-catch", "--fluent", "--saturate", "--errors-only"];
+    for (n, &mode) in modes.iter().enumerate() {
+        let dir = make(&format!("mix-{n}"), Some(LIST));
+        // Either order of the flags before the sources.
+        let args: Vec<&str> = if n % 2 == 0 {
+            vec!["fix", mode, "--rule", "package-only", "--dep", "lib=lib", "app/main.lsc"]
+        } else {
+            vec!["fix", "--rule", "package-only", mode, "--dep", "lib=lib", "app/main.lsc"]
+        };
+        let output = lsc(&dir, &[], &args);
+        let err = stderr(&output);
+        assert!(!output.status.success(), "{mode}: {err}");
+        assert!(
+            err.contains(
+                "`--rule package-only` narrows `pub` items in an ordinary fix and does not mix with"
+            ),
+            "{mode}: {err}"
+        );
+        assert_eq!(read(&dir, "lib/inner/i.lsc"), INNER, "{mode}: {err}");
+    }
+}
+
 /// What the rule did to the workspace's `inner` module: it ran and wrote
 /// (the run said `package-only` and the file changed), or it did not write.
 fn narrowed(dir: &Path, output: &Output) -> bool {

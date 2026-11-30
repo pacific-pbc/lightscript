@@ -223,15 +223,15 @@ fn lsc_fix_adds_the_wait_that_runs_the_same() {
 /// wait where that call's `now` starts: `await return finish(r)` (found by
 /// io-unions in one of our tools). Here `return finish(r)`,
 /// whose argument widens to `finish`'s parameter, stands where a
-/// `now x.push...(...)` of compiler/lsc2/carried/hash.lsc does, in a program that reaches
+/// `now x.push...(...)` of compiler/lsc/carried/hash.lsc does, in a program that reaches
 /// `hash`. `lsc fix` writes `return await finish(r)` there; a second `lsc
 /// fix` changes nothing; and the program checks and runs.
 #[test]
 fn a_return_at_a_built_in_calls_place_takes_its_wait_after_return() {
-    // A `now x.f(...)` line of compiler/lsc2/carried/hash.lsc whose `.` the call of `return
+    // A `now x.f(...)` line of compiler/lsc/carried/hash.lsc whose `.` the call of `return
     // finish(r)` can stand at, inside one or more `if` blocks; best, one
     // whose `now` stands where that `return` does, as in that tool.
-    let places: Vec<(usize, usize)> = include_str!("../compiler/lsc2/carried/hash.lsc")
+    let places: Vec<(usize, usize)> = include_str!("../compiler/lsc/carried/hash.lsc")
         .lines()
         .enumerate()
         .filter_map(|(i, l)| {
@@ -245,7 +245,7 @@ fn a_return_at_a_built_in_calls_place_takes_its_wait_after_return() {
         .iter()
         .find(|(_, indent)| *indent == 4)
         .or(places.first())
-        .expect("compiler/lsc2/carried/hash.lsc has a `now x.f(...)` line for the fixture");
+        .expect("compiler/lsc/carried/hash.lsc has a `now x.f(...)` line for the fixture");
     // `finish` waits on the clock, so its call takes a wait: its log lines
     // never wait.
     let mut head = String::from(

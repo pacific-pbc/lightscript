@@ -1,6 +1,6 @@
 //! Dev and prod builds (the rulings of Oct 11 2026):
 //! `check`, `ir`, `build` and `run` are prod unless `--dev` asks for dev;
-//! prod output goes through `log.out` and `log.outBytes`; `print` needs no
+//! prod output goes through `log` and `stdio.output.write`; `print` needs no
 //! capability; `lsc fix --prod` rewrites `print` to `log.out`; and the run
 //! cache keeps the two builds apart. A prod build refuses `print`, once the
 //! code that printed has moved to `log.out`.
@@ -11,8 +11,9 @@ mod lsc_test_compiler;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// A prod program: `log`, then `log.outBytes`, then `log` again.
-const LOGS: &str = "fn main[log]():\n  log(\"one\")\n  _ <= log.outBytes(\"two \".bytes())\n  log(3)\n";
+/// A prod program: `log`, then `stdio.output.write`, then `log` again.
+const LOGS: &str =
+    "fn main[log, stdio.output]():\n  log(\"one\")\n  _ <= stdio.output.write(\"two \".bytes())\n  log(3)\n";
 
 fn workspace(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dev-prod").join(name);
@@ -92,14 +93,14 @@ fn the_log_help_in_a_module_names_the_declaration() {
     );
 }
 
-/// `log.out` and `log.outBytes` write standard output in a prod build, in
+/// `log` and `stdio.output.write` write standard output in a prod build, in
 /// order, on native and on node.
 #[test]
 fn log_out_writes_standard_output_in_a_prod_build() {
     let dir = workspace("log-out");
     std::fs::write(dir.join("main.lsc"), LOGS).unwrap();
-    // `log.stdout` alone is enough (node once made no `log` root for it).
-    std::fs::write(dir.join("stdout.lsc"), LOGS.replace("main[log]", "main[log.stdout]")).unwrap();
+    // `log.stdout` in place of `log` is enough (node once made no `log` root for it).
+    std::fs::write(dir.join("stdout.lsc"), LOGS.replace("main[log, ", "main[log.stdout, ")).unwrap();
     let mut runs = vec![vec!["run", "main.lsc"], vec!["run", "stdout.lsc"]];
     if node_available() {
         runs.push(vec!["run", "--target", "node", "main.lsc"]);
@@ -121,7 +122,7 @@ fn log_out_writes_standard_output_in_a_prod_build() {
          the language reference on this error: `lsc doc capabilities`; all topics: `lsc doc`\n"
     );
     // `lsc run` names the same command above the error: its build stands
-    // in for the check (compiler/lsc2/main.lsc sets the command). A run's
+    // in for the check (compiler/lsc/main.lsc sets the command). A run's
     // own cache line ("lsc run: cache miss") may come first.
     let ran = lsc(&dir, &["run", "bare.lsc"]);
     assert!(

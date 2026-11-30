@@ -1,5 +1,5 @@
 //! Where `lsc fix`'s imports step adds no import and its link stands for
-//! the pass's (compiler/lsc2/fix_imports.lsc, `fxStandsForPass`), the pass
+//! the pass's (compiler/lsc/fix_imports.lsc, `fxStandsForPass`), the pass
 //! takes that link rather than linking again, and its `LSC_FIX_TIMINGS`
 //! line says so: `root: pass: link: as the imports step's: <n> ms`
 //! (fix_sources.lsc, `fxFixLinked`). `LSC_FIX_SAME_LINK=check`, for tests

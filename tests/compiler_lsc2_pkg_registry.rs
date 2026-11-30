@@ -239,7 +239,7 @@ fn lsc2_prints_what_each_case_records() {
     assert!(failed.is_empty(), "\n{}", failed.join("\n\n"));
 }
 
-/// lsc2 started as `lsc`, the front door (compiler/lsc2/front.lsc), prints
+/// lsc2 started as `lsc`, the front door (compiler/lsc/front.lsc), prints
 /// what each case records too, with a stand-in Rust lsc beside it and with
 /// none, as every user's lsc is after R-day: it does these commands
 /// itself, never in a child whose output it holds as text, which would

@@ -151,7 +151,7 @@ rules, an `H:MM:SS` formatter, `sqlite3 strftime` calls, and 61
    "Capabilities"): `monoNs`'s clock divided by 1,000,000, natively
    (`sdiv` of `@lsc.mono_ns`, src/codegen/capabilities.rs) and on node
    (`process.hrtime.bigint() / 1000000n`, src/jsgen-runtime-caps.js), and
-   in lsc2 (compiler/lsc2/lower_io.lsc, `typer.lsc`, `js_gen.lsc`). It is
+   in lsc2 (compiler/lsc/lower_io.lsc, `typer.lsc`, `js_gen.lsc`). It is
    an operation of the `clock` capability, not a new capability.
 2. `Date` (lib/time/calendar.lsc): `year: int`, `month: int in 1..12`,
    `day: int in 1..31`, with no time and no offset. `time.Date(...)`,
@@ -231,12 +231,12 @@ Design choices, each easy to reverse before a release carries them:
    `v.strftime("%Y-%m-%d")`" (src/check/menus.rs, `STRFTIME_HELP`), as
    is `d.format(...)` on a `Date`, which has no `format`: lsc gives it
    for a struct with a `strftime` method. lsc2 prints the same line
-   (compiler/lsc2/typer.lsc, `strftimeHelped`; doc_topics.lsc,
+   (compiler/lsc/typer.lsc, `strftimeHelped`; doc_topics.lsc,
    `docStrftimeHelp`).
 2. The new methods on `Timestamp`, and `Date`'s, win over a program's
    own function of the same name, as every built-in method does:
-   beside a function of yours named `hour` that takes a
-   `time.Timestamp`, `t.hour()` is an error, and `lsc migrate` writes
+   beside a function of yours named `hour` that takes a `time.Timestamp`,
+   `t.hour()` is an error, and lsc-89a37e35's `lsc migrate` wrote
    `hour(t)` in code written for an earlier lsc, where the call reached
    yours (docs/upgrading/2026-11.md, N4 and N12; src/check/own_methods.rs,
    `ADDED_SINCE_RC3`). No released compiler carried `lsc/time` (0672d078
@@ -287,7 +287,7 @@ civil time in a zone (docs/reference.md, "Time zones").
       Under a narrowing of `fs.read`, a link that leads outside it is
       refused, as `fs.open` refuses any. lsc2 builds a program that
       imports lsc/zoneinfo as lsc does: it lowers `fs.open` and a
-      `FileHandle`'s methods (compiler/lsc2/lower_io.lsc,
+      `FileHandle`'s methods (compiler/lsc/lower_io.lsc,
       `lowerFileHandleOperation`).
    3. `time.parseZone(name, data) -> Zone | ParseError`: TZif bytes the
       program holds. A version 1 file is read from its 32-bit data; a
@@ -407,7 +407,7 @@ module's items, its `pub` ones for another package's module: `` module
 `parseNs` `` (value items for `m.x`, type items for a type, both for
 `import m.{x}`; at most 20). For lsc/time the failure line names `lsc doc
 time` (S2-13), and for another package lsc carries `lsc doc libraries`,
-in lsc (src/doc.rs) and lsc2 (compiler/lsc2/doc_topics.lsc) alike. An
+in lsc (src/doc.rs) and lsc2 (compiler/lsc/doc_topics.lsc) alike. An
 unknown method of `Date` or `Timestamp` names `lsc doc time` too, which
 lists their methods.
 

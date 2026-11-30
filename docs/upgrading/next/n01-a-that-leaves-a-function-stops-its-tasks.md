@@ -10,9 +10,8 @@ pr: lsc/waits-cancel-3
 N40 makes this loud: `await:` no longer compiles, and its error says to
 write `tasks.all:`, which stops the tasks as this item says, or
 `tasks.settle:`, which waits for them as the 2026-11 release did.
-`lsc migrate` writes `tasks.settle:` where a `!` can leave the
-block.
-The text below describes `tasks.all:`.
+lsc-89a37e35's `lsc migrate` writes `tasks.settle:` where a `!`
+can leave the block. The text below describes `tasks.all:`.
 
 1. A `!` that leaves a function asks the tasks it started and has not
    waited for to stop, then waits for them. The 2026-11 release, like RC2,

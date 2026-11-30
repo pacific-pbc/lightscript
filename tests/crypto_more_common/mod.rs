@@ -191,7 +191,7 @@ const RUN: &str = "fn run(n: int, seed: int) -> Bytes:
 ";
 
 /// Every form the hashes take, which node hands to `node:crypto` where it
-/// has it (compiler/lsc2/carried/jsgen-runtime-hash.js): one message across the padding's
+/// has it (compiler/lsc/carried/jsgen-runtime-hash.js): one message across the padding's
 /// edges, the 16 KiB a hasher holds before it folds, and 64 KiB; a
 /// String's UTF-8 bytes; the same bytes in
 /// pieces of each size, with digests along the way; copies before and
@@ -338,7 +338,7 @@ pub fn run_bytes(n: usize, seed: u32) -> Vec<u8> {
 
 /// A library whose `digests()` hashes as `EDGES` does, in brief: built
 /// for node, it hashes with `node:crypto` on node and with the LightScript
-/// of compiler/lsc2/carried/hash.lsc where the host has none, as in a browser. Its
+/// of compiler/lsc/carried/hash.lsc where the host has none, as in a browser. Its
 /// `copies()` copies and finishes, again and again, a hasher that took a
 /// 200,000-byte piece, and one that holds 10 pieces of 1,000 bytes
 /// (`COPIES_FED`). `LIBRARY_MAIN` prints the same natively.

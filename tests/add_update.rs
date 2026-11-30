@@ -528,7 +528,7 @@ fn yanked_and_blocked_releases() {
     assert!(err.contains("`lsc/json` 1.2.0 is yanked: wrong results; the lock keeps it"), "{err}");
     // A check warns of the locked yanked release, and so does each program
     // of `check --each`, whose parent reads no program and so says none of
-    // the warnings itself (compiler/lsc2/check_each.lsc, `eachChildEnv`).
+    // the warnings itself (compiler/lsc/check_each.lsc, `eachChildEnv`).
     let (_, alone) = w.ok(&["check", "--dev", "app"]);
     let (_, each) = w.ok(&["check", "--dev", "--each", "app", "app"]);
     let warned = |err: &str| err.lines().filter(|l| l.contains("`lsc/json` 1.2.0 is yanked")).count();

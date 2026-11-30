@@ -1,4 +1,4 @@
-//! The resident build server (compiler/lsc2/server.lsc).
+//! The resident build server (compiler/lsc/server.lsc).
 //!
 //! 1. A build in a checkout under `LSC_SERVER=on` starts a server, which
 //!    `lsc server status` lists. A second build, after a body edit, is

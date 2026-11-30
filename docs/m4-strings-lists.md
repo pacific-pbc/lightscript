@@ -195,10 +195,11 @@ and `T | null` where M4 first had `Option[T]`.
 20. As for `contains` and the other list methods, a function with one of
     these names, in any module, cannot also be called with method syntax
     on a List: `` `count` is both a method of `List<int>` and a function
-    in scope; rename the function ``. A function of another
-    module is refused too, and `lsc migrate` (`lsc fix` from RC3 to
-    2026-11-05) rewrites each such call in code written before the method
-    to a plain call of the function, `count(xs, 1)`.
+    in scope; rename the function ``. A function of another module
+    is refused too, and lsc-89a37e35's `lsc migrate` (`lsc fix`
+    from RC3 to 2026-11-05) rewrote each such call in code written
+    before the method to a plain call of the function,
+    `count(xs, 1)`.
 21. `xs.unique()` (stdlib S1-07) returns a new list of each element once,
     at its first position, so `[3, 1, 3]` gives `[3, 1]`. The elements
     must fit `Key`, as a set's do (docs/m15-maps.md, "Sets"); a float list
@@ -274,12 +275,12 @@ and `T | null` where M4 first had `Option[T]`.
     (a design decision). Beside a function named `fold`, `sum`, `min`, `max`,
     `enumerate`, `zip`, `reversed`, `take`, `drop`, `sortedBy` or
     `sortedWith` that takes the List, or `getOr` that takes the Map, the
-    method call is an error that names both, and `lsc migrate` writes the
-    plain call, which calls the function as the 2026-11 release did; one
-    that does not take the receiver leaves the built-in method, with no
-    error (docs/reference.md, "Methods and your own functions";
-    docs/upgrading/2026-11.md, N4; tests/own_methods.rs). A plain call
-    is unchanged.
+    method call is an error that names both, and lsc-89a37e35's
+    `lsc migrate` wrote the plain call, which calls the function as the
+    2026-11 release did; one that does not take the receiver leaves the
+    built-in method, with no error (docs/reference.md, "Methods and your
+    own functions"; docs/upgrading/2026-11.md, N4; tests/own_methods.rs).
+    A plain call is unchanged.
 27. The tests of items 22 to 26 and Maps' `getOr` (docs/m15-maps.md):
     1. tests/programs/list-fold-sum.lsc, list-fold-waiting.lsc,
        list-reshape.lsc and map-get-or.lsc, on both targets (golden.rs,
@@ -300,9 +301,9 @@ and `T | null` where M4 first had `Option[T]`.
     4. lsc2 checks each method as lsc does (tests/compiler_lsc2_compare.rs)
        and its node target writes lsc's module (compiler_lsc2_n13.rs). Its
        native target lowers `sortedBy` and `sortedWith` with `sorted`'s
-       merge sort (compiler/lsc2/lower_order.lsc, `lowerSort`), and the
+       merge sort (compiler/lsc/lower_order.lsc, `lowerSort`), and the
        others as src/codegen/list_methods.rs and maps.rs do
-       (compiler/lsc2/lower_list_reshape.lsc, and `mapGetOr` in
+       (compiler/lsc/lower_list_reshape.lsc, and `mapGetOr` in
        lower_maps.lsc), so the four programs build the same with lsc2
        (tests/compiler_lsc2_compare.rs).
 28. Flattening and the extremes by key (stage 1):
@@ -328,8 +329,9 @@ and `T | null` where M4 first had `Option[T]`.
        for `any`.
     4. Each closure runs on the elements in order, in the calling task,
        and may wait, as `map`'s may. A program's own function of one of
-       these names that takes the List is item 26's error, and `lsc
-       migrate` writes the plain call (docs/upgrading/next/).
+       these names that takes the List is item 26's error, and
+       lsc-89a37e35's `lsc migrate` wrote the plain call
+       (docs/upgrading/next/).
     5. `lsc fix --fluent` (stage 1b) rewrites the loops these replace,
        and `lsc fix --fluent --check` notes each loop with its rewrite or
        the condition it fails, exiting 3 only when it would rewrite one
@@ -343,7 +345,7 @@ and `T | null` where M4 first had `Option[T]`.
        nothing else, and no key binding of the loop is read after it, so
        the rewrite keeps the first element on a tie as item 28.3 says.
        The rules are rows of one table (`flRules` in
-       compiler/lsc2/fix_fluent_rules.lsc), and each rewrite is checked
+       compiler/lsc/fix_fluent_rules.lsc), and each rewrite is checked
        again before it is written. Tests:
        tests/compiler_lsc2_fix_fluent.rs.
     6. Tests: tests/programs/list-flat-min-by.lsc and

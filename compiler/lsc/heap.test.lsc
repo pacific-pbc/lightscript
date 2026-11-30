@@ -1,0 +1,1172 @@
+// Unit tests of heap.lsc's `alloc` stop: it takes the line's claim
+// (`claimedOffset`) that `stop()` takes (`heapStopOps`), before it writes
+// the line, so the two never write it at once; a thread that finds the
+// claim taken gives the heap's lock back before it waits, so the
+// claimant's cleanup can allocate; and the claimant gives it back after
+// its line. A race of the two stops is too rare to run steadily, so these
+// read the ops. `lsc test compiler/lsc` runs them
+// (tests/compiler_lsc2_unit.rs).
+
+import codegen
+
+// A check of these tests that failed.
+error struct AllocStopMismatch:
+  message: str
+
+// `alloc`'s ops, the stop's included, for x86_64 Linux, with the heap's
+// lock `lock` (-1 for none).
+fn heapAllocOps(lock: int) -> List<codegen.Op>:
+  allocOps(
+    0
+    0
+    systemCalls("x86_64-linux"),
+    -1
+    0,
+    -1,
+    -1
+    noStopPlace(),
+    -1
+    true
+    false
+    lock
+  ).ops
+
+// Where in `ops` each op of interest is, as a line: `claim` at the line's
+// claim (`AtomicUpdate` of 1), `write` at the line's write, `kill` at the
+// SIGKILL, `unlock` at each release of the heap's lock (`unlockOps`) and
+// `spin` at each spin-wait hint, in order.
+fn heapShown(ops: List<codegen.Op>) -> str:
+  calls = systemCalls("x86_64-linux")
+  mut parts: List<str> = []
+  for op in ops:
+    if op is codegen.AtomicUpdate:
+      if op.op == "+": now parts.push("claim")
+    elif op is codegen.Syscall:
+      if op.number == calls.write: now parts.push("write")
+      if op.number == calls.kill: now parts.push("kill")
+    elif op is codegen.StoreRelease:
+      now parts.push("unlock")
+    elif op is codegen.Asm:
+      if op.lines == [calls.spin_hint]: now parts.push("spin")
+  parts.join(" ")
+
+// `null` where `actual` is `expected`, else an `AllocStopMismatch` naming `what`.
+fn heapSame(what: str, actual: str, expected: str) -> null | AllocStopMismatch:
+  if actual == expected: return null
+  AllocStopMismatch(message: f'${what}: expected ${expected}, got ${actual}')
+
+describe "alloc's stop":
+  it "claims the line, writes it, gives the lock back, then kills; a waiter gives it back and spins":
+    heapSame("with a lock", heapShown(heapAllocOps(7)), "claim write unlock kill unlock spin")!
+
+  it "takes the claim with no lock to give back":
+    heapSame("with no lock", heapShown(heapAllocOps(-1)), "claim write kill spin")!
+
+// `grow`'s front (`growFrontOps`): a push with room must not pay for the
+// slow path's registers, so the front keeps no value across a call (its
+// `Enter.kept` is 0) and calls nothing before its `slow` label, where it
+// calls `growRest` once with the list, size, count and site (jsonbench,
+// Nov 13: `grow` saved five registers on every push).
+fn growFrontShown(rest: int) -> str:
+  ops = growFrontOps(5, 0, rest).ops
+  mut parts: List<str> = []
+  for op in ops:
+    if op is codegen.Enter:
+      now parts.push(f'enter kept ${op.kept}')
+    elif op is codegen.Place:
+      now parts.push("slow")
+    elif op is codegen.Call:
+      now parts.push(f'call ${op.callee} args ${op.args.length()}')
+    elif op is codegen.Return:
+      now parts.push("return")
+  parts.join(" ")
+
+describe "grow's front":
+  it "keeps nothing across a call and calls growRest only past its slow label":
+    heapSame("front", growFrontShown(13), "enter kept 0 return slow call 13 args 4 return")!
+
+// `growOps`' move path: from its place (labels + 4) to its call
+// of `extend`, the arithmetic, then whether the capacity is rounded to
+// whole pages before the call, joined by "; ". A large list the list alone
+// holds moves to a quarter more than its capacity, not twice it.
+fn growMoveShown(extend: int) -> str:
+  ops = growOps(0, 100, 1, 2, false, -1, extend).ops
+  mut parts: List<str> = []
+  let inside = false
+  for op in ops:
+    if op is codegen.Place:
+      now inside = op.label == 104
+    elif inside and op is codegen.Arith:
+      now parts.push(f'v${op.dst} = ${shownOperand(op.a)} ${op.op} ${shownOperand(op.b)}')
+    elif inside and op is codegen.Call:
+      now parts.push(f'call ${op.callee}')
+      now inside = false
+  parts.join("; ")
+
+describe "grow's move":
+  it "moves a large list to a quarter more than its capacity, on whole pages, then calls extend":
+    shown = growMoveShown(3)
+    heapSame(
+      "the step",
+      (shown.split("; ").get(0) ?: "") + "; " + (shown.split("; ").get(1) ?: "")
+      "v8 = v7 >>> #2; v8 = v8 + v7"
+    )!
+    heapSame(
+      "ends with extend",
+      shown.split("; ").get(shown.split("; ").length().sub(1, saturate)) ?: ""
+      "call 3"
+    )!
+    heapSame("no doubling", if shown.contains("* #2"): "doubles" else: "no", "no")!
+    heapSame("on whole pages", if shown.contains("& #-4096"): "paged" else: "not", "paged")!
+
+  it "has no move without extend":
+    heapSame("no move path", growMoveShown(-1), "")!
+
+// An operand as `releaseFrontShown` prints it: `v<n>` for a value, `#<n>`
+// for a constant.
+fn shownOperand(o: codegen.Operand) -> str:
+  if o is codegen.Lit: return f'#${o.value}'
+  f'v${o}'
+
+// `alloc`'s copies, arithmetic, compares and places (`allocOps`, x86_64
+// Linux, no thread chunk, so its own values start at 8), joined by "; ",
+// under a budget of `memory` bytes.
+fn allocSizingShown(memory: int) -> str:
+  ops = allocOps(
+    0
+    0
+    systemCalls("x86_64-linux"),
+    -1
+    memory,
+    -1,
+    -1
+    noStopPlace(),
+    -1
+    true
+    false,
+    -1
+  ).ops
+  mut parts: List<str> = []
+  for op in ops:
+    if op is codegen.Copy:
+      now parts.push(f'v${op.dst} = ${shownOperand(op.src)}')
+    elif op is codegen.Arith:
+      now parts.push(f'v${op.dst} = ${shownOperand(op.a)} ${op.op} ${shownOperand(op.b)}')
+    elif op is codegen.Compare:
+      now parts.push(f'v${op.dst} = ${shownOperand(op.a)} ${op.op} ${shownOperand(op.b)}')
+    elif op is codegen.Place:
+      now parts.push(f'place ${op.label}')
+  parts.join("; ")
+
+// `null` where `shown` holds `part`, else an `AllocStopMismatch` naming `what`.
+fn heapHolds(what: str, shown: str, part: str) -> null | AllocStopMismatch:
+  if shown.contains(part): return null
+  AllocStopMismatch(message: f'${what}: no ${part}')
+
+// `release`'s front (`releaseFrontOps`), with `last` 7: its loads,
+// arithmetic, compares, branches, places, stores and calls, with their
+// operands (a call's callee and arguments; no widths, and no `Enter` or
+// `Return`), joined by "; ": in a scheduled program (`atomic`) the count is
+// read with an acquire load, and a count of exactly 1 (`v1 == #1`) jumps
+// when true past the atomic decrement to the store of 0 and the call of
+// `releaseLast`; any other count takes the decrement. Without `atomic`, a
+// plain load, decrement and store, as before. A data item's count
+// (`dataCount`, 6917529027641081856) is skipped first in both.
+fn releaseFrontShown(atomic: bool) -> str:
+  opsShown(releaseFrontOps(3, 0, 7, atomic, -1, -1).ops)
+
+// `ops` as `releaseFrontShown` shows them, with jumps, and a thread's or a
+// data item's address as `thread <n>` or `data <n>`.
+fn opsShown(ops: List<codegen.Op>) -> str:
+  mut parts: List<str> = []
+  for op in ops:
+    if op is codegen.LoadAcquire:
+      now parts.push(f'v${op.dst} = acquire ${shownOperand(op.addr)}')
+    elif op is codegen.Load:
+      now parts.push(f'v${op.dst} = load ${shownOperand(op.addr)}+${op.offset}')
+    elif op is codegen.AtomicUpdate:
+      now parts.push(
+        f'v${op.dst} = atomic ${shownOperand(op.addr)} ${op.op} ${shownOperand(op.value)}'
+      )
+    elif op is codegen.Arith:
+      now parts.push(f'v${op.dst} = ${shownOperand(op.a)} ${op.op} ${shownOperand(op.b)}')
+    elif op is codegen.Compare:
+      now parts.push(f'v${op.dst} = ${shownOperand(op.a)} ${op.op} ${shownOperand(op.b)}')
+    elif op is codegen.Branch:
+      now parts.push(f'if ${shownOperand(op.cond)} is ${op.when} go ${op.label}')
+    elif op is codegen.Place:
+      now parts.push(f'place ${op.label}')
+    elif op is codegen.Store:
+      now parts.push(f'store ${shownOperand(op.addr)}+${op.offset} = ${shownOperand(op.value)}')
+    elif op is codegen.Call:
+      now parts.push(f'call ${op.callee}(${op.args.map(a => shownOperand(a)).join(", ")})')
+    elif op is codegen.Jump:
+      now parts.push(f'jump ${op.label}')
+    elif op is codegen.ThreadAddr:
+      now parts.push(f'v${op.dst} = thread ${op.index}')
+    elif op is codegen.DataAddr:
+      now parts.push(f'v${op.dst} = data ${op.index}')
+  parts.join("; ")
+
+describe "release's front":
+  it "frees a count of 1 with no atomic step in a scheduled program":
+    heapSame(
+      "scheduled"
+      releaseFrontShown(true)
+      "if v0 is false go 0; v1 = acquire v0; v2 = v1 & #6917529027641081856; v2 = v2 == #6917529027641081856; if v2 is true go 0; v2 = v1 == #1; if v2 is true go 1; v1 = atomic v0 - #1; v1 = v1 - #1; if v1 is true go 0; place 1; store v0+0 = #0; call 7(v0); place 0"
+    )!
+  it "decrements with plain ops where no other thread runs":
+    heapSame(
+      "plain"
+      releaseFrontShown(false)
+      "if v0 is false go 0; v1 = load v0+0; v2 = v1 & #6917529027641081856; v2 = v2 == #6917529027641081856; if v2 is true go 0; v1 = v1 - #1; store v0+0 = v1; if v1 is true go 0; call 7(v0); place 0"
+    )!
+
+// `dropBlocks` (`dropBlocksOps`), which a list of Strings' or of `Bytes`'
+// `drops.T` calls, with `releaseInto` 8 and, in a scheduled program, the
+// thread's cache 4: it walks the elements inline; skips a null element
+// and a data item's (`dataCount`); frees an element whose count is
+// exactly 1 (`v4 == #1`, label 3) onto the thread's cache only while the
+// cache stays within `cacheBytes()` (262144) and the block within
+// `cacheLargest()` (8176), or, with no scheduler, onto the heap's list
+// below 1 MiB; and gives every other element to `releaseInto` at label 2,
+// whose decrement is atomic in a scheduled program. Where the threads keep
+// no cache it still skips null and static elements. A checked build calls
+// `releaseInto` for each element, null and static ones included.
+fn dropBlocksShown(atomic: bool, cache: int, fast: bool) -> str:
+  d = DropBlocks(into: 8, atomic: atomic, cache: cache, fast: fast, trim: -1)
+  opsShown(dropBlocksOps(15, 0, d).ops)
+
+// `dropBlocks` as `addHelpers` wires it (`dropBlocksFor`), with the
+// heap's lock `lock` (-1 for none), the thread's cache `cache` (-1 for
+// none) and `checked` for a checked build.
+fn dropBlocksWired(lock: int, cache: int, checked: bool) -> str:
+  opsShown(dropBlocksOps(15, 0, dropBlocksFor(8, lock, cache, checked, -1)).ops)
+
+describe "dropBlocks":
+  it "frees a list's own elements to the thread's cache within its limit, and shares none":
+    heapSame(
+      "scheduled, cached"
+      dropBlocksShown(true, 4, true)
+      "v1 = load v0+32; v1 = v1 * #16; v1 = v1 + v0; v1 = v1 + #40; v2 = v0 + #40; place 0; v4 = v2 <u v1; if v4 is false go 1; v3 = load v2+0; v2 = v2 + #16; if v3 is false go 0; v4 = acquire v3; v5 = v4 & #6917529027641081856; v5 = v5 == #6917529027641081856; if v5 is true go 0; v5 = v4 == #1; if v5 is true go 3; jump 2; place 3; v5 = load v3+16; if v5 is true go 2; v5 = load v3+24; if v5 is true go 2; v6 = load v3+8; v6 = v6 + #55; v6 = v6 & #-16; v5 = v6 >u #8176; if v5 is true go 2; v7 = thread 4; v7 = load v7+0; if v7 is false go 2; v5 = load v7+0; v5 = v5 + v6; v9 = v5 >u #262144; if v9 is true go 2; store v7+0 = v5; store v3+0 = #0; v8 = v6 >>> #1; v8 = v8 + v7; v5 = load v8+0; store v3+16 = v5; store v8+0 = v3; jump 0; place 2; call 8(v3, v0); jump 0; place 1"
+    )!
+  it "frees a list's own elements to the heap's list with no scheduler, and drops a shared count":
+    heapSame(
+      "plain"
+      dropBlocksShown(false, -1, true)
+      "v1 = load v0+32; v1 = v1 * #16; v1 = v1 + v0; v1 = v1 + #40; v2 = v0 + #40; place 0; v4 = v2 <u v1; if v4 is false go 1; v3 = load v2+0; v2 = v2 + #16; if v3 is false go 0; v4 = load v3+0; v5 = v4 & #6917529027641081856; v5 = v5 == #6917529027641081856; if v5 is true go 0; v5 = v4 == #1; if v5 is true go 3; v4 = v4 - #1; store v3+0 = v4; jump 0; place 3; v5 = load v3+16; if v5 is true go 2; v5 = load v3+24; if v5 is true go 2; v6 = load v3+8; v6 = v6 + #55; v6 = v6 & #-16; v5 = v6 >=u #1048576; if v5 is true go 2; v7 = data 0; v7 = load v7+16; if v7 is false go 2; store v3+0 = #0; v8 = v6 >>> #1; v8 = v8 + v7; v5 = load v8+0; store v3+16 = v5; store v8+0 = v3; jump 0; place 2; call 8(v3, v0); jump 0; place 1"
+    )!
+  it "skips null and static elements and gives each other to releaseInto where the threads keep no cache":
+    heapSame(
+      "scheduled, no cache"
+      dropBlocksShown(true, -1, true)
+      "v1 = load v0+32; v1 = v1 * #16; v1 = v1 + v0; v1 = v1 + #40; v2 = v0 + #40; place 0; v4 = v2 <u v1; if v4 is false go 1; v3 = load v2+0; v2 = v2 + #16; if v3 is false go 0; v4 = acquire v3; v5 = v4 & #6917529027641081856; v5 = v5 == #6917529027641081856; if v5 is true go 0; v5 = v4 == #1; if v5 is true go 3; jump 2; place 3; jump 2; place 2; call 8(v3, v0); jump 0; place 1"
+    )!
+  // A scheduled build's (a lock, a cache) is the first test's ops, with
+  // the acquire load and the thread's cache; a program with no scheduler
+  // gets the second's, and a checked build the last's.
+  it "is wired atomic, with the thread's cache, in a scheduled build":
+    heapSame("scheduled build", dropBlocksWired(3, 4, false), dropBlocksShown(true, 4, true))!
+    heapSame(
+      "build with no scheduler"
+      dropBlocksWired(-1, -1, false)
+      dropBlocksShown(false, -1, true)
+    )!
+    heapSame(
+      "checked scheduled build"
+      dropBlocksWired(3, 4, true)
+      dropBlocksShown(true, 4, false)
+    )!
+  it "gives each element to releaseInto in a checked build":
+    heapSame(
+      "checked"
+      dropBlocksShown(true, -1, false)
+      "v1 = load v0+32; v1 = v1 * #16; v1 = v1 + v0; v1 = v1 + #40; v2 = v0 + #40; place 0; v4 = v2 <u v1; if v4 is false go 1; v3 = load v2+0; v2 = v2 + #16; place 2; call 8(v3, v0); jump 0; place 1"
+    )!
+
+// `ops` as `opsShown` shows them, with each `Copy` (`v<dst> = <src>`),
+// `StoreRelease` (`release <addr> = <value>`), `Return`, `Syscall`
+// (`v<dst> = syscall <number>(<args>)`) and `Asm` (`asm`) too, so a
+// test sees every write a loop or a lock depends on.
+fn fullShown(ops: List<codegen.Op>) -> str:
+  mut parts: List<str> = []
+  for op in ops:
+    if op is codegen.Copy:
+      now parts.push(f'v${op.dst} = ${shownOperand(op.src)}')
+    elif op is codegen.StoreRelease:
+      now parts.push(f'release ${shownOperand(op.addr)} = ${shownOperand(op.value)}')
+    elif op is codegen.Return:
+      now parts.push(f'return ${shownOperand(op.value)}')
+    elif op is codegen.Syscall:
+      now parts.push(
+        f'v${op.dst} = syscall ${op.number}(${op.args.map(a => shownOperand(a)).join(", ")})'
+      )
+    elif op is codegen.Asm:
+      now parts.push("asm")
+    else:
+      shown = opsShown([op])
+      if shown != "": now parts.push(shown)
+  parts.join("; ")
+
+fn fullHolds(what: str, shown: str, part: str) -> null | AllocStopMismatch:
+  if shown.contains(part): return null
+  AllocStopMismatch(message: f'${what}: no ${part} in ${shown}')
+
+// Helper `made`'s labels and its entry's values, as `labels <n>, values
+// <n>`.
+fn enteredShown(made: HelperOps) -> str:
+  let shown = f'labels ${made.labels}'
+  first = made.ops.get(0)
+  if first is codegen.Enter: now shown = f'${shown}, values ${first.values}'
+  shown
+
+// The scheduled `alloc`, x86_64 Linux with no budget, the heap's lock 7,
+// and the thread's chunk item `chunk` (-1 for none).
+fn chunkAllocOps(chunk: int) -> HelperOps:
+  allocOps(0, 0, systemCalls("x86_64-linux"), chunk, 0, -1, -1, noStopPlace(), -1, true, false, 7)
+
+describe "the locked alloc's batch take":
+  // Size v4, next block v6, the thread's chunk item 3, values from 20
+  // (the table v20, its list's slot v21, its bytes v22, the count left
+  // v23, the run's last block v24, scratch v25, the run's first v26, a
+  // flag v27) and labels from 100 (more, moved, done).
+  it "moves a run of up to 16 blocks, in the list's order, to the front of the thread's cache's list within batchTakeRoom, and leaves the rest's head in next":
+    heapSame(
+      "batchTakeOps"
+      fullShown(batchTakeOps(4, 6, 3, 20, 100))
+      "v25 = v4 >u #8176; if v25 is true go 102; v20 = thread 3; v20 = load v20+0; if v20 is false go 102; v21 = v4 >>> #1; v21 = v21 + v20; v22 = load v20+0; v23 = #16; v26 = v6; v24 = #0; place 100; if v6 is false go 101; if v23 is false go 101; v25 = v22 + v4; v27 = v25 >u #196608; if v27 is true go 101; v22 = v25; v24 = v6; v6 = load v6+16; v23 = v23 - #1; jump 100; place 101; if v24 is false go 102; v25 = load v21+0; store v24+16 = v25; store v21+0 = v26; store v20+0 = v22; place 102"
+    )!
+  // In the default build the take is `midClassListOps`' exact one, whose
+  // next block is value 5 and list slot value 6; the batch's values follow
+  // `alloc`'s own and its labels are the last three.
+  it "runs in alloc's locked list take, before the list's new head is stored, only with a thread's chunk":
+    made = chunkAllocOps(3)
+    first = made.ops.get(0)
+    let at = 0
+    if first is codegen.Enter: now at = first.values.sub(batchTakeValues(), saturate)
+    batch = fullShown(batchTakeOps(4, 5, 3, at, made.labels.sub(batchTakeLabels(), saturate)))
+    fullHolds("with a chunk", fullShown(made.ops), f'v5 = load v2+16; ${batch}; store v6+0 = v5')!
+    // The batch's room check (`batchTakeRoom()`), which nothing else in
+    // `alloc` compares against.
+    heapSame("no chunk", f'${fullShown(chunkAllocOps(-1).ops).contains(">u #196608")}', "false")!
+    heapSame("with a chunk", f'${fullShown(made.ops).contains(">u #196608")}', "true")!
+
+// `extend` and `shrink` (`extendOps`, `shrinkOps`, `lateLock`) at labels
+// from 100 on x86_64 Linux, with the heap's lock 7 or none (-1): the
+// buffer's checks (its size in v2, the new one in v4, scratch v3) come
+// first, with no lock; a scheduled program takes the lock (v9 to v11,
+// wait 102, take 103) only past them, for the mremap and the heap's
+// count, and gives it back on both of the mremap's ends (101 its
+// failure); 100 returns 0 for an unchanged buffer.
+fn lateLockShown(shrink: bool, lock: int) -> str:
+  calls = systemCalls("x86_64-linux")
+  made = if shrink:
+    shrinkOps(5, 100, calls, 0, false, lock)
+  else:
+    extendOps(5, 100, calls, 0, false, lock)
+  fullShown(made.ops)
+
+describe "extend's and shrink's lock":
+  it "takes the heap's lock only past the buffer's checks, and gives it back on each end":
+    calls = systemCalls("x86_64-linux")
+    cell = heapCell()
+    for shrink in [false, true]:
+      what = if shrink: "shrink" else: "extend"
+      shown = lateLockShown(shrink, 7)
+      heapSame(f'${what}: its first op', shown.split("; ").get(0) ?: "", "v2 = load v0+8")!
+      fullHolds(
+        what
+        shown
+        f'if v3 is true go 100; v9 = data 7; v11 = #${heapSpins(calls)}; jump 103; place 102; asm; v10 = acquire v9; if v10 is false go 103'
+      )!
+      fullHolds(
+        what
+        shown
+        "place 103; v10 = atomic v9 swap #1; if v10 is true go 102; v7 = syscall"
+      )!
+      let ended = ""
+      if shrink:
+        now ended = f'v7 = syscall ${calls.mremap}(v0, v2, v4, #0); v3 = v7 >=u #-4095; if v3 is true go 101; store v0+8 = v1; v8 = data ${cell}; v4 = v2 - v4; v3 = load v8+${returnedOffset()}; v3 = v3 + v4; store v8+${returnedOffset()} = v3; v9 = data 7; release v9 = #0; return v0'
+      else:
+        // The huge-page advice for a move to 2 MiB or more
+        // (`hugeMoveOps`), at label 104, past the lock's.
+        now ended = f'v7 = syscall ${calls.mremap}(v0, v2, v4, #1); v3 = v7 >=u #-4095; if v3 is true go 101; store v7+8 = v1; v8 = data ${cell}; v5 = v4 >=u #2097152; v6 = load v8+${hugeOffOffset()}; v6 = v6 == #0; v5 = v5 & v6; if v5 is false go 104; v5 = syscall ${calls.madvise}(v7, v4, #14); place 104; v4 = v4 - v2; v3 = load v8+${usedOffset()}; v3 = v3 + v4; store v8+${usedOffset()} = v3; v9 = data 7; release v9 = #0; return v7'
+      fullHolds(what, shown, ended)!
+      fullHolds(what, shown, "; place 101; v9 = data 7; release v9 = #0; place 100; return #0")!
+  it "takes no lock with no scheduler":
+    for shrink in [false, true]:
+      what = if shrink: "shrink" else: "extend"
+      shown = lateLockShown(shrink, -1)
+      heapSame(f'${what}: a lock', f'${shown.contains("data 7")}', "false")!
+      fullHolds(what, shown, "; place 101; place 100; return #0")!
+  it "counts three more values and two more labels with the lock, and extend one for its advice":
+    calls = systemCalls("x86_64-linux")
+    heapSame(
+      "extend, locked"
+      enteredShown(extendOps(5, 100, calls, 0, false, 7))
+      "labels 5, values 12"
+    )!
+    heapSame("extend", enteredShown(extendOps(5, 100, calls, 0, false, -1)), "labels 3, values 9")!
+    heapSame(
+      "shrink, locked"
+      enteredShown(shrinkOps(5, 100, calls, 0, false, 7))
+      "labels 4, values 12"
+    )!
+    heapSame("shrink", enteredShown(shrinkOps(5, 100, calls, 0, false, -1)), "labels 2, values 9")!
+
+// Under a budget of 64 MiB (classes, `keeps_exact`), `alloc` copies the
+// bytes asked into value 8 at its entry; the reclaim before a new chunk
+// (`chunkReclaimOps`, whose first op tests the block's size, value 4,
+// against 1 MiB) starts from them, after values 0 and 4 are kept in 9
+// and 10, and they come back after it, so a freed run that holds the
+// block at its own size and not at its class is cut; and past `failed`
+// (label 1) the retry and the refusal path size the block afresh from
+// them (`exactSizeOps`). No program we
+// tried steers the heap to that cut (its chunk's rest and listed rests
+// are not in view), so this reads the ops, as the tests above do.
+describe "alloc under a budget with classes":
+  it "cuts before a new chunk, and retries, from the bytes asked":
+    shown = allocSizingShown(67108864)
+    heapHolds("entry", shown, "v8 = v0")!
+    heapHolds(
+      "reclaim before a new chunk"
+      shown
+      "v9 = v0; v10 = v4; v0 = v8; v4 = v0 + #55; v4 = v4 & #-16; v6 = v4 >=u #1048576"
+    )!
+    heapHolds("after it", shown, "v0 = v9; v4 = v10")!
+    heapHolds("past failed", shown, "place 1; v0 = v8; v4 = v0 + #55; v4 = v4 & #-16")!
+  it "keeps no bytes asked in a growable heap":
+    shown = allocSizingShown(0)
+    heapSame("growable", if shown.contains("v0 = v8"): "copies" else: "none", "none")!
+
+// The copies among `ops`, as "vD = vS" or "vD = #N", joined by "; ",
+// which `opsShown` leaves out.
+fn copiesShown(ops: List<codegen.Op>) -> str:
+  mut parts: List<str> = []
+  for op in ops:
+    if op is codegen.Copy: now parts.push(f'v${op.dst} = ${shownOperand(op.src)}')
+  parts.join("; ")
+
+// The selects of `ops`, each as `v<dst> = <cond> ? <a> : <b>`, joined by
+// "; " (`opsShown` leaves them out).
+fn selectsShown(ops: List<codegen.Op>) -> str:
+  mut parts: List<str> = []
+  for op in ops:
+    if op is codegen.Select:
+      now parts.push(
+        f'v${op.dst} = ${shownOperand(op.cond)} ? ${shownOperand(op.a)} : ${shownOperand(op.b)}'
+      )
+  parts.join("; ")
+
+// The system calls of `ops`, each as its number and its arguments, joined
+// by "; " (`opsShown` leaves them out).
+fn syscallsShown(ops: List<codegen.Op>) -> str:
+  mut parts: List<str> = []
+  for op in ops:
+    if op is codegen.Syscall:
+      now parts.push(f'${op.number}(${op.args.map(a => shownOperand(a)).join(", ")})')
+  parts.join("; ")
+
+// Trims (`trimOps`): the walk of a trim's merge gives back each run's
+// whole pages past its header (`purgeOps`); a
+// release that lists a block counts its bytes and calls `trim` where the
+// countdown goes below 0 (`trimCountOps`); and with no scheduler,
+// `dropBlocks` gives a block whose bytes would take the countdown below 0
+// to `releaseInto`, whose release counts it. These read the ops; the
+// trims' effect on a program's resident bytes is tests/lazy_memory.rs's.
+describe "trims":
+  it "gives back the whole pages past each run's header":
+    ops = purgeOps(systemCalls("x86_64-linux"), 1, 2, 4, 5, 6, 7)
+    heapSame(
+      "x86_64 Linux"
+      opsShown(ops)
+      "v4 = v1 + #4143; v4 = v4 & #-4096; v5 = v2 & #-4096; v5 = v5 - v4; v6 = v5 < #65536; if v6 is true go 7; place 7"
+    )!
+    heapSame("x86_64 Linux's madvise", syscallsShown(ops), "28(v4, v5, #4)")!
+    arm = purgeOps(systemCalls("arm64-linux"), 1, 2, 4, 5, 6, 7)
+    heapHolds(
+      "arm64 Linux"
+      opsShown(arm)
+      "v4 = v1 + #65583; v4 = v4 & #-65536; v5 = v2 & #-65536"
+    )!
+    heapSame("arm64 Linux's madvise", syscallsShown(arm), "233(v4, v5, #4)")!
+  it "is off where the target has no madvise":
+    for target in ["arm64-macos", "arm64-none", "wasm32"]:
+      calls = systemCalls(target)
+      heapSame(target, f'${calls.madvise} ${calls.trim_clock}', "0 0")!
+  it "counts a listed block's bytes, and calls trim where the countdown goes below 0":
+    heapSame(
+      "count"
+      opsShown(trimCountOps(16, 2, 3, 1, 5))
+      "v3 = data 0; v1 = load v3+208; v1 = v1 - v2; store v3+208 = v1; v1 = v1 < #0; if v1 is false go 5; call 16()"
+    )!
+  it "gives dropBlocks' heap free to releaseInto where the countdown would go below 0":
+    d = DropBlocks(into: 8, atomic: false, cache: -1, fast: true, trim: 16)
+    heapHolds(
+      "dropBlocks"
+      opsShown(dropBlocksOps(15, 0, d).ops)
+      "v5 = data 0; v9 = load v5+208; v9 = v9 - v6; v8 = v9 < #0; if v8 is true go 2; store v5+208 = v9; store v3+0 = #0"
+    )!
+  // A trim's gather (`reclaimOps` given `trim`), with values from 0 and
+  // labels from 0. It counts the lists that hold a block (v11) and their
+  // blocks (v10), walking a list (label 35) only until that count passes
+  // the cap (`trimGatherBlocks()`, 262,144). Where it doesn't, the share
+  // (v12) is -1, every block; else the cap halved once for each doubling
+  // of the count of lists (label 30), one block at least, and a second
+  // count (label 45) walks each list only past that share (in v14),
+  // counting the lists that hold more (v13) and the blocks of the rest
+  // (v10): the share becomes the cap less those, divided by the count of
+  // the lists that hold more (label 49), the first share at
+  // least (label 50, the select of the larger leaves the ops). Then it takes
+  // from each list its first blocks, up to the share (counted down in
+  // v13); where the share runs out (label 38) and blocks are left past
+  // it, the list keeps them. The first such list at or past the slot the
+  // heap cell's word 248 names (`trimSlotOffset`, in v11) is the counted
+  // one: its share goes in v2 (`need`) and its slot in v4 (`end`); the
+  // first below it (label 43) is kept in v16 (`last`) for where none is
+  // at or past it. Where a list was counted (label 44) it stores the slot
+  // after it, or the first past the table's end (524,288), in word 248,
+  // and sets the countdown to 1 MiB (`trimCatchUpBytes()`) and the
+  // window to 1 s, and adds 16,384 less the fewer of 16,384 and half the
+  // share to v2; where none was capped, word 248 stays. The walk takes
+  // one off v2 for each run it merges and lists in the counted slot
+  // (v3 == v4). At its end (label 40), a trim that gathered every list
+  // (its window still 10 s) clears word 24 (`trimMissesOffset`, label
+  // 51). An idle part (word 24's bit 63 set) misses where its new runs
+  // gave back 1,024 KiB or less (bits 32 to 62); a busy part (label 52)
+  // where fewer than 16,384, or half the share, of the counted list's
+  // blocks merged away (v2 under 16,384). A miss (label 53) adds one to
+  // the misses in a row in word 24's low half, clears the KiB, and sets
+  // the window to 1 s doubled that many times, at most 6; else the word
+  // goes back to 0. The copies are shown apart.
+  it "gathers a share of each list, counts one in turn, and waits a full window where little merged":
+    merging = TrimMerge(
+      calls: systemCalls("x86_64-linux")
+      purged: 37
+      capped: 38
+      stop: 39
+      walked: 40
+      kept: 41
+      kept_done: 42
+      stop_below: 43
+      counted_at: 44
+      refine: 45
+      refine_walk: 46
+      refine_counted: 47
+      refine_next: 48
+      reshare: 49
+      reshare_done: 50
+      progressed: 51
+      busy: 52
+      missed: 53
+    )
+    shown = opsShown(reclaimOps(0, 0, -1, false, merging, false, false))
+    heapHolds(
+      "the count and the share"
+      shown
+      "place 27; v3 = v1 + #24; place 29; v6 = load v3+0; v8 = v6 != #0; v11 = v11 + v8; if v6 is false go 36; v8 = v10 >u #262144; if v8 is true go 36; place 35; v10 = v10 + #1; v8 = v10 >u #262144; if v8 is true go 36; v6 = load v6+16; if v6 is true go 35; place 36; v3 = v3 + #8; v8 = v3 <u v4; if v8 is true go 29; if v11 is false go 24; v8 = v10 >u #262144; if v8 is false go 31; place 30; v8 = v13 <u v11; if v8 is false go 31; v13 = v13 << #1; v12 = v12 >>> #1; jump 30; place 31; v8 = v12 == #0; v12 = v12 + v8; v8 = v12 == #-1; if v8 is true go 50; v3 = v1 + #24; place 45; v7 = load v3+0; if v7 is false go 48; place 46; v2 = v2 + #1; v8 = v2 >u v14; if v8 is true go 47; v7 = load v7+16; if v7 is true go 46; place 47; v8 = v2 >u v14; v13 = v13 + v8; v10 = v10 + v2; place 48; v3 = v3 + #8; v8 = v3 <u v4; if v8 is true go 45; v12 = v12 - v10; place 49; if v13 is false go 50; v12 = v12 /u v13; place 50; v8 = v12 <u v14"
+    )!
+    heapHolds(
+      "the gather"
+      shown
+      "v3 = v1 + #24; v11 = load v0+248; v11 = v11 + v1; place 0; v6 = load v3+0; if v6 is false go 1; place 2; v13 = v13 - #1; if v13 is false go 38; v8 = load v7+16; if v8 is false go 3; jump 2; place 38; v8 = load v7+16; if v8 is false go 3; store v3+0 = v8; if v2 is true go 33; v8 = v3 <u v11; if v8 is true go 43; jump 33; place 43; if v16 is true go 33; jump 33; place 3; store v3+0 = #0; place 33; store v7+16 = v5; place 1; v3 = v3 + #8; v8 = v3 <u v9; if v8 is true go 0; if v2 is true go 44; if v16 is false go 39; place 44; v8 = v4 - v1; v8 = v8 + #8; v14 = v8 <u #524288; store v0+248 = v8; store v0+208 = #1048576; store v0+240 = #1000; v8 = v2 >>> #1; v14 = v8 <u #16384; v2 = v2 + #16384; v2 = v2 - v8; place 39; if v5 is false go 24"
+    )!
+    heapHolds(
+      "the purge"
+      shown
+      "v8 = v3 == v4; v2 = v2 - v8; v10 = load v0+24; v9 = v18 >>> #10; v15 = v15 * v9; v15 = v15 << #32; v10 = v10 + v15; store v0+24 = v10; v9 = v6 + #4143; v9 = v9 & #-4096; v10 = v17 & #-4096; v10 = v10 - v9; v8 = v10 < #65536; if v8 is true go 37; place 37"
+    )!
+    // Whether the run joined a block (v15): 0 at each run's start, 1 on a
+    // join (copies); times the run's KiB (v18 over 1,024), added to word
+    // 24's bits 32 on for a run the purge reaches (above), so the walk's
+    // end counts what an idle part's new runs gave back.
+    heapHolds(
+      "the new run's flag at the run's start"
+      copiesShown(reclaimOps(0, 0, -1, false, merging, false, false))
+      "v15 = #0"
+    )!
+    heapHolds(
+      "the new run's flag on a join"
+      copiesShown(reclaimOps(0, 0, -1, false, merging, false, false))
+      "v15 = #1"
+    )!
+    // A run with no whole 64 KiB span past its header, which the
+    // purge would give nothing back from, goes to label 41 before the walk
+    // merges it, and there each block from its first (v6) to the one after
+    // the run (v7) goes back on the list of its own size, unmerged, taking
+    // one off v2 where that list is the counted one (v4); the next block
+    // is the one its link named (v6 = v9, a copy), and at the run's end
+    // the walk goes on from v7 (v5 = v7, then label 17, the walk's head).
+    heapHolds(
+      "the small run's check, before the merge"
+      shown
+      "v9 = v6 + #4143; v9 = v9 & #-4096; v10 = v17 & #-4096; v10 = v10 - v9; v8 = v10 < #65536; if v8 is true go 41; v18 = v17 - v6"
+    )!
+    heapHolds(
+      "the small run's blocks, each on its own list"
+      shown
+      "place 41; v8 = v6 == v7; if v8 is true go 42; v9 = load v6+16; v18 = load v6+8; v18 = v18 + #55; v18 = v18 & #-16; v3 = v18 >>> #1; v3 = v3 + v1; v10 = load v3+0; store v6+16 = v10; store v3+0 = v6; v8 = v3 == v4; v2 = v2 - v8; jump 41; place 42; jump 17"
+    )!
+    heapHolds(
+      "the small run's copies: the next block, then the walk on from the run's end"
+      copiesShown(reclaimOps(0, 0, -1, false, merging, false, false))
+      "v6 = v9; v5 = v7"
+    )!
+    heapHolds(
+      "the walk's end"
+      shown
+      "place 40; v8 = load v0+240; v8 = v8 == #10000; if v8 is true go 51; v14 = load v0+24; v8 = v14 < #0; if v8 is false go 52; v8 = v14 << #1; v8 = v8 >>> #33; v8 = v8 >u #1024; if v8 is true go 51; jump 53; place 52; v8 = v2 < #16384; if v8 is false go 51; place 53; v2 = v14 & #-9223372032559808513; v2 = v2 + #1; store v0+24 = v2; v2 = v2 & #4294967295; v14 = v2 >u #6; v8 = v8 << v2; store v0+240 = v8; jump 24; place 51; store v0+24 = #0; place 24"
+    )!
+    heapHolds(
+      "the gather's copies"
+      copiesShown(reclaimOps(0, 0, -1, false, merging, false, false))
+      "v12 = #-1; v12 = #262144; v13 = #1; v14 = v12; v13 = #0; v10 = #0; v2 = #0; v12 = #262144; v9 = v4; v2 = #0; v16 = #0; v7 = v6; v13 = v12; v7 = v8; v2 = v12; v4 = v3; v16 = v3; v5 = v6; v2 = v12; v4 = v16"
+    )!
+  // An idle worker's ask (`trimIdleOps`, labels and values from 0, `trim`
+  // helper 16): where the last trim left a backlog (the window, word 240,
+  // not 10 s) it calls `trim` (label 4), with bit 63 of word 24 set for
+  // the call, so the part it may start counts as idle; else, with the countdown (word 208) over 1
+  // MiB, it gives 0 (label 0). Else it takes the answer of the last count
+  // where the countdown is the one that count was made at (word 32: the
+  // countdown plus 1, times 2, plus 1 where the lists held more than one
+  // gather), and else counts the lists' blocks, from the table (word 16)
+  // up to 262,144 (label 5, over: it stores the answer and calls `trim`),
+  // storing the answer where they hold fewer. After `trim` it gives 1
+  // where a backlog is still left or the countdown still at 1 MiB or
+  // under.
+  it "asks for a trim from an idle worker only where a backlog or more than one gather waits":
+    heapSame(
+      "the ask"
+      opsShown(trimIdleOps(0, 0, 16).ops)
+      "v0 = data 0; v8 = load v0+32; if v8 is true go 7; store v0+32 = #2; place 7; v1 = load v0+240; v2 = v1 != #10000; if v2 is true go 4; v1 = load v0+208; v2 = v1 > #1048576; if v2 is true go 0; v2 = v8 & #4; if v2 is false go 6; v2 = v8 & #1; if v2 is true go 4; jump 0; place 6; v3 = load v0+16; if v3 is false go 0; v4 = v3 + #524288; v5 = v3 + #24; place 1; v7 = load v5+0; place 2; if v7 is false go 3; v6 = v6 + #1; v2 = v6 >u #262144; if v2 is true go 5; v7 = load v7+16; jump 2; place 3; v5 = v5 + #8; v2 = v5 <u v4; if v2 is true go 1; v8 = v8 | #4; store v0+32 = v8; jump 0; place 5; v8 = v8 | #5; store v0+32 = v8; place 4; v7 = load v0+256; v9 = load v0+24; v9 = v9 | #-9223372036854775808; store v0+24 = v9; call 16(); v0 = data 0; v9 = load v0+24; v9 = v9 & #9223372036854775807; store v0+24 = v9; v3 = load v0+256; v3 = v3 == v7; store v0+32 = v8; v1 = load v0+240; v2 = v1 != #10000; v1 = load v0+208; v1 = v1 <= #1048576; v2 = v2 | v1; place 0"
+    )!
+    // After the call, the ask's word goes back as it was only where
+    // `trim` merely waited (word 256, `trimLastOffset`, unmoved: v3 == v7),
+    // else it is 2.
+    heapSame("the write-back", selectsShown(trimIdleOps(0, 0, 16).ops), "v8 = v3 ? v8 : #2")!
+  it "gives 0 from an idle worker's ask in a build that doesn't trim":
+    plain = trimIdleOps(0, 0, -1)
+    heapSame("the ask", opsShown(plain.ops), "")!
+    heapSame("its ops", plain.ops.length().text(), "2")!
+  // `trimOps`' wait (label 5 on, values from 0): the countdown it sets is
+  // `trimCatchUpBytes()` where the last trim left a backlog (the window,
+  // word 240, not 10 s), else `trimRetryBytes()`, today both 1 MiB; the
+  // select leaves the ops shown.
+  it "waits trimCatchUpBytes of frees after a capped trim and trimRetryBytes after any other":
+    heapHolds(
+      "the wait"
+      opsShown(trimOps(0, 0, systemCalls("x86_64-linux"), -1, true).ops)
+      "v1 = load v0+240; v7 = v1 != #10000; store v0+208 = v1; store v0+32 = #0; place 6"
+    )!
+    heapHolds(
+      "the select"
+      selectsShown(trimOps(0, 0, systemCalls("x86_64-linux"), -1, true).ops)
+      "v1 = v7 ? #1048576 : #1048576"
+    )!
+  // The merge before a new chunk (`capped`, labels and values from 0): it
+  // counts the lists that hold a block (label 29, in v11) and their blocks
+  // (v10), walking a list (label 35) only until that count passes the cap.
+  // Where it doesn't, the share is -1, every block; else it halves the cap
+  // once for each doubling of the count of lists (label 30, the share in
+  // v12, one block at least). Then it takes from each list its first
+  // blocks, up to the share (counted down in v13). Where the share runs out
+  // (label 32) and blocks are left past it, the list keeps them, and the
+  // next merge's mark (word 192, `reclaimAtOffset`) becomes `usedOffset`
+  // (word 40) less its quarter, the gate's threshold over the 256 KiB
+  // floor, plus the floor (the select of the larger leaves the ops shown);
+  // where the list runs out at its share or before (label 3), it is emptied
+  // and the mark left. The walk counts the blocks that join a run (v15) and
+  // the runs it lists (v16), and the check after it (label 34) goes on to
+  // the search (label 20) where the mark is still `usedOffset` or at least
+  // as many joined as not, else puts the mark back to `usedOffset`, so the
+  // next gated merge waits for a quarter more taken. A plain build then
+  // counts the listed blocks (labels 37 to 39, in v10) and goes on to the
+  // search once they pass `reclaimFallbackBlocks()` (524,288), else
+  // gathers every listed block again with no share; a checked
+  // build gathers them again whatever their count. The
+  // uncapped gather takes and empties every list, as on main, with no
+  // count or check.
+  it "caps the gather of the merge before a new chunk at a share of each list's first blocks":
+    shown = opsShown(reclaimOps(0, 0, -1, false, null, true, false))
+    heapHolds(
+      "the capped gather"
+      shown
+      "place 29; v6 = load v3+0; v8 = v6 != #0; v11 = v11 + v8; if v6 is false go 36; v8 = v10 >u #65536; if v8 is true go 36; place 35; v10 = v10 + #1; v8 = v10 >u #65536; if v8 is true go 36; v6 = load v6+16; if v6 is true go 35; place 36; v3 = v3 + #8; v8 = v3 <u v4; if v8 is true go 29; if v11 is false go 24; v8 = v10 >u #65536; if v8 is false go 31; place 30; v8 = v13 <u v11; if v8 is false go 31; v13 = v13 << #1; v12 = v12 >>> #1; jump 30; place 31; v8 = v12 == #0; v12 = v12 + v8; v3 = v1 + #24; place 0; v6 = load v3+0; if v6 is false go 1; place 2; v13 = v13 - #1; if v13 is false go 32; v8 = load v7+16; if v8 is false go 3; jump 2; place 32; v8 = load v7+16; if v8 is false go 3; store v3+0 = v8; v9 = load v0+40; v10 = v9 >>> #2; v8 = v10 <u #262144; v9 = v9 - v10; v9 = v9 + #262144; store v0+192 = v9; jump 33; place 3; store v3+0 = #0; place 33; store v7+16 = v5; place 1; v3 = v3 + #8; v8 = v3 <u v4; if v8 is true go 0; if v5 is false go 24; place 4"
+    )!
+    heapHolds(
+      "the walk's counts"
+      shown
+      "v17 = v17 + v18; v15 = v15 + #1; v7 = load v7+16; jump 18; place 19; v16 = v16 + #1; v18 = v17 - v6"
+    )!
+    heapHolds(
+      "the check after the walk"
+      shown
+      "jump 17; place 34; v9 = load v0+40; v10 = load v0+192; v8 = v9 == v10; if v8 is true go 20; v8 = v15 <u v16; if v8 is false go 20; store v0+192 = v9; v3 = v1 + #24; v4 = v1 + #524288; place 37; v6 = load v3+0; if v6 is false go 39; place 38; v10 = v10 + #1; v8 = v10 >u #524288; if v8 is true go 20; v6 = load v6+16; if v6 is true go 38; place 39; v3 = v3 + #8; v8 = v3 <u v4; if v8 is true go 37; v3 = v1 + #24; jump 0; place 20"
+    )!
+    copies = copiesShown(reclaimOps(0, 0, -1, false, null, true, false))
+    heapHolds(
+      "the capped gather's copies"
+      copies
+      "v5 = #0; v11 = #0; v10 = #0; v12 = #-1; v12 = #65536; v13 = #1; v7 = v6; v13 = v12; v7 = v8; v5 = v6"
+    )!
+    heapHolds("the walk's counts' start", copies, "v15 = #0; v16 = #0; v6 = v5")!
+    // Under `reclaimFallbackBlocks()`, counted from 0 in v10, every block
+    // again with no share (-1), as a checked build does.
+    heapHolds(
+      "the bounded count and the gather with no share"
+      copies
+      "v10 = #0; v12 = #-1; v5 = #0"
+    )!
+    // A checked build's (`quarantined`) still gathers every listed block
+    // again with no share (-1), as its quarantine keeps the neighbours of
+    // a list's first blocks from merging.
+    quarantined = reclaimOps(0, 0, -1, false, null, true, true)
+    heapHolds(
+      "the checked build's check after the walk"
+      opsShown(quarantined)
+      "jump 17; place 34; v9 = load v0+40; v10 = load v0+192; v8 = v9 == v10; if v8 is true go 20; v8 = v15 <u v16; if v8 is false go 20; store v0+192 = v9; v3 = v1 + #24; jump 0; place 20"
+    )!
+    heapHolds(
+      "the checked build's gather with no share"
+      copiesShown(quarantined)
+      "v5 = v7; v12 = #-1; v5 = #0"
+    )!
+    heapSame(
+      "no trim's countdown, window or slot"
+      if shown.contains("v0+208") or shown.contains("v0+240") or shown.contains("v0+248"):
+        "touched"
+      else:
+        "left"
+      "left"
+    )!
+    uncapped = opsShown(reclaimOps(0, 0, -1, false, null, false, false))
+    heapHolds(
+      "the uncapped gather"
+      uncapped
+      "v3 = v1 + #24; place 0; v6 = load v3+0; if v6 is false go 1; store v3+0 = #0; place 2; v8 = load v7+16"
+    )!
+    heapHolds(
+      "the uncapped walk"
+      uncapped
+      "v17 = v17 + v18; v7 = load v7+16; jump 18; place 19; v18 = v17 - v6"
+    )!
+    heapSame(
+      "no count or check uncapped"
+      if uncapped.contains("place 29") or uncapped.contains("place 34"): "capped" else: "uncapped"
+      "uncapped"
+    )!
+  // A busy window (`trimOps`, labels from 0, so `due` is 6): where the
+  // last trim left a backlog (its window, v1, not 10 s), the time since
+  // the last trim (word 256, `trimLastOffset`) is held to 10 s, or to the
+  // backed-off window where longer (v6, a copy), else to 60 s (selects,
+  // which the ops shown leave out), and past it the trim is due.
+  it "trims a busy program once the time since its last trim runs out":
+    on = trimOps(16, 0, systemCalls("x86_64-linux"), -1, true)
+    heapHolds(
+      "busy"
+      opsShown(on.ops)
+      "v7 = v1 != #10000; v7 = v1 <u v6; v5 = load v0+256; v5 = v3 - v5; v7 = v5 < v1; if v7 is false go 6"
+    )!
+    heapHolds(
+      "due"
+      opsShown(on.ops)
+      "place 6; store v0+224 = v3; store v0+232 = v4; store v0+256 = v3"
+    )!
+  it "returns at once where trims are off":
+    off = trimOps(16, 0, systemCalls("arm64-macos"), -1, false)
+    heapSame("off", f'${off.ops.length()} ${off.labels}', "2 0")!
+
+// The order of `ops`' calls that the stop makes, as words: `stop hook`
+// for the call of the function in data item `cell` (`stopHookOps`: its
+// `DataAddr`, then a `CallAddr`), `terminal hook` for a call of function
+// `hook`; and whether each label the ops place is below `labels`.
+fn stopHookOrder(ops: List<codegen.Op>, cell: int, hook: int, labels: int) -> str:
+  mut words: List<str> = []
+  let addressed = false
+  let inside = true
+  for op in ops:
+    if op is codegen.DataAddr:
+      now addressed = op.index == cell
+    elif op is codegen.CallAddr and addressed:
+      now words.push("stop hook")
+      now addressed = false
+    elif op is codegen.Call and op.callee == hook:
+      now words.push("terminal hook")
+    if op is codegen.Place and op.label >= labels: now inside = false
+  f'${words.join(", ")}; labels inside: ${inside}'
+
+describe "the stop's I/O stop hook":
+  // `lsc.stop_hook`'s cell is data item 9 and the terminal hook function
+  // 5, so a stop that restores the standard streams' modes calls the stop
+  // hook first, as runtime/heap.lsc's `lsc.heap_stop` does, and its skip
+  // label is one the helper counts.
+  it "is called before the terminal hook in alloc's stop":
+    made = allocOps(
+      0
+      0
+      systemCalls("x86_64-linux"),
+      -1
+      0
+      5,
+      -1
+      noStopPlace(),
+      -1
+      true
+      false,
+      -1
+      stop_hook: 9
+    )
+    heapSame(
+      "alloc"
+      stopHookOrder(made.ops, 9, 5, made.labels)
+      "stop hook, terminal hook; labels inside: true"
+    )!
+  it "is called before the terminal hook in stop()":
+    made = heapStopOps(0, 0, systemCalls("x86_64-linux"), 0, 5, -1, noStopPlace(), 1, stop_hook: 9)
+    heapSame(
+      "stop()"
+      stopHookOrder(made.ops, 9, 5, made.labels)
+      "stop hook, terminal hook; labels inside: true"
+    )!
+  it "is not called where the program has no cell":
+    made = allocOps(
+      0
+      0
+      systemCalls("x86_64-linux"),
+      -1
+      0
+      5,
+      -1
+      noStopPlace(),
+      -1
+      true
+      false,
+      -1
+    )
+    heapSame(
+      "no cell"
+      stopHookOrder(made.ops, 9, 5, made.labels)
+      "terminal hook; labels inside: true"
+    )!
+
+// The heap's lock as a sleeping lock (`heapFutex`): a helper of one
+// return under the lock (`underLock`), labels from 100, rewritten for
+// `target`, shown as the lock's steps in order: `mode` the mode word's
+// read, `mark` a swap of 2 in, `sleep` the wait with no deadline, `nap`
+// the timed one, `cas` the take of 0 to 1, `swap1` a take by swap,
+// `release` a swap of 0 in, `store` a release by store, `wake` the wake of
+// one sleeper; then the labels it counts.
+fn futexShown(target: str, lock: int) -> str:
+  calls = systemCalls(target)
+  one: List<codegen.Op> = [
+    codegen.Enter(index: 0, params: 0, values: 1, kept: 0, noinline: true)
+    codegen.Return(value: codegen.Lit(value: 0))
+  ]
+  made = underLock(HelperOps(ops: one, labels: 0), calls, lock, 100)
+  out = heapFutex(made, calls, lock, 100)
+  if out is codegen.CodegenError: return f'refused: ${out.message}'
+  mut parts: List<str> = []
+  for op in out.ops:
+    if op is codegen.Load and op.offset == heapLockModeAt():
+      now parts.push("mode")
+    elif op is codegen.AtomicUpdate:
+      value = op.value
+      if value is codegen.Lit:
+        now parts.push(if value.value == 2: "mark" elif value.value == 0: "release" else: "swap1")
+    elif op is codegen.CompareSwap:
+      now parts.push("cas")
+    elif op is codegen.StoreRelease:
+      now parts.push("store")
+    elif op is codegen.Syscall:
+      if op.number == calls.word_wake and op.args.length() == 3:
+        now parts.push("wake")
+      elif op.number == calls.word_wait:
+        last = op.args.get(3) ?: codegen.Lit(value: -1)
+        now parts.push(if last is codegen.Lit and last.value == 0: "sleep" else: "nap")
+  f'${parts.join(" ")}; labels ${out.labels.sub(made.labels, saturate)}'
+
+describe "the heap's sleeping lock":
+  it "takes by compare-and-swap, sleeps with no deadline past the mode's check, and a release wakes from 2":
+    heapSame(
+      "x86_64 Linux"
+      futexShown("x86_64-linux", 7)
+      "mode mark sleep nap cas release wake; labels 4"
+    )!
+    heapSame(
+      "arm64 Linux"
+      futexShown("arm64-linux", 7)
+      "mode mark sleep nap cas release wake; labels 4"
+    )!
+    heapSame(
+      "macOS"
+      futexShown("arm64-macos", 7)
+      "mode mark sleep nap cas release wake; labels 4"
+    )!
+
+  it "keeps the spin lock on bare metal, which has no wait on a word":
+    heapSame("bare metal", futexShown("arm64-none", 7), "swap1 store; labels 0")!
+
+  it "sets the mode word to the naps in heapLockNap, and nothing with no lock":
+    with = heapLockNapOps(20, 7).ops
+    without = heapLockNapOps(20, -1).ops
+    let stored = ""
+    for op in with:
+      if op is codegen.Store: now stored = f'offset ${op.offset} width ${op.width}'
+    heapSame("with a lock", stored, f'offset ${heapLockModeAt()} width 4')!
+    heapSame("without", f'${without.length()}', "2")!
+
+  it "branches to the right places: the mark to `got` from 0, a failed take back to the wait, a release past the wake unless the word was 2":
+    heapSame("x86_64 Linux", futexFlow("x86_64-linux"), futexFlowWant())!
+    heapSame("arm64 Linux", futexFlow("arm64-linux"), futexFlowWant())!
+    heapSame("macOS", futexFlow("arm64-macos"), futexFlowWant())!
+
+  it "refuses a lock site of a shape it does not know, rather than leave it as it was":
+    calls = systemCalls("x86_64-linux")
+    made = underLock(HelperOps(ops: futexOne(), labels: 0), calls, 7, 100)
+    // The take's branch back to the spin gone.
+    let mut cut: List<codegen.Op> = []
+    let dropped = false
+    for op in made.ops:
+      if not dropped and op is codegen.Branch and op.when:
+        now dropped = futexTakeBefore(cut)
+        if dropped: continue
+      now cut.push(op)
+    heapSame(
+      "a take with no branch"
+      futexRefused(heapFutex(HelperOps(ops: cut, labels: made.labels), calls, 7, 100))
+      "refused"
+    )!
+    // A release whose address is not made right before it.
+    stray: List<codegen.Op> = [
+      codegen.DataAddr(dst: 6, index: 7)
+      codegen.Copy(dst: 5, src: codegen.Lit(value: 0))
+      codegen.StoreRelease(addr: 6, value: codegen.Lit(value: 0), width: 4)
+    ]
+    heapSame(
+      "a release apart from its address"
+      futexRefused(heapFutex(HelperOps(ops: futexOne().concat(stray), labels: 0), calls, 7, 100))
+      "refused"
+    )!
+    // A take by a swap of 1 with no nap before it.
+    bare: List<codegen.Op> = [
+      codegen.AtomicUpdate(dst: 5, op: "swap", addr: 6, value: codegen.Lit(value: 1), width: 4)
+    ]
+    heapSame(
+      "a take with no nap"
+      futexRefused(heapFutex(HelperOps(ops: futexOne().concat(bare), labels: 0), calls, 7, 100))
+      "refused"
+    )!
+
+  it "rewrites every lock site of every heap helper a scheduled program links" [
+    args
+    fs.read
+    task
+  ]:
+    plain = defaultBudgets()
+    checked = Budgets(...plain, heap: HeapCheck(...plain.heap, on: true))
+    mut got: List<str> = []
+    for target in ["x86_64-linux", "arm64-linux", "arm64-macos"]:
+      for (what, budgets) in [("cached", plain), ("checked", checked)]:
+        left <= futexHelpersLeft(target, budgets)
+        now got.push(f'${target} ${what}: ${left}')
+    heapSame("every helper", got.join(" | "), futexHelpersWant())!
+
+// A helper of one return.
+fn futexOne() -> List<codegen.Op>:
+  [
+    codegen.Enter(index: 0, params: 0, values: 1, kept: 0, noinline: true)
+    codegen.Return(value: codegen.Lit(value: 0))
+  ]
+
+// Whether the last op of `ops` is a take by a swap of 1.
+fn futexTakeBefore(ops: List<codegen.Op>) -> bool:
+  last = ops.get(ops.length().sub(1, saturate))
+  last is codegen.AtomicUpdate and last.op == "swap"
+
+fn futexRefused(made: HelperOps | codegen.CodegenError) -> str:
+  if made is codegen.CodegenError: "refused" else: "rewritten"
+
+// `futexShown`'s helper rewritten for `target`, shown as its places
+// (`@label`), its branches (`if <label>` when the value is not 0, `unless
+// <label>` when it is), its jumps (`to <label>`) and the lock's steps.
+fn futexFlow(target: str) -> str:
+  calls = systemCalls(target)
+  made = underLock(HelperOps(ops: futexOne(), labels: 0), calls, 7, 100)
+  out = heapFutex(made, calls, 7, 100)
+  if out is codegen.CodegenError: return f'refused: ${out.message}'
+  mut parts: List<str> = []
+  for op in out.ops:
+    if op is codegen.Place:
+      now parts.push(f'@${op.label}')
+    elif op is codegen.Branch:
+      now parts.push(if op.when: f'if ${op.label}' else: f'unless ${op.label}')
+    elif op is codegen.Jump:
+      now parts.push(f'to ${op.label}')
+    elif op is codegen.AtomicUpdate:
+      value = op.value
+      if value is codegen.Lit:
+        now parts.push(if value.value == 2: "mark" elif value.value == 0: "release" else: "swap1")
+    elif op is codegen.CompareSwap:
+      now parts.push("cas")
+    elif op is codegen.Compare:
+      now parts.push("was2")
+    elif op is codegen.Syscall:
+      now parts.push(futexCall(op, calls))
+    elif op is codegen.Load and op.offset == heapLockModeAt():
+      now parts.push("mode")
+  parts.join(" ")
+
+// The spin (100 to 101), the mode's check, the mark (to `got`, 104,
+// where the word was 0), the sleep and its loop back to the mark (102),
+// the nap behind the mode (103), the take by compare-and-swap (back to
+// the spin, 100, where it fails), and the release, which skips the wake
+// (to 105) unless the word was 2.
+fn futexFlowWant() -> str:
+  "to 101 @100 unless 101 if 100 mode if 103 @102 mark unless 104 sleep to 102 @103 nap to 100 @101 cas unless 100 @104 release was2 unless 105 wake @105"
+
+// What is left of the old lock in every heap helper of a scheduled
+// program for `target` with `budgets`: the first refusal, then the takes
+// by a swap of 1, releases by a store, timed naps, reads of the mode,
+// takes by compare-and-swap, marks and wakes, counted apart from
+// `heapFutexLeft`.
+fn futexHelpersLeft[args, fs.read, task](target: str, budgets: Budgets) -> str:
+  program = syntax("fn main():\n  pass\n")
+  if program is Diagnostic: return f'the program: ${program.message}'
+  hidden <= hiddenFor(program)
+  if hidden is CompileError: return f'its hidden modules: ${hidden.message}'
+  checking <= checkWithHidden(program, hidden, unreadOverrides(), ["lock.lsc"], [1])
+  typed = checking.typed
+  if typed is Diagnostic: return f'the check: ${typed.message}'
+  fused <= unswitchLoops(fuseGenerators(typed))
+  gathered = nativeProgram(expandSpreads(checking.program), fused)
+  if gathered is codegen.CodegenError: return f'the native program: ${gathered.message}'
+  generic = instantiate(gathered, caseLiteralTypes(gathered, fused))
+  if generic is codegen.CodegenError: return f'the instances: ${generic.message}'
+  bindings = bind(generic.program, generic.typed)
+  if bindings is Diagnostic: return f'the binding: ${bindings.message}'
+  if bindings is codegen.CodegenError: return f'the binding: ${bindings.message}'
+  start <= startLowering(
+    generic.program
+    bindings.checked
+    bindings
+    target
+    budgets
+    noUnits()
+    SourcePlaces(files: ["lock.lsc"], starts: [1])
+  )
+  mut exports = Map<str, int>()
+  now exports["lsc_scheduler_run"] = 0
+  mut l = Lowering(...start.l, exports: exports)
+  now l.ops = []
+  fault = addHelpers(mut l, l.helpers)
+  calls = systemCalls(target)
+  let swaps = 0
+  let stores = 0
+  let naps = 0
+  let modes = 0
+  let cas = 0
+  let marks = 0
+  let wakes = 0
+  let sleeps = 0
+  for op in l.ops:
+    if op is codegen.StoreRelease and op.width == 4:
+      now stores = stores.add(1, saturate)
+    elif op is codegen.AtomicUpdate and op.op == "swap" and op.width == 4:
+      value = op.value
+      if value is codegen.Lit and value.value == 1: now swaps = swaps.add(1, saturate)
+      if value is codegen.Lit and value.value == 2: now marks = marks.add(1, saturate)
+    elif op is codegen.CompareSwap and op.width == 4:
+      now cas = cas.add(1, saturate)
+    elif op is codegen.Load and op.offset == heapLockModeAt() and op.width == 4:
+      now modes = modes.add(1, saturate)
+    elif op is codegen.Syscall:
+      kind = futexCall(op, calls)
+      if kind == "wake": now wakes = wakes.add(1, saturate)
+      if kind == "sleep": now sleeps = sleeps.add(1, saturate)
+      if kind == "nap": now naps = naps.add(1, saturate)
+  f'refused [${fault}]; swap1 ${swaps}, store ${stores}; naps ${naps}, modes ${modes}, cas ${cas}, marks ${marks}, sleeps ${sleeps}, wakes ${wakes}'
+
+// A system call of the lock's, by its arguments, since futex(2) is one
+// call on Linux: `wake` (three), `sleep` (a wait with no deadline), `nap`
+// (a timed wait), else `other`.
+fn futexCall(op: codegen.Syscall, calls: SystemCalls) -> str:
+  if op.number == calls.word_wake and op.args.length() == 3: return "wake"
+  if op.number != calls.word_wait or op.args.length() != 4: return "other"
+  last = op.args.get(3) ?: codegen.Lit(value: -1)
+  if last is codegen.Lit and last.value == 0: "sleep" else: "nap"
+
+// Each target's helpers, with the thread cache and with a checked heap:
+// none refused, no take by a swap of 1 or release by a store left, and
+// for each of the lock's takes one nap and one read of the mode, one
+// take by compare-and-swap, one mark and one sleep. The counts differ
+// by target and heap, as the helpers each builds do. Wakes are the
+// releases. A Linux build's `freshStart` takes the lock once more (it
+// trims there; macOS's does nothing and takes none).
+fn futexHelpersWant() -> str:
+  [
+    "x86_64-linux cached: refused []; swap1 0, store 0; naps 9, modes 9, cas 9, marks 9, sleeps 9, wakes 20"
+    "x86_64-linux checked: refused []; swap1 0, store 0; naps 4, modes 4, cas 4, marks 4, sleeps 4, wakes 10"
+    "arm64-linux cached: refused []; swap1 0, store 0; naps 7, modes 7, cas 7, marks 7, sleeps 7, wakes 16"
+    "arm64-linux checked: refused []; swap1 0, store 0; naps 4, modes 4, cas 4, marks 4, sleeps 4, wakes 10"
+    "arm64-macos cached: refused []; swap1 0, store 0; naps 5, modes 5, cas 5, marks 5, sleeps 5, wakes 12"
+    "arm64-macos checked: refused []; swap1 0, store 0; naps 4, modes 4, cas 4, marks 4, sleeps 4, wakes 10"
+  ].join(" | ")
+
+// A build's budgets with the checked heap on or off.
+fn checkedBudgets(on: bool) -> Budgets:
+  Budgets(...defaultBudgets(), heap: HeapCheck(on: on, widen: false, seed: 0, plant: ""))
+
+describe "the checked heap's helpers":
+  // The count follows the last helper, so a helper added
+  // before the checked heap's three moves it, and no helper's call takes
+  // a site it doesn't read.
+  it "counts heap.lsc's helpers and the checked heap's three from their last":
+    heapSame(
+      "plain"
+      f'${helperCount(checkedBudgets(false))}'
+      f'${freshStartHelper().add(1, saturate)}'
+    )!
+    heapSame("checked", f'${helperCount(checkedBudgets(true))}', f'${helperNames().length()}')!
+    heapSame(
+      "the checked heap's three last"
+      f'${heapFaultHelper()} ${widenHelper()} ${heapLeaksHelper()}'
+      f'${freshStartHelper().add(1, saturate)} ${freshStartHelper().add(2, saturate)} ${freshStartHelper().add(3, saturate)}'
+    )!
+  it "takes no allocation site for a call of a checked helper":
+    helpers = 40
+    mut places: List<str> = []
+    for helper in [heapFaultHelper(), widenHelper(), heapLeaksHelper()]:
+      now places.push(f'${allocSitePlace(helpers.add(helper, saturate), helpers)}')
+    heapSame("checked helpers", places.join(" "), "-1 -1 -1")!
+    heapSame("alloc", f'${allocSitePlace(helpers.add(allocHelper(), saturate), helpers)}', "1")!
+  // The fault call falls through to `ok`, which reads value
+  // 2, so a checked build keeps it across calls.
+  it "keeps the count across releaseInto's fault call in a checked build":
+    checked = releaseIntoOps(0, 0, 1, false, 2).ops.get(0)
+    plain = releaseIntoOps(0, 0, 1, false, -1).ops.get(0)
+    heapSame("checked", if checked is codegen.Enter: f'${checked.kept}' else: "none", "3")!
+    heapSame("plain", if plain is codegen.Enter: f'${plain.kept}' else: "none", "2")!
+
+describe "the checked heap's and no-traps' words":
+  // The words from `--` on are the program's.
+  it "takes no word after `--`":
+    taken = takeHeapCheck(
+      ["--checked-heap", "a.lsc", "--", "--checked-heap", "--plant-heap-bug", "x"]
+    )
+    heapSame(
+      "checked heap"
+      if taken is HeapCheckTaken:
+        f'${taken.heap.on} ${taken.heap.plant} ${taken.rest.join(" ")}'
+      else:
+        taken.message
+      "true  a.lsc -- --checked-heap --plant-heap-bug x"
+    )!
+    traps = takeTraps(["--no-traps", "a.lsc", "--", "--no-traps", "--plant-trap"])
+    heapSame(
+      "no traps"
+      if traps is TrapsTaken:
+        f'${traps.traps.on} ${traps.traps.plant} ${traps.rest.join(" ")}'
+      else:
+        traps.message
+      "true  a.lsc -- --no-traps --plant-trap"
+    )!

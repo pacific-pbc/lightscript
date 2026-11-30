@@ -1,4 +1,4 @@
-//! lsc2's module interfaces in verify mode (compiler/lsc2/interfaces.lsc,
+//! lsc2's module interfaces in verify mode (compiler/lsc/interfaces.lsc,
 //! separate compilation's second step): a native build of
 //! modules under `LSC_MODULE_INTERFACES=verify` compares each module's
 //! check stamp and its reads of its imports' interfaces with the last build

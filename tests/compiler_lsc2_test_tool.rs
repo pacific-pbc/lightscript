@@ -298,7 +298,7 @@ const SAME: &str = "error struct PartsCheck:\n  message: str\n\nfn same(what: st
 /// name it, where it once held each one's root, `fs` for `fs.read`; a
 /// root that is listed takes its parts in (test_blocks.lsc,
 /// `testMainCapabilities`). So a package that declares `fs.read` and `fs.write` and not
-/// `fs`, as compiler/lsc2's does, tests with them; one that declares `fs`
+/// `fs`, as compiler/lsc's does, tests with them; one that declares `fs`
 /// still tests a test of `fs`, of `fs` and `fs.read`, and of `fs.read`
 /// under a `describe` of `fs`; and a test still gets no more than its
 /// package declares.

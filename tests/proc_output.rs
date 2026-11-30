@@ -2,7 +2,7 @@
 //! timeout_ms:, max_bytes:)`, one call that runs a program and gives its
 //! status, standard output and standard error (docs/m8-processes-sockets.md,
 //! "Running a program for its output"; friction log Stdlib item 2). The
-//! hidden module `compiler/lsc2/carried/proc_output.lsc` implements it for both targets.
+//! hidden module `compiler/lsc/carried/proc_output.lsc` implements it for both targets.
 //!
 //! Each program runs natively, on node, and on node under
 //! `tests/golden_node.rs`'s poisoned prelude plus its `PROC_GATES`, as

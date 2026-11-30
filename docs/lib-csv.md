@@ -160,7 +160,7 @@ A failed check names the `lsc/csv` call to write, and `lsc doc csv`:
    or `has_headers`: the help lists its fields and names the one to write
    (src/check/menus.rs, `csv_options_help`).
 
-lsc2 names the same `lsc doc` topic for each (compiler/lsc2/doc_topics.lsc);
+lsc2 names the same `lsc doc` topic for each (compiler/lsc/doc_topics.lsc);
 its help lines are lsc's alone, as for every other package.
 
 ## Decisions

@@ -1,6 +1,6 @@
 //! lsc2's own build form, `lsc [flags] <file.lsc> -o <out>`, is a
 //! prod build unless `--dev` or `--tests`, as `lsc build` is. Before, it
-//! passed `prod: false` whatever its flags (compiler/lsc2/main.lsc), so
+//! passed `prod: false` whatever its flags (compiler/lsc/main.lsc), so
 //! `--dev` meant one thing there and another in `lsc build`.
 //!
 //! The first test names the host's target (`HOST_TARGET`): the own form
@@ -115,16 +115,16 @@ fn the_own_form_is_a_prod_build_unless_dev_as_lsc_build_is() {
 }
 
 /// A program with no `print` that lsc2's checker stands aside at
-/// (compiler/lsc2/typer_receivers.lsc, `placeReceiver`; the source is
+/// (compiler/lsc/typer_receivers.lsc, `placeReceiver`; the source is
 /// tests/compiler_lsc2_n9.rs's `FAMILY_NARROWED_GROW`): a changing method
 /// on a field of a binding narrowed from a union holding an error family.
 const STANDS_ASIDE: &str = "error interface Failure:\n  message: str\n\nerror struct Missing impl Failure:\n  message: str\n\nstruct In:\n  mut name: str\n\n  fn grow(mut self):\n    now self.name = self.name + \"+\"\n\nstruct H2:\n  mut inner: In\n  label: str\n\nfn makeH2(ok: bool) -> H2 | Failure:\n  if ok: return H2(inner: In(name: \"w1\" + \"w2\"), label: \"h\")\n  Missing(message: \"no\")\n\nfn main[log]():\n  x = makeH2(true)\n  if x is Failure: return\n  now x.inner.grow()\n  log(x.inner.name)\n";
 
 /// N5's path goes on, where the checker stands aside, only in a dev build
-/// that is not scheduled (compiler/lsc2/compile.lsc, `compile`): N5's
+/// that is not scheduled (compiler/lsc/compile.lsc, `compile`): N5's
 /// checker does not know prod, and N5 has no scheduler. Every native build
 /// is scheduled now, arm64 macOS's too since then
-/// (compiler/lsc2/units.lsc, `schedulesEveryProgram`). So for `--target
+/// (compiler/lsc/units.lsc, `schedulesEveryProgram`). So for `--target
 /// arm64-macos` the own form and `lsc build` fail at the checker's aside
 /// with no N5 message, prod or dev, and write nothing; and `lsc build
 /// --target wasm32`, whose `main` is never scheduled, takes N5's path in

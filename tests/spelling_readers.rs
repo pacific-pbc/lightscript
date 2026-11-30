@@ -1,10 +1,10 @@
 //! A linked program's spelling keeps one part per module, never merged
-//! (compiler/lsc2/parser.lsc, `Spelling` and `spellingPartOf`).
+//! (compiler/lsc/parser.lsc, `Spelling` and `spellingPartOf`).
 //! Each part keeps its module's own ids, so a reader that takes a part's
 //! maps directly reads the wrong entry for any module but the first, with no
 //! error. `Spelling` has no `lines`, `calls` or `statements` field, so the
 //! old reads fail to compile; this test refuses the text `spelling.parts` or
-//! `SpellingPart(` in compiler/lsc2's .lsc files other than the makers
+//! `SpellingPart(` in compiler/lsc's .lsc files other than the makers
 //! below; a read through another name is not caught. A new reader goes
 //! through parser.lsc's lookups (`spellingLine`, `spellingCallSpan`,
 //! `spellingStatement`, ...).
@@ -19,7 +19,7 @@ const MAKERS: [&str; 2] = ["parser.lsc", "checked_codec.lsc"];
 
 #[test]
 fn only_the_spelling_makers_read_its_parts() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc2");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc");
     let mut found = Vec::new();
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
@@ -31,7 +31,7 @@ fn only_the_spelling_makers_read_its_parts() {
         for (n, line) in text.lines().enumerate() {
             let code = line.split("//").next().unwrap_or("");
             if code.contains("spelling.parts") || code.contains("SpellingPart(") {
-                found.push(format!("compiler/lsc2/{name}:{}: {}", n + 1, line.trim()));
+                found.push(format!("compiler/lsc/{name}:{}: {}", n + 1, line.trim()));
             }
         }
     }

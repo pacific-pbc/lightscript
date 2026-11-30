@@ -14,9 +14,9 @@
 //! other comparisons with the Rust lsc went with the Rust lsc's sources;
 //! the list went in a later step of that removal.
 //!
-//! lsc carries compiler/lsc2/carried/ed25519.lsc and the `lsc` library, lib/, in its binary.
+//! lsc carries compiler/lsc/carried/ed25519.lsc and the `lsc` library, lib/, in its binary.
 //! lsc2 reads them from its home, the checkout its executable sits in
-//! (compiler/lsc2/home.lsc), or else from the working directory, and uses a
+//! (compiler/lsc/home.lsc), or else from the working directory, and uses a
 //! file only where its sha256 is the one in `CARRIED`, which this test holds
 //! to the files. The tests of the working directory run a copy of lsc2
 //! outside any checkout (`lsc2_outside_any_checkout`), and the tests of the
@@ -39,7 +39,7 @@ use shared_lsc2::{cpu_limit, lsc2_stage_2, lsc2_unbound as lsc2};
 
 /// The table of the files lsc carries that lsc2 reads from the working
 /// directory, with the sha256 of each, which lsc2 holds such a file to.
-const CARRIED: &str = "compiler/lsc2/carried.lsc";
+const CARRIED: &str = "compiler/lsc/carried.lsc";
 
 /// How much CPU time one check of one file may take, unless `SLOW_FILES`
 /// gives it more, on a quiet box: a loaded one stretches it, up to 5 times
@@ -361,7 +361,7 @@ fn lsc2_copies(test: &str) -> PathBuf {
 
 /// A copy of lsc2 in `lsc2_copies(test)`, outside any checkout, so it has
 /// no home and reads lsc's files from the working directory
-/// (compiler/lsc2/home.lsc).
+/// (compiler/lsc/home.lsc).
 fn lsc2_outside_any_checkout(test: &str) -> PathBuf {
     let place = lsc2_copies(test).join("outside");
     let copy = lsc2_copy(&place);
@@ -376,7 +376,7 @@ fn lsc2_outside_any_checkout(test: &str) -> PathBuf {
 /// A copy of lsc2 at `<home>/bin/lsc2`, where `<home>` is made in
 /// `lsc2_copies(test)` with links to this checkout's lib/, runtime/
 /// and compiler/: lsc2 finds that home above its executable and reads lsc's
-/// files there, whatever the working directory (compiler/lsc2/home.lsc).
+/// files there, whatever the working directory (compiler/lsc/home.lsc).
 fn lsc2_in_a_made_home(test: &str) -> PathBuf {
     let home = lsc2_copies(test).join("home");
     for part in ["lib", "runtime", "compiler"] {
@@ -1025,19 +1025,19 @@ fn lsc2_keeps_must_use_paths_apart_by_their_value() {
 /// The files lsc2 reads from its home that the Rust lsc carried, in byte
 /// order: the hidden modules ed25519.lsc, env_host.lsc, proc_grants.lsc,
 /// proc_output.lsc, rng.lsc, secret.lsc and secret_write.lsc, with the
-/// `host` module's parsers, compiler/lsc2/env_host_parse.lsc (outside carried/ so lsc2's unit tests read them too), the
+/// `host` module's parsers, compiler/lsc/env_host_parse.lsc (outside carried/ so lsc2's unit tests read them too), the
 /// `fs` module's
 /// fs_listing.lsc and fs_walk.lsc, the `stream` module's
 /// stream_reader.lsc and stream_writer.lsc, the library
 /// namespaces' crypto.lsc, hash.lsc, hkdf.lsc, hmac.lsc and uuid.lsc, the
-/// node target's runtime, jsgen-runtime*.js, all in compiler/lsc2/carried/,
+/// node target's runtime, jsgen-runtime*.js, all in compiler/lsc/carried/,
 /// its Unicode tables, runtime/unicode-tables.lsc, and each `.lsc` file
 /// under lib/ but the manifests, the test files (`x.test.lsc`) and
 /// `tests/` and `harness/` directories. Until the Rust lsc's sources went,
 /// src/modules.rs named the hidden modules and namespaces,
 /// src/jsgen/entry.rs the node runtime and build.rs the rest;
 /// CI's derived-files check reads the same rules (`derivedCarriedFrom`).
-/// lsc2's copies in compiler/lsc2/carried/ were src/'s files, which the
+/// lsc2's copies in compiler/lsc/carried/ were src/'s files, which the
 /// R-day freeze keeps as the Rust lsc's until they are deleted.
 /// A CI test pins the shape of everything from `fn
 /// carried_files` below up to `fn the_carried_table_holds`, so
@@ -1068,37 +1068,37 @@ fn carried_files() -> Vec<String> {
         }
     }
     let mut files = vec![
-        "compiler/lsc2/carried/ed25519.lsc".to_string(),
-        "compiler/lsc2/carried/env_host.lsc".to_string(),
-        "compiler/lsc2/env_host_parse.lsc".to_string(),
-        "compiler/lsc2/carried/fs_acl.lsc".to_string(),
-        "compiler/lsc2/carried/fs_disk.lsc".to_string(),
-        "compiler/lsc2/carried/fs_glob.lsc".to_string(),
-        "compiler/lsc2/carried/fs_listing.lsc".to_string(),
-        "compiler/lsc2/carried/fs_walk.lsc".to_string(),
-        "compiler/lsc2/carried/proc_grants.lsc".to_string(),
-        "compiler/lsc2/carried/proc_output.lsc".to_string(),
-        "compiler/lsc2/carried/proc_read.lsc".to_string(),
-        "compiler/lsc2/carried/rng.lsc".to_string(),
-        "compiler/lsc2/carried/secret.lsc".to_string(),
-        "compiler/lsc2/carried/secret_write.lsc".to_string(),
-        "compiler/lsc2/carried/stream_reader.lsc".to_string(),
-        "compiler/lsc2/carried/stream_writer.lsc".to_string(),
+        "compiler/lsc/carried/ed25519.lsc".to_string(),
+        "compiler/lsc/carried/env_host.lsc".to_string(),
+        "compiler/lsc/env_host_parse.lsc".to_string(),
+        "compiler/lsc/carried/fs_acl.lsc".to_string(),
+        "compiler/lsc/carried/fs_disk.lsc".to_string(),
+        "compiler/lsc/carried/fs_glob.lsc".to_string(),
+        "compiler/lsc/carried/fs_listing.lsc".to_string(),
+        "compiler/lsc/carried/fs_walk.lsc".to_string(),
+        "compiler/lsc/carried/proc_grants.lsc".to_string(),
+        "compiler/lsc/carried/proc_output.lsc".to_string(),
+        "compiler/lsc/carried/proc_read.lsc".to_string(),
+        "compiler/lsc/carried/rng.lsc".to_string(),
+        "compiler/lsc/carried/secret.lsc".to_string(),
+        "compiler/lsc/carried/secret_write.lsc".to_string(),
+        "compiler/lsc/carried/stream_reader.lsc".to_string(),
+        "compiler/lsc/carried/stream_writer.lsc".to_string(),
         "runtime/unicode-tables.lsc".to_string(),
-        "compiler/lsc2/carried/crypto.lsc".to_string(),
-        "compiler/lsc2/carried/hash.lsc".to_string(),
-        "compiler/lsc2/carried/hkdf.lsc".to_string(),
-        "compiler/lsc2/carried/hmac.lsc".to_string(),
-        "compiler/lsc2/carried/uuid.lsc".to_string(),
+        "compiler/lsc/carried/crypto.lsc".to_string(),
+        "compiler/lsc/carried/hash.lsc".to_string(),
+        "compiler/lsc/carried/hkdf.lsc".to_string(),
+        "compiler/lsc/carried/hmac.lsc".to_string(),
+        "compiler/lsc/carried/uuid.lsc".to_string(),
     ];
     // The last five, the library namespaces, came from the Rust lsc's
     // `LIBRARY_NAMESPACES` until its sources went. tools/ci/core/derived.lsc's
     // `derivedCarriedRules` finds the end of the list above by the `];` that
     // closes it.
-    for entry in std::fs::read_dir(root().join("compiler/lsc2/carried")).unwrap().flatten() {
+    for entry in std::fs::read_dir(root().join("compiler/lsc/carried")).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with("jsgen-runtime") && name.ends_with(".js") {
-            files.push(format!("compiler/lsc2/carried/{name}"));
+            files.push(format!("compiler/lsc/carried/{name}"));
         }
     }
     collect(&root().join("lib"), "lib", &mut files);
@@ -1111,8 +1111,8 @@ fn carried_table() -> String {
     let mut text = String::from(
         "// The files lsc carries that lsc2 reads from its home (home.lsc), each
 // with the sha256 of its text: the hidden modules and library namespaces
-// in compiler/lsc2/carried/ (modules.lsc, `hiddenModules`), the `host`
-// module's parsers, compiler/lsc2/env_host_parse.lsc, the node runtime
+// in compiler/lsc/carried/ (modules.lsc, `hiddenModules`), the `host`
+// module's parsers, compiler/lsc/env_host_parse.lsc, the node runtime
 // beside them (js.lsc), runtime/unicode-tables.lsc and lib/'s files. lsc2 uses one only where its text is the one lsc carries.
 // tests/compiler_lsc2_n7.rs writes this file and holds it to the files:
 // do not edit it by hand.
@@ -1152,8 +1152,8 @@ fn the_carried_table_holds_the_files_lsc_carries() {
 }
 
 /// src/ is gone. The Rust lsc's frozen copies of the files lsc carries went with it:
-/// lsc2 reads its own, in compiler/lsc2/carried/. The release
-/// keys moved to compiler/lsc2/release-keys and revoked-keys, beside
+/// lsc2 reads its own, in compiler/lsc/carried/. The release
+/// keys moved to compiler/lsc/release-keys and revoked-keys, beside
 /// update.lsc, which carries the same lines.
 #[test]
 fn src_is_gone() {
@@ -1165,7 +1165,7 @@ fn src_is_gone() {
 }
 
 /// pkg/ is gone too: the Rust lsc's package code went with the Rust lsc's sources, and
-/// lsc2's is compiler/lsc2/pkg.lsc. A branch run that brings a file back
+/// lsc2's is compiler/lsc/pkg.lsc. A branch run that brings a file back
 /// under src/ or pkg/ runs this binary (CI's affected-suites rule
 /// 11), so src_is_gone or this test fails it before it lands.
 #[test]
@@ -1178,9 +1178,9 @@ fn pkg_is_gone() {
 }
 
 /// lsc checks a program that names `ed25519` against the module it
-/// carries. lsc2 does so against its home's compiler/lsc2/carried/ed25519.lsc, from any
+/// carries. lsc2 does so against its home's compiler/lsc/carried/ed25519.lsc, from any
 /// working directory. With no home, it does so only where the working
-/// directory's compiler/lsc2/carried/ed25519.lsc is that module, and stands aside where the
+/// directory's compiler/lsc/carried/ed25519.lsc is that module, and stands aside where the
 /// file is a project's own or missing.
 #[test]
 fn lsc2_checks_ed25519_only_against_the_module_lsc_carries() {
@@ -1190,9 +1190,9 @@ fn lsc2_checks_ed25519_only_against_the_module_lsc_carries() {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("compiler-lsc2-n7")
         .join(format!("ed25519-{}", std::process::id()));
-    let carried = std::fs::read_to_string(root().join("compiler/lsc2/carried/ed25519.lsc")).unwrap();
+    let carried = std::fs::read_to_string(root().join("compiler/lsc/carried/ed25519.lsc")).unwrap();
     let error = "main.lsc:2:21: error: expected `Bytes`, found `int`";
-    let aside = "the hidden `ed25519` module, without lsc's own compiler/lsc2/carried/ed25519.lsc here";
+    let aside = "the hidden `ed25519` module, without lsc's own compiler/lsc/carried/ed25519.lsc here";
     let cases = [
         ("carried", Some(carried.as_str())),
         ("own", Some("pub fn key(seed: int) -> int:\n  seed\n")),
@@ -1203,15 +1203,14 @@ fn lsc2_checks_ed25519_only_against_the_module_lsc_carries() {
     let _ = std::fs::remove_dir_all(&directory);
     for (case, module) in cases {
         let project = directory.join(case);
-        std::fs::create_dir_all(project.join("compiler/lsc2/carried")).unwrap();
+        std::fs::create_dir_all(project.join("compiler/lsc/carried")).unwrap();
         std::fs::write(project.join("main.lsc"), "fn main():\n  print(ed25519.key(5))\n").unwrap();
         if let Some(module) = module {
-            std::fs::write(project.join("compiler/lsc2/carried/ed25519.lsc"), module).unwrap();
+            std::fs::write(project.join("compiler/lsc/carried/ed25519.lsc"), module).unwrap();
         }
         if case == "fifo" {
-            let made = Command::new("mkfifo")
-                .arg(project.join("compiler/lsc2/carried/ed25519.lsc"))
-                .checked_status();
+            let made =
+                Command::new("mkfifo").arg(project.join("compiler/lsc/carried/ed25519.lsc")).checked_status();
             assert!(made.success(), "mkfifo");
         }
         // In its home, lsc2 checks against the module lsc carries, as lsc
@@ -1238,7 +1237,7 @@ fn lsc2_checks_ed25519_only_against_the_module_lsc_carries() {
 }
 
 /// In its home, lsc2 checks `fs.walk` and `fs.listInfo` against the hidden
-/// listing modules it carries (compiler/lsc2/carried/fs_listing.lsc and
+/// listing modules it carries (compiler/lsc/carried/fs_listing.lsc and
 /// fs_walk.lsc, read through `readCarried` as ed25519.lsc is), whatever
 /// the working directory holds: none, or a project's own file of that
 /// name.
@@ -1253,11 +1252,11 @@ fn lsc2_checks_fs_walk_against_its_home_from_anywhere() {
     let _ = std::fs::remove_dir_all(&directory);
     for (case, own) in [("missing", None), ("own", Some("pub fn walk(a: int) -> int:\n  a\n"))] {
         let project = directory.join(case);
-        std::fs::create_dir_all(project.join("compiler/lsc2/carried")).unwrap();
+        std::fs::create_dir_all(project.join("compiler/lsc/carried")).unwrap();
         std::fs::write(project.join("main.lsc"), program).unwrap();
         if let Some(own) = own {
             for name in ["fs_listing.lsc", "fs_walk.lsc"] {
-                std::fs::write(project.join("compiler/lsc2/carried").join(name), own).unwrap();
+                std::fs::write(project.join("compiler/lsc/carried").join(name), own).unwrap();
             }
         }
         match lsc2_verdict_of(&homed, &project, "main.lsc") {
@@ -1272,8 +1271,8 @@ fn lsc2_checks_fs_walk_against_its_home_from_anywhere() {
 }
 
 /// lsc runs `proc.output` through its hidden `proc` module,
-/// compiler/lsc2/carried/proc_output.lsc, which lsc2 links as it links
-/// compiler/lsc2/carried/ed25519.lsc (compiler/lsc2/modules.lsc,
+/// compiler/lsc/carried/proc_output.lsc, which lsc2 links as it links
+/// compiler/lsc/carried/ed25519.lsc (compiler/lsc/modules.lsc,
 /// `hiddenModules`), now that lsc2's `IoError`
 /// has the `kind` field that module reads (`linksProcOutput`): `--check`
 /// passes the probe, and a call in a module the root imports, as lsc's
@@ -1329,14 +1328,14 @@ fn lsc2_links_proc_output() {
     assert!(run.status.success(), "node {}: {run:?}", script.display());
     assert_eq!(String::from_utf8_lossy(&run.stdout), want, "node {}", script.display());
     // In a module that the root imports. lsc2 links the module from lsc's
-    // own compiler/lsc2/carried/proc_output.lsc under the directory it
+    // own compiler/lsc/carried/proc_output.lsc under the directory it
     // runs in, as it does ed25519.lsc, so the project carries a copy.
     let project = directory.join("modules");
     std::fs::create_dir_all(project.join("run")).unwrap();
-    std::fs::create_dir_all(project.join("compiler/lsc2/carried")).unwrap();
+    std::fs::create_dir_all(project.join("compiler/lsc/carried")).unwrap();
     std::fs::copy(
-        root().join("compiler/lsc2/carried/proc_output.lsc"),
-        project.join("compiler/lsc2/carried/proc_output.lsc"),
+        root().join("compiler/lsc/carried/proc_output.lsc"),
+        project.join("compiler/lsc/carried/proc_output.lsc"),
     )
     .unwrap();
     std::fs::write(
@@ -1363,7 +1362,7 @@ fn lsc2_links_proc_output() {
 /// and `killGroup` as `kill` into a program none of whose calls groups
 /// (src/modules.rs, `proc_output_source`), and refused a call that groups
 /// before any code (src/jsgen.rs, `refuse_grouped_output`). lsc2 does both
-/// (compiler/lsc2/modules.lsc, `hiddenSource`; compiler/lsc2/js.lsc,
+/// (compiler/lsc/modules.lsc, `hiddenSource`; compiler/lsc/js.lsc,
 /// `jsFlaggedOutput`): it builds the probe's node module, and for a call
 /// with `group: true` it fails with lsc's error, at the operand, which
 /// checks with no error. Its comparison of the probe's module with lsc's,
@@ -1413,7 +1412,7 @@ fn lsc2_links_proc_output_for_node_as_lsc_does() {
 }
 
 /// lsc2 links `callerLocation()` as lsc does
-/// (compiler/lsc2/modules.lsc, `callerLocations`): each function that
+/// (compiler/lsc/modules.lsc, `callerLocations`): each function that
 /// calls it takes a hidden last parameter, and each call passes its own
 /// `file:line` there. For the probe, one file, and for a program of
 /// modules, whose calls are in two files, `--check` passes as lsc's check
@@ -1485,11 +1484,11 @@ fn lsc2_gives_each_call_its_place_as_lsc_does() {
 }
 
 /// lsc runs `s.reader()` and each Reader method through its hidden
-/// `stream` module, compiler/lsc2/carried/stream_reader.lsc, which it carries. lsc2
-/// links it as lsc does, from its home's compiler/lsc2/carried/stream_reader.lsc, so the
+/// `stream` module, compiler/lsc/carried/stream_reader.lsc, which it carries. lsc2
+/// links it as lsc does, from its home's compiler/lsc/carried/stream_reader.lsc, so the
 /// probe passes in both. With
 /// no home, as for `ed25519`, lsc2 links the working directory's
-/// compiler/lsc2/carried/stream_reader.lsc where it is that module, and stands aside where
+/// compiler/lsc/carried/stream_reader.lsc where it is that module, and stands aside where
 /// the file is a project's own or missing, at the type `Reader` where a
 /// signature names it first too (the "own" case, as
 /// ed25519's).
@@ -1499,7 +1498,7 @@ fn lsc2_checks_a_stream_reader_against_the_module_lsc_carries() {
     let outside = lsc2_outside_any_checkout(TEST);
     let homed = lsc2_in_a_made_home(TEST);
     let probe = "tests/compiler_lsc2_n7/probes/stream-reader.lsc";
-    let aside = "the hidden `stream` module, without lsc's own compiler/lsc2/carried/stream_reader.lsc here";
+    let aside = "the hidden `stream` module, without lsc's own compiler/lsc/carried/stream_reader.lsc here";
     match lsc2_verdict(probe) {
         Verdict::Passes => {}
         Verdict::StandsAside(got) => panic!("lsc stands aside at {probe}: {got}"),
@@ -1510,20 +1509,20 @@ fn lsc2_checks_a_stream_reader_against_the_module_lsc_carries() {
         .join("compiler-lsc2-n7")
         .join(format!("stream-reader-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
-    let carried = std::fs::read_to_string(root().join("compiler/lsc2/carried/stream_reader.lsc")).unwrap();
+    let carried = std::fs::read_to_string(root().join("compiler/lsc/carried/stream_reader.lsc")).unwrap();
     for case in ["carried", "own", "missing"] {
         let project = directory.join(case);
-        std::fs::create_dir_all(project.join("compiler/lsc2/carried")).unwrap();
+        std::fs::create_dir_all(project.join("compiler/lsc/carried")).unwrap();
         std::fs::write(
             project.join("main.lsc"),
             "fn first(r: Reader) -> str:\n  line <= r.readLine()\n  if line is str: return line\n  \"\"\n\nfn main[stdio, log]():\n  log(first(stdio.input.reader()).await)\n",
         )
         .unwrap();
         if case == "carried" {
-            std::fs::write(project.join("compiler/lsc2/carried/stream_reader.lsc"), &carried).unwrap();
+            std::fs::write(project.join("compiler/lsc/carried/stream_reader.lsc"), &carried).unwrap();
         }
         if case == "own" {
-            std::fs::write(project.join("compiler/lsc2/carried/stream_reader.lsc"), OWN_STREAM_FILE).unwrap();
+            std::fs::write(project.join("compiler/lsc/carried/stream_reader.lsc"), OWN_STREAM_FILE).unwrap();
         }
         // In its home, lsc2 links the module lsc carries, as lsc does,
         // whatever the working directory holds.
@@ -1554,7 +1553,7 @@ const OWN_STREAM_FILE: &str = "pub fn other() -> int:\n  1\n";
 
 /// lsc runs `s.writer()`, each Writer method and `stdio.prompt`
 /// through its hidden `stream` module's second half,
-/// compiler/lsc2/carried/stream_writer.lsc. lsc2 links both halves as lsc does, from its
+/// compiler/lsc/carried/stream_writer.lsc. lsc2 links both halves as lsc does, from its
 /// home. With no home, it links them where the working directory has
 /// lsc's own files, and stands aside, naming both, where it has only the
 /// first, or a project's own second half. It checks `stdio.error`, fd 2's Stream, with no hidden module,
@@ -1568,7 +1567,7 @@ fn lsc2_checks_a_stream_writer_and_a_prompt_against_the_module_lsc_carries() {
         .join("compiler-lsc2-n7")
         .join(format!("stream-writer-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
-    let aside = "the hidden `stream` module, without lsc's own compiler/lsc2/carried/stream_reader.lsc and compiler/lsc2/carried/stream_writer.lsc here";
+    let aside = "the hidden `stream` module, without lsc's own compiler/lsc/carried/stream_reader.lsc and compiler/lsc/carried/stream_writer.lsc here";
     let cases = [
         ("call", "fn main[stdio]():\n  w = stdio.output.writer()\n  _ <= w.writeLine(\"x\")\n", true),
         (
@@ -1583,19 +1582,19 @@ fn lsc2_checks_a_stream_writer_and_a_prompt_against_the_module_lsc_carries() {
             false,
         ),
     ];
-    let reader = std::fs::read_to_string(root().join("compiler/lsc2/carried/stream_reader.lsc")).unwrap();
-    let writer = std::fs::read_to_string(root().join("compiler/lsc2/carried/stream_writer.lsc")).unwrap();
+    let reader = std::fs::read_to_string(root().join("compiler/lsc/carried/stream_reader.lsc")).unwrap();
+    let writer = std::fs::read_to_string(root().join("compiler/lsc/carried/stream_writer.lsc")).unwrap();
     for (case, main, writes) in cases {
         for files in ["both", "reader", "own"] {
             let project = directory.join(format!("{case}-{files}"));
-            std::fs::create_dir_all(project.join("compiler/lsc2/carried")).unwrap();
+            std::fs::create_dir_all(project.join("compiler/lsc/carried")).unwrap();
             std::fs::write(project.join("main.lsc"), main).unwrap();
-            std::fs::write(project.join("compiler/lsc2/carried/stream_reader.lsc"), &reader).unwrap();
+            std::fs::write(project.join("compiler/lsc/carried/stream_reader.lsc"), &reader).unwrap();
             if files == "both" {
-                std::fs::write(project.join("compiler/lsc2/carried/stream_writer.lsc"), &writer).unwrap();
+                std::fs::write(project.join("compiler/lsc/carried/stream_writer.lsc"), &writer).unwrap();
             }
             if files == "own" {
-                std::fs::write(project.join("compiler/lsc2/carried/stream_writer.lsc"), OWN_STREAM_FILE)
+                std::fs::write(project.join("compiler/lsc/carried/stream_writer.lsc"), OWN_STREAM_FILE)
                     .unwrap();
             }
             let at = format!("{case}, {files}");

@@ -1,10 +1,10 @@
-//! compiler/lsc2/checked_codec.lsc, the codec of the runtime units' checked
+//! compiler/lsc/checked_codec.lsc, the codec of the runtime units' checked
 //! form that lsc2's home carries, is what tools/checked-codec.lsc writes from
 //! the declarations of the structs it encodes: a field added to any of them fails here
 //! until `lsc run tools/checked-codec.lsc -- --write` writes the codec again,
 //! so no field goes unwritten even where every runtime unit leaves it at its
 //! default. The codec's round trip of every runtime unit is
-//! compiler/lsc2/checked_codec.test.lsc's (tests/compiler_lsc2_unit.rs).
+//! compiler/lsc/checked_codec.test.lsc's (tests/compiler_lsc2_unit.rs).
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -43,14 +43,14 @@ fn the_checked_unit_codec_is_written_from_the_current_declarations() {
     assert_eq!(
         out.status.code(),
         Some(0),
-        "compiler/lsc2/checked_codec.lsc is not what tools/checked-codec.lsc writes; run `lsc run tools/checked-codec.lsc -- --write`\n{}{}",
+        "compiler/lsc/checked_codec.lsc is not what tools/checked-codec.lsc writes; run `lsc run tools/checked-codec.lsc -- --write`\n{}{}",
         text(&out.stdout),
         text(&out.stderr)
     );
 }
 
 /// The runtime units the `lsc` under test carries checked
-/// (compiler/lsc2/embedded_units.lsc) are each what a fresh check of the
+/// (compiler/lsc/embedded_units.lsc) are each what a fresh check of the
 /// runtime units it carries gives, as values and as bytes. In CI that `lsc` is the run's stage 2,
 /// bound to the home its stage 1 wrote (`LSC_TEST_COMPILER`); elsewhere it
 /// is the harness's stage 2 (tests/support/lsc2_build.rs, `lsc2_stage_2`),

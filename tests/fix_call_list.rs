@@ -1,6 +1,6 @@
 //! A call whose own capability list leaves out a capability its function
 //! holds, "`tick` needs `log`, which this call's capability list leaves
-//! out": `lsc fix` adds it at the end of that list (compiler/lsc2/
+//! out": `lsc fix` adds it at the end of that list (compiler/lsc/
 //! fix_call_list.lsc, `fxCallList`), and the error's help says so where it
 //! will (typer_waits.lsc, `callListFixable`), so a failed build's own fix
 //! makes it too. 160 such errors in one day of lsc's diagnostics logs

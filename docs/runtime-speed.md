@@ -436,7 +436,7 @@ a profile.
    at the block's end. A C loop of the same 32 locked updates takes
    1,700 ms for 10 million rounds, and 105 ms with plain counts. A plain
    binding of a plain binding or a parameter not taken `mut` now borrows
-   its place, with no copy and no counts (compiler/lsc2/lower_moves.lsc,
+   its place, with no copy and no counts (compiler/lsc/lower_moves.lsc,
    item 4): `copy16` 1,996 ms to 17, `value_copy` 2,796 ms to 139, 5.5
    times Rust (main 280517eb, load 11). Copies that must own still pay
    the atomics: plain counts inside a task are their fix.
@@ -559,7 +559,7 @@ build's output checked against lsc's.
       slot. Their time is all user time.
    3. `small_eq_paths` (16×) and `small_eq` (11×): not profiled (perf is
       blocked on the 6-CPU host too). Each `==` calls `eq.T`
-      (compiler/lsc2/lower_equality.lsc), and the cost is per call more
+      (compiler/lsc/lower_equality.lsc), and the cost is per call more
       than per item: `path1_equal` is 24× and `eq_empty_list` 18×. That
       fits calls with no inlining and every value in a frame slot.
 3. **Scalar loops are 6.7 times** among the gate's programs (`arith`,
@@ -577,7 +577,7 @@ build's output checked against lsc's.
    0.66×. `print` counts in the gate and pulls
    the median down; the other two are under 40 ms. This was measured
    before the fix of Nov 5 that runs every Linux program's
-   `main` on the scheduler (compiler/lsc2/units.lsc, `schedulesEveryProgram`): on Linux,
+   `main` on the scheduler (compiler/lsc/units.lsc, `schedulesEveryProgram`): on Linux,
    lsc2's programs now run on the scheduler too, with one worker until
    tasks need more, so these three need measuring again. arm64
    macOS programs run on it too since a later change.
@@ -605,7 +605,7 @@ build's output checked against lsc's.
    1. lsc at forge/main bc8faa16, a release build: LLVM `-O2` with
       ThinLTO through clang 19.1.1;
    2. lsc2 at the same commit, stage 1: built by that lsc with
-      `lsc build compiler/lsc2 --memory 4gb`, the spelling at bc8faa16
+      `lsc build compiler/lsc --memory 4gb`, the spelling at bc8faa16
       (`4_gib` from c4c6a9d8; no `--memory` since 647d8dda). It builds
       each program with `lsc2 <file.lsc> -o <out>`, its defaults;
    3. C with clang 19.1.1 `-O2 -pthread`, Rust 1.99.0, Go 1.27.3, as in
@@ -656,14 +656,14 @@ go1.27.3 came from go.dev):
 
 ```
 cargo build --release
-LSC_DIAGNOSTICS_LOG=off target/release/lsc build compiler/lsc2 -o <dir>/lsc2
+LSC_DIAGNOSTICS_LOG=off target/release/lsc build compiler/lsc -o <dir>/lsc2
 LSC_DIAGNOSTICS_LOG=off target/release/lsc run <compare harness> -- --phase build \
   --work <work> --lsc2 <dir>/lsc2 --clang clang-19 --go <go> \
   --lsc-commit <sha> --label "forge/main <sha>"
 ```
 
 At a commit before 647d8dda, add `--memory 4_gib` after
-`compiler/lsc2`, and before c4c6a9d8 `--memory 4gb`. `--clang clang-19`
+`compiler/lsc`, and before c4c6a9d8 `--memory 4gb`. `--clang clang-19`
 is for the C ports where `clang` is clang 18, as on Ubuntu 24.04; lsc
 finds clang-19 itself. The build phase deletes each old binary before it
 builds it, also builds the harness into `<work>/bin/compare`, and writes
@@ -755,7 +755,7 @@ values.
 3. **`arith`** is 2.7% faster although its loop went from 44
    instructions to 23: the loop waits on its chain of dependent adds,
    compares and selects, not on the moves that went.
-4. **lsc2 building itself** (compiler/lsc2, x86_64 Linux, `--stack
+4. **lsc2 building itself** (compiler/lsc, x86_64 Linux, `--stack
    1_gib`), median of 5 alternating runs, load 1.37 to 2.69 (the build
    takes about 1.5 CPUs): the forms' lsc2 builds the branch in 69.1 s
    (65.9 to 75.4) against main's lsc2's 91.9 s (83.4 to 95.0), 0.75 of
@@ -831,7 +831,7 @@ translates each instruction, and its costs are not a CPU's.
    | push | 105.4 | 124.6 | 1.18 |
    | field_read | 260.0 | 462.9 | 1.78 |
 
-3. **lsc2 building itself for arm64 Linux** (compiler/lsc2, `--stack
+3. **lsc2 building itself for arm64 Linux** (compiler/lsc, `--stack
    1_gib`, on x86_64, where both lsc2s are the same x86_64 code but for
    the arm64 backend), 3 alternating runs each, load 15 to 22: main's
    lsc2 takes 72.8 s (70.0 to 78.9), the branch's 69.1 s (68.5 to

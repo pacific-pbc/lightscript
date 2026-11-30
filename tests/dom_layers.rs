@@ -92,7 +92,7 @@ fn passes(dir: &Path, args: &[&str]) -> String {
 /// the driver in before that pass).
 ///
 /// Its view, which `main` never shows, makes a drag (`ui.drag`), so the
-/// page carries the drag runtime (compiler/lsc2/carried/jsgen-runtime-drag.js), which a
+/// page carries the drag runtime (compiler/lsc/carried/jsgen-runtime-drag.js), which a
 /// build carries only for a page whose code makes a `ui.Drag`: the
 /// scenes' drags come in as patch lists, which the page's code never
 /// sees.
@@ -251,7 +251,7 @@ const NO_MOVE: &str = "delete Element.prototype.moveBefore;";
 const NO_ANCHOR: &str = "{ const has = CSS.supports; CSS.supports = function (p, v) { return /^(anchor-name|position-anchor|position-area|position-try-fallbacks)$/.test(String(p)) ? false : Reflect.apply(has, CSS, arguments); }; }";
 
 /// Makes the page macOS's before its module loads, as Chrome on a Mac
-/// reports its platform: `$mOs` (compiler/lsc2/carried/jsgen-runtime-dom.js) reads
+/// reports its platform: `$mOs` (compiler/lsc/carried/jsgen-runtime-dom.js) reads
 /// `navigator.userAgentData.platform`, then `navigator.platform`.
 const MAC: &str = "Object.defineProperty(Navigator.prototype, \"userAgentData\", { get: () => ({ platform: \"macOS\" }), configurable: true });\n\
 Object.defineProperty(Navigator.prototype, \"platform\", { get: () => \"MacIntel\", configurable: true });";

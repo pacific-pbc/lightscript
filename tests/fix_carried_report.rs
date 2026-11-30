@@ -1,4 +1,4 @@
-//! `LSC_FIX_CARRIED=report|off` (compiler/lsc2/fix.lsc, `fxCarriedReport`;
+//! `LSC_FIX_CARRIED=report|off` (compiler/lsc/fix.lsc, `fxCarriedReport`;
 //! the maintainers' spec). Unset or `off`, `lsc fix` asks no
 //! edit of lsc's carried library modules (`Program.fix_kept_modules`,
 //! typer_errors.lsc `fixWrites`), so a user's fix proposes no edit to a file
@@ -13,11 +13,11 @@
 //! lib/push/routes.lsc given a sure encode's always-true `String` test (a
 //! warning, and under `report` the error `dead-type-test` settles), and carried.lsc that file's sha256. A carried
 //! file is one lsc reads from its home and holds
-//! to the sha256 it was built with (compiler/lsc2/sources.lsc,
+//! to the sha256 it was built with (compiler/lsc/sources.lsc,
 //! `readCarried`), so the fixture needs its own build, made once per run and
 //! shared by every test process (tests/support/shared_build.rs). An lsc
 //! with no home region reads the checkout above its executable
-//! (compiler/lsc2/home.lsc), here a fixture tree of the process's own.
+//! (compiler/lsc/home.lsc), here a fixture tree of the process's own.
 //! lsc/push is then a carried module of package `lsc` (import scope
 //! "carried"), not a `--dep lsc=` copy, which `lsc fix` fixes in place.
 
@@ -48,8 +48,8 @@ const MAIN: &str = "import lsc/jobs\nimport lsc/push\nimport lsc/store\n\nfn mai
 /// (`report`), the error `dead-type-test` repairs.
 const FIXTURE_FILE: &str = "lib/push/routes.lsc";
 const FIXTURE_TEXT: &str = "\n// tests/fix_carried_report.rs's fixture: a sure encode's always-true `String` test.\npub struct CarriedFixture:\n  x: int\n\npub fn carriedFixture() -> str:\n  text = json.encode<CarriedFixture>(CarriedFixture(x: 1))\n  let out = \"\"\n  if text is str:\n    now out = text\n  out\n";
-const CARRIED: &str = "compiler/lsc2/carried.lsc";
-/// The checkout's baseline file (compiler/lsc2/baselines.lsc), which
+const CARRIED: &str = "compiler/lsc/carried.lsc";
+/// The checkout's baseline file (compiler/lsc/baselines.lsc), which
 /// `fixture_tree` copies to its tree's top.
 const BASELINES: &str = "lsc-baselines.txt";
 
@@ -60,7 +60,7 @@ const FIXTURE_LINE: &str = "lsc fix: carried lib file lsc/push/routes.lsc: dead-
 /// name, the arguments that build it before `-o`, and the CPU time it may
 /// take, as tests/support/lsc2_build.rs's `BUILD` and `BUILD_LIMIT`.
 const FIXTURE_NAME: &str = "fix-carried-lsc";
-const FIXTURE_BUILD: [&str; 4] = ["build", "compiler/lsc2", "--stack", "1_gib"];
+const FIXTURE_BUILD: [&str; 4] = ["build", "compiler/lsc", "--stack", "1_gib"];
 const FIXTURE_LIMIT: Duration = Duration::from_secs(2400);
 
 /// `to`, a tree that is `from` (`relative` to the checkout) for the files
@@ -115,11 +115,11 @@ fn root() -> PathBuf {
 /// holding that file's new sha256, and a copy of the checkout's
 /// BASELINES at its top.
 ///
-/// A baseline check (hand-json and the rest, compiler/lsc2/baselines.lsc)
+/// A baseline check (hand-json and the rest, compiler/lsc/baselines.lsc)
 /// finds its file by walking up from a checked file's folder. With no copy,
 /// the walk from the tree under target/tmp reaches the checkout's own
-/// BASELINES, whose rows name `compiler/lsc2/...` while the tree's files are
-/// `target/tmp/.../compiler/lsc2/...`. Every file then has no row and is
+/// BASELINES, whose rows name `compiler/lsc/...` while the tree's files are
+/// `target/tmp/.../compiler/lsc/...`. Every file then has no row and is
 /// allowed 0 sites, so the fixture build failed on hand-json (from
 /// `LSC_HAND_JSON` on by default, Nov 28 2026). The copy is a file, not a
 /// link: the walk stops at the tree's own top, and the rows are the
@@ -161,7 +161,7 @@ fn fixture_tree(tree: &Path, carried: bool) {
 /// scratch folder removed when the process exits, which no other process
 /// touches: an lsc with no region reads the files of the nearest folder
 /// above its executable that holds runtime/strings.lsc
-/// (compiler/lsc2/home.lsc), so the build is linked into its bin/.
+/// (compiler/lsc/home.lsc), so the build is linked into its bin/.
 fn fixture_lsc() -> &'static Path {
     static PLACED: OnceLock<PathBuf> = OnceLock::new();
     PLACED.get_or_init(|| {

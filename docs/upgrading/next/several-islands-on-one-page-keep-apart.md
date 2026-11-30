@@ -8,7 +8,7 @@ pr: 33971
 
 1. What changed. A server's page may load several page modules, each
    from its own `<script type="module">` with its own `data-lsc-root`
-   (compiler/lsc2/carried/jsgen-runtime-dom.js, header item 5). At
+   (compiler/lsc/carried/jsgen-runtime-dom.js, header item 5). At
    `main`, each reads the page's other such scripts, and does not start
    (its script marked `data-lsc-host="failed"`, one console line) when:
    1. its root is another island's, holds one or is inside one;

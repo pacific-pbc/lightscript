@@ -333,7 +333,7 @@ fn run_on_one_worker(source: &str, name: &str, memory_bytes: u64) -> String {
 /// head once a task waits for its worker. `main` sleeps while `spin` starts on the one worker; when
 /// the sleep ends, `main` prints before `spin` is done, which it could not before: tasks then gave
 /// way only at their waits. `spin`'s counted `while` checks for the tick at its head once a trip
-/// (compiler/lsc2/lower_tasks.lsc, `safePoint`; a trip is two or four passes,
+/// (compiler/lsc/lower_tasks.lsc, `safePoint`; a trip is two or four passes,
 /// compiler/codegen/unroll_counted.lsc).
 #[test]
 fn a_loop_that_never_waits_gives_way_to_a_waiting_task_on_one_worker() {

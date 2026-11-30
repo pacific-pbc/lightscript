@@ -155,7 +155,7 @@ merge into one.
    `signals.next(timeout_ms:)` (S1-12). tests/compiler_lsc2_bounded_waits.rs,
    on x86_64 Linux, runs the same programs built by lsc2: its start calls
    `lsc_signals_init` after `lsc.start` and `lsc_stdio_fill`, and before
-   `lsc.init`, as the Rust lsc's `main` does (compiler/lsc2/heap.lsc,
+   `lsc.init`, as the Rust lsc's `main` does (compiler/lsc/heap.lsc,
    `startOps`), and
    runtime/linux.lsc's `lsc_signal_return`, an `asm` block that a handler
    returns into, gets no frame (compiler/codegen/ops.lsc, `frameless`), so

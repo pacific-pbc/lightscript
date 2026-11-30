@@ -129,7 +129,7 @@ Each likely misuse has an error that names the fix (tests 3).
    help for an item that differs only in case. The table is
    `ITEM_GUESSES` in src/modules.rs. Both errors, and the import clash of
    item 1, now name the `lsc doc modules` topic (src/doc.rs and lsc2's
-   compiler/lsc2/doc_topics.lsc).
+   compiler/lsc/doc_topics.lsc).
 3. A path method on a String, as Python's pathlib and Rust's `Path` have:
    `p.dirname()`, `p.extension()`, `p.isAbsolute()` and the like add
    `` help: for a path, `import lsc/path` and write `path.ext(s)`: ... ``

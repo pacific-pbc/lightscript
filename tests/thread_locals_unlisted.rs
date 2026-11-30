@@ -3,7 +3,7 @@
 //! arm64 macOS as elsewhere: a thread's block is a page of its mapping
 //! (runtime/darwin.lsc, `threadCreate`), the main thread's is sized to the
 //! program's image, and no code reads a thread-local at a fixed offset off
-//! bare metal (compiler/lsc2/bare.lsc, `bareThreadOffset`). The Rust lsc
+//! bare metal (compiler/lsc/bare.lsc, `bareThreadOffset`). The Rust lsc
 //! placed four names in a fixed arm64 macOS block, and `lsc2 --check-unit`
 //! refused any other until a follow-up.
 //!

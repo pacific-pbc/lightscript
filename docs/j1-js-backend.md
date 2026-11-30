@@ -220,7 +220,7 @@ body runs only at its first read, so `<name>` is a plain function that
 copies each `mut` argument out of its box (`$listCopy` and the rest, as
 `copy_value` picks) and returns the generator object of `<name>$frame`,
 the body. The box is never written back with the generator's changes.
-lsc2's node target writes the same text (compiler/lsc2/js_gen.lsc,
+lsc2's node target writes the same text (compiler/lsc/js_gen.lsc,
 `jsGenerator`). The checkers of both compilers refuse a
 generator's `mut` parameter, whose writes no caller ever saw, so this
 copy is reached by no program that checks.
@@ -262,7 +262,7 @@ runtime's comments, and needs no bundler.
    not timed apart. Making the reach cheaper is tracked separately.
 
 **Design** (`src/jsgen/shake.rs`; lsc2's copy is
-compiler/lsc2/js_shake.lsc, and tests/compiler_lsc2_n13.rs holds the two to
+compiler/lsc/js_shake.lsc, and tests/compiler_lsc2_n13.rs holds the two to
 the same bytes).
 
 1. The pass runs last, on the finished module: after the hash, `ed25519`,
@@ -319,7 +319,7 @@ the same bytes).
    nested templates, an empty module, modules without the marker or
    with it first, licence notices, a top-level comma declaration, text
    that is not ASCII, and generated functions left out and kept (item 9). shake.rs's `the_shared_fixtures_shake_as_written`
-   runs lsc's pass on them, and compiler/lsc2/js_shake.test.lsc runs
+   runs lsc's pass on them, and compiler/lsc/js_shake.test.lsc runs
    lsc2's (tests/compiler_lsc2_unit.rs). The lsc2 test holds the texts as
    string literals: a test's `describe "x" [fs.read]:` gives `main` all
    of `fs`, which lsc2's package, listing only `fs.read` and `fs.write`,
@@ -610,7 +610,7 @@ frontend.
       internal error that names it. No source construct gives a library
       one: no host capability crosses an export, and `ProcessOutput(...)`
       is a compile error. The guard (`node_import` in src/main.rs,
-      `nodeImport` in compiler/lsc2/main.lsc) keeps a later runtime change
+      `nodeImport` in compiler/lsc/main.lsc) keeps a later runtime change
       from adding one unnoticed.
 4. The module still reads `globalThis.process` at load, three times,
    each guarded: for standard output, `env.platform` and `env.machine`.
@@ -992,7 +992,7 @@ CDP: start, markSend, a page that appends bubbles and replaces the DOM's
 methods in the main world, read, dispose and its cleanup, the lifetime
 timer, and the instance out of the page's reach. tests/callable_domread.rs
 runs the runtime's events and timers in a page, and
-compiler/lsc2/domread.test.lsc lists `dom.read`'s whole surface.
+compiler/lsc/domread.test.lsc lists `dom.read`'s whole surface.
 10. The bound node.
    An op may declare one `node: dom.Node`, second after the State and before
    its args struct. The tool resolves the control's `backendNodeId` with
@@ -1229,7 +1229,7 @@ U2's follow-ups. Islands, `mount` and `unmount` from a `dom`
 library, are the second PR. lsc2 refuses `--target dom`, so
 only lsc builds it. Several page entries can share one
 server page, each from its own script with its own root, apart from
-the others' (compiler/lsc2/carried/jsgen-runtime-dom.js, header item
+the others' (compiler/lsc/carried/jsgen-runtime-dom.js, header item
 5). A page also ends an island with an `lsc-unmount` event on its
 script (header item 6). An event dispatched before the module has
 loaded reaches no listener, so a page that may end an island before it
@@ -2876,7 +2876,7 @@ any `async` method, could not meet a requirement.
 `src/jsgen-runtime-library.js`; `host_entry`, `host_wait_error` and
 `host_result` in `src/jsgen/objects.rs`; `requirement_call` in
 `src/check.rs`; lsc2's `jsHostEntryBody` and `jsHostWaitError` in
-`compiler/lsc2/js.lsc`).
+`compiler/lsc/js.lsc`).
 
 1. The JS entry of a requirement that lists `task` is a generator that
    calls the method through `$hostCall`, with no lsc task current, as
@@ -3074,7 +3074,7 @@ out through `result_out`; and `write_boundary_structs`, which writes
 `result_out`, `param_in_ts`, `value_in_ts` and `interface_in_ts`; and in
 src/jsgen.rs `ts_param_type` and `ts_unnamable_struct`.
 src/jsgen-runtime.js: `$Struct`'s `$type`. lsc2 has the same in
-compiler/lsc2/js.lsc (`jsUnionProblem`, `jsUnionInterface`,
+compiler/lsc/js.lsc (`jsUnionProblem`, `jsUnionInterface`,
 `jsUnionCheck`, `jsResultOut`, `jsStructConstructor`, `jsParamInTs`,
 `jsTsParamType`, `jsTsUnnamableStruct`).
 
@@ -3187,7 +3187,7 @@ them.
    as a LightScript renderer's, can be `pub type Node = js.Value` in its
    own module, as the test's `view` module is, or a type of its own.
 
-**Design** (compiler/lsc2: `Env.jsValue`, `jsValueUnion`,
+**Design** (compiler/lsc: `Env.jsValue`, `jsValueUnion`,
 `interfaceFieldType` and `fits` in types.lsc; `foreignClosure` and
 `foreignCall` in blocks.lsc; `foreignFieldType` and the refusals in
 typer.lsc; `jsForeignUnionCheck`, `jsForeignCall` and `jsFunctionInTs` in
@@ -5403,7 +5403,7 @@ of its own: a module such as `keytar` would be native code, and running
 the machine's load, with other access rules (its items belong to
 `security`, not to the program). So the target refuses rather than
 fakes it. tests/node_keychain.rs holds the
-refusal; compiler/lsc2/js.lsc refuses the same program (`jsUnported`).
+refusal; compiler/lsc/js.lsc refuses the same program (`jsUnported`).
 
 ## Slice T5
 
@@ -7608,7 +7608,7 @@ Two references render by more than their declared type (`FnGen::safe`):
    rendered where it is read, by its range, and nothing stores it.
 2. An `int` local whose every `let` and plain `now` the checker bounds
    within `+-(2**53-1)` holds a `number` whatever its declared width
-   (`src/jsgen/int_locals.rs`; lsc2's `compiler/lsc2/js_int_locals.lsc`).
+   (`src/jsgen/int_locals.rs`; lsc2's `compiler/lsc/js_int_locals.lsc`).
    Each write stores a `number`, so each read is one, and every other
    use converts by asking `safe`, as for a fresh value. A local that a
    parameter, a `for`, `:=` or other binding, a closure or a write in an
@@ -7693,7 +7693,7 @@ same rule. The caller's frame waits for the call, so it cannot change the
 value meanwhile.
 
 A kept parameter is the exception (`src/jsgen/keeps.rs` and
-`compiler/lsc2/js_keeps.lsc`). A non-`mut` parameter is kept when its
+`compiler/lsc/js_keeps.lsc`). A non-`mut` parameter is kept when its
 function gives it by its bare name as a struct literal's field, or passes
 it on to a kept parameter of a function the checker resolved (a least
 fixed point over the call graph). Its function stores it in a struct

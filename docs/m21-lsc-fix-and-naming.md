@@ -137,9 +137,10 @@ the concurrency review.
          When the next check refuses the plain call, as `xs.first()`
          beside a `fn first(c: Config)`, the call is put back and its
          function keeps the error. Since 2026-11-05 this is a migration,
-         `new-methods-plain-call`: `lsc migrate` makes it, for code
-         written for an lsc before 1f5e44d6, and `lsc fix` leaves the
-         call and says to run `lsc migrate` (docs/upgrading/README.md).
+         `new-methods-plain-call`: lsc-89a37e35's `lsc migrate` made it,
+         for code written for an lsc before 1f5e44d6, and `lsc fix`
+         leaves the call and says to run `lsc migrate`
+         (docs/upgrading/README.md).
 3. `lsc fix` never changes a program's behaviour. The parsed program after
    a fix equals the one before up to the renames, with two exceptions
    that keep its behaviour: a `let mut` declaration where `mut` was, which

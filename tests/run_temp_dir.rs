@@ -1,5 +1,5 @@
 //! `lsc run` builds in `$TMPDIR/lsc-run-<random>/` where there is no cache
-//! home, else in lsc's own `lsc/tmp/` (compiler/lsc2/run.lsc,
+//! home, else in lsc's own `lsc/tmp/` (compiler/lsc/run.lsc,
 //! `buildScratchDir`; the Rust lsc's src/cache_dir.rs, `scratch`), and
 //! `lsc run --target node` writes its script to
 //! `$TMPDIR/lsc-run-js-<random>/`: under `/tmp` when `TMPDIR` is empty or
@@ -109,7 +109,7 @@ const WHERE: &str = "fn main[args, log]() -> null:
 
 /// The run folder that holds `printed`, the program a run started: a
 /// native build the run keeps no copy of runs as `named/<name>` in it, so
-/// its process has the source's name (compiler/lsc2/run.lsc,
+/// its process has the source's name (compiler/lsc/run.lsc,
 /// `namedScratchProgram`), and node's module is in it itself.
 fn run_folder(printed: &Path, native: bool) -> &Path {
     let parent = printed.parent().unwrap();

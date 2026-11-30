@@ -299,7 +299,7 @@ fn a_flood_of_output_is_cut_the_same_on_node() {
 }
 
 /// A node build takes a slot of `LSC_TEST_BUILD_POOL` too, as a native
-/// build that misses the cache does (compiler/lsc2/tester.lsc,
+/// build that misses the cache does (compiler/lsc/tester.lsc,
 /// `pooledNodeTest`): with the pool's one slot held from outside, `lsc test
 /// --target node` waits; once it is let go, the test passes, its verdict
 /// says how long it waited, and it gave the slot back, so a second run

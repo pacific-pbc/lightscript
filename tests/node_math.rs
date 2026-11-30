@@ -2,7 +2,7 @@
 //! `compare` and sorting, give the same bits on every target. Natively, on
 //! Linux and on macOS, they are runtime/math.lsc's ports of musl (the math
 //! unit); on node they are the same ports in JavaScript
-//! (compiler/lsc2/carried/jsgen-runtime-math.js).
+//! (compiler/lsc/carried/jsgen-runtime-math.js).
 //!
 //! 1. tests/runtime-math/functions.lsc, every function at both widths on
 //!    special arguments (NaN, -0.0, infinities, subnormals) and on
@@ -223,7 +223,7 @@ fn every_math_call_gives_the_native_bits_on_node() {
 /// The sha256 of functions.lsc's native output, each NaN result written
 /// `NaN`: the same on Linux (x86_64 and arm64) and macOS. A change to
 /// runtime/math.lsc that changes a result changes it; then update it here,
-/// and in compiler/lsc2/carried/jsgen-runtime-math.js, which the test above holds to native.
+/// and in compiler/lsc/carried/jsgen-runtime-math.js, which the test above holds to native.
 const FUNCTIONS_DIGEST: &str = "415304f44def72269c3d33a56193f15a5b78f621f76f4376acac34631003315f";
 
 #[test]
@@ -265,7 +265,7 @@ fn lsc_table(source: &str, name: &str) -> (Vec<u64>, bool) {
     (numbers, ty.trim() == "int32")
 }
 
-/// The table `js` of compiler/lsc2/carried/jsgen-runtime-math.js: its hex text, `const
+/// The table `js` of compiler/lsc/carried/jsgen-runtime-math.js: its hex text, `const
 /// {js}Text = "..." + ...;`, read as numbers of `width` hex digits, and the
 /// count that its decoding (`$muslTable` or `$muslHexWords`) gives.
 fn js_table(source: &str, js: &str, width: usize) -> (Vec<u64>, usize) {
@@ -289,7 +289,7 @@ fn js_table(source: &str, js: &str, width: usize) -> (Vec<u64>, usize) {
 fn the_node_tables_are_the_math_units() {
     let lsc_source = std::fs::read_to_string(root().join("runtime/math.lsc")).unwrap();
     let js_source =
-        std::fs::read_to_string(root().join("compiler/lsc2/carried/jsgen-runtime-math.js")).unwrap();
+        std::fs::read_to_string(root().join("compiler/lsc/carried/jsgen-runtime-math.js")).unwrap();
     let tables = [
         ("twoOverPi", "$muslTwoOverPi"),
         ("piOverTwo", "$muslPiOverTwo"),
@@ -344,7 +344,7 @@ fn math_notices_read_either_comment_marker_as_slashes() {
     assert_eq!(math_notices(&slashes.replace("//", "#")), want);
 }
 
-/// compiler/lsc2/carried/jsgen-runtime-math.js ports the same code, so it carries the same
+/// compiler/lsc/carried/jsgen-runtime-math.js ports the same code, so it carries the same
 /// notices, word for word, and so does each module that includes it.
 #[test]
 fn the_node_runtime_carries_the_math_units_notices() {
@@ -356,10 +356,10 @@ fn the_node_runtime_carries_the_math_units_notices() {
         assert!(notices.contains(line), "runtime/math.lsc's notices name {line:?}");
     }
     let js_source =
-        std::fs::read_to_string(root().join("compiler/lsc2/carried/jsgen-runtime-math.js")).unwrap();
+        std::fs::read_to_string(root().join("compiler/lsc/carried/jsgen-runtime-math.js")).unwrap();
     assert!(
         js_source.contains(notices),
-        "compiler/lsc2/carried/jsgen-runtime-math.js lacks runtime/math.lsc's notices"
+        "compiler/lsc/carried/jsgen-runtime-math.js lacks runtime/math.lsc's notices"
     );
     let js = library_js("pub fn f(x: float32) -> float32:\n  math.sin(x)\n");
     assert!(js.contains(notices), "a build that carries the `math` runtime lacks its notices");

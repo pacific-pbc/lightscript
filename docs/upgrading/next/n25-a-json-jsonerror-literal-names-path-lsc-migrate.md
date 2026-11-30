@@ -15,14 +15,14 @@ From `lsc/shims-libs` (the compatibility survey's row 3).
    `JsonError` literal names `path` as any struct literal names each
    field. The error's help says what to write, for the `JsonError` of
    any module named `json`, a `--dep json=<dir>` copy too, and
-   `lsc migrate` writes it in code written before it was required:
-   `path: ""` after the literal's last field. (Until 2026-11-05,
-   `lsc fix` wrote it.)
+   lsc-89a37e35's `lsc migrate` writes it in code written before
+   it was required: `path: ""` after the literal's last field.
+   (Until 2026-11-05, `lsc fix` wrote it.)
 2. What they see. A compile error, where RC3 built the literal:
 
    ```
    apps/replay/reports.lsc:38:14: error: `json.JsonError` needs field `path`
-     help: add `path: ""`, the path of an error about no part of a document, or the JSONPath of the value it is about, as `"$.items[3]"`; `lsc migrate` adds `path: ""` to code written before it was required
+     help: add `path: ""`, the path of an error about no part of a document, or the JSONPath of the value it is about, as `"$.items[3]"`; lsc-89a37e35's `lsc migrate` added `path: ""` to code written before it was required
    ```
 
    `json.JsonError(at: 0, message: m)` becomes

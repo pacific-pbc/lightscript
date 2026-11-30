@@ -1,4 +1,4 @@
-//! `lsc fix`'s `missing-bang` rule (compiler/lsc2/fix_missing_bang.lsc): a value whose one error is
+//! `lsc fix`'s `missing-bang` rule (compiler/lsc/fix_missing_bang.lsc): a value whose one error is
 //! `IoError`, used without `!`, as a Reader's `line` in `for line in r.lines():`, takes the `!` its
 //! help names, for a name alone, in `main` or in a function whose return type already holds
 //! `IoError`. Any other function keeps its error (Nov 24 2026).

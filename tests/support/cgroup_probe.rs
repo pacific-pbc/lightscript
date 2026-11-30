@@ -4,7 +4,7 @@
 //! and `cgroup.kill` (Linux 5.14). These are the checks
 //! runtime/processes.lsc's `containMake` makes before a contained start,
 //! for tests of programs that contain their children where the system
-//! allows it, such as `lsc test` (compiler/lsc2/tester.lsc, `startTest`),
+//! allows it, such as `lsc test` (compiler/lsc/tester.lsc, `startTest`),
 //! and fall back elsewhere. With `LSC_REQUIRE_CGROUP=1`, which the PR job runner sets
 //! in its delegated scopes, a host that can't contain fails the test
 //! instead, as tests/proc_contain.rs's `cgroup_or_skip` does, so a lost

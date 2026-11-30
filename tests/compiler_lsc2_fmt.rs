@@ -1,10 +1,10 @@
-//! `lsc2 fmt --write` (compiler/lsc2/fmt_write.lsc), checked against
+//! `lsc2 fmt --write` (compiler/lsc/fmt_write.lsc), checked against
 //! fixed expectations: it stands aside, writing nothing, on a mode it
 //! cannot keep, and writes the file a `./` path names.
 //!
 //! Its comparisons with `lsc fmt`, of every committed `.lsc` file and the
 //! cases of the formatter's Rust unit tests (tests/compiler_lsc2_fmt/), and
-//! the check that compiler/lsc2/usage.lsc is the Rust lsc's `USAGE`, went
+//! the check that compiler/lsc/usage.lsc is the Rust lsc's `USAGE`, went
 //! with the Rust lsc's sources.
 
 use shared_lsc2::cpu_limit;
@@ -18,7 +18,7 @@ use std::time::Duration;
 use shared_lsc2::lsc2;
 
 /// How much CPU time one `fmt` of one file may take. lsc2 formatted
-/// compiler/lsc2/typer.lsc, 530 kB before its split,
+/// compiler/lsc/typer.lsc, 530 kB before its split,
 /// in about 3 s.
 const FILE_LIMIT: Duration = Duration::from_secs(60);
 

@@ -1,6 +1,6 @@
 //! Single flight on a run-cache miss, end to end through `lsc run` and
 //! `lsc test` (the run cache's "Single flight" design;
-//! compiler/lsc2/cache.lsc, `cacheFlight` and `cacheFlightFor`, run.lsc,
+//! compiler/lsc/cache.lsc, `cacheFlight` and `cacheFlightFor`, run.lsc,
 //! `runFlightCheck`, and tester.lsc, `buildNativeTest`; tests 14 to 19 are
 //! `lsc test`'s, of program tests, whose key `lsc run --dev` shares). Runs
 //! that miss one key at
@@ -229,7 +229,7 @@ fn cold_key(dir: &Path, name: &str) -> String {
 
 /// `cold_key` of `name.lsc` run by `lsc <command...> name.lsc`, as
 /// `["run", "--dev"]`, whose key `lsc test name.lsc` shares
-/// (compiler/lsc2/tester.lsc, `buildNativeTest`).
+/// (compiler/lsc/tester.lsc, `buildNativeTest`).
 fn cold_key_of(dir: &Path, name: &str, command: &[&str]) -> String {
     let first_out = dir.join(format!("{name}.first.err"));
     let file = format!("{name}.lsc");
@@ -277,7 +277,7 @@ fn hold_build_lock(dir: &Path, key: &str) -> File {
 
 /// Writes the flight file's state byte, as a run that ends the flight
 /// does: `f` where its build kept no program, `o` where it kept one
-/// (compiler/lsc2/cache.lsc, `cacheFlightFailed`, `cacheFlightKept`).
+/// (compiler/lsc/cache.lsc, `cacheFlightFailed`, `cacheFlightKept`).
 fn set_flight_state(file: &File, state: &[u8; 1]) {
     use std::os::unix::fs::FileExt;
     file.write_all_at(state, 0).unwrap();
@@ -787,7 +787,7 @@ fn a_failed_build_marks_the_flight() {
 }
 
 /// What a test logs when another run holds the key's flight
-/// (compiler/lsc2/cache.lsc, `cacheFlightFor`; tester.lsc, `testCacheLog`).
+/// (compiler/lsc/cache.lsc, `cacheFlightFor`; tester.lsc, `testCacheLog`).
 const TEST_WAITING: &str = "lsc test: another run is building this entry; waiting for it";
 
 /// `lsc test --timeout 10m <name>.lsc` started in `dir`, its standard
@@ -868,7 +868,7 @@ fn a_dev_run_and_a_test_of_one_file_share_the_flight() {
 /// A test that waits for another's build ends by SIGTERM and builds
 /// nothing. From outside, the wait's own stop (it reads lsc test's stop
 /// channel, which `watchStops` closes) looks the same as `watchStops`
-/// ending lsc while the wait goes on, so compiler/lsc2/run_flight.test.lsc
+/// ending lsc while the wait goes on, so compiler/lsc/run_flight.test.lsc
 /// checks that the wait itself ends on the closed channel.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1081,7 +1081,7 @@ fn a_test_build_child_ended_by_sigint_leaves_the_flight_unmarked() {
 }
 
 /// A program with warnings, so each spelling of its path keeps its own set
-/// of them (compiler/lsc2/run.lsc, `runWarningSet`).
+/// of them (compiler/lsc/run.lsc, `runWarningSet`).
 const WARNED: &str = "fn read_value() -> int: 7\n\nfn main[log](): log(read_value())\n";
 
 /// Two runs of one warned program by a relative and an absolute path wait
@@ -1122,7 +1122,7 @@ fn two_spellings_waiting_on_one_flight_build_once_and_warn_in_their_own_words() 
 }
 
 /// What a waiting `lsc test` logs where the program is kept, but with
-/// warnings for other words only (compiler/lsc2/tester.lsc).
+/// warnings for other words only (compiler/lsc/tester.lsc).
 const TEST_OTHER_WORDS: &str = "the flight: a kept program has warnings for other words only, and lsc test does not check for its own, so this test builds";
 
 /// An `lsc test` of a warned program test by its absolute path, waiting on

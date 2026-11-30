@@ -1,6 +1,6 @@
 //! The line a failed check prints above its errors when `lsc fix` repairs
 //! some of them ("`lsc fix main.lsc` repairs this error";
-//! compiler/lsc2/tool_output.lsc, `fixFirstLine`), which tests/dev_prod.rs,
+//! compiler/lsc/tool_output.lsc, `fixFirstLine`), which tests/dev_prod.rs,
 //! tests/help_lines.rs and the unit tests pin, for the tests that compare
 //! a check's errors without it.
 

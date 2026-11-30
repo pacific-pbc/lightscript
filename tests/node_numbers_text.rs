@@ -174,7 +174,7 @@ fn floats_write_their_shortest_text_as_native_does_on_node() {
     }
 }
 
-/// The node the tests run passes `$floatShortestOk`, compiler/lsc2/carried/jsgen-runtime.js's
+/// The node the tests run passes `$floatShortestOk`, compiler/lsc/carried/jsgen-runtime.js's
 /// check of `toExponential()` at load, so `$floatText` takes its fast path
 /// here. A node that failed it would print the same text, only up to 45
 /// times slower, which no other test would see. The checks are read from
@@ -185,7 +185,7 @@ fn node_passes_the_float_printer_check() {
     if !node_available() {
         return;
     }
-    let checks: Vec<(&str, &str)> = include_str!("../compiler/lsc2/carried/jsgen-runtime.js")
+    let checks: Vec<(&str, &str)> = include_str!("../compiler/lsc/carried/jsgen-runtime.js")
         .lines()
         .filter_map(|line| line.trim().strip_prefix("$apply($toExponentialFn, "))
         .filter_map(|rest| {

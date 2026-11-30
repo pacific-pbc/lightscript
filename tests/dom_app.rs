@@ -698,7 +698,7 @@ fn a_shaken_page_keeps_what_only_the_browser_calls() {
             module.contains(&format!("{form}{name}(")) || module.contains(&format!("{form}{name} ="))
         })
     };
-    let runtime_source = include_str!("../compiler/lsc2/carried/jsgen-runtime-dom.js");
+    let runtime_source = include_str!("../compiler/lsc/carried/jsgen-runtime-dom.js");
     let at = runtime_source.find("// The membrane (M6 U2").expect("the membrane's header");
     let membrane: Vec<&str> = runtime_source[at..].lines().filter_map(declared_on).collect();
     let dir = scratch("shaken");

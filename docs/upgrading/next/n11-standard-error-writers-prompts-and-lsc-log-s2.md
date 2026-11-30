@@ -14,9 +14,9 @@ pr: lsc/stdlib-stdio-log
    and after a `main` that stopped (N3, point 3). `stdio.prompt(question)`
    reads a line. lib/ gains `lsc/log`, a leveled logger (`lsc doc
    streams`, `lsc doc logging`).
-2. What they see. Beside a function of yours named `writer` that takes
-   a Stream, `s.writer()` is an error, and `lsc migrate` writes
-   `writer(s)` (N4); one that takes anything else, as project Z's
+2. What they see. Beside a function of yours named `writer` that takes a
+   Stream, `s.writer()` is an error, and lsc-89a37e35's `lsc migrate`
+   writes `writer(s)` (N4); one that takes anything else, as project Z's
    `fn writer(b: Bytes)`, leaves `s.writer()` the method. `import
    lsc/log` is an error, since `log` is the capability's name:
    `import lsc/log as logger`. `stdio.error`, which was an error, now

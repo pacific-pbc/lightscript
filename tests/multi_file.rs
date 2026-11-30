@@ -179,7 +179,7 @@ fn a_binding_help_line_names_the_declaration_in_its_own_file() {
     assert!(!output.status.success());
     let err = stderr(&output);
     // `lsc fix` writes this `mut` (`binding-keyword`), so the check says so on the line above the error
-    // (compiler/lsc2/tool_output.lsc, `fixFirstLine`).
+    // (compiler/lsc/tool_output.lsc, `fixFirstLine`).
     assert!(
         err.starts_with(
             "`lsc fix lib main.lsc` repairs this error\nmain.lsc:3:7: error: `xs` is not a `mut` binding"

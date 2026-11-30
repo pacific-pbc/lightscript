@@ -9,11 +9,11 @@ pr: 5261
 From the ETXTBSY audit.
 
 1. What changed. `lsc <source>... -o <out>`, the build form without the
-   word `build` (lsc2's own usage string lists it, compiler/lsc2/main.lsc),
+   word `build` (lsc2's own usage string lists it, compiler/lsc/main.lsc),
    wrote the program into
    `<out>` in place, then set its mode. It now writes it as `lsc build`
    does: to a new file `.<name>.lsc-<pid>` beside `<out>`, mode 0755,
-   renamed over `<out>` (compiler/lsc2/driver.lsc, `writeProgram`). So:
+   renamed over `<out>` (compiler/lsc/driver.lsc, `writeProgram`). So:
    1. A build over a running `<out>` works. On Linux it failed before
       with `OtherIoError: I/O failed` (ETXTBSY).
    2. `<out>` is a new file. A hard link to the old `<out>` keeps the old
@@ -26,7 +26,7 @@ From the ETXTBSY audit.
       grants file is written first).
    4. A failed write says `CompileError: cannot write <out>: <reason>`
       and exits 1, where it printed an `OtherIoError` with a trace
-      (`at main (compiler/lsc2/main.lsc:610)`). A link at `<out>`, or in
+      (`at main (compiler/lsc/main.lsc:610)`). A link at `<out>`, or in
       any folder on the way to it, whose text isn't valid UTF-8, or holds
       U+FFFD, is a stand-aside, as in
       `lsc build`: a `stands aside` line on standard output, exit 2.
@@ -59,6 +59,6 @@ inode, owner, ACLs, extended attributes or hard links.
 
 Not loud: ☑️ this is how the command writes its output, not what any
 program's text means, so no compile error can catch it; the form is not
-in `lsc`'s printed usage (compiler/lsc2/usage.lsc), only in lsc2's own
+in `lsc`'s printed usage (compiler/lsc/usage.lsc), only in lsc2's own
 usage string, and no consumer uses it (a triage call, and a review,
 which asked for this entry).

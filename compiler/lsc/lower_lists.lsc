@@ -1,0 +1,2572 @@
+// The typed path's lists, and `Bytes` where a list's code fits them:
+// literals, `get`, `push`, `pop` and `for`, as the
+// Rust `lsc` lowers them. heap.lsc lays them out:
+// 16 bytes of buffer and length, and each element
+// at its type's size after the buffer's header.
+//
+// A buffer counts the places that hold it, as the Rust lsc's do: each
+// binding, field, element and function result that a copy fills. A copy
+// from a place retains each buffer the value holds; a new value, a
+// literal or a call's result, moves its references to the place it
+// fills. `push` changes a buffer in place only while its list holds the
+// one reference. A place releases its references where it ends or takes
+// another value (lower_frees.lsc).
+
+import codegen
+
+// The element type of list or `Bytes` type `ty`.
+fn listElementOf(facts: TypeFacts, ty: int) -> int:
+  if kindOf(facts, ty) == "Bytes": return intTypeId("uint8") ?: tyInt()
+  part = facts.env.parts(ty).get(0) ?: return tyNever()
+  part.ty
+
+// Whether a value of type `ty` holds a String's, a list's, a `Bytes`', a
+// map's, a set's or an `Ed25519Key`'s buffer, a closure's environment, or a
+// task's, a channel's, a `Stream`'s, a `Listener`'s or a `Process`'
+// handle (lower_tasks.lsc, `isHandle`), or an interface value's payload,
+// in its own bytes. A key, like a map, is the buffer's address
+// (lower_ed25519.lsc). A closure holds an environment when its literal
+// captures anything (lower_closures.lsc). An interface value's payload,
+// an error family's too, is counted by lower_families.lsc
+// and lower_interfaces.lsc.
+fn holdsBuffer(facts: TypeFacts, ty: int) -> bool:
+  k = kindOf(facts, ty)
+  if ["List", "Bytes", "String", "Map", "Set", "Ed25519Key", "Task", "Channel"].contains(k):
+    return true
+  if isHandle(k): return true
+  if k == "Seq" or k == "Iterator": return true
+  if k == "closure": return capturesAny(facts, ty)
+  if k == "interface": return true
+  if k == "adt" or k == "tuple":
+    shape = facts.shapes.get(ty) ?: return false
+    // L3.3: an error struct's trace is a buffer (lower_traces.lsc).
+    if shape.trace >= 0:
+      return true
+    for field in shape.types:
+      if holdsBuffer(facts, field): return true
+  if k == "union":
+    for part in facts.env.parts(ty):
+      if holdsBuffer(facts, part.ty): return true
+  false
+
+// Adds `delta` to the reference count of buffer `buffer`, unless it is
+// null or static, a data item or a kept constant's buffer, whose count
+// stays (heap.lsc, `dataCount`; lower_constants.lsc): in a
+// scheduled program, in one atomic step. In a checked build
+// (`--checked-heap`), the count it found is checked, after the static
+// test: at 0 or at the poison, the program stops with a report that names
+// this function (checked_heap.lsc, `countCheckOps`).
+// Whether the
+// program's own inline counts (`countBuffer`) may be plain adds and
+// stores. Only on Linux, never on bare metal (IRQs, second cores), and
+// only where the program links no export that makes a task, so its one
+// task is the only thread that counts its buffers while it runs: the
+// scheduler's workers and I/O threads touch them only while it is parked,
+// under the scheduler's mutex; the supervisor only after it ends; the
+// signal and cleanup threads count only permanent texts (the cleanup
+// thread, whether `lsc_cleanups_init` starts it or scrub-on-write starts
+// it before its first held byte, from the task's own write, through the
+// hook `lsc_cleanups_init_scrub` installs; its signal release writes the
+// scrub's own buffers, which no count reaches); the thread that
+// writes a failed sleep's line (runtime/streams.lsc, `sleepWarn`)
+// writes one permanent table and counts nothing; the tie thread of a
+// `tied:` start (runtime/processes.lsc, `tieMain`) waits on and
+// sets its own two words (futex(2)) and stores one result in a permanent
+// table; otherwise it makes only `spawn`'s system calls, on addresses the
+// starting call holds while it waits, and counts nothing; the stop test's
+// thread (runtime/streams.lsc, `stopTestMain`), which runs only in
+// a build with the test-only `--test-clock-hook` and with
+// LSC_TEST_STOP_SUBMIT set, submits one read of its own pipe (its request
+// and result in permanent tables, its handle and buffer made by
+// `stopTestStart` and never freed), writes one byte on that pipe, stores
+// its outcome in a permanent table and counts nothing; the I/O lock's
+// hold test thread (runtime/streams.lsc, `holdTestMain`), which
+// runs only in a build with the test-only `--test-clock-hook` and with
+// LSC_TEST_HOLD_IO set, takes and releases the I/O lock and reads the
+// clock, and counts nothing; the keychain thread
+// runs on macOS alone, where counts stay atomic. The readiness
+// thread's releases of child records and task handles go through the
+// shared release helper, atomic for any buffer another reference holds
+// (heap.lsc, `releaseFrontOps`; only a sole holder's count of 1 frees with
+// a plain store, and no other thread holds that buffer), and the main
+// task never counts a child record or a
+// held task handle inline, so a plain count here never meets one of those.
+// tests/plain_counts_exports.rs fails when the runtime's thread-starting
+// exports change, so a new thread gets a look at this list. Handles keep
+// their own atomic counts (lower_tasks.lsc, `countHandle`). Read from the
+// exports alone, so it fails closed: `taskSymbols` (lower_tasks.lsc) adds
+// the spawns of every node, hidden modules' included, as for
+// `proc.output`'s tasks; a service links `lsc.service_new`; and the
+// lowering cache's digest holds the exports.
+fn plainCounts(l: Lowering) -> bool:
+  plainCountsFor(l.target, l.exports)
+
+// `plainCounts` for a build for `target` that links `exports`.
+fn plainCountsFor(target: str, exports: Map<str, int>) -> bool:
+  if target != "x86_64-linux" and target != "arm64-linux": return false
+  for symbol in taskMakingExports():
+    if exports.has(symbol): return false
+  true
+
+// The exports that make a task: each of runtime/tasks.lsc's that reaches
+// `taskCreate`, and the services unit's constructor.
+fn taskMakingExports() -> List<str>:
+  [
+    "lsc_task_spawn"
+    "lsc_task_spawn_sized"
+    "lsc_task_spawn_within"
+    "lsc_task_spawn_within_sized"
+    "lsc_task_spawn_then"
+    "lsc_task_spawn_detached"
+    "lsc_service_spawn"
+    "lsc.service_new"
+  ]
+
+fn countBuffer(mut l: Lowering, buffer: codegen.Operand, delta: int):
+  mark = l.values
+  skip = now l.fresh()
+  absent = compared(mut l, "==", buffer, lit(0))
+  now l.add(codegen.Branch(cond: absent, label: skip, when: true))
+  refs = now l.value()
+  now l.add(codegen.Load(dst: refs, addr: buffer, offset: 0, width: 8, signed: false))
+  test = now l.value()
+  for op in skipStaticOps(refs, test, skip):
+    now l.add(op)
+  checked = l.budgets.heap.on
+  // The scheduler's workers count the same buffer, in one atomic step
+  // each, as the heap unit's `lsc.retain` does; their releases are atomic
+  // too, but for a sole holder's count of 1 (heap.lsc, `releaseFrontOps`).
+  // A program that runs one task counts plainly here (`plainCounts`).
+  if l.exports.has("lsc_scheduler_run") and not plainCounts(l):
+    now l.add(codegen.AtomicUpdate(dst: refs, op: "+", addr: buffer, value: lit(delta), width: 8))
+  elif checked:
+    // The count found stays in `refs` for the check.
+    now l.add(codegen.Arith(dst: test, op: "+", a: refs, b: lit(delta)))
+    now l.add(codegen.Store(addr: buffer, offset: 0, value: test, width: 8))
+  else:
+    now l.add(codegen.Arith(dst: refs, op: "+", a: refs, b: lit(delta)))
+    now l.add(codegen.Store(addr: buffer, offset: 0, value: refs, width: 8))
+  if checked:
+    fault = l.helpers.add(heapFaultHelper(), saturate)
+    kind = if delta > 0: 0 else: 1
+    bad = now l.fresh()
+    for op in countCheckOps(refs, buffer, kind, test, fault, skip, bad):
+      now l.add(op)
+  now l.add(codegen.Place(label: skip))
+  now l.release(mark)
+
+// Whether a value of type `ty` is the address it counts, not an
+// aggregate's: a map's, a set's or an `Ed25519Key`'s buffer, or a handle
+// (`isHandle`).
+fn selfCounted(facts: TypeFacts, ty: int) -> bool:
+  k = kindOf(facts, ty)
+  isMapKind(k) or k == "Ed25519Key" or isHandle(k)
+
+// Adds `delta`, 1 or -1, to the count of `value`, a map, a key or a handle
+// of type `ty`: a handle's atomically (lower_tasks.lsc), and a map's or a
+// key's as any buffer's.
+fn countSelf(mut l: Lowering, facts: TypeFacts, value: codegen.Operand, ty: int, delta: int):
+  k = kindOf(facts, ty)
+  if isHandle(k):
+    countHandle(mut l, value, delta)
+  elif delta > 0:
+    countBuffer(mut l, value, delta)
+  else:
+    releaseBuffer(mut l, value)
+
+// Adds `delta` to the reference count of each buffer that the value of
+// type `ty` at `addr` holds in its own bytes: a list's, a map's or a
+// key's, a closure's environment, each field's, or the union member's
+// that it holds. A struct's or tuple's retain (`delta` 1) that takes at
+// least `outlinedRetains()` buffer retains calls its `retain.T`
+// (`lowerRetain`), made once, rather than retaining each in place, as
+// `releaseRefs` calls `release.T` (lower_frees.lsc): lsc2's own
+// `cachedBuildWith` retained each of the 1,581 buffers of a `UnitCache`
+// in place at each of its seven copies, about 11,000 retains in one
+// function, and lsc2's code held 197 such runs of 200 or more (measured Nov 25).
+fn countRefs(mut l: Lowering, facts: TypeFacts, addr: codegen.Operand, ty: int, delta: int):
+  if not holdsBuffer(facts, ty): return
+  if delta == 1:
+    k = kindOf(facts, ty)
+    if (
+      (k == "adt" or k == "tuple")
+      and releaseCount(facts, ty, outlinedRetains()) >= outlinedRetains()
+    ):
+      mark = l.values
+      done = now l.value()
+      now l.add(codegen.Call(dst: done, callee: madeFunction(mut l, "retain", ty), args: [addr]))
+      now l.release(mark)
+      return
+  countRefsInPlace(mut l, facts, addr, ty, delta)
+
+// The fewest buffer retains that a struct's or tuple's retain takes for
+// `countRefs` to call its `retain.T`. A retain in place is a load, a null
+// test, a static test and an add (atomic where tasks run), about 40 bytes
+// of x86 code; the call of `retain.T` is an address and a call, but adds a
+// call and return at run time to every retain. Measured on lsc2 itself
+// (release-style x86_64 build, Nov 26): from 4, 8, 16, 32 and 64 retains
+// it is 90.8, 92.8, 93.4, 93.8 and 96.1 MB, against 105.7 MB in place;
+// from 16 keeps 83% of the most saving and leaves no run of 200 retains,
+// while a struct of fewer than 16 buffers, the common kind in loops,
+// still retains in place with no call, and a struct of 16 or more spends
+// 16 or more memory updates on a copy, beside which a call is small.
+fn outlinedRetains() -> int:
+  16
+
+// `countRefs`, in place: each of the value's own counts here. A struct's
+// or tuple's field takes `countRefs`, so a big struct in it calls its own
+// `retain.T`.
+fn countRefsInPlace(mut l: Lowering, facts: TypeFacts, addr: codegen.Operand, ty: int, delta: int):
+  if not holdsBuffer(facts, ty): return
+  mark = l.values
+  k = kindOf(facts, ty)
+  if isHandle(k):
+    handle = now l.value()
+    now l.add(codegen.Load(dst: handle, addr: addr, offset: 0, width: 8, signed: false))
+    countHandle(mut l, handle, delta)
+  elif ["List", "Bytes", "String", "Map", "Set", "Ed25519Key"].contains(k):
+    buffer = now l.value()
+    now l.add(codegen.Load(dst: buffer, addr: addr, offset: 0, width: 8, signed: false))
+    countBuffer(mut l, buffer, delta)
+  elif k == "Seq" or k == "Iterator":
+    countBuffer(mut l, stateBuffer(mut l, addr), delta)
+  elif k == "closure":
+    environment = now l.value()
+    now l.add(codegen.Load(dst: environment, addr: addr, offset: 8, width: 8, signed: false))
+    countBuffer(mut l, environment, delta)
+  elif k == "interface":
+    // An interface value's payload (`holdsBuffer`).
+    payload = now l.value()
+    now l.add(codegen.Load(dst: payload, addr: addr, offset: 0, width: 8, signed: false))
+    countBuffer(mut l, payload, delta)
+  elif k == "adt" or k == "tuple":
+    shape = facts.shapes.get(ty) ?: return
+    let i = 0
+    for field in shape.types:
+      offset = shape.offsets.get(i) ?: 0
+      now i = i.add(1, saturate)
+      countRefs(mut l, facts, offsetOf(mut l, addr, offset), field, delta)
+      now l.release(mark)
+    // L3.3: an error struct's trace, after its fields (lower_traces.lsc).
+    if shape.trace >= 0:
+      trace = now l.value()
+      now l.add(codegen.Load(dst: trace, addr: addr, offset: shape.trace, width: 8, signed: false))
+      countBuffer(mut l, trace, delta)
+      now l.release(mark)
+  else:
+    let i = 0
+    for part in facts.env.parts(ty):
+      if holdsBuffer(facts, part.ty):
+        skip = now l.fresh()
+        tag = tagOf(mut l, addr)
+        now l.add(codegen.Compare(dst: tag, op: "!=", a: tag, b: lit(i)))
+        now l.add(codegen.Branch(cond: tag, label: skip, when: true))
+        countRefs(mut l, facts, offsetOf(mut l, addr, 8), part.ty, delta)
+        now l.add(codegen.Place(label: skip))
+        now l.release(mark)
+      now i = i.add(1, saturate)
+  now l.release(mark)
+
+// The ops of made function `index`: `retain.T(addr)`, which retains what
+// the value of struct or tuple type `ty` at `addr` holds, in place, as
+// `countRefs` would (`countRefsInPlace`).
+fn lowerRetain(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  ty: int
+) -> null | codegen.CodegenError:
+  params = 1
+  now l.func = index
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.gen = null
+  now l.owned = Map<int, bool>()
+  now l.slots = params
+  now l.values = params
+  now l.most = params
+  now l.kept = params
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  now l.dropping = -1
+  countRefsInPlace(mut l, facts, 0, ty, 1)
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// Whether node `id` makes a new value, whose references move to the place
+// it fills: a literal, a new map, a new `Bytes` (lower_bytes.lsc), a new
+// String: an interpolation, a `+` or a copy (`makesText`, lower_strings.lsc),
+// a new key or a key's new `Bytes` (lower_ed25519.lsc), a `crypto` engine's
+// new `Bytes` (lower_crypto.lsc), a new task's,
+// `.then`'s or channel's handle, a task's waited result or a list of
+// tasks' results (lower_tasks.lsc), a list or an element moved out of one
+// or a channel's received value (`makesList`), a sequence's next item or
+// collected list (`givesItems`, lower_generators.lsc), a new handle's
+// reference (`givesHandle`, lower_io.lsc), a `Watch`'s event
+// (`givesWatchEvent`, lower_io.lsc), a handle method's `IoResult`, a
+// `FileHandle`'s too (`givesIoResult`, lower_io.lsc), a capability operation's
+// result, which the runtime gives with references of its
+// own (`callsCapability`, lower_io.lsc), a call of the program's
+// functions, whose result holds its own, a method's through an
+// interface value's table (`throughTable`, lower_interfaces.lsc) and
+// a service method's through a request too (lower_services.lsc), a
+// value that took references of its own as its node's pins ended
+// (`ownResult`), or such a value through `now`, `!`, `?:` or
+// `as Iterator<T>`. A value that `Lowering.given` gives is not new:
+// a task's packet or a wait holds its references. Nor is a temporary
+// that a pin holds (`holdTemporary`, lower_frees.lsc).
+fn isFresh(l: Lowering, id: int) -> bool:
+  freshIn(l, l.facts, id)
+
+// `isFresh`, with `facts` the checker's types as `l.facts` holds them, passed
+// on rather than bound in each step (lower.lsc, `lowerNodeAs`).
+fn freshIn(l: Lowering, facts: TypeFacts | null, id: int) -> bool:
+  if l.temps.has(id): return false
+  if l.counted.has(id): return true
+  if l.given.has(id): return false
+  node = l.nodes.get(id) ?: return false
+  k = node.kind
+  if (
+    k == "list"
+    or k == "struct-lit"
+    or k == "tuple"
+    or k == "string"
+    or k == "task"
+    or k == "then"
+    or k == "channel"
+    or k == "closure"
+  ):
+    return true
+  // A service's constructor's body gives the new handle that
+  // `lsc.service_new` made, or the new state (lower_services.lsc,
+  // `lowerServiceNew`), with the one reference its caller takes.
+  if k == "service":
+    return true
+  if k == "empty-map": return true
+  // A block call's region gives its result, and a block its value,
+  // with references of their own (lower_regions.lsc).
+  if k == "inlined" or k == "inlined-block":
+    return true
+  // `E()`, a struct called by name, and `TimedOut`, a built-in error named
+  // alone: a new area, whose trace is the value's own (lower_traces.lsc).
+  if (
+    k == "call"
+    and not l.checked.callees.has(id)
+    and not l.checked.slots.has(id)
+    and node.kids.length() == 0
+  ):
+    if facts is TypeFacts and kindOf(facts, facts.types.get(id) ?: tyNever()) == "adt": return true
+  if k == "name":
+    if facts is TypeFacts and namesBuiltinError(l, facts, id, node): return true
+  if waitsOnService(l, facts, id): return true
+  if k == "call" and (node.text == "Map" or node.text == "Set"): return true
+  // S2-10's `Bytes()` and `Bytes(xs)` make a new buffer (lower_bytes.lsc,
+  // `lowerBytesNew`), as a program's own `Bytes`, a function's or a
+  // closure's, gives a result that holds its own references.
+  if k == "call" and node.text == "Bytes":
+    return true
+  // A `?.` call, such as `b?.hex()`, is new as its method call is: its
+  // value, where the receiver is not null, is the call's
+  // (`lowerOptionalCall`, lower_typed.lsc).
+  called = k == "method" or k == "optional-method-call"
+  if called and givesItems(l, facts, id): return true
+  if (
+    called
+    and (
+      makesBytes(l, facts, id)
+      or makesEd25519Buffer(l, facts, id)
+      or makesCryptoBuffer(l, facts, id)
+    )
+  ):
+    return true
+  // `s.bytes()` holds a reference of its own (`textBytes`, lower_bytes.lsc):
+  // a new String's, which it takes, one more count of a String that is not
+  // new, or a copy of a String with an offset. A literal's
+  // Bytes, its data item, stays not new, as before. `s?.bytes()` is new as
+  // `s.bytes()` is (`stringBytesReceiver`).
+  if called:
+    text = stringBytesReceiver(l, facts, id)
+    if text >= 0: return (l.nodes.get(text) ?: noNode()).kind != "string"
+  if called and makesList(l, facts, id): return true
+  if (called or k == "field" or k == "optional-field") and givesHandle(l, facts, id): return true
+  if called and givesWatchEvent(l, facts, id): return true
+  if called and givesIoResult(l, facts, id): return true
+  // A capability operation's result holds references of its own, as the
+  // runtime gives it; so does `fs?.readText(p)`'s on an optional `fs?`,
+  // whose value, where `fs` is present, is the operation's
+  // (lower_optional.lsc, `lowerOptionalCapabilityCall`), and null, which
+  // holds nothing, where absent. Before, only a method node matched, so
+  // the place a `?.` operation's result filled took one more reference and
+  // it stayed: 1 block a call or more (our probes, Nov 14
+  // 2026; frees-optional-capabilities.lsc).
+  if called and callsCapability(l, node):
+    return true
+  if makesText(l, facts, id): return true
+  if k == "call" and (node.text == "$interpolate" or node.text == "debugText"): return true
+  // S1-13: `within(...)`'s and `h.cancel()`'s result is a task's, with
+  // references of its own (lower_cancel.lsc, `packetOr`).
+  if k == "call" and node.text == "$within":
+    return true
+  // Any other `cancel`, an interface's or a program's own, goes on below.
+  if k == "method" and node.text == "cancel":
+    if facts is TypeFacts:
+      if isTaskCancel(l.nodes, facts, l.checked, id, node): return true
+  // `h?.cancel()` of a `Task<T> | null` is new as `h.cancel()` is: where `h`
+  // is not null, its value is `h.cancel()`'s, the task's result, whose
+  // references move to it (`lowerOptionalCall`, lower_typed.lsc), and where
+  // `h` is null it is null, which holds nothing (`isOptionalTaskCancel`,
+  // lower_cancel.lsc). Before, only the method node matched, so the place
+  // the result filled retained it again and nothing released its first
+  // reference: 1 block a call of a `Task<String> | null` (our
+  // probes, Nov 13 2026; frees-new-results.lsc).
+  if k == "optional-method-call" and node.text == "cancel":
+    if facts is TypeFacts:
+      if isOptionalTaskCancel(facts, l.checked, id, node): return true
+  // A closure's result holds references of its own, as a function's does
+  // (`returnValue`): a call of a binding of a closure, or of a value.
+  if k == "invoke":
+    return true
+  if k == "call" and l.checked.slots.has(id):
+    if facts is TypeFacts: return kindOf(facts, facts.declared.get(id) ?: tyNever()) == "closure"
+  if throughTable(l, facts, id): return true
+  if k == "call" or k == "method" or k == "optional-method-call": return l.checked.callees.has(id)
+  // A String's or `Bytes`' `+` gives a value that holds a reference of
+  // its own, in a new buffer or in its left side's (`appendedText`,
+  // lower_strings.lsc).
+  if k == "binary" and node.text == "+":
+    if facts is TypeFacts:
+      sum = kindOf(facts, facts.types.get(id) ?: tyNever())
+      return sum == "String" or sum == "Bytes"
+  if k == "block":
+    return freshIn(l, facts, node.kids.get(node.kids.length().sub(1, saturate)) ?: -1)
+  if k == "wait" or k == "await":
+    waited = node.kids.get(0) ?: -1
+    // A wait for a call that does I/O gives the call's value. A task's
+    // result takes references of its own (`waitedResult`), and a list's
+    // results are a new list.
+    if facts is TypeFacts:
+      if not waitsOnTask(facts, id): return freshIn(l, facts, waited)
+      return true
+    return waitsForList(l, facts, waited)
+  // `now x.m()` and `x!` give their operand's value, or return; `x ?: y`
+  // gives one of its operands, or returns or leaves a loop. `f[log](x)`
+  // gives its call's value (lower_io.lsc, `lowerCapabilities`). Before,
+  // it was not new, so the place it filled retained it again and nothing
+  // released its first reference: 3 blocks a call of a function giving a
+  // struct that holds a service handle (our probe, Nov 14
+  // 2026; frees-capability-calls.lsc).
+  if k == "now" or k == "bubble" or k == "capabilities":
+    return freshIn(l, facts, node.kids.get(0) ?: -1)
+  // `x as Iterator<T>` copies a sequence's or an `Iterator`'s 24 bytes,
+  // so it is new where `x` is (`iteratorInto`, lower_generators.lsc). A
+  // struct's `Iterator` has its state at offset 16 and 0 at offset 8, the
+  // word that `countRefs` counts, so counting it does nothing either way.
+  // `x as I`, of an interface `I`, holds a reference of its own to its
+  // payload, a new one or `x`'s retained (lower_interfaces.lsc, `boxInto`).
+  // `x as State`, a look inside, reads `x`'s struct, borrowed.
+  if k == "interface-as":
+    if facts is TypeFacts and kindOf(facts, facts.types.get(id) ?: tyNever()) == "Iterator":
+      return freshIn(l, facts, node.kids.get(0) ?: -1)
+    if facts is TypeFacts and kindOf(facts, facts.types.get(id) ?: tyNever()) == "interface":
+      return true
+  // Where places release, `x ?: y` gives a value of its own, as an `if`
+  // with an `else` does: a side whose value is not new takes references
+  // of its own (`lowerCoalesce`, lower_typed.lsc). But `x ?: "text"`,
+  // where `x` is not new, reads what `x` reads, as `x` alone does: the
+  // literal's buffer is a data item, which no release frees, so neither
+  // side takes references and no reader releases it. An operand
+  // after it that may change what `x` reads copies it first, with
+  // references (`pinned`, lower.lsc), as it would copy `x`; and a node in
+  // `x` whose own operands pinned ends with references of its own
+  // (`ownResult`, lower_frees.lsc), so `x` is new then.
+  if k == "coalesce":
+    other = node.kids.get(1) ?: -1
+    other_kind = (l.nodes.get(other) ?: noNode()).kind
+    if frees(l):
+      if node.text == "catch" or other_kind != "string": return true
+      return freshIn(l, facts, node.kids.get(0) ?: -1)
+    leaves = ["return", "break", "continue"].contains(other_kind)
+    return freshIn(l, facts, node.kids.get(0) ?: -1) and (leaves or freshIn(l, facts, other))
+  // An `if` with an `else`, and a pipe-case `if`, give a value of their own:
+  // a branch whose value is not new takes references of its own
+  // (`ownBranch`, lower_frees.lsc).
+  if k == "if":
+    return frees(l) and node.kids.length() > 2
+  if k == "pipe-if": return frees(l)
+  false
+
+// Whether method call `id` is a builtin whose result holds references of
+// its own, which no other place counts: the new list of a list's `slice`,
+// `concat`, `map`, `parallelMap` (with or without `limit:`), `filter`,
+// sorts, `enumerate`, `zip`, `reversed`, `take`, `drop`, `repeat`,
+// `flatten` and `flatMap` (the list-reshaping stage) and
+// of a map's `keys`, `values` and `entries`, the new list of a list's
+// `unique` and of a set's `toList`, the new set of a set's
+// `union`, `intersection` and `difference` (stdlib S1-07), a `fold`'s
+// total, the element that a list's `remove` or `pop` moves out of a
+// buffer of its own (`listRemove`, `listPop`), the value that a map's
+// `remove` moves out of its entry (lower_maps.lsc), and the value that a
+// channel's `receive`, `receive(timeout_ms:)` and `tryReceive` move out of
+// its queue (lower_tasks.lsc). A `?.` call's, such as `xs?.slice(0, 2)`,
+// is its method call's.
+fn makesList(l: Lowering, facts: TypeFacts | null, id: int) -> bool:
+  if facts is null or l.checked.callees.has(id): return false
+  // `e.trace()` gives a new list (lower_traces.lsc, `lowerTraceList`).
+  if facts.methods.get(id) == "ErrorTrace":
+    return true
+  node = l.nodes.get(id) ?: return false
+  receiver = methodReceiverType(facts, node) ?: return false
+  arity = node.kids.length().sub(1, saturate)
+  m = node.text
+  k = kindOf(facts, receiver)
+  if k == "Map":
+    if arity == 1: return m == "remove"
+    return arity == 0 and ["keys", "values", "entries"].contains(m)
+  if k == "Set":
+    if arity == 1: return ["union", "intersection", "difference"].contains(m)
+    return arity == 0 and m == "toList"
+  if k == "Channel": return m == "receive" or (arity == 0 and m == "tryReceive")
+  // M28: money's `split` makes a new list of its parts.
+  if k == "int":
+    return arity == 1 and m == "split" and facts.env.measures.isCurrency(facts.env.unitOf(receiver))
+  if k != "List": return false
+  if arity == 0: return ["sorted", "pop", "enumerate", "reversed", "unique", "flatten"].contains(m)
+  if arity == 2: return m == "slice" or m == "fold" or m == "$parallelMap:limit"
+  copies = [
+    "slice"
+    "concat"
+    "map"
+    "flatMap"
+    "parallelMap"
+    "sortedWith"
+    "sortedBy"
+    "remove"
+    "filter"
+    "zip"
+    "take"
+    "drop"
+    "repeat"
+  ]
+  arity == 1 and copies.contains(m)
+
+// Whether returning node `id`'s value moves its references to the
+// result: a new value, or a binding that a `decl` of this function made,
+// which ends as the function returns. A parameter's binding and a loop's
+// element are not the function's to give, nor is a struct that a test
+// found inside a binding's interface value or error family's box
+// (`readsBindingInside`).
+fn movesOut(l: Lowering, facts: TypeFacts, id: int) -> bool:
+  node = l.nodes.get(id) ?: return false
+  if node.kind == "block":
+    return movesOut(l, facts, node.kids.get(node.kids.length().sub(1, saturate)) ?: -1)
+  if node.kind == "name": return l.owned.has(l.slotOf(id)) and not readsBindingInside(facts, id)
+  isFresh(l, id)
+
+// After node `id`'s value is copied to the place of type `ty` at `base` +
+// `offset`: the place's references, retained unless the value was new.
+fn keep(mut l: Lowering, facts: TypeFacts, id: int, base: codegen.Operand, offset: int, ty: int):
+  keepUnless(mut l, facts, isFresh(l, id), base, offset, ty)
+
+// `keep`, for a value that is new if `fresh`.
+fn keepUnless(
+  mut l: Lowering
+  facts: TypeFacts
+  fresh: bool
+  base: codegen.Operand
+  offset: int
+  ty: int
+):
+  if fresh or not holdsBuffer(facts, ty): return
+  mark = l.values
+  countRefs(mut l, facts, offsetOf(mut l, base, offset), ty, 1)
+  now l.release(mark)
+
+// The address of element `index` of the list whose buffer is `buffer`, in
+// a new temporary.
+fn elementAt(mut l: Lowering, buffer: codegen.Operand, index: codegen.Operand, size: int) -> int:
+  at = now l.value()
+  now l.add(codegen.Arith(dst: at, op: "*", a: index, b: lit(size)))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: buffer))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: lit(headerBytes())))
+  at
+
+// The length of the list or `Bytes` of type `ty` at `list`, in a new
+// temporary. A `Bytes`' second word is a text's, `(offset << 32) | length`:
+// its length is the 4 bytes at 8. Chosen by the type at
+// lowering time, so a `List` reads its 8-byte length as before.
+fn seqLengthOf(mut l: Lowering, facts: TypeFacts, ty: int, list: codegen.Operand) -> int:
+  if kindOf(facts, ty) == "Bytes": return stringLength(mut l, list)
+  length = now l.value()
+  now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  length
+
+// The buffer of the list or `Bytes` of type `ty` at `list`, for
+// `elementAt`: a `Bytes`' buffer plus its offset (`textDataLessHeader`), a
+// `List`'s buffer as it is.
+fn seqBufferOf(mut l: Lowering, facts: TypeFacts, ty: int, list: codegen.Operand) -> int:
+  if kindOf(facts, ty) == "Bytes": return textDataLessHeader(mut l, list)
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: list, offset: 0, width: 8, signed: false))
+  buffer
+
+// `seqBufferOf` for a read through the name node `receiver_id`: where a loop
+// around it worked the `Bytes` binding's data address out once
+// (lower_invariants.lsc, `invariantBases`), that address.
+fn seqBufferRead(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  list: codegen.Operand
+  receiver_id: int
+) -> int:
+  if base := l.bases.get(receiver_id): return base
+  seqBufferOf(mut l, facts, ty, list)
+
+// `[a, b, c]`: a buffer for its elements, each stored at its place.
+fn listLiteral(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  ty = facts.types.get(id) ?: tyNever()
+  element = listElementOf(facts, ty)
+  size = sizeOf(facts, element)
+  v = areaFor(mut l, facts, ty)
+  count = node.kids.length()
+  if count == 0: return v
+  let collects = false
+  for kid in node.kids:
+    kind = (l.nodes.get(kid) ?: noNode()).kind
+    if kind == "collection-for" or kind == "collection-if" or kind == "null-skip":
+      now collects = true
+  if collects:
+    into = Collecting(list: v, ty: ty)
+    for kid in node.kids:
+      collectItem(mut l, f, facts, into, kid)!
+    now l.release(v.add(1, saturate))
+    return v
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: buffer
+      callee: l.helpers.add(allocHelper(), saturate)
+      args: [lit(count.mul(size, saturate))]
+    )
+  )
+  let i = 0
+  for kid in node.kids:
+    value = lowerNode(mut l, f, kid)!
+    offset = headerBytes().add(i.mul(size, saturate), saturate)
+    from = facts.types.get(kid) ?: element
+    storeInto(mut l, facts, buffer, offset, element, value, from)!
+    // An error member boxed as its family (lower_families.lsc).
+    keepConverted(mut l, facts, isFresh(l, kid), buffer, offset, element, value, from)
+    now l.release(buffer.add(1, saturate))
+    now i = i.add(1, saturate)
+  setDrops(mut l, facts, buffer, element)
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: lit(count), width: 8))
+  now l.add(codegen.Store(addr: v, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 8, value: lit(count), width: 8))
+  now l.release(v.add(1, saturate))
+  v
+
+// The list that a list literal's items are pushed on: the value that
+// holds its 16 bytes' address, and its type.
+struct Collecting:
+  list: int
+  ty: int
+
+// Item `id` of a list literal, pushed on the list `into`: a `for` pushes
+// its item for each element, `...xs` each of `xs`'s, an `if` its item when
+// the condition holds, and `x?` the value of `x` when it is not null.
+// Another item is one value.
+fn collectItem(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  into: Collecting
+  id: int
+) -> null | codegen.CodegenError:
+  node = l.nodes.get(id) ?: noNode()
+  if node.kind == "collection-for":
+    lowerFor(mut l, f, facts, id, node, into)!
+    return null
+  mark = l.values
+  if node.kind == "collection-if":
+    skip = now l.fresh()
+    held = l.held.length()
+    heads = holdHeads(mut l, id, node.kids.get(0) ?: -1)
+    lowerBranch(mut l, f, node.kids.get(0) ?: -1, skip, false)!
+    now l.release(mark)
+    collectItem(mut l, f, facts, into, node.kids.get(1) ?: -1)!
+    // The `elif` or `else` arm, which the condition's failing reaches.
+    otherwise = node.kids.get(2) ?: -1
+    if otherwise >= 0:
+      end = now l.fresh()
+      now l.add(codegen.Jump(label: end))
+      now l.add(codegen.Place(label: skip))
+      collectItem(mut l, f, facts, into, otherwise)!
+      now l.add(codegen.Place(label: end))
+    else:
+      now l.add(codegen.Place(label: skip))
+    if heads:
+      releaseHeads(mut l, held)
+      now l.held = l.held.slice(0, held) ?: []
+    return null
+  if node.kind == "null-skip":
+    value_id = node.kids.get(0) ?: -1
+    from = facts.types.get(value_id) ?: tyNever()
+    value = lowerNode(mut l, f, value_id)!
+    // A value that is only ever null pushes nothing.
+    if kindOf(facts, from) == "union":
+      skip = now l.fresh()
+      tag = tagOf(mut l, value)
+      absent = now l.value()
+      let i = 0
+      for part in facts.env.parts(from):
+        if kindOf(facts, part.ty) == "null":
+          now l.add(codegen.Compare(dst: absent, op: "==", a: tag, b: lit(i)))
+          now l.add(codegen.Branch(cond: absent, label: skip, when: true))
+        now i = i.add(1, saturate)
+      to = facts.types.get(id) ?: tyNever()
+      rest = narrowed(mut l, facts, value, from, to)!
+      pushOn(mut l, facts, into.list, into.ty, rest, to, isFresh(l, value_id))!
+      now l.add(codegen.Place(label: skip))
+    now l.release(mark)
+    return null
+  value = lowerNode(mut l, f, id)!
+  value_ty = facts.types.get(id) ?: listElementOf(facts, into.ty)
+  pushOn(mut l, facts, into.list, into.ty, value, value_ty, isFresh(l, id))!
+  now l.release(mark)
+  null
+
+// `xs.get(i)`, `now xs.push(x)`, `now xs.pop()`, `xs.map(f)`, the sorts
+// (lower_order.lsc), `contains`, `insert`, `remove`, `slice`, `concat`,
+// `join`, `indexOf`, `isEmpty`, `first` and `last`
+// (lower_list_methods.lsc), the predicates (lower_closures.lsc) and
+// stdlib S2-08's `fold`, `sum`, `min`, `max`, `enumerate`, `zip`,
+// `reversed`, `take` and `drop` (lower_list_reshape.lsc) of a list, and
+// `get` and `push` of `Bytes`; null for another method.
+fn lowerListMethod(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  receiver_ty = facts.types.get(node.kids.get(0) ?: -1) ?: return null
+  k = kindOf(facts, receiver_ty)
+  if k != "List" and k != "Bytes": return null
+  m = node.text
+  arity = node.kids.length().sub(1, saturate)
+  if m == "get" and arity == 1: return listGet(mut l, f, facts, id, node)
+  if m == "map" and arity == 1 and k == "List": return lowerMap(mut l, f, facts, id, node)
+  if m == "parallelMap" and arity == 1 and k == "List":
+    return lowerParallelMap(mut l, f, facts, id, node)
+  if m == "$parallelMap:limit" and arity == 2 and k == "List":
+    return lowerParallelMapLimit(mut l, f, facts, id, node)
+  if m == "sorted" or m == "sortedWith" or m == "sortedBy":
+    return lowerSort(mut l, f, facts, id, node)
+  if m == "push" and arity == 1: return listPush(mut l, f, facts, node)
+  if k != "List": return null
+  // Only a `gpu` function's `set` is a method: elsewhere `xs.set(...)`
+  // calls a function of the program's own.
+  if m == "set" and arity == 2 and inKernel(l, facts):
+    return gpuSet(mut l, f, facts, node)
+  if m == "pop" and arity == 0: return listPop(mut l, f, facts, id, node)
+  if m == "reserve" and arity == 1: return listReserve(mut l, f, facts, node)
+  if m == "tryPush" and arity == 1: return listTryPush(mut l, f, facts, id, node)
+  if m == "contains" and arity == 1: return listContains(mut l, f, facts, node)
+  if m == "insert" and arity == 2: return listInsert(mut l, f, facts, node)
+  if m == "remove" and arity == 1: return listRemove(mut l, f, facts, node)
+  if m == "slice" and (arity == 1 or arity == 2): return listSlice(mut l, f, facts, id, node)
+  if m == "concat" and arity == 1: return listConcat(mut l, f, facts, node)
+  // stdlib S1-06's methods (lower_list_methods.lsc, and the predicates in
+  // lower_closures.lsc), unless the call is the program's own.
+  if l.checked.callees.has(id):
+    return null
+  if m == "join" and arity == 1: return listJoin(mut l, f, facts, node)
+  if m == "indexOf" and arity == 1: return listIndexOf(mut l, f, facts, id, node)
+  if m == "isEmpty" and arity == 0: return listIsEmpty(mut l, f, node)
+  if (m == "first" or m == "last") and arity == 0:
+    return listEnd(mut l, f, facts, id, node, m == "last")
+  if isPredicateMethod(m) and arity == 1: return listPredicate(mut l, f, facts, id, node)
+  // stdlib S2-08's (lower_list_reshape.lsc).
+  if m == "fold" and arity == 2:
+    return listFold(mut l, f, facts, id, node)
+  if m == "sum" and arity <= 1: return listSum(mut l, f, facts, id, node)
+  if (m == "min" or m == "max") and arity == 0:
+    return listExtreme(mut l, f, facts, id, node, m == "max")
+  if m == "enumerate" and arity == 0: return listEnumerate(mut l, f, facts, id, node)
+  if m == "zip" and arity == 1: return listZip(mut l, f, facts, id, node)
+  if m == "reversed" and arity == 0: return listReversed(mut l, f, facts, node)
+  if (m == "take" or m == "drop") and arity == 1:
+    return listTakeDrop(mut l, f, facts, node, m == "drop")
+  if m == "repeat" and arity == 1: return listRepeat(mut l, f, facts, node)
+  // The list-reshaping methods (lower_list_reshape.lsc).
+  if m == "flatten" and arity == 0:
+    return listFlatten(mut l, f, facts, id, node)
+  if m == "flatMap" and arity == 1: return listFlatMap(mut l, f, facts, id, node)
+  if (m == "minBy" or m == "maxBy") and arity == 1:
+    return listPickBy(mut l, f, facts, id, node, m == "maxBy")
+  // stdlib S1-07's (lower_maps.lsc).
+  if m == "unique" and arity == 0:
+    return listUnique(mut l, f, facts, node, receiver_ty)
+  null
+
+// Element `at` of type `element`, as the method's result of type `ty`, in
+// a union of its own: never the buffer's bytes, which a later change of
+// the list may write. An element that is not a union is a member of `ty`,
+// which `coerce` puts in a new area of its own, tag and bytes, so that
+// area is the result; only a union element is copied into one, which
+// `coerce` would give as it is or retag (bench/efficiency/list_pass.lsc:
+// two areas and a copy made `xs.get(0)` cost 20 times the Rust lsc's).
+fn elementResult(
+  mut l: Lowering
+  facts: TypeFacts
+  at: codegen.Operand
+  element: int
+  ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  value = loadFrom(mut l, facts, at, 0, element)
+  from = kindOf(facts, element)
+  if element != ty and kindOf(facts, ty) == "union" and from != "union" and from != "never":
+    return coerce(mut l, facts, value, element, ty)
+  u = areaFor(mut l, facts, ty)
+  storeInto(mut l, facts, u, 0, ty, value, element)!
+  u
+
+// `xs.get(i)`: the element at `i`, or null when `i` is not below the
+// length. A negative `i` is a large unsigned number, so one unsigned
+// compare covers both ends.
+fn listGet(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  whole = l.nodes.get(l.get_or) ?: noNode()
+  if whole.kind == "coalesce" and (whole.kids.get(0) ?: -1) == id:
+    return listGetOr(mut l, f, facts, id, node, l.get_or, l.get_into)
+  mark = l.values
+  ty = facts.types.get(id) ?: tyNever()
+  receiver_id = node.kids.get(0) ?: -1
+  element = listElementOf(facts, facts.types.get(receiver_id) ?: tyNever())
+  if text_id := codePointsText(l, facts, receiver_id):
+    point = codePointGet(mut l, f, text_id, node.kids.get(1) ?: -1)!
+    out = now l.value()
+    absent = now l.fresh()
+    end = now l.fresh()
+    missing = compared(mut l, "<", point, lit(0))
+    now l.add(codegen.Branch(cond: missing, label: absent, when: true))
+    now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, point, element, ty)!))
+    now l.release(out.add(1, saturate))
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: absent))
+    now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+    now l.add(codegen.Place(label: end))
+    return settle(mut l, mark, out)
+  if text_id := charsText(l, facts, receiver_id):
+    read = charGet(mut l, f, facts, id, text_id, node.kids.get(1) ?: -1)!
+    out = now l.value()
+    absent = now l.fresh()
+    end = now l.fresh()
+    missing = compared(mut l, "==", read.found, lit(0))
+    now l.add(codegen.Branch(cond: missing, label: absent, when: true))
+    now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, read.area, element, ty)!))
+    now l.release(out.add(1, saturate))
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: absent))
+    now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+    now l.add(codegen.Place(label: end))
+    return settle(mut l, mark, out)
+  operands = lowerOperands(mut l, f, [receiver_id, node.kids.get(1) ?: -1])!
+  list = operands.get(0) ?: nothing()
+  index = operands.get(1) ?: nothing()
+  out = now l.value()
+  absent = now l.fresh()
+  end = now l.fresh()
+  receiver_ty = facts.types.get(receiver_id) ?: tyNever()
+  length = seqLengthOf(mut l, facts, receiver_ty, list)
+  now l.add(codegen.Compare(dst: length, op: "<u", a: index, b: length))
+  now l.add(codegen.Branch(cond: length, label: absent, when: false))
+  buffer = seqBufferRead(mut l, facts, receiver_ty, list, receiver_id)
+  at = elementAt(mut l, buffer, index, sizeOf(facts, element))
+  now l.add(codegen.Copy(dst: out, src: elementResult(mut l, facts, at, element, ty)!))
+  now l.release(out.add(1, saturate))
+  // The absent element is the rare path, as in `listGetOr`.
+  now l.add(codegen.Jump(label: end, cold_next: true))
+  now l.add(codegen.Place(label: absent))
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  now l.add(codegen.Place(label: end))
+  settle(mut l, mark, out)
+
+// The text node of `s.codePoints()` when node `receiver_id` is that call,
+// the strings unit's own (no program function of that name), else null:
+// its `get(i)` reads the code point with no list (`codePointGet`).
+fn codePointsText(l: Lowering, facts: TypeFacts, receiver_id: int) -> int | null:
+  receiver = l.nodes.get(receiver_id) ?: return null
+  if receiver.kind != "method" or receiver.text != "codePoints" or receiver.kids.length() != 1:
+    return null
+  if l.checked.callees.has(receiver_id): return null
+  // A `codePoints()` that is lowered already: the receiver of a `?.get`
+  // (`lowerOptionalCall`, lower_typed.lsc) or a task's operand, read from
+  // its packet (lower_tasks.lsc). Its list is that value; lowering its
+  // text again would run the text's call twice, or read a name the task's
+  // frame never captured.
+  if l.given.has(receiver_id):
+    return null
+  text_id = receiver.kids.get(0) ?: return null
+  if kindOf(facts, facts.types.get(text_id) ?: tyNever()) != "String": return null
+  text_id
+
+// The text node of `s.chars()` when node `receiver_id` is that call, the
+// strings unit's own, else null: its `get(i)` reads the character with no
+// list (`charGet`), as `codePointsText` finds `s.codePoints()`.
+fn charsText(l: Lowering, facts: TypeFacts, receiver_id: int) -> int | null:
+  receiver = l.nodes.get(receiver_id) ?: return null
+  if receiver.kind != "method" or receiver.text != "chars" or receiver.kids.length() != 1:
+    return null
+  if l.checked.callees.has(receiver_id): return null
+  // A `chars()` lowered already (`codePointsText`'s reason).
+  if l.given.has(receiver_id):
+    return null
+  text_id = receiver.kids.get(0) ?: return null
+  if kindOf(facts, facts.types.get(text_id) ?: tyNever()) != "String": return null
+  text_id
+
+// A character's read, `charGet`'s: the String area it wrote, and whether
+// it wrote one (non-zero).
+struct CharRead:
+  area: codegen.Operand
+  found: codegen.Operand
+
+// `s.chars().get(i)`'s one-character String: `s`, then `i`, as the list's
+// `get` lowers them, then the strings unit's `lsc_string_char_at`
+// (runtime/strings.lsc), which walks to it and makes no list, writing the
+// String, new with a reference of its own or an ASCII one's static text,
+// into a zeroed area. The `get` node
+// `id` is then new to `isFresh`, as `ownResultAs` marks a pinned copy.
+fn charGet(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  text_id: int
+  index_id: int
+) -> CharRead | codegen.CodegenError:
+  callee = (
+    l.exports.get("lsc_string_char_at")
+    ?: return codegen.missing("the runtime export `lsc_string_char_at`")
+  )
+  operands = lowerOperands(mut l, f, [text_id, index_id])!
+  area = areaFor(mut l, facts, tyString())
+  found = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: found
+      callee: callee
+      args: [area, operands.get(0) ?: nothing(), operands.get(1) ?: nothing()]
+    )
+  )
+  mut counted = l.counted
+  now l.counted = Map<int, bool>()
+  now counted[id] = true
+  now l.counted = counted
+  CharRead(area: area, found: found)
+
+// `s.codePoints().get(i)`'s code point, or -1 where it is null: `s`, then
+// `i`, as the list's `get` lowers them, then the strings unit's
+// `lsc_string_code_point_at` (runtime/strings.lsc), which walks to it and
+// makes no list. The walk is O(i) a call, O(n) for a late index in a long
+// text (a loop of `get(i)` over every i is O(n^2)); the list it replaces
+// was O(n) a call for any i.
+fn codePointGet(
+  mut l: Lowering
+  f: Frame
+  text_id: int
+  index_id: int
+) -> codegen.Operand | codegen.CodegenError:
+  callee = (
+    l.exports.get("lsc_string_code_point_at")
+    ?: return codegen.missing("the runtime export `lsc_string_code_point_at`")
+  )
+  operands = lowerOperands(mut l, f, [text_id, index_id])!
+  point = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: point
+      callee: callee
+      args: [operands.get(0) ?: nothing(), operands.get(1) ?: nothing()]
+    )
+  )
+  point
+
+// Whether `x ?: fallback`, the `coalesce` node `id` whose value `x` is
+// node `value_id`, lowers as one branch to the fallback, with no
+// `T | null` between: `x` is `xs.get(i)` of a list or `Bytes`
+// (`listGetOr`), `m.get(k)` of a map whose value is a number or a bool of
+// the whole's kind (lower_maps.lsc, `mapGetElse`), or a fixed-width read
+// of `Bytes` such as `b.u32Le(at)` (lower_bytes.lsc, `bytesReadOr`), and
+// what it gives where present fits the whole as it is
+// (`getOrElementFits`).
+fn getOrFits(l: Lowering, facts: TypeFacts, id: int, value_id: int) -> bool:
+  value = l.nodes.get(value_id) ?: return false
+  if value.kind != "method": return false
+  ty = facts.types.get(id) ?: return false
+  if value.text == "get" and value.kids.length() == 2:
+    receiver_ty = facts.types.get(value.kids.get(0) ?: -1) ?: return false
+    k = kindOf(facts, receiver_ty)
+    // `m.get(k) ?: fallback` of a map whose value is a number or a bool:
+    // a test of the lookup's address (lower_maps.lsc, `mapGetElse`).
+    if k == "Map":
+      element = mapPart(facts, receiver_ty, 1)
+      if not plainValue(facts, element) or not plainValue(facts, ty): return false
+      return kindOf(facts, element) == kindOf(facts, ty)
+    if k != "List" and k != "Bytes": return false
+    return getOrElementFits(facts, listElementOf(facts, receiver_ty), ty)
+  // A read the program's own function of the name makes is that call
+  // (`lowerBytesMethod`).
+  if l.checked.callees.has(value_id):
+    return false
+  read = bytesReadAt(facts, value) ?: return false
+  getOrElementFits(facts, read.ty, ty)
+
+// Whether a `get` or a read whose present value is of type `element` gives
+// it as the whole `?:`'s type `ty` with no union: a number or a bool as a
+// number or a bool, each in a value of its own (`plainValue`), or `ty`
+// itself where `wholeElement` takes it.
+fn getOrElementFits(facts: TypeFacts, element: int, ty: int) -> bool:
+  if plainValue(facts, element) and plainValue(facts, ty):
+    return kindOf(facts, element) == kindOf(facts, ty)
+  element == ty and wholeElement(facts, ty)
+
+// Whether a value of type `ty` is given with no union where `getOrFits`
+// finds it is the whole's type: a float, or a String, `Bytes`, list,
+// struct or tuple, its bytes' address, whose references `getOrElement`
+// takes as the union's path did. Not a type of or holding an error
+// family, whose member that path boxes and unboxes (lower_families.lsc).
+// The other kinds, a union, a closure, an interface value, a sequence, a
+// map, a handle and a 128-bit integer, stay on the union's path, which
+// tests/programs/get-or.lsc does not cover for them here.
+fn wholeElement(facts: TypeFacts, ty: int) -> bool:
+  if facts.env.familyOf(ty) != null or holdsFamily(facts, ty): return false
+  k = kindOf(facts, ty)
+  if isAggregate(facts, ty): return ["String", "Bytes", "List", "adt", "tuple"].contains(k)
+  k == "float" or plainValue(facts, ty)
+
+// Whether a value of type `ty` is a number or a bool in a value of its
+// own: no area (`isAggregate`, a 128-bit integer's among them) and no
+// count.
+fn plainValue(facts: TypeFacts, ty: int) -> bool:
+  k = kindOf(facts, ty)
+  (k == "int" or k == "bool") and not isAggregate(facts, ty)
+
+// `xs.get(i) ?: fallback`, the `coalesce` node `whole`, where `xs.get(i)`
+// is node `id` (`getOrFits`): the element at `i` when `i` is below the
+// length (`getOrElement`), else the fallback (`getOrAbsent`), into
+// `into`, the value `lowerCoalesce` gives the whole. `listGet` makes the
+// element a `T | null` in an area and `lowerCoalesce` tests its tag; here
+// the bounds check branches straight to the fallback.
+// The parts run in the same order: `xs`, `i`, the check,
+// then the fallback only when the element is absent.
+// `l.get_or` is -1 while the operands and the fallback
+// lower, so a `get` among them is lowered as ever.
+fn listGetOr(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  whole: int
+  into: int
+) -> codegen.Operand | codegen.CodegenError:
+  now l.get_or = -1
+  now l.get_into = -1
+  pins = l.pins.length()
+  mark = l.values
+  ty = facts.types.get(whole) ?: tyNever()
+  receiver_id = node.kids.get(0) ?: -1
+  element = listElementOf(facts, facts.types.get(receiver_id) ?: tyNever())
+  absent = now l.fresh()
+  end = now l.fresh()
+  let present: codegen.Operand = nothing()
+  if text_id := codePointsText(l, facts, receiver_id):
+    // `s.codePoints().get(i) ?: fallback`: the code point, with no list.
+    point = codePointGet(mut l, f, text_id, node.kids.get(1) ?: -1)!
+    missing = compared(mut l, "<", point, lit(0))
+    now l.add(codegen.Branch(cond: missing, label: absent, when: true))
+    now present = point
+  elif chars_text := charsText(l, facts, receiver_id):
+    // `s.chars().get(i) ?: fallback`: the character, with no list; the
+    // String is new (`charGet`).
+    read = charGet(mut l, f, facts, id, chars_text, node.kids.get(1) ?: -1)!
+    missing = compared(mut l, "==", read.found, lit(0))
+    now l.add(codegen.Branch(cond: missing, label: absent, when: true))
+    now present = read.area
+  else:
+    operands = lowerOperands(mut l, f, [receiver_id, node.kids.get(1) ?: -1])!
+    list = operands.get(0) ?: nothing()
+    index = operands.get(1) ?: nothing()
+    receiver_ty = facts.types.get(receiver_id) ?: tyNever()
+    length = seqLengthOf(mut l, facts, receiver_ty, list)
+    now l.add(codegen.Compare(dst: length, op: "<u", a: index, b: length))
+    now l.add(codegen.Branch(cond: length, label: absent, when: false))
+    buffer = seqBufferRead(mut l, facts, receiver_ty, list, receiver_id)
+    at = elementAt(mut l, buffer, index, sizeOf(facts, element))
+    pinned = l.pins.length() > pins
+    // Under `LSC_BORROW_ELEMENTS=check`: the element's address and the
+    // list's buffer, for the `decl`'s check as its copy is released
+    // (borrow_fields.lsc, `checkElement`).
+    if l.borrow_check == whole and l.borrow_slot >= 0 and not pinned:
+      words = now l.value()
+      now l.add(codegen.FrameAddr(dst: words, at: l.borrow_slot, words: 3, zeroed: false))
+      now l.add(codegen.Store(addr: words, offset: 0, value: at, width: 8))
+      now l.add(codegen.Store(addr: words, offset: 8, value: buffer, width: 8))
+      now l.add(codegen.Store(addr: words, offset: 16, value: index, width: 8))
+    now present = getOrElement(mut l, facts, id, whole, at, element, pinned)
+  converted = coerce(mut l, facts, present, element, ty)!
+  now l.add(codegen.Copy(dst: into, src: ownBranch(mut l, whole, id, converted)))
+  getOrAbsent(mut l, f, whole, into, absent, end, mark)!
+  // The copies that the operands pinned, as the `get` node's end would
+  // release them (lower.lsc, `lowerNodeWith`), but here, after both paths:
+  // its `ownResult` would read `into` as the `get`'s `T | null`, where it
+  // holds the whole's value (`getOrElement` took the references instead).
+  releasePins(mut l, facts, pins, into)
+  into
+
+// The element of type `element` at `at`, as `listGetOr` gives it where it
+// is present, for `get` node `id` of `?:` node `whole`: a number or a bool
+// loaded. `listGet` gives an aggregate in a `T | null` of its own
+// (`elementResult`), never the buffer's bytes, which a later change of
+// the list may write; here, its address:
+// - where the operands pinned a copy (`pinned`), such as a new list that a
+//   temporary holds until the `get` ends (`releasePins`), a copy of the
+//   element, with references of its own where it holds a buffer, as the
+//   `get`'s `ownResult` (lower_frees.lsc) gave its union, and the `get` is
+//   then new to `isFresh`;
+// - where the whole takes references of its own from this side
+//  (`takesOwn`, lower_frees.lsc), the element where it lies, which
+//   `ownBranch` copies at once, before anything else runs, as it copied
+//   the union's payload;
+// - where nothing can write the list before the whole's value is read
+//  (`readsInPlace`), the element where it lies, as `listIndex` reads
+//   `xs[i]`;
+// - else a copy in an area of `element`'s own, with no references, as the
+//   union's payload was.
+fn getOrElement(
+  mut l: Lowering
+  facts: TypeFacts
+  id: int
+  whole: int
+  at: codegen.Operand
+  element: int
+  pinned: bool
+) -> codegen.Operand:
+  if not isAggregate(facts, element): return loadFrom(mut l, facts, at, 0, element)
+  // A `decl` that borrows its element (borrow_fields.lsc, element locals):
+  // the element where it lies, taking nothing; a pinned list is a
+  // temporary's, so the `decl` copies as before (`borrow_get` back to -1);
+  // else `borrow_given` tells the `decl` the element was given so.
+  if l.borrow_get == whole:
+    if pinned:
+      now l.borrow_get = -1
+    else:
+      now l.borrow_given = whole
+      return at
+  if pinned and holdsBuffer(facts, element): return ownResultAs(mut l, facts, id, at, element)
+  if not pinned and (takesOwn(l, facts, whole, id) or readsInPlace(l, facts, id, whole)): return at
+  copy = areaFor(mut l, facts, element)
+  now l.add(codegen.CopyBytes(to: copy, from: at, bytes: lit(sizeOf(facts, element))))
+  copy
+
+// Whether `?:` node `whole`, whose value is `get` node `id`, is read before
+// anything can write the list: through a chain that ends in an operand of
+// `==` or `!=` whose operands only read (`comparedInPlace`), as in
+// `(xs.get(0) ?: "") == (ys.get(0) ?: "")`, or as the receiver of a field
+// of a number or a bool, which is loaded at once (`plainFieldRead`).
+fn readsInPlace(l: Lowering, facts: TypeFacts, id: int, whole: int) -> bool:
+  comparedInPlace(l, id) or plainFieldRead(l, facts, whole)
+
+// The rest of `x ?: fallback`, `?:` node `whole`, lowered as one branch
+// (`listGetOr`; lower_maps.lsc, `mapGetElse`; lower_bytes.lsc,
+// `bytesReadOr`), once the present path
+// has written `into` and its checks branch to label `absent`: the
+// fallback there, of its own as `lowerCoalesce`'s is (`ownFitted`,
+// lower_frees.lsc), into `into`, then label `end`. The fallback is the
+// rare path: on x86_64 a present value, as a scan's
+// `int(bytes.get(at) ?: 0)` reads one, falls through with no jump
+// (codegen/cold.lsc, `coldNext`); arm64 keeps the jump.
+// `l.get_or` becomes -2, which tells `lowerCoalesce` that the whole is
+// lowered.
+fn getOrAbsent(
+  mut l: Lowering
+  f: Frame
+  whole: int
+  into: int
+  absent: int
+  end: int
+  mark: int
+) -> null | codegen.CodegenError:
+  now l.release(mark)
+  now l.add(codegen.Jump(label: end, cold_next: true))
+  now l.add(codegen.Place(label: absent))
+  other_id = (l.nodes.get(whole) ?: noNode()).kids.get(1) ?: -1
+  other = ownFitted(mut l, whole, other_id, lowerNode(mut l, f, other_id)!)!
+  now l.add(codegen.Copy(dst: into, src: other))
+  now l.release(mark)
+  now l.add(codegen.Place(label: end))
+  now l.get_or = -2
+  null
+
+// `now xs.push(x)`.
+fn listPush(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  receiver_id = node.kids.get(0) ?: -1
+  value_id = node.kids.get(1) ?: -1
+  list_ty = facts.types.get(receiver_id) ?: tyNever()
+  list = lowerNode(mut l, f, receiver_id)!
+  if pushesInPlace(l, facts, list_ty, value_id):
+    pushStructInPlace(mut l, f, facts, list, list_ty, value_id)!
+    now l.release(mark)
+    return nothing()
+  let value = lowerNode(mut l, f, value_id)!
+  value_ty = facts.types.get(value_id) ?: listElementOf(facts, list_ty)
+  fresh = isFresh(l, value_id)
+  // A field's list changes in place (typer.lsc, `placeReceiver`), and an
+  // aggregate value may hold the field's own bytes, as the root does in
+  // `now n.kids.push(n)`: `grow` would change them before the push copies
+  // them. The value is read into a copy of its own first, as the Rust
+  // lsc reads and retains it
+  // before it grows the list.
+  if not fresh and (l.nodes.get(receiver_id) ?: noNode()).kind == "field":
+    now value = pinned(mut l, value_id, value)
+  pushOn(mut l, facts, list, list_ty, value, value_ty, fresh)!
+  now l.release(mark)
+  nothing()
+
+// Whether `now xs.push(S(...))` builds its struct literal in the list's
+// new slot (the in-place stage): `S` is the list's element type and the
+// literal is one `literalInPlace` admits. Any other push builds its value
+// in an area and copies it, as before.
+fn pushesInPlace(l: Lowering, facts: TypeFacts, list_ty: int, value_id: int) -> bool:
+  literalInPlace(l, facts, listElementOf(facts, list_ty), value_id)
+
+// Whether node `value_id` is a struct literal of type `want` that can be
+// built straight into a destination, with no area and no copy
+// (`lowerHeldFields`, then `storeHeldFields`): the literal names every
+// field of its struct, and each field is a word or less and no aggregate,
+// so it lowers to one value.
+fn literalInPlace(l: Lowering, facts: TypeFacts, want: int, value_id: int) -> bool:
+  node = l.nodes.get(value_id) ?: return false
+  if node.kind != "struct-lit": return false
+  // A literal that `lowerNode` would not lower itself: a folded constant,
+  // or an operand given to it (as a task's packet gives its run function).
+  if l.checked.constants.has(value_id) or l.given.has(value_id):
+    return false
+  ty = facts.types.get(value_id) ?: return false
+  if ty != want: return false
+  shape = facts.shapes.get(ty) ?: return false
+  // An error struct, whose literal starts its trace where it is made
+  // (`tracedValue`, lower_traces.lsc), which only lowering the literal
+  // does.
+  if shape.trace >= 0:
+    return false
+  // A size that is not whole words: the destination is exactly `sizeOf`
+  // bytes, and `storeHeldFields`'s zeroing writes whole words.
+  if sizeOf(facts, ty) % 8 != 0:
+    return false
+  if node.kids.length() != shape.names.length(): return false
+  for field_ty in shape.types:
+    if isAggregate(facts, field_ty) or sizeOf(facts, field_ty) > 8: return false
+    // A word that holds a reference other than its own count (a map's, a
+    // key's or a handle's, `selfCounted`) keeps today's path.
+    if holdsBuffer(facts, field_ty) and not selfCounted(facts, field_ty):
+      return false
+  // A field that may leave the function or a loop, or stop there, after
+  // one that holds a reference: `lowerHeldFields` keeps each field in a
+  // value of its own, which nothing pins, so the leaving would drop the
+  // earlier ones' references (3 blocks a call for `Trio(box: b, a: 1,
+  // n: m ?: return ...)`). Such a
+  // literal takes the area path, whose stored fields are pinned.
+  let holding = false
+  for init in node.kids:
+    field = l.nodes.get(init) ?: noNode()
+    if holding and mayLeave(l, facts, field.kids.get(0) ?: -1): return false
+    let index = 0
+    for name in shape.names:
+      if name == field.text and holdsBuffer(facts, shape.types.get(index) ?: tyNever()):
+        now holding = true
+      now index = index.add(1, saturate)
+  true
+
+// Whether the code under node `id` may leave before it gives its value:
+// by `!`, `return`, `break` or `continue` (a `?:` whose right side is one
+// of them included), at a generator's `yield`, or by a stop wherever the
+// task can be asked to stop (lower_moves.lsc's `mayStop`: a wait of its
+// own, a call of code that can wait, a loop over or a method of a
+// sequence whose resume can wait, a `?.` call of one included).
+// Closures and nested functions are searched too, so the answer can be
+// yes where none leaves; that costs only the in-place build.
+fn mayLeave(l: Lowering, facts: TypeFacts, id: int) -> bool:
+  if mayStop(l, facts, id): return true
+  kinds = ["bubble", "then-bubble", "return", "break", "continue", "yield"]
+  mut stack = [id]
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    node = l.nodes.get(at) ?: continue
+    if kinds.contains(node.kind): return true
+    for kid in node.kids:
+      now stack.push(kid)
+  false
+
+// A `literalInPlace` literal's fields, each lowered into a value of its
+// own or held as it is where nothing can change it (`lowerHeldFields`,
+// `heldAsIs`), with its offset and type in the struct.
+struct HeldFields:
+  values: List<codegen.Operand>
+  offsets: List<int>
+  types: List<int>
+
+// The fields of literal `value_id` (`literalInPlace`), lowered in the
+// literal's order. Each field's expression is evaluated when it is
+// lowered, in order and before the grow, as the literal's area evaluated
+// it; whatever it reads from memory is read then, into a value. A field
+// whose value is a binding's is then copied into a value of its own, so
+// no later field, whatever it writes, can change what it holds, unless
+// `heldAsIs` finds no later field that may assign it: then the binding is
+// read by the field's store, after the grow. A map, a key or a handle that is not fresh is
+// retained there, where the literal kept it (`keep`), so a later field
+// that writes the same map copies it first.
+// What `assigns` sees is not enough: `now m[k] = v` in a later field's
+// block is not an `assign` node.
+fn lowerHeldFields(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  value_id: int
+) -> HeldFields | codegen.CodegenError:
+  node = l.nodes.get(value_id) ?: noNode()
+  ty = facts.types.get(value_id) ?: tyNever()
+  shape = facts.shapes.get(ty) ?: return codegen.missing(f'the layout of `${node.text}`')
+  mut ids: List<int> = []
+  mut offsets: List<int> = []
+  mut types: List<int> = []
+  for init in node.kids:
+    field = l.nodes.get(init) ?: noNode()
+    let index = 0
+    let found = -1
+    for name in shape.names:
+      if name == field.text: now found = index
+      now index = index.add(1, saturate)
+    now offsets.push(shape.offsets.get(found) ?: return codegen.missing(f'field `${field.text}`'))
+    now types.push(shape.types.get(found) ?: tyNever())
+    now ids.push(field.kids.get(0) ?: -1)
+  mut values: List<codegen.Operand> = []
+  let i = 0
+  while i < ids.length():
+    id = ids.get(i) ?: -1
+    field_ty = types.get(i) ?: tyNever()
+    from = facts.types.get(id) ?: field_ty
+    lowered = lowerNode(mut l, f, id)!
+    converted = coerce(mut l, facts, lowered, from, field_ty)!
+    counted = selfCounted(facts, field_ty)
+    if not counted and heldAsIs(l, converted, ids, i):
+      now values.push(converted)
+      now i = i.add(1, saturate)
+      continue
+    held = now l.value()
+    now l.add(codegen.Copy(dst: held, src: converted))
+    if counted and not isFresh(l, id): countSelf(mut l, facts, held, field_ty, 1)
+    now values.push(held)
+    now i = i.add(1, saturate)
+  HeldFields(values: values, offsets: offsets, types: types)
+
+// Whether field `i` of `ids`, a word that holds no reference, lowered to
+// `operand`, is stored from that operand after the grow with no copy of
+// its own: a constant; a temporary, which nothing but its own code
+// writes; or a binding's value that no later field may assign. That
+// check is conservative: `assigns` finds any assignment, `now` or `mut`
+// argument in a later field's tree, whatever it writes. It is not
+// `lowerArgumentsAfter`'s (lower.lsc), which also copies an argument
+// that an earlier `mut` argument may change. The grow and the stores
+// write no binding. So the push holds no copy of each field across the grow's call,
+// where a field read from a loop's local took a register a call keeps
+// from the loop's own values (jsontenth profile, Nov 14: jsonTape's nine
+// fields).
+fn heldAsIs(l: Lowering, operand: codegen.Operand, ids: List<int>, i: int) -> bool:
+  if operand is codegen.Lit: return true
+  if operand >= l.slots: return true
+  let j = i.add(1, saturate)
+  while j < ids.length():
+    if assigns(l, ids.get(j) ?: -1): return false
+    now j = j.add(1, saturate)
+  true
+
+// Stores `held`, the fields of a literal of type `ty`, at `dest`: its
+// words that no 8-byte field fills, padding or a narrow field's word, are
+// zeroed, as the literal's area's were (`literalInPlace` admits only
+// whole words), and each field is stored, moving the reference it holds.
+// Nothing here can exit.
+fn storeHeldFields(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  dest: codegen.Operand
+  held: HeldFields
+):
+  words = sizeOf(facts, ty).add(7, saturate) / 8
+  mut whole: List<int> = []
+  while whole.length() < words:
+    now whole.push(0)
+  let i = 0
+  while i < held.offsets.length():
+    offset = held.offsets.get(i) ?: 0
+    at = offset / 8
+    if (
+      sizeOf(facts, held.types.get(i) ?: tyNever()) == 8
+      and offset % 8 == 0
+      and at >= 0
+      and at < whole.length()
+    ):
+      now whole[at] = 1
+    now i = i.add(1, saturate)
+  let w = 0
+  while w < words:
+    if (whole.get(w) ?: 0) == 0:
+      now l.add(codegen.Store(addr: dest, offset: w.mul(8, saturate), value: lit(0), width: 8))
+    now w = w.add(1, saturate)
+  now i = 0
+  while i < held.offsets.length():
+    field_ty = held.types.get(i) ?: tyNever()
+    width = sizeOf(facts, field_ty)
+    offset = held.offsets.get(i) ?: 0
+    if width > 0:
+      now l.add(
+        codegen.Store(addr: dest, offset: offset, value: held.values.get(i) ?: lit(0), width: width)
+      )
+    now i = i.add(1, saturate)
+
+// The push of `pushesInPlace`, with no area and no copy. The fields'
+// values are lowered first, in the literal's order and before the list
+// grows (`lowerHeldFields`). Then the list grows and the fields are
+// stored in the new slot (`storeHeldFields`). Nothing between the grow
+// and the stores can exit, so the list never holds a slot that is not
+// whole.
+fn pushStructInPlace(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  list: codegen.Operand
+  list_ty: int
+  value_id: int
+) -> null | codegen.CodegenError:
+  ty = facts.types.get(value_id) ?: tyNever()
+  held = lowerHeldFields(mut l, f, facts, value_id)!
+  slot = unshareList(mut l, facts, list, list_ty, 1, -1)
+  storeHeldFields(mut l, facts, ty, slot, held)
+  null
+
+// `return S(...)`, or a function's body ending in `S(...)`, where the
+// function returns `S` through its hidden result address (`l.sret`):
+// whether node `value_id` is a literal that `lowerNode` builds straight
+// there. Not in a generator or a block
+// call's region, whose returns go elsewhere (`returnValue`). The
+// caller's result area is fresh and nothing else holds its address, and
+// every field is read from memory before the first store
+// (`lowerHeldFields`), so a field that reads the caller's argument, as in
+// `now x = f(x)`, reads it before the result is written. A field held as
+// it is (`heldAsIs`) is a constant or a value number, a binding's or a
+// temporary's, which no store into the result area can change.
+fn returnsInPlace(l: Lowering, facts: TypeFacts, value_id: int) -> bool:
+  if l.sret < 0 or l.gen is GenState: return false
+  if regionInView(l) is RegionView: return false
+  if facts.methods.has(value_id): return false
+  literalInPlace(l, facts, l.result, value_id)
+
+// `xs.tryPush(x)`: `push`, which gives `null` and leaves the list as it
+// was where the heap refuses the list's new buffer, or where the list
+// already holds 2^31 - 1 elements, as the Rust lsc lowers `TryPush`
+// (`lsc.try_unique`). The refusal never spends the
+// heap's emergency reserve (heap.lsc, `tryGrow`). A
+// new value that the list did not take is released.
+fn listTryPush(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  ty = facts.types.get(id) ?: tyNever()
+  receiver_id = node.kids.get(0) ?: -1
+  value_id = node.kids.get(1) ?: -1
+  list_ty = facts.types.get(receiver_id) ?: tyNever()
+  list = lowerNode(mut l, f, receiver_id)!
+  let value = lowerNode(mut l, f, value_id)!
+  value_ty = facts.types.get(value_id) ?: listElementOf(facts, list_ty)
+  fresh = isFresh(l, value_id)
+  // As `listPush` reads it, for a field's list.
+  if not fresh and (l.nodes.get(receiver_id) ?: noNode()).kind == "field":
+    now value = pinned(mut l, value_id, value)
+  out = now l.value()
+  refused = now l.fresh()
+  end = now l.fresh()
+  length = now l.value()
+  now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  now l.add(codegen.Compare(dst: length, op: "<u", a: length, b: lit(2147483647)))
+  now l.add(codegen.Branch(cond: length, label: refused, when: false))
+  pushOr(mut l, facts, list, list_ty, value, value_ty, fresh, refused)!
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, nothing(), tyUnit(), ty)!))
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: refused))
+  // A new task's handle is `discardTask`'s, as after a statement whose
+  // value no code reads (lower.lsc).
+  discardTask(mut l, value_id, value)
+  if fresh: discardFresh(mut l, value_id, value)
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  now l.add(codegen.Place(label: end))
+  settle(mut l, mark, out)
+
+// Pushes `value`, of type `value_ty`, on the list of type `list_ty` whose
+// 16 bytes are at `list`: a copy in the slot that the list's copy-on-write
+// step makes (`unshareList`), which retains what it holds unless `fresh`.
+fn pushOn(
+  mut l: Lowering
+  facts: TypeFacts
+  list: codegen.Operand
+  list_ty: int
+  value: codegen.Operand
+  value_ty: int
+  fresh: bool
+) -> null | codegen.CodegenError:
+  pushOr(mut l, facts, list, list_ty, value, value_ty, fresh, -1)
+
+// `pushOn`, or, with a `refused` label, `tryPush`'s push: where the heap
+// refuses the list's new buffer (heap.lsc's `tryGrow` gives 0), it gives
+// back what `sharedBuffer` took and jumps to `refused`, the list and the
+// value as they were.
+fn pushOr(
+  mut l: Lowering
+  facts: TypeFacts
+  list: codegen.Operand
+  list_ty: int
+  value: codegen.Operand
+  value_ty: int
+  fresh: bool
+  refused: int
+) -> null | codegen.CodegenError:
+  mark = l.values
+  element = listElementOf(facts, list_ty)
+  slot = unshareList(mut l, facts, list, list_ty, 1, refused)
+  storeInto(mut l, facts, slot, 0, element, value, value_ty)!
+  // An error member boxed as its family (lower_families.lsc).
+  keepConverted(mut l, facts, fresh, slot, 0, element, value, value_ty)
+  now l.release(mark)
+  null
+
+// The copy-on-write step of a list, a `Bytes` too, which lowers as a list
+// of bytes: the one place that changes a list's buffer before a write.
+// It gives the list of type
+// `list_ty` whose 16 bytes are at `list` a buffer of its own, with room
+// for `more` more elements at its end, which its length now counts, and
+// gives the address of the first of them in a new temporary. heap.lsc's
+// `grow` keeps a buffer that the list alone holds and has room, and else
+// copies the elements to a new buffer and releases the list's reference
+// to the old one. For a push or an insert with no `refused` label, this
+// step tests that itself and calls `grow`'s rest, or for elements that
+// hold buffers the steps below, only where the buffer must change
+// (`growInLine`). A push and an insert ask for 1 more, a write over an
+// element (`ownBuffer`) for 0. With a `refused` label, `tryPush`'s,
+// the buffer comes from heap.lsc's `tryGrow`, and where the heap refuses
+// it the step jumps there with the list unchanged; with -1, from `grow`
+// (or `growRest`, `growInLine`), which stops the program where the heap
+// refuses.
+//
+// Every change that copies a shared buffer keeps one rule: whoever copies
+// elements out of a shared buffer retains what they hold before it lets
+// go of its own reference to that buffer, and never touches the buffer
+// after. For elements that hold buffers, this step reads the count with
+// an acquire load and, when another place holds the buffer, takes a
+// reference of its own to it (`sharedBuffer`), then grows, then has each
+// copied element retain what it holds (`retainCopies`), then gives its
+// reference back (`releaseShared`), as the Rust lsc's runtime does in one
+// function (runtime/sequences.lsc, `uniqueWith`); for a push or an
+// insert, on `growInLine`'s rare path alone. Elements that hold no
+// buffer have nothing to retain, and `grow`, or `growInLine` for a
+// push, reads the count with an acquire load itself. The only lowerings
+// that call `grow` (`growHelper`) are this one with `listReserve`, both
+// through `growShared`, the text buffer of `print` (lower_show.lsc,
+// `showBytes`) and a checked heap's planted bug (checked_heap.lsc,
+// `plantHeapOps`), and `tryGrow` and `growRest` this one alone, so no
+// other lowering spells the step by hand again. (A test once listed them, with the Rust lsc's parser;
+// it went with the Rust lsc.)
+fn unshareList(
+  mut l: Lowering
+  facts: TypeFacts
+  list: codegen.Operand
+  list_ty: int
+  more: int
+  refused: int
+) -> codegen.Operand:
+  slot = now l.value()
+  mark = l.values
+  element = listElementOf(facts, list_ty)
+  if refused < 0 and more > 0:
+    growInLine(mut l, facts, list, slot, element, more, kindOf(facts, list_ty) == "Bytes")
+    now l.release(mark)
+    return slot
+  growShared(mut l, facts, list, element, slot, lit(more), refused)
+  now l.release(mark)
+  slot
+
+// `unshareList`'s steps after any front: the call to heap.lsc's `grow`
+// (`tryGrow` with a `refused` label) for `more` more elements that gives
+// `slot`, and, for elements that hold buffers, the steps for a buffer
+// that may be shared around it (`sharedBuffer`, `retainCopies`,
+// `setListDrops`, `releaseShared`), in the one order the rule above sets.
+// `unshareList`, `growInLine`'s rare path and `listReserve` all take them
+// from here, so a fix to that order goes in one place. `more` is
+// a constant for a push or an insert and the program's `n` for a
+// `reserve`.
+fn growShared(
+  mut l: Lowering
+  facts: TypeFacts
+  list: codegen.Operand
+  element: int
+  slot: int
+  more: codegen.Operand
+  refused: int
+):
+  mark = l.values
+  holds = holdsBuffer(facts, element)
+  before = now l.value()
+  if holds: now l.add(codegen.Load(dst: before, addr: list, offset: 0, width: 8, signed: false))
+  shared = if holds: sharedBuffer(mut l, before) else: lit(0)
+  grow = if refused >= 0: tryGrowHelper() else: growHelper()
+  now l.add(
+    codegen.Call(
+      dst: slot
+      callee: l.helpers.add(grow, saturate)
+      args: [list, lit(sizeOf(facts, element)), more]
+    )
+  )
+  // `tryPush`: where `tryGrow` gives 0, the list is as it was; the
+  // reference `sharedBuffer` took goes back, and the code goes to
+  // `refused`.
+  if refused >= 0:
+    grown = now l.fresh()
+    now l.add(codegen.Branch(cond: slot, label: grown, when: true))
+    if holds: releaseShared(mut l, before, shared)
+    now l.add(codegen.Jump(label: refused))
+    now l.add(codegen.Place(label: grown))
+  if holds:
+    // Each element before the `more` new ones; a new buffer, as for a
+    // list that had none, gets the elements' releases.
+    retainCopies(mut l, facts, list, element, before, shared, more)
+    if not litZero(more): setListDrops(mut l, facts, list, element)
+    releaseShared(mut l, before, shared)
+  now l.release(mark)
+
+// A push's or an insert's `grow` (`unshareList`), with heap.lsc's front
+// (`growFrontOps`) in line: where the list holds its buffer's only
+// reference and the buffer has room for `more` more `element`s, the
+// list's and the buffer's lengths count them, the buffer gets the
+// elements' releases (`setDrops`, for elements that hold buffers, as
+// after every `grow`), and `slot` becomes the first one's address.
+// Anywhere else, on the rare path (`Jump.cold_next`: after the function
+// on x86_64, in line on the other targets), it calls `growRest`
+// (`growRestHelper`), the whole of `grow`, which tests the buffer again;
+// or, for elements that hold buffers, takes `unshareList`'s steps for a
+// buffer that may be shared (`growShared`). A buffer the list alone holds
+// with room is one those steps keep as it is, retaining and releasing
+// nothing, so the front changes nothing they would do.
+// The front as a call cost a call and its return per push, and every
+// value live across the push its register: jsonbench's tape loop pushed
+// 620k times, with 9 fields held across each call (jsontenth, cause 2).
+// A push of a String took about 72 instructions with all of those steps
+// in the hot path, 28 of them in `grow`, and takes 38 in line: 20
+// million pushes of "a", 240 ms then and 187 now (callgrind and timing on two PR hosts,
+// Nov 21; bench/efficiency/push_strings.lsc).
+// Now only the rare path calls, and a value live across it
+// may be reloaded there (codegen/allocate.lsc). The count is read with an
+// acquire load, as `growOps` and `sharedBuffer` read it.
+fn growInLine(
+  mut l: Lowering
+  facts: TypeFacts
+  list: codegen.Operand
+  slot: int
+  element: int
+  more: int
+  bytes_list: bool
+):
+  size = sizeOf(facts, element)
+  mark = l.values
+  slow = now l.fresh()
+  done = now l.fresh()
+  buffer = now l.value()
+  length = now l.value()
+  need = now l.value()
+  test = now l.value()
+  // A `Bytes` (`bytes_list`, known when this lowers) has an offset:
+  // its length is the low 4 bytes of its word, its elements
+  // start `offset` bytes into the buffer, the room is the capacity less
+  // the offset, and the length is stored as 4 bytes so the offset stays.
+  // A `List` is as it was.
+  offset = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: list, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Branch(cond: buffer, label: slow, when: false))
+  if bytes_list:
+    now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 4, signed: false))
+    now l.add(codegen.Load(dst: offset, addr: list, offset: 12, width: 4, signed: false))
+  else:
+    now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  now l.add(codegen.LoadAcquire(dst: test, addr: buffer, width: 8))
+  now l.add(codegen.Compare(dst: test, op: "!=", a: test, b: lit(1)))
+  now l.add(codegen.Branch(cond: test, label: slow, when: true))
+  now l.add(codegen.Arith(dst: need, op: "+", a: length, b: lit(more)))
+  // Past the longest List or `Bytes`, 2^31 - 1, the rare path stops the
+  // program (below). The length's range is 0..2147483647, and from 2^32
+  // on a `Bytes`' 4-byte length and `grow`'s 4-byte read (`growOps`) lost
+  // the count; `insert` and `reserve` already stopped there, and
+  // `tryPush` refused.
+  now l.add(codegen.Compare(dst: test, op: ">u", a: need, b: lit(2147483647)))
+  now l.add(codegen.Branch(cond: test, label: slow, when: true))
+  bytes = now l.value()
+  if bytes_list:
+    now l.add(codegen.Arith(dst: bytes, op: "+", a: need, b: offset))
+  else:
+    now l.add(codegen.Arith(dst: bytes, op: "*", a: need, b: lit(size)))
+  now l.add(codegen.Load(dst: test, addr: buffer, offset: 8, width: 8, signed: false))
+  now l.add(codegen.Compare(dst: test, op: "<u", a: test, b: bytes))
+  now l.add(codegen.Branch(cond: test, label: slow, when: true))
+  if bytes_list:
+    now l.add(codegen.Store(addr: list, offset: 8, value: need, width: 4))
+    now l.add(codegen.Store(addr: buffer, offset: 32, value: bytes, width: 8))
+  else:
+    now l.add(codegen.Store(addr: list, offset: 8, value: need, width: 8))
+    now l.add(codegen.Store(addr: buffer, offset: 32, value: need, width: 8))
+  setDrops(mut l, facts, buffer, element)
+  now l.add(codegen.Arith(dst: slot, op: "*", a: length, b: lit(size)))
+  now l.add(codegen.Arith(dst: slot, op: "+", a: slot, b: buffer))
+  if bytes_list: now l.add(codegen.Arith(dst: slot, op: "+", a: slot, b: offset))
+  now l.add(codegen.Arith(dst: slot, op: "+", a: slot, b: lit(headerBytes())))
+  now l.release(mark)
+  now l.add(codegen.Jump(label: done, cold_next: true))
+  now l.add(codegen.Place(label: slow))
+  // The rare path stops a push past the longest List or `Bytes` before it
+  // grows, with one line, as `reserve` past it stops.
+  past = now l.value()
+  now l.add(
+    codegen.Load(dst: past, addr: list, offset: 8, width: if bytes_list: 4 else: 8, signed: false)
+  )
+  now l.add(codegen.Arith(dst: past, op: "+", a: past, b: lit(more)))
+  now l.add(codegen.Compare(dst: past, op: ">u", a: past, b: lit(2147483647)))
+  stopWithLine(
+    mut l
+    past
+    if bytes_list:
+      "Bytes.push: the bytes would be longer than 2147483647 bytes"
+    else:
+      "List.push: the list would be longer than 2147483647 elements"
+  )
+  if holdsBuffer(facts, element):
+    growShared(mut l, facts, list, element, slot, lit(more), -1)
+  else:
+    now l.add(
+      codegen.Call(
+        dst: slot
+        callee: l.helpers.add(growRestHelper(), saturate)
+        args: [list, lit(size), lit(more)]
+      )
+    )
+  now l.add(codegen.Place(label: done))
+
+// Whether buffer `before`, which may be null, has another holder than the
+// list that is about to grow: then heap.lsc's `grow` copies it and leaves
+// it its elements. A buffer that the list alone holds gives its elements
+// to its copy, and releases none of them as it is freed (`growOps`). 1 or
+// 0, in a new temporary. It reads the count with an acquire load, as the
+// runtime's uniqueness tests do (runtime/sequences.lsc, `lsc.unique`), so
+// that a change in place of a buffer that another thread just let go of
+// comes after that thread's last read of it.
+//
+// A shared buffer also takes a reference for the caller here, which
+// `releaseShared` gives back once `retainCopies` has run. `grow`
+// releases the list's reference to the buffer it copies before the
+// copy's elements retain what they hold, and in a scheduled program
+// another thread can drop the buffer's last other reference in between:
+// the buffer's drops function then released elements that the copy
+// still held, unretained, and freed them. The caller's reference keeps
+// the buffer, and so its elements, until the copy has retained them. It
+// also keeps the count above 1 while `grow` reads it, so `grow` copies
+// and leaves the buffer its elements just as `retainCopies` expects; a
+// drop by another holder before `grow`'s second read used to make it
+// move the elements that the copy then retained again, which they leaked.
+fn sharedBuffer(mut l: Lowering, before: codegen.Operand) -> codegen.Operand:
+  shared = now l.value()
+  done = now l.fresh()
+  now l.add(codegen.Copy(dst: shared, src: lit(0)))
+  now l.add(codegen.Branch(cond: before, label: done, when: false))
+  now l.add(codegen.LoadAcquire(dst: shared, addr: before, width: 8))
+  now l.add(codegen.Compare(dst: shared, op: "!=", a: shared, b: lit(1)))
+  now l.add(codegen.Branch(cond: shared, label: done, when: false))
+  countBuffer(mut l, before, 1)
+  now l.add(codegen.Place(label: done))
+  shared
+
+// Gives back the reference that `sharedBuffer` took to buffer `before`
+// when `shared`, once the copy that `grow` made has retained what its
+// elements hold (`retainCopies`). If it is the last, the buffer releases
+// its elements as it is freed, as the copy now holds references of its
+// own.
+fn releaseShared(mut l: Lowering, before: codegen.Operand, shared: codegen.Operand):
+  mark = l.values
+  done = now l.fresh()
+  now l.add(codegen.Branch(cond: shared, label: done, when: false))
+  releaseBuffer(mut l, before)
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+
+// Gives `buffer`, the buffer of a list of `element`s, the release of
+// each element's references as it is freed: `drops.T` (`lowerDrops`), at
+// the header word that a free block keeps its free link in (heap.lsc,
+// `releaseOps`). The places of the program's own functions count what the
+// elements hold; a runtime unit's do not, and its lists keep theirs. A
+// list of Strings or of `Bytes`, whose elements each hold one plain
+// buffer, gets a `drops.T` that hands the buffer to heap.lsc's
+// `dropBlocks` (`lowerDrops`), which frees the elements that only it
+// holds with no call (`dropBlocksOps`).
+fn setDrops(mut l: Lowering, facts: TypeFacts, buffer: codegen.Operand, element: int):
+  if not l.frees or not holdsBuffer(facts, element): return
+  mark = l.values
+  drops = now l.value()
+  now l.add(codegen.FuncAddr(dst: drops, callee: madeFunction(mut l, "drops", element)))
+  now l.add(codegen.Store(addr: buffer, offset: 16, value: drops, width: 8))
+  now l.release(mark)
+
+// `setDrops` on the buffer of the list whose 16 bytes are at `list`, which
+// heap.lsc's `grow` just gave a buffer.
+fn setListDrops(mut l: Lowering, facts: TypeFacts, list: codegen.Operand, element: int):
+  if not l.frees or not holdsBuffer(facts, element): return
+  mark = l.values
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: list, offset: 0, width: 8, signed: false))
+  setDrops(mut l, facts, buffer, element)
+  now l.release(mark)
+
+// After heap.lsc's `grow` on the list whose 16 bytes are at `list` and
+// whose buffer was `before`: when `grow` copied the elements of a buffer
+// that another place holds (`shared`, as `sharedBuffer` gives it) to a
+// new buffer, each copy, all but the last `skip`, retains what it holds.
+fn retainCopies(
+  mut l: Lowering
+  facts: TypeFacts
+  list: codegen.Operand
+  element: int
+  before: codegen.Operand
+  shared: codegen.Operand
+  skip: codegen.Operand
+):
+  mark = l.values
+  done = now l.fresh()
+  now l.add(codegen.Branch(cond: shared, label: done, when: false))
+  after = now l.value()
+  now l.add(codegen.Load(dst: after, addr: list, offset: 0, width: 8, signed: false))
+  changed = compared(mut l, "!=", before, after)
+  now l.add(codegen.Branch(cond: changed, label: done, when: false))
+  count = now l.value()
+  now l.add(codegen.Load(dst: count, addr: list, offset: 8, width: 8, signed: false))
+  if not litZero(skip): now l.add(codegen.Arith(dst: count, op: "-", a: count, b: skip))
+  retainEach(mut l, facts, after, count, element)
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+
+// Each of the first `count` elements, of type `element`, of buffer
+// `buffer` retains what it holds.
+fn retainEach(
+  mut l: Lowering
+  facts: TypeFacts
+  buffer: codegen.Operand
+  count: codegen.Operand
+  element: int
+):
+  if not holdsBuffer(facts, element): return
+  mark = l.values
+  done = now l.fresh()
+  top = now l.fresh()
+  index = now l.value()
+  now l.add(codegen.Copy(dst: index, src: lit(0)))
+  now l.add(codegen.Place(label: top))
+  more = compared(mut l, "<u", index, count)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  countRefs(mut l, facts, elementAt(mut l, buffer, index, sizeOf(facts, element)), element, 1)
+  now l.release(index.add(1, saturate))
+  now l.add(codegen.Arith(dst: index, op: "+", a: index, b: lit(1)))
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+
+// Gives the list of type `list_ty` whose 16 bytes are at `list` a buffer
+// of its own before a write: the list's copy-on-write step, asked for no
+// more room, keeps a buffer that the list alone holds and copies another
+// (`unshareList`). Where the list has a buffer and alone holds it, the
+// write needs nothing, so that is tested in line first, with an acquire
+// load of the count as `growInLine`'s front reads it, and only a missing
+// or shared buffer takes the step, in line: codegen's jump cleanup
+// (`invertBranches`) turns the branch to it and the jump past it into one
+// branch to `done`. Moved out of line (`Jump.cold_next`, with the cleanup
+// keeping that pair) it measured slower: jsonbench 184 ms against 182 in
+// line, main 185, in one session of 15 rounds on a bench host (Nov 24). jsonbench's `jsonTape` writes its nodes and
+// frames in place about 12 times a line, each a call to heap.lsc's `grow` that found the
+// buffer the list's alone (Nov 24, 1,041,012 calls, 50.0M of 2,187M Ir).
+fn ownBuffer(mut l: Lowering, facts: TypeFacts, list: codegen.Operand, list_ty: int):
+  mark = l.values
+  slow = now l.fresh()
+  done = now l.fresh()
+  buffer = now l.value()
+  count = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: list, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Branch(cond: buffer, label: slow, when: false))
+  now l.add(codegen.LoadAcquire(dst: count, addr: buffer, width: 8))
+  now l.add(codegen.Compare(dst: count, op: "!=", a: count, b: lit(1)))
+  now l.add(codegen.Branch(cond: count, label: slow, when: true))
+  now l.add(codegen.Jump(label: done))
+  now l.add(codegen.Place(label: slow))
+  _ = unshareList(mut l, facts, list, list_ty, 0, -1)
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+
+// `xs[i]` and `b[i]`, node `id`, with `i` proven below the length: the
+// element, an aggregate copied to an area of its own, which a later write
+// of the list leaves alone; or, where it is an operand of `==` or `!=`
+// that nothing can write before the compare ends (`comparedInPlace`), or
+// the receiver of a field of a number or a bool, which is loaded at once
+// (`plainFieldRead`), the element where it lies.
+fn listIndex(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  receiver_id = node.kids.get(0) ?: -1
+  element = listElementOf(facts, facts.types.get(receiver_id) ?: tyNever())
+  operands = lowerOperands(mut l, f, [receiver_id, node.kids.get(1) ?: -1])!
+  list = operands.get(0) ?: nothing()
+  buffer = seqBufferRead(mut l, facts, facts.types.get(receiver_id) ?: tyNever(), list, receiver_id)
+  at = elementAt(mut l, buffer, operands.get(1) ?: nothing(), sizeOf(facts, element))
+  if not isAggregate(facts, element):
+    return settle(mut l, mark, loadFrom(mut l, facts, at, 0, element))
+  if comparedInPlace(l, id) or plainFieldRead(l, facts, id): return settle(mut l, mark, at)
+  copy = areaFor(mut l, facts, element)
+  storeInto(mut l, facts, copy, 0, element, at, element)!
+  settle(mut l, mark, copy)
+
+// Whether index node `id` is an operand of `==` or `!=` whose operands
+// only read (`onlyReads`): nothing then writes the list between the
+// element's read and the compare's end, so the compare reads the element
+// where it lies, with no copy. A copy is shallow, retaining nothing, so
+// it guarded only against a write of the element's own bytes. In
+// `xs[k] == ys[k]`, the two copies took a fifth of each pass
+// (bench/efficiency/small_eq.lsc, Nov 13).
+//
+// The element may also be read through a chain that ends in such an
+// operand (`readsThrough`): a field of it, its list's `length()` or
+// `get(i)`, a `?:` after such a `get`, as in
+// `xs[k].units.length() == ys[k].units.length()`: each link reads its
+// part as it lowers, before the compare's other operand runs.
+fn comparedInPlace(l: Lowering, id: int) -> bool:
+  let at = id
+  let steps = 0
+  while steps < 8:
+    parent_id = l.parents.get(at) ?: return false
+    parent = l.nodes.get(parent_id) ?: return false
+    if not parent.kids.contains(at): return false
+    if readsThrough(l, parent_id, parent, at):
+      now at = parent_id
+      now steps = steps.add(1, saturate)
+      continue
+    if parent.kind != "binary" or parent.kids.length() != 2: return false
+    if parent.text != "==" and parent.text != "!=": return false
+    for kid in parent.kids:
+      if not onlyReads(l, kid, 0, true): return false
+    return true
+  false
+
+// Whether index node `id` is the receiver of a field whose value is a
+// number or a bool (`plainValue`), as in `nodes[i].end`: the field's
+// lowering loads it from the element at once, before anything else runs,
+// so it reads the element where it lies, with no copy of the whole
+// element first (`listIndex`): a 72-byte element is otherwise zeroed in
+// an area, then copied whole, to read one word of it.
+fn plainFieldRead(l: Lowering, facts: TypeFacts, id: int) -> bool:
+  parent_id = l.parents.get(id) ?: return false
+  parent = l.nodes.get(parent_id) ?: return false
+  if parent.kind != "field" or (parent.kids.get(0) ?: -1) != id: return false
+  if l.given.has(parent_id) or l.checked.constants.has(parent_id): return false
+  plainValue(facts, facts.types.get(parent_id) ?: return false)
+
+// Whether node `id`, `node`, reads its kid `kid` and gives a part of it
+// with no call: a field of it, its `length()` or `get(i)` as a list, a
+// `?:` after it (`comparedInPlace`).
+fn readsThrough(l: Lowering, id: int, node: Node, kid: int) -> bool:
+  if (node.kids.get(0) ?: -1) != kid: return false
+  k = node.kind
+  if k == "field" or k == "coalesce": return true
+  builtinPart(l, id, node)
+
+// Whether method node `id`, `node`, is the built-in `length()` or
+// `get(i)` of a list, a String or `Bytes`, which reads its receiver and
+// runs none of the program's code: not a method the program declares
+// (`l.checked.callees`), nor an interface value's through its table, nor
+// a map's, whose keys may hash and compare by their own methods.
+fn builtinPart(l: Lowering, id: int, node: Node) -> bool:
+  if node.kind != "method" or (node.text != "length" and node.text != "get"): return false
+  if l.checked.callees.has(id): return false
+  facts = l.facts ?: return false
+  receiver = facts.types.get(node.kids.get(0) ?: -1) ?: return false
+  k = kindOf(facts, receiver)
+  k == "List" or k == "String" or k == "Bytes"
+
+// Whether node `id` only reads bindings, with no call, write or wait: a
+// literal, a name, a field, an index, or arithmetic of such; and, where
+// `parts`, a list's `length()` or `get(i)` and a `?:`, whose values may
+// be new (a `get`'s), which `branchesOnEqual` leaves to the `==` node's
+// own lowering to release. `depth` bounds the walk.
+fn onlyReads(l: Lowering, id: int, depth: int, parts: bool) -> bool:
+  if depth > 8: return false
+  node = l.nodes.get(id) ?: return false
+  k = node.kind
+  if k == "int" or k == "bool" or k == "string" or k == "name": return true
+  let reads = k == "field" or k == "index" or k == "neg" or (parts and k == "coalesce")
+  if k == "binary" and ["+", "-", "*", "==", "!=", "<", "<=", ">", ">="].contains(node.text):
+    now reads = true
+  if parts and k == "method": now reads = builtinPart(l, id, node)
+  if not reads: return false
+  for kid in node.kids:
+    if not onlyReads(l, kid, depth.add(1, saturate), parts): return false
+  true
+
+// `now xs[i] = v` and `now b[i] = v`, with the binding's list of type
+// `declared` and `i` proven below the length: a buffer of the list's own,
+// then `v` in its place, and the old element's references released.
+fn listAssign(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  declared: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  element = listElementOf(facts, declared)
+  value_id = node.kids.get(1) ?: -1
+  if assignsInPlace(l, facts, element, value_id):
+    assignStructInPlace(mut l, f, facts, id, declared, node)!
+    now l.release(mark)
+    return nothing()
+  operands = lowerOperands(mut l, f, [node.kids.get(0) ?: -1, value_id])!
+  list = l.slotOf(id)
+  ownBuffer(mut l, facts, list, declared)
+  // A sole `Bytes` with an offset is written in place at its offset; a
+  // shared one was copied to offset 0 (`ownBuffer`).
+  buffer = seqBufferOf(mut l, facts, declared, list)
+  at = elementAt(mut l, buffer, operands.get(0) ?: nothing(), sizeOf(facts, element))
+  // The old element is released once the new one holds its references,
+  // which may be the old one's.
+  releases = frees(l) and holdsBuffer(facts, element)
+  let old = 0
+  if releases:
+    now old = areaFor(mut l, facts, element)
+    now l.add(codegen.CopyBytes(to: old, from: at, bytes: lit(sizeOf(facts, element))))
+  else:
+    countRefs(mut l, facts, at, element, -1)
+  value_ty = facts.types.get(value_id) ?: element
+  value = operands.get(1) ?: nothing()
+  storeInto(mut l, facts, at, 0, element, value, value_ty)!
+  // An error member boxed as its family (lower_families.lsc).
+  keepConverted(mut l, facts, isFresh(l, value_id), at, 0, element, value, value_ty)
+  if releases: releaseRefs(mut l, facts, old, element)
+  now l.release(mark)
+  nothing()
+
+// Whether `now xs[i] = S(...)` builds its struct literal in the element's
+// slot, as a push builds one in its new slot (`pushesInPlace`): the
+// literal is one `literalInPlace` admits, and the element holds no buffer,
+// so the old element has no reference to release after the new one's
+// stores (`listAssign`'s order for an element that holds one). jsonTape's
+// close writes its node so, 9 words a container, which a temporary area
+// then copied word by word, each load waiting on the store just made
+// (perf, a bench host, Nov 24: the hottest store-to-load forwards in
+// jsonTape).
+//
+// A literal whose fields hold an assignment, a `now` or a `mut`
+// argument (`assigns`; an indexed write or a `?=` in a field's block is
+// neither, and changes no list's length) keeps the area, so that the
+// list can't change under the write, whatever the bounds prover proves:
+// today the prover refuses an index whose list a field changes ("cannot
+// prove that `ys[0]` is in bounds", assign_in_place.test.lsc), so
+// `listAssign` never sees one, and this keeps the write safe if it ever
+// does.
+fn assignsInPlace(l: Lowering, facts: TypeFacts, element: int, value_id: int) -> bool:
+  if holdsBuffer(facts, element): return false
+  if assigns(l, value_id): return false
+  literalInPlace(l, facts, element, value_id)
+
+// The write of `assignsInPlace`, with no area and no copy, in
+// `listAssign`'s order: the index, then each field's value in the
+// literal's order (`lowerHeldFields`), and only then the list's own
+// buffer (`ownBuffer`) and the slot's address, then the stores
+// (`storeHeldFields`). So no field expression runs while the slot's
+// address is held: a field that pushes to the same list or reads the
+// element being written runs before the buffer is made the list's own,
+// as it does with the area. The index is copied first, as
+// `lowerOperands` copies an operand that a later one may assign, though
+// `assignsInPlace` admits no field with an assignment, a `now` or a `mut`
+// argument.
+fn assignStructInPlace(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  declared: int
+  node: Node
+) -> null | codegen.CodegenError:
+  element = listElementOf(facts, declared)
+  value_id = node.kids.get(1) ?: -1
+  index = lowerNode(mut l, f, node.kids.get(0) ?: -1)!
+  kept = now l.value()
+  now l.add(codegen.Copy(dst: kept, src: index))
+  held = lowerHeldFields(mut l, f, facts, value_id)!
+  list = l.slotOf(id)
+  ownBuffer(mut l, facts, list, declared)
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: list, offset: 0, width: 8, signed: false))
+  at = elementAt(mut l, buffer, kept, sizeOf(facts, element))
+  storeHeldFields(mut l, facts, element, at, held)
+  null
+
+// `now xs.pop()`: the last element, or null when the list is empty. The
+// list's length drops by one, in a buffer of its own, and the element's
+// references move to the result (`makesList`).
+fn listPop(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  ty = facts.types.get(id) ?: tyNever()
+  receiver_id = node.kids.get(0) ?: -1
+  element = listElementOf(facts, facts.types.get(receiver_id) ?: tyNever())
+  list = lowerNode(mut l, f, receiver_id)!
+  out = now l.value()
+  absent = now l.fresh()
+  end = now l.fresh()
+  length = now l.value()
+  now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  now l.add(codegen.Branch(cond: length, label: absent, when: false))
+  // The element's references move to the result, so the buffer is the
+  // list's own first, as `listRemove` makes it.
+  ownBuffer(mut l, facts, list, facts.types.get(receiver_id) ?: tyNever())
+  now l.add(codegen.Arith(dst: length, op: "-", a: length, b: lit(1)))
+  now l.add(codegen.Store(addr: list, offset: 8, value: length, width: 8))
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: list, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: length, width: 8))
+  at = elementAt(mut l, buffer, length, sizeOf(facts, element))
+  now l.add(codegen.Copy(dst: out, src: elementResult(mut l, facts, at, element, ty)!))
+  now l.release(out.add(1, saturate))
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: absent))
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  now l.add(codegen.Place(label: end))
+  settle(mut l, mark, out)
+
+// `now xs.reserve(n)`: room for `n` more elements,
+// so that many pushes don't move the list. Where the list alone holds a
+// buffer with that room, or `n` is 0 or less, nothing happens. Otherwise
+// it is heap.lsc's `grow` for `n` more elements, then the list's and the
+// buffer's lengths go back to the elements it had: `grow` sizes it as for
+// a push (a shared buffer's copy keeps the old capacity where that has
+// room, else twice it or the elements needed, whichever is more, and a
+// large buffer the list alone holds moves to a quarter more), so a
+// `reserve(1)` before each push stays amortized. A list that shares its
+// buffer takes that copy now, the one its next push would have made, so
+// the copy has the room too; its elements then retain what they hold, in
+// `unshareList`'s steps (`growShared`), counted over the elements it had.
+// A list that alone held its buffer moves its elements with their drops
+// (`growOps`). Room
+// past 2^31 - 1 elements stops the program with a line that says why, as
+// `repeat` does (lower_list_reshape.lsc), since `n` may come from the
+// input. Its value is unit.
+fn listReserve(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  receiver_id = node.kids.get(0) ?: -1
+  element = listElementOf(facts, facts.types.get(receiver_id) ?: tyNever())
+  size = sizeOf(facts, element)
+  list = lowerNode(mut l, f, receiver_id)!
+  n = lowerNode(mut l, f, node.kids.get(1) ?: -1)!
+  done = now l.fresh()
+  grow = now l.fresh()
+  none = compared(mut l, "<=", n, lit(0))
+  now l.add(codegen.Branch(cond: none, label: done, when: true))
+  length = now l.value()
+  now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  // `length` is at most 2^31 - 1 and `n` is positive here, so their
+  // difference from the longest list can't wrap.
+  room = computed(mut l, "-", lit(2147483647), length)
+  past = compared(mut l, ">u", n, room)
+  stopWithLine(mut l, past, "List.reserve: the list would be longer than 2147483647 elements")
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: list, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Branch(cond: buffer, label: grow, when: false))
+  count = now l.value()
+  now l.add(codegen.LoadAcquire(dst: count, addr: buffer, width: 8))
+  shares = compared(mut l, "!=", count, lit(1))
+  now l.add(codegen.Branch(cond: shares, label: grow, when: true))
+  need = computed(mut l, "+", length, n)
+  bytes = computed(mut l, "*", need, lit(size))
+  capacity = now l.value()
+  now l.add(codegen.Load(dst: capacity, addr: buffer, offset: 8, width: 8, signed: false))
+  short = compared(mut l, "<u", capacity, bytes)
+  now l.add(codegen.Branch(cond: short, label: done, when: false))
+  now l.add(codegen.Place(label: grow))
+  // `grow` for `n` more, with the steps for a buffer that may be shared
+  // (`growShared`, whose `retainCopies` counts the elements before the
+  // `n`), then the lengths go back to the elements the list had.
+  slot = now l.value()
+  growShared(mut l, facts, list, element, slot, n, -1)
+  grown = now l.value()
+  now l.add(codegen.Load(dst: grown, addr: list, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Store(addr: list, offset: 8, value: length, width: 8))
+  now l.add(codegen.Store(addr: grown, offset: 32, value: length, width: 8))
+  now l.add(codegen.Place(label: done))
+  settle(mut l, mark, nothing())
+
+// `for x in xs: body`. The loop reads a copy of the list's 16 bytes that
+// holds a reference of its own, so a change of the list in the body
+// copies the buffer and leaves the loop's alone. `x` is each element in
+// turn: its value, or, for an aggregate, its address in the buffer, or a
+// copy of its own where the body changes one of its fields; for
+// `for k, v in pairs`, each part of the pair is. A list literal's `for`
+// item has no body: it pushes its own item on the list `into`.
+fn lowerFor(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  into: Collecting | null
+) -> codegen.Operand | codegen.CodegenError:
+  iter_id = node.kids.get(0) ?: -1
+  // The range loops (lower_ranges.lsc).
+  ranged = rangeLoopMethod(facts, id, iter_id)
+  if ranged != "": return rangeFor(mut l, f, facts, id, node, ranged, into)
+  ty = facts.types.get(iter_id) ?: tyNever()
+  k = kindOf(facts, ty)
+  if isMapKind(k): return mapFor(mut l, f, facts, id, node, into)
+  if k == "Seq" or k == "Iterator" or k == "adt": return seqFor(mut l, f, facts, id, node, into)
+  if k != "List" and k != "Bytes":
+    return codegen.CodegenError(
+      message: gapText(f'lsc has no `for` over a `${facts.env.text(ty)}` yet')
+    )
+  element = listElementOf(facts, ty)
+  mark = l.values
+  snapshot = areaFor(mut l, facts, ty)
+  source = lowerNode(mut l, f, iter_id)!
+  now l.add(codegen.CopyBytes(to: snapshot, from: source, bytes: lit(16)))
+  retained = not isFresh(l, iter_id)
+  if retained: countRefs(mut l, facts, snapshot, ty, 1)
+  // The snapshot holds a reference to the list for the loop: the loop's
+  // end releases it, and a `return` or `!` in the body releases it with
+  // the bindings (`releaseAll`, lower_frees.lsc).
+  held = l.held.length()
+  holdLoop(mut l, facts, snapshot, ty)
+  now l.release(snapshot.add(1, saturate))
+  index = now l.value()
+  now l.add(codegen.Copy(dst: index, src: lit(0)))
+  // A `Bytes` loop reads its snapshot's length and data address once, here:
+  // the snapshot holds a reference to its buffer, so neither changes while
+  // the loop runs, and the offset costs one add before the
+  // loop, not a load and an add on each pass. A `List` is as it was.
+  bytes_loop = k == "Bytes"
+  limit = if bytes_loop: seqLengthOf(mut l, facts, ty, snapshot) else: -1
+  base = if bytes_loop: seqBufferOf(mut l, facts, ty, snapshot) else: -1
+  // The temporaries above `keep` are each pass's.
+  keep = if bytes_loop: l.values else: index.add(1, saturate)
+  top = now l.fresh()
+  step = now l.fresh()
+  end = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  safePoint(mut l)
+  if bytes_loop:
+    more = now l.value()
+    now l.add(codegen.Compare(dst: more, op: "<u", a: index, b: limit))
+    now l.add(codegen.Branch(cond: more, label: end, when: false))
+  else:
+    length = seqLengthOf(mut l, facts, ty, snapshot)
+    now l.add(codegen.Compare(dst: length, op: "<u", a: index, b: length))
+    now l.add(codegen.Branch(cond: length, label: end, when: false))
+  now l.release(keep)
+  buffer = if bytes_loop: base else: seqBufferOf(mut l, facts, ty, snapshot)
+  at = elementAt(mut l, buffer, index, sizeOf(facts, element))
+  // A variable, or a pair's part, whose fields the body
+  // changes gets a copy of its own, which each pass releases
+  // (lower_moves.lsc, `bindLoopName`).
+  body_id = node.kids.get(1) ?: -1
+  second = (l.paths.get(id) ?: []).get(0) ?: ""
+  pair = (l.paths.get(id) ?: []).length() > 0
+  changed = changesFieldOf(l.nodes, l.paths, body_id, node.text)
+  mut copies: List<HeldSlot> = []
+  if not pair:
+    value = loadFrom(mut l, facts, at, 0, element)
+    copied = bindLoopName(mut l, facts, l.slotOf(id), value, element, changed)!
+    if copied: now copies.push(HeldSlot(slot: l.slotOf(id), ty: element))
+  else:
+    // `for k, v in pairs`: each part of the pair, in its slot.
+    shape = facts.shapes.get(element) ?: return codegen.missing("the layout of a pair")
+    second_changed = changesFieldOf(l.nodes, l.paths, body_id, second)
+    let i = 0
+    for part in shape.types:
+      offset = shape.offsets.get(i) ?: 0
+      slot = l.slotOf(id).add(i, saturate)
+      part_changed = if i == 0: changed else: second_changed
+      value = loadFrom(mut l, facts, at, offset, part)
+      copied = bindLoopName(mut l, facts, slot, value, part, part_changed)!
+      if copied: now copies.push(HeldSlot(slot: slot, ty: part))
+      now i = i.add(1, saturate)
+  now l.release(keep)
+  inner = Frame(
+    top: step
+    end: end
+    held: l.held.length()
+    pins: l.pins.length()
+    task_scopes: l.task_scopes.length()
+    facts: l.facts
+  )
+  // The copies are held after `inner.held`, so `break` and `continue`
+  // release them (`leaveLoop`), and so does the end of each pass, here.
+  for c in copies:
+    holdLoop(mut l, facts, c.slot, c.ty)
+  loopBody(mut l, inner, facts, body_id, into)!
+  now l.release(keep)
+  if copies.length() > 0: releaseLoopCopies(mut l, facts, inner.held)
+  now l.add(codegen.Place(label: step))
+  now l.add(codegen.Arith(dst: index, op: "+", a: index, b: lit(1)))
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: end))
+  if l.frees:
+    releaseRefs(mut l, facts, snapshot, ty)
+    now l.held = l.held.slice(0, held) ?: []
+  elif retained:
+    countRefs(mut l, facts, snapshot, ty, -1)
+  now l.release(mark)
+  nothing()
+
+// A loop's body, or, for a list literal's `for` item, its item pushed on
+// the list `into`.
+fn loopBody(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  body: int
+  into: Collecting | null
+) -> null | codegen.CodegenError:
+  if into is Collecting: return collectItem(mut l, f, facts, into, body)
+  // S2-18: a pass whose body takes a permit gives it back as it
+  // ends (lower_select.lsc, `permitPass`).
+  pass_mark = permitPass(mut l, f, body)
+  value = lowerNode(mut l, f, body)!
+  discardTask(mut l, body, value)
+  discardFresh(mut l, body, value)
+  permitPassOver(mut l, f, pass_mark)
+  null
+
+// `ty` without `null`: the one member of a union that is not `null`, or
+// `ty` itself when it is not a union.
+fn nonNull(env: Env, ty: int) -> int:
+  if env.info(ty).kind != "union": return ty
+  for part in env.parts(ty):
+    if env.info(part.ty).kind != "null": return part.ty
+  tyNever()
+
+// Binds the value `value` of type `ty` to the binding in `slot`: a copy of
+// an aggregate's bytes in an area of the binding's own, which retains
+// what they hold unless the value is new.
+fn bindValue(
+  mut l: Lowering
+  facts: TypeFacts
+  slot: int
+  value: codegen.Operand
+  ty: int
+  fresh: bool
+) -> null | codegen.CodegenError:
+  if not isAggregate(facts, ty):
+    now l.add(codegen.Copy(dst: slot, src: value))
+    return null
+  area(mut l, slot, sizeOf(facts, ty))
+  storeInto(mut l, facts, slot, 0, ty, value, ty)!
+  if not fresh: countRefs(mut l, facts, slot, ty, 1)
+  null
+
+// `bindValue` for a binding of a `:=` head: a map, a key or a handle,
+// which is its slot, takes a reference of its own too, unless the value
+// is new, as an aggregate's copy does, so it outlives the place it came
+// from. `holdHeads` (lower_frees.lsc) holds the slot, so the
+// `if`, the pipe-case `if` (lower_typed.lsc, `lowerPipeIf`), the `while`
+// or the collection `if` releases it, or, where that `if`'s value may be
+// the binding's, the value keeps the reference, as an aggregate's.
+fn bindHead(
+  mut l: Lowering
+  facts: TypeFacts
+  slot: int
+  value: codegen.Operand
+  ty: int
+  fresh: bool
+) -> null | codegen.CodegenError:
+  bindValue(mut l, facts, slot, value, ty, fresh)!
+  if l.frees and not fresh and selfCounted(facts, ty): countSelf(mut l, facts, slot, ty, 1)
+  null
+
+// A copy of elements `from` on of the list at `list`, whose length is
+// `length`, in a new buffer; a new temporary that holds its 16 bytes'
+// address. Each copy retains what it holds.
+fn listTail(
+  mut l: Lowering
+  facts: TypeFacts
+  list: codegen.Operand
+  length: codegen.Operand
+  from: int
+  ty: int
+) -> int:
+  element = listElementOf(facts, ty)
+  size = sizeOf(facts, element)
+  v = areaFor(mut l, facts, ty)
+  count = temp(mut l, "-", length, lit(from))
+  bytes = temp(mut l, "*", count, lit(size))
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [bytes])
+  )
+  old = now l.value()
+  now l.add(codegen.Load(dst: old, addr: list, offset: 0, width: 8, signed: false))
+  source = elementAt(mut l, old, lit(from), size)
+  target = temp(mut l, "+", buffer, lit(headerBytes()))
+  now l.add(codegen.CopyBytes(to: target, from: source, bytes: bytes))
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: count, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 8, value: count, width: 8))
+  if holdsBuffer(facts, element):
+    top = now l.fresh()
+    done = now l.fresh()
+    index = now l.value()
+    now l.add(codegen.Copy(dst: index, src: lit(0)))
+    now l.add(codegen.Place(label: top))
+    more = compared(mut l, "<u", index, count)
+    now l.add(codegen.Branch(cond: more, label: done, when: false))
+    countRefs(mut l, facts, elementAt(mut l, buffer, index, size), element, 1)
+    now l.release(index.add(1, saturate))
+    now l.add(codegen.Arith(dst: index, op: "+", a: index, b: lit(1)))
+    now l.add(codegen.Jump(label: top))
+    now l.add(codegen.Place(label: done))
+    setDrops(mut l, facts, buffer, element)
+  now l.release(v.add(1, saturate))
+  v
+
+// `name := value`, `{a, b} := value` and `[a, b, ...rest] := value`, in
+// an `if` or `while` head: the condition that the binding took, as a
+// bool. A name takes the value as it is, `null` and all, and holds when
+// it is not `null`, or is the value when its type has no `null`. A
+// pattern holds when the value is not `null` and, for a list, has an
+// element for each name before the rest; the rest is a copy of the
+// others.
+fn lowerWalrus(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  value_id = node.kids.get(0) ?: -1
+  original = facts.types.get(value_id) ?: tyNever()
+  first = l.slotOf(id)
+  names = l.paths.get(id) ?: []
+  null_tag = memberIndex(facts, original, tyNull())
+  if node.text == "name":
+    value = lowerNode(mut l, f, value_id)!
+    bindHead(mut l, facts, first, value, original, isFresh(l, value_id))!
+    now l.release(mark)
+    if kindOf(facts, original) != "union" or null_tag < 0: return first
+    held = tagOf(mut l, first)
+    now l.add(codegen.Compare(dst: held, op: "!=", a: held, b: lit(null_tag)))
+    return held
+  inner = nonNull(facts.env, original)
+  success = now l.value()
+  now l.add(codegen.Copy(dst: success, src: lit(0)))
+  end = now l.fresh()
+  let value = lowerNode(mut l, f, value_id)!
+  if kindOf(facts, original) == "union":
+    if null_tag >= 0:
+      tag = tagOf(mut l, value)
+      now l.add(codegen.Compare(dst: tag, op: "==", a: tag, b: lit(null_tag)))
+      now l.add(codegen.Branch(cond: tag, label: end, when: true))
+    now value = loadFrom(mut l, facts, value, 8, inner)
+  let i = 0
+  if node.text == "fields":
+    shape = facts.shapes.get(inner) ?: return codegen.missing("the layout of a `:=` pattern")
+    for name in names:
+      let found = 0
+      for field in shape.names:
+        if field == name: break
+        now found = found.add(1, saturate)
+      ty = shape.types.get(found) ?: tyNever()
+      at = loadFrom(mut l, facts, value, shape.offsets.get(found) ?: 0, ty)
+      bindHead(mut l, facts, first.add(i, saturate), at, ty, false)!
+      now i = i.add(1, saturate)
+  else:
+    rest = node.text == "items-rest"
+    items = if rest: names.length().sub(1, saturate) else: names.length()
+    element = listElementOf(facts, inner)
+    size = sizeOf(facts, element)
+    length = now l.value()
+    now l.add(codegen.Load(dst: length, addr: value, offset: 8, width: 8, signed: false))
+    enough = compared(mut l, ">=u", length, lit(items))
+    now l.add(codegen.Branch(cond: enough, label: end, when: false))
+    buffer = now l.value()
+    now l.add(codegen.Load(dst: buffer, addr: value, offset: 0, width: 8, signed: false))
+    while i < items:
+      at = loadFrom(
+        mut l
+        facts
+        buffer
+        headerBytes().add(i.mul(size, saturate), saturate)
+        element
+      )
+      bindHead(mut l, facts, first.add(i, saturate), at, element, false)!
+      now i = i.add(1, saturate)
+    if rest:
+      tail = listTail(mut l, facts, value, length, items, inner)
+      bindValue(mut l, facts, first.add(items, saturate), tail, inner, true)!
+  now l.add(codegen.Copy(dst: success, src: lit(1)))
+  now l.add(codegen.Place(label: end))
+  now l.release(success.add(1, saturate))
+  success

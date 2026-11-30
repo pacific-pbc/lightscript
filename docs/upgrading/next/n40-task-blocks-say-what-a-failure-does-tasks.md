@@ -32,7 +32,7 @@ pr: lsc/loud-changes
 
    ```
    error: `await:` is now `tasks.all:` or `tasks.settle:`, which say what a failure does to the block's other tasks: run `lsc migrate` to rewrite code written for an older lsc
-     help: `tasks.settle:` lets every task end before a `!` leaves the block, as `await:` did in the 2026-11 release; `tasks.all:` asks the others to stop once a `!` leaves it or a `task f(x)!` fails. `lsc migrate` writes `tasks.settle:` where a `!` can leave the block, else `tasks.all:`, and moves a loop's header into the block
+     help: `tasks.settle:` lets every task end before a `!` leaves the block, as `await:` did in the 2026-11 release; `tasks.all:` asks the others to stop once a `!` leaves it or a `task f(x)!` fails. lsc-89a37e35's `lsc migrate` wrote `tasks.settle:` where a `!` can leave the block, else `tasks.all:`, and moved a loop's header into the block
    ```
 
    1. `await {`, M18's `tasks:` and `tasks {` get the same error.
@@ -53,23 +53,24 @@ pr: lsc/loud-changes
       reserved, so a name may be spelt `with` again. A group name other
       than `all` or `settle` is "`tasks.any` is not a task group".
 3. Who it hits.
-   1. Project F: 12 task blocks, 1 of them an `await for`.
-      None has a `!` that can leave it, so `lsc migrate` writes
+   1. Project F: 12 task blocks, 1 of them an `await for`. None has a
+      `!` that can leave it, so lsc-89a37e35's `lsc migrate` writes
       `tasks.all:` for each, which waits as the release did. Two files
       use `with` as a name: `tools/ci-run/lib.lsc` (a local, on 3 lines)
       and its gate tool's `tests/checks.lsc` (a local, on 2 lines). The
       struct field `with:` in `tools/ci-run/lib.lsc` stays.
-   2. Project Q: 11 task blocks, 10 of them in its app's tests
-      with a `!` that can leave the block (N1, point 1.2), for which
-      `lsc migrate` writes `tasks.settle:`, and one with `tasks.all:`.
+   2. Project Q: 11 task blocks, 10 of them in its app's tests with
+      a `!` that can leave the block (N1, point 1.2), for which
+      lsc-89a37e35's `lsc migrate` writes `tasks.settle:`, and one
+      with `tasks.all:`.
    3. The CI host's RC2 copies: project N 3 blocks, project S 1, project E 4 `await
       for` loops. Project P, project C, project Z and project T have none.
-4. What to do. Run `lsc migrate` (`--from 2026-11`, or the lsc the
-   code was written for, where the project has no `lightscript.migrated`).
-   Its `task-groups` rule writes `tasks.settle:` for a block where a
-   `!` can leave it (in its header, its body or a nested block) and no
-   `task f(x)!` statement was written for the stops; else
-   `tasks.all:`. Both keep the 2026-11 release's behaviour for code
+4. What to do. Run lsc-89a37e35's `lsc migrate` (`--from 2026-11`, or the
+   lsc the code was written for, where the project has no
+   `lightscript.migrated`). Its `task-groups` rule writes `tasks.settle:`
+   for a block where a `!` can leave it (in its header, its body or a
+   nested block) and no `task f(x)!` statement was written for the stops;
+   else `tasks.all:`. Both keep the 2026-11 release's behaviour for code
    written for it. It moves a loop's header into the block, one level
    in with its body (a multiline string moves whole, so its value
    stays). Where a task must stop on a failure, change `settle` to `all`
@@ -77,8 +78,9 @@ pr: lsc/loud-changes
    which group it means is a guess, and says to run `lsc migrate`; it
    does drop the `with` of N40's first spelling and move a group's loop
    into its block (`task-group-call`), which have one answer.
-   1. `lsc migrate --wait-on-error` still rewrites a `!` that leaves a
-      `tasks.all:` block as a test that returns after the block's
-      waits (N1, point 1.3); `tasks.settle:`, which plain `lsc
-      migrate` writes, does the same with less change, and is the one to
-      use for code written for the release.
+   1. lsc-89a37e35's `lsc migrate --wait-on-error` still rewrites a `!`
+      that leaves a `tasks.all:` block as a test that returns after the
+      block's waits (N1, point 1.3); `tasks.settle:`, which
+      lsc-89a37e35's plain `lsc migrate` writes, does the same with
+      less change, and is the one to use for code written for the
+      release.

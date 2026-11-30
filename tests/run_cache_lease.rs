@@ -1,12 +1,12 @@
 //! The run cache's reader leases and their backstop, end to end through
 //! `lsc run` and `lsc test` (the run cache design, Option 2
 //! with Option 3a as its backstop; its "Tests first", items 1.6, 2 and 3).
-//! compiler/lsc2/run_lease.test.lsc holds each step of the protocol in a
+//! compiler/lsc/run_lease.test.lsc holds each step of the protocol in a
 //! fixed order on real files; these hold the commands to it, with a second
 //! process as the second actor.
 //!
 //! The order is fixed, never timed. `lsc run` prints a kept entry's
-//! warnings after its check and before its start (compiler/lsc2/run.lsc,
+//! warnings after its check and before its start (compiler/lsc/run.lsc,
 //! `runTool`), each with one blocking write(2) (runtime/print.lsc). So a
 //! kept entry whose meta file holds a marker and then far more warnings
 //! than a pipe holds stops `lsc run` there: the test reads standard error
@@ -78,7 +78,7 @@ fn shown(out: &Output) -> String {
 }
 
 /// The keys of the run cache's kept programs: its folders named by a key,
-/// `<key>/<name>` (compiler/lsc2/run.lsc, `runEntryPath`), each with the
+/// `<key>/<name>` (compiler/lsc/run.lsc, `runEntryPath`), each with the
 /// names of the programs in it.
 fn kept(dir: &Path) -> Vec<(String, Vec<String>)> {
     let mut found = Vec::new();
@@ -115,7 +115,7 @@ fn key_of(dir: &Path, name: &str) -> String {
 
 /// The meta file of `key`'s entry: line 1 the cache's version, line 2 the
 /// program's identity, then each warning ended by a NUL
-/// (compiler/lsc2/cache.lsc). Its warnings become `MARKER` and then 512
+/// (compiler/lsc/cache.lsc). Its warnings become `MARKER` and then 512
 /// lines of 1,023 bytes, far more than a pipe holds (64 KiB on Linux), so
 /// `lsc run`'s hit stops on its standard error after the marker. It is
 /// written under another name and moved over, as the cache moves a meta
@@ -181,7 +181,7 @@ fn padded_entry(dir: &Path) -> String {
 }
 
 /// The phrase `lsc run` and `lsc test` say of a kept program gone before it
-/// started (compiler/lsc2/run.lsc, `keptRemoved`), whose last words tools
+/// started (compiler/lsc/run.lsc, `keptRemoved`), whose last words tools
 /// match.
 const GONE: &str = "was removed before it started";
 
@@ -279,7 +279,7 @@ fn a_lease_refused_at_the_check_and_the_install_is_a_miss_that_never_waits() {
 /// reads each variable as `env.getRaw(name)?.textLossy()`, which
 /// an lsc whose `env.get` can give an `IoError` (main since 8accceff)
 /// compiles, and one whose can't; `env.get` with `is String` alone no
-/// longer checks (compiler/lsc2/typer_env_gets.lsc).
+/// longer checks (compiler/lsc/typer_env_gets.lsc).
 const PRUNING_TEST: &str = "fn main[env, proc]() -> int in 0..255:
   lsc = env.getRaw(\"LEASE_LSC\")?.textLossy()
   b = env.getRaw(\"LEASE_B\")?.textLossy()
@@ -506,7 +506,7 @@ fn a_hit_in_a_run_cache_that_cannot_be_written_runs_unleased() {
 /// A test that runs as a kept program a prune removed before the shell
 /// could start it, as `lsc test` sees one: it removes its own program,
 /// `LEASE_PROGRAM`, says what dash says of a program it found no file for,
-/// and exits 127 (compiler/lsc2/tester.lsc, `keptUnstarted`). Each run
+/// and exits 127 (compiler/lsc/tester.lsc, `keptUnstarted`). Each run
 /// adds a line to `LEASE_RUNS`. `LEASE_MODE` says when: `pass` never,
 /// `lose once` on its first run, and `lose` on every run. It reads each
 /// variable as `PRUNING_TEST` does.

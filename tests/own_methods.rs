@@ -1,4 +1,4 @@
-//! The CEO's Q3 (option 3D) for the programs main's ruling 1 kept: a
+//! The maintainers' Q3 (option 3D) for the programs main's ruling 1 kept: a
 //! built-in method always wins over the program's own function of its
 //! name (src/check/own_methods.rs). A method call `x.name(...)` that
 //! called the program's own function `name`, which takes `x` first, as it

@@ -114,9 +114,9 @@ lsc --help                # list all commands and flags
 Building `lsc` from this checkout uses an existing `lsc` release as `<seed>`. The release named in `release-hashes/bootstrap.pin` is the seed the project keeps able to build this checkout, and a recent release usually works too.
 
 ```sh
-<seed> build compiler/lsc2 -o stage1
+<seed> build compiler/lsc -o stage1
 ./stage1 --write-home --commit $(git rev-parse HEAD) -o home
-./stage1 build --home home compiler/lsc2 -o lsc
+./stage1 build --home home compiler/lsc -o lsc
 ./lsc --version     # lsc <the commit>
 ```
 

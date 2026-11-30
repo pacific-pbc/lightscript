@@ -817,7 +817,7 @@ fn a_root_folder_named_by_absolute_path_shows_real_paths() {
 /// A folder above that holds several programs, as an app's folder holds
 /// 31 programs: `lsc check app/` would fail (a name defined
 /// twice), so the help names the program there that imports the module
-/// the file is in (compiler/lsc2/modules.lsc, `nearProgram`;
+/// the file is in (compiler/lsc/modules.lsc, `nearProgram`;
 /// the maintainers' tooling survey, Nov 23: an app host file's `import
 /// model` was the commonest site).
 #[test]

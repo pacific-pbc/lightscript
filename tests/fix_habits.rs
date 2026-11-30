@@ -1,5 +1,5 @@
 //! `lsc fix`'s rewrites of five habits from other languages
-//! (compiler/lsc2/fix_habits.lsc): `error struct E` with no body,
+//! (compiler/lsc/fix_habits.lsc): `error struct E` with no body,
 //! `let (a, b) = t`, `return error E(...)`, `let x: T` with no value, and
 //! `import lsc/log` in a file that reads only the `log` capability. Each
 //! error promises the edit, `lsc fix` makes it under its rule, and the

@@ -26,7 +26,7 @@ pr: 2189
    source text: a reader cannot see it, so write it as `\u{1b}`".
 3. Who it hits. At the checkouts of Nov 7, no `.lsc` file in three
    downstream projects (351, 491 and 103 files) holds one. In this repo,
-   a comment in compiler/lsc2/js.lsc, three test programs and the
+   a comment in compiler/lsc/js.lsc, three test programs and the
    programs a few tests write did.
 4. What to do. Run `lsc fix` (rule `source-control-characters`). It
    writes each one's escape, as `lsc fmt` writes it, so every value

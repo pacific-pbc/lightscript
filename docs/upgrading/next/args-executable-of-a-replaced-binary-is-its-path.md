@@ -29,9 +29,9 @@ pr: 34489
    file at that path, or hashes it as its own, now reads the new file's.
    In this repo, of the 72 files that call it (the test corpus aside): lsc2
    keeps no build cache identity for a replaced file
-   (compiler/lsc2/build_cache.lsc, `ownIdentity`) and, as a client, starts
-   no server of the new lsc (compiler/lsc2/server.lsc), each by reading
-   /proc/self/exe for the suffix itself (compiler/lsc2/home.lsc,
+   (compiler/lsc/build_cache.lsc, `ownIdentity`) and, as a client, starts
+   no server of the new lsc (compiler/lsc/server.lsc), each by reading
+   /proc/self/exe for the suffix itself (compiler/lsc/home.lsc,
    `ownFileReplaced`), as they did with the `null`; tools that start
    themselves again (a carried or seeded upload, a nested start, the
    benchmark and kill-test jobs) now start the file at their path;

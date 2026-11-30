@@ -1,4 +1,4 @@
-//! `lsc fix`'s `foreign-method-names` rule (compiler/lsc2/
+//! `lsc fix`'s `foreign-method-names` rule (compiler/lsc/
 //! fix_foreign_methods.lsc; tooling survey of Nov 21 2026, item 7): a
 //! method a model writes from JavaScript or Python, on a built-in
 //! receiver, is written as LightScript's, and the program then checks and

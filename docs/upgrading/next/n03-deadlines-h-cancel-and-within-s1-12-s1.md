@@ -21,8 +21,10 @@ pr: lsc/waits-cancel-3
       `cancel` or `stop` still works, and so does a function of your own
       named `stop` called with method syntax on a task. Beside
       `fn cancel(h: Task<int>)`, `h.cancel()` is an error, since the
-      task's own `cancel` wins (docs/upgrading/next/builtin-methods-win.md), and `lsc migrate` writes
-      `cancel(h).await`, which calls yours as the release did
+      task's own `cancel` wins
+      (docs/upgrading/next/builtin-methods-win.md), and
+      lsc-89a37e35's `lsc migrate` writes `cancel(h).await`, which
+      calls yours as the release did
       (tests/cancellation/own_names.lsc, native and node).
    2. `ch.receive(5)`, and a `timeout_ms:` label on a method of your own,
       are errors, as they were.

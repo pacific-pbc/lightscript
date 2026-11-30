@@ -1,4 +1,4 @@
-//! `lsc fix --fluent` (compiler/lsc2/fix_fluent.lsc and fix_fluent_rules.lsc): the opt-in
+//! `lsc fix --fluent` (compiler/lsc/fix_fluent.lsc and fix_fluent_rules.lsc): the opt-in
 //! rewrites of hand-written loops onto `flatMap`, `map`, `minBy` and
 //! `maxBy`.
 //!

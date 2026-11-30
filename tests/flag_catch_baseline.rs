@@ -1,4 +1,4 @@
-//! The flag-catch check (compiler/lsc2/flag_catch.lsc): a `catch` after one of lsc/flags' own
+//! The flag-catch check (compiler/lsc/flag_catch.lsc): a `catch` after one of lsc/flags' own
 //! getters is an error of `lsc check` and `lsc build` unless
 //! `LSC_FLAG_CATCH=off`, counted per file in `lsc-baselines.txt` as
 //! hand-json is. Its sites come from the type-check, so `lsc fix

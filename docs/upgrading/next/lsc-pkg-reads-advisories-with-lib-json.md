@@ -8,7 +8,7 @@ pr: 8120
 
 1. What changed. The OSV advisories that `lsc pkg` reads (`pkg_osv.lsc`)
    are parsed with `json.parseStrict` instead of the hand-written strict
-   parser in compiler/lsc2's `pkg_json.lsc`, which is gone; the file
+   parser in compiler/lsc's `pkg_json.lsc`, which is gone; the file
    keeps the limits and turns lib/json's document into its values. Input
    over 1 MiB, nesting deeper than 64 and a member name given twice are
    refused as before.
@@ -29,7 +29,7 @@ pr: 8120
    at the name's first byte (byte 7, not 10, in `{"a":1,"a":2}`), `a
    lone surrogate` is `high surrogate needs a low surrogate`, `lone low
    surrogate` or `expected a low surrogate`, and so on
-   (compiler/lsc2/pkg_json.test.lsc lists each).
+   (compiler/lsc/pkg_json.test.lsc lists each).
 3. Who it hits. A script that matches the words of `lsc pkg`'s refusal
    of a broken advisory. None is known in this repo or its consumers.
 4. What to do. Match the new words, or only `invalid JSON at byte`.

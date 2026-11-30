@@ -3,8 +3,8 @@
 //! repaired: why`, the run exits 1, and no help promises an edit that does
 //! not place. A later fix places the `catch` whose fallback is on the next line,
 //! the one construct that was known not to place, so those cases drive a
-//! test seam and live in compiler/lsc2/fix_unplaced.test.lsc (`lsc test
-//! compiler/lsc2`). The seam is a parameter of `fixTool` that `main.lsc`
+//! test seam and live in compiler/lsc/fix_unplaced.test.lsc (`lsc test
+//! compiler/lsc`). The seam is a parameter of `fixTool` that `main.lsc`
 //! never passes, so what is tested here is the release binary: it places
 //! every site it can, and no input of the command line marks one
 //! unplaceable.

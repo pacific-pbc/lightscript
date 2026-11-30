@@ -967,7 +967,7 @@ fn renames_another_modules_type_argument() {
 /// whose name is not UTF-8, which lsc2 would read as U+FFFD, and that
 /// folder itself as the source. lsc rewrites a stand-aside as its error
 /// only where `LSC_TEST_COMPILER` and `LSC_COMPILER` are unset
-/// (compiler/lsc2/front.lsc, `asideIsError`), so this test unsets them.
+/// (compiler/lsc/front.lsc, `asideIsError`), so this test unsets them.
 #[cfg(unix)]
 #[test]
 fn a_later_sources_stand_aside_names_that_source() {

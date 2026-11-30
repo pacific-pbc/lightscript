@@ -134,7 +134,7 @@ fn poisoned(script: &Path) -> PathBuf {
 /// at the library and locked there, as tests/lib_browser.rs does.
 /// lib/ui/tests has its own package.lsc, so it is a package of its own,
 /// which `lsc pkg lock` leaves out of lsc/ui's hash: a change under
-/// lib/ui/tests alone changes neither compiler/lsc2/carried.lsc nor the
+/// lib/ui/tests alone changes neither compiler/lsc/carried.lsc nor the
 /// package locks. Native must print each group's line, and node's standard
 /// output must be native's byte for byte, plain and poisoned.
 #[test]
@@ -664,7 +664,7 @@ fn main() -> int:
 /// private types, so it runs inside a copy of lib/ui. Its package.lsc
 /// grants nothing more: a test build's runner holds `log` and `args` as
 /// the compiler's code, which needs no line in package.lsc
-/// (compiler/lsc2/packages.lsc), and these tests ask for no capability.
+/// (compiler/lsc/packages.lsc), and these tests ask for no capability.
 #[test]
 fn lsc_ui_html_checks_again_what_a_render_passed() {
     let directory = scratch("inside");
@@ -869,8 +869,7 @@ fn js_names(source: &str, constant: &str) -> std::collections::BTreeSet<String> 
 #[test]
 fn the_membrane_reads_autocomplete_by_check_lsc_s_grammar() {
     let check = std::fs::read_to_string(root().join("lib/ui/check.lsc")).unwrap();
-    let membrane =
-        std::fs::read_to_string(root().join("compiler/lsc2/carried/jsgen-runtime-dom.js")).unwrap();
+    let membrane = std::fs::read_to_string(root().join("compiler/lsc/carried/jsgen-runtime-dom.js")).unwrap();
     assert_eq!(
         lsc_list(&check, "autofillField"),
         js_names(&membrane, "$mAutofillFields"),

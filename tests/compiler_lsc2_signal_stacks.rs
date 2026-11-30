@@ -9,7 +9,7 @@
 //!
 //! The program's `mem.stackBudget()` runs a probe in its place (`PROBE`),
 //! added to a copy of runtime/tasks.lsc in an lsc2 home of this test's
-//! own, from which lsc2 reads the runtime's units (compiler/lsc2/home.lsc).
+//! own, from which lsc2 reads the runtime's units (compiler/lsc/home.lsc).
 //! On the running task's segment the probe sets a handler for SIGUSR1
 //! through the system unit's rt_sigaction, fills the segment's free bytes
 //! with a pattern, and sends the signal to its own thread with the stack

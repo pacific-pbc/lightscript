@@ -1,4 +1,4 @@
-//! Computed constants (compute-once; on by default), in lsc2 (compiler/lsc2): the programs of
+//! Computed constants (compute-once; on by default), in lsc2 (compiler/lsc): the programs of
 //! tests/computed_const/, which tests/computed_const.rs runs with the lsc
 //! under test, run with the shared lsc2 and give the text they expect.
 //!
@@ -17,7 +17,7 @@
 //!    which runs natively only), and part 2's `first-reads.lsc` and
 //!    `kept-shapes.lsc` check 48 tasks that read a constant first at once
 //!    and copies of reads changed in each place that holds one
-//!    (compiler/lsc2/lower_constants.lsc).
+//!    (compiler/lsc/lower_constants.lsc).
 //!    `kept-words.lsc` reads constants whose slot holds no buffer: an
 //!    `int`, a `float64`, a `bool` and a struct of words.
 //! 6. Natively, the kept value's buffers are static, deep
@@ -261,7 +261,7 @@ fn node_works_out_each_constant_once() {
 }
 
 /// Part 5: natively, each computed constant's value runs once, at its
-/// first read (compiler/lsc2/lower_constants.lsc), as tests/computed_const.rs's
+/// first read (compiler/lsc/lower_constants.lsc), as tests/computed_const.rs's
 /// test of the same name checks for the lsc under test. native/kept-once.lsc holds
 /// 64 more reads of a 4 MiB constant and prints whether `mem.taken()` grew
 /// by less than the value's 4 MiB, which even one more run of the value
@@ -284,7 +284,7 @@ fn native_works_out_each_constant_once() {
 }
 
 /// Part 6: natively, a kept value's buffers are static, never freed or
-/// given out again (compiler/lsc2/lower_constants.lsc, `lowerStaticMark`),
+/// given out again (compiler/lsc/lower_constants.lsc, `lowerStaticMark`),
 /// as tests/computed_const.rs's test of the same name checks for the lsc
 /// under test. native/kept-static.lsc reads a kept value 10,000 times between
 /// rounds of churn and prints whether each run of reads left `mem.taken()`

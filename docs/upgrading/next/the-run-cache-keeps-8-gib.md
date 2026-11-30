@@ -10,7 +10,7 @@ From an interim change, until lsc reads the free disk.
 
 1. What changed. `lsc run` and `lsc test` keep their programs in
    `lsc/run/` under `${XDG_CACHE_HOME:-$HOME/.cache}` up to 8 GiB by
-   default, where lsc2 kept 1 GiB (compiler/lsc2/run.lsc,
+   default, where lsc2 kept 1 GiB (compiler/lsc/run.lsc,
    `runCacheDefaultBytes`). `LSC_RUN_CACHE_MAX_BYTES`, a whole number of
    bytes, still sets it. The build cache, `lsc/build/`, keeps 1 GiB, and
    `LSC_BUILD_CACHE_MAX_BYTES`, else `LSC_RUN_CACHE_MAX_BYTES`, still

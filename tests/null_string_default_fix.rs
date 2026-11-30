@@ -1,4 +1,4 @@
-//! `lsc fix`'s `null-string-default` rule (compiler/lsc2/fix_str_null.lsc):
+//! `lsc fix`'s `null-string-default` rule (compiler/lsc/fix_str_null.lsc):
 //! a binding of `s.slice(n)` or of the last or first piece of `s.split(sep)`
 //! is a `str | null` here and a string in Python and JavaScript, so the
 //! first method call on it is "unknown method `length` for `str | null`".

@@ -145,9 +145,10 @@ R6) holds on the private network.
       which runs as its own user and passes lsc only the credential's
       path. Since Nov 28 the key is also held in the team's password
       vault, which the seal reads from; the vault items stay, and the
-      host copy is the second working copy. Once sealed, the registry host's
-      copy stays as the fallback and is not deleted, and that host, the
-      vault and the host are the key's whole custody. Removing the vault
+      host copy is the second working copy. Once sealed, the key-generation host's
+      copy stays as the fallback and is not deleted, and the
+      key-generation host, the vault and the publish host are the key's
+      whole custody. Removing the vault
       items, like any secret delete, waits for approval first.
 
 ## Tests

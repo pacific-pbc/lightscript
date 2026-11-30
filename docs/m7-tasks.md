@@ -101,11 +101,11 @@ fn main[net, clock, task, log]() -> null | IoError:
    3. `h.stop()`, `h.abort()`, `h.kill()`, `h.terminate()` and
       `h.interrupt()` are unknown methods whose help names `h.cancel()`.
    4. A task's `cancel` is a built-in method, so it wins over a program's
-      own function of its name: beside a
-      `fn cancel(h: Task<int>)` in scope, `h.cancel()` is an error, and
-      `lsc migrate` writes `cancel(h)`, which calls yours as the 2026-11
-      release did. A task has no `stop`, so beside a
-      `fn stop(h: Task<int>)`, `h.stop()` calls it. lsc2 does the same
+      own function of its name: beside a `fn cancel(h: Task<int>)` in
+      scope, `h.cancel()` is an error, and lsc-89a37e35's `lsc migrate`
+      wrote `cancel(h)`, which calls yours as the 2026-11 release did.
+      A task has no `stop`, so beside a `fn stop(h: Task<int>)`,
+      `h.stop()` calls it. lsc2 does the same
       (tests/cancellation/own_names.lsc).
 2. `r <= within(ms: n, f(x))` runs the call `f(x)` as a task for at most
    `n` milliseconds. It gives `T | TimedOut`, `T` being the call's result
@@ -406,13 +406,13 @@ fn main[net, clock, task, log]() -> null | IoError:
 12. lsc2's checker accepts and refuses what lsc's does: `h.cancel()`,
     `within(ms:)` and its misuse, which its parser refuses as lsc's does
     (`withinMisuse`), and `task f(x)!` in a `tasks.all:` block, with
-    the help of item 6.2.1 (compiler/lsc2/typer.lsc, `taskExpr`,
-    `taskCancel`, `within`, `taskBranchesHelp`; compiler/lsc2/uses.lsc).
+    the help of item 6.2.1 (compiler/lsc/typer.lsc, `taskExpr`,
+    `taskCancel`, `within`, `taskBranchesHelp`; compiler/lsc/uses.lsc).
     tests/compiler_lsc2_n7's probes hold it to lsc on each error. Its
     node target writes lsc's module for each program of
     tests/cancellation (tests/compiler_lsc2_n13.rs), but for the three
     whose streams it stands aside at (S2-06). Its native code is lsc's
-    (compiler/lsc2/lower_cancel.lsc): the check after each wait and each
+    (compiler/lsc/lower_cancel.lsc): the check after each wait and each
     call of code that can wait, with shared stop exits; the stop before a
     task runs; `lsc.task_failed`; grouped waits with `!`
     (`lsc.task_wait_group`); a failure's exit that stops the tasks of
@@ -888,14 +888,14 @@ select:
     (tests/compiler_lsc2_n6.rs). Its checker checks a `select`,
     `clock.tickerMs`, a `Ticker`, a `Semaphore` with the permit
     rules, a channel capacity set at run time and `parallelMap` with
-    `limit:` as lsc's does (compiler/lsc2/select.lsc and typer.lsc;
+    `limit:` as lsc's does (compiler/lsc/select.lsc and typer.lsc;
     tests/compiler_lsc2_n7.rs). Its node target writes lsc's
     module for each tests/select program, byte for byte
     (tests/compiler_lsc2_n13.rs). Its native code generators build a
     channel whose capacity is set at run time, `select:` with receive,
     send, task, sleep, Ticker, acquire, Watch and signals arms and `else:`,
     a `Ticker`, a `Semaphore` with the permit marks, and
-    `parallelMap` with `limit:` (compiler/lsc2/lower_select.lsc and
+    `parallelMap` with `limit:` (compiler/lsc/lower_select.lsc and
     lower_tasks.lsc; tests/compiler_lsc2_n9.rs runs each tests/select
     program but blocks as lsc's builds). They
     stand aside at blocks' block calls.

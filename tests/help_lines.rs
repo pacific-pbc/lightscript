@@ -50,7 +50,7 @@ fn run_folder(fixed: &Path, target: &str) -> PathBuf {
 
 /// Whether every "`lsc fix" mention in `help` is a past rename ("which
 /// `lsc fix` renamed from", "`lsc fix` may have renamed"), which promises
-/// no edit (compiler/lsc2/tool_output.lsc, `fixPromiseAt`).
+/// no edit (compiler/lsc/tool_output.lsc, `fixPromiseAt`).
 fn only_past_renames(help: &str) -> bool {
     let mut rest = help;
     let mut any = false;
@@ -153,7 +153,7 @@ fn errors_print_their_help_lines() {
             stderr.contains(&error[0])
         };
         // A failed check whose error `lsc fix` repairs, by a help line that
-        // names it (compiler/lsc2/tool_output.lsc, `fixRepairsHelp`), says
+        // names it (compiler/lsc/tool_output.lsc, `fixRepairsHelp`), says
         // so on its first line, and one that names it in no help line
         // doesn't.
         let names_fix = help.iter().any(|h| {
@@ -323,7 +323,7 @@ fn an_integer_type_s_text_helpers_read_the_same_on_node() {
 
 /// In a program of modules, the capability help names each caller up the
 /// chain as messages write it, with its module (`core.act`), and leaves
-/// out one that lists the capability (compiler/lsc2/typer_waits.lsc,
+/// out one that lists the capability (compiler/lsc/typer_waits.lsc,
 /// `callersLacking`).
 #[test]
 fn a_capability_chain_in_a_module_names_its_callers_with_their_module() {
@@ -349,7 +349,7 @@ fn a_capability_chain_in_a_module_names_its_callers_with_their_module() {
 
 /// An imported module whose only plain quote is inside an f-string's
 /// `${...}`: its help shows the module's whole line, as the root file's
-/// does, not the expression alone (compiler/lsc2/link.lsc,
+/// does, not the expression alone (compiler/lsc/link.lsc,
 /// `moduleFileError`, which parses the file alone with `syntax`;
 /// sources.lsc, `quoteLinesWhole`).
 #[test]
@@ -374,7 +374,7 @@ fn an_imported_module_s_quote_in_an_interpolation_shows_its_whole_line() {
 }
 
 /// In a test build, the folder's own `fn main` is linked as `main$program`
-/// (compiler/lsc2/test_blocks.lsc, `programMain`). It is still a written
+/// (compiler/lsc/test_blocks.lsc, `programMain`). It is still a written
 /// declaration, so the capability help names it, as `main`, while a test
 /// block's body (`test$N`) is generated and left out.
 #[test]
@@ -402,7 +402,7 @@ fn a_capability_chain_in_a_test_build_names_the_folder_main() {
 /// and the root has no `lsc/` of its own, an import from the root does not
 /// resolve in that folder, so `import lsc/strings` still gets the
 /// no-package help even though the dependency's `lsc/` holds a `strings`
-/// (compiler/lsc2/modules.lsc, `importHelped`, scope "unresolved"). A name with no such help gets none.
+/// (compiler/lsc/modules.lsc, `importHelped`, scope "unresolved"). A name with no such help gets none.
 #[test]
 fn an_import_the_dependency_lsc_folder_cannot_serve_gets_the_no_package_help() {
     let dir = target_tmpdir().join("import-unresolved-dependency");
@@ -440,7 +440,7 @@ fn an_import_the_dependency_lsc_folder_cannot_serve_gets_the_no_package_help() {
 
 /// A name set in a block, in a function of a folder's later file: the
 /// scope help gives that file's own line numbers, not the joined text's
-/// (compiler/lsc2/typer_calls.lsc, `outOfScopeHelp`, through
+/// (compiler/lsc/typer_calls.lsc, `outOfScopeHelp`, through
 /// `declarationPlace`).
 #[test]
 fn a_name_set_in_a_block_of_a_later_file_gets_that_files_lines() {
@@ -480,7 +480,7 @@ type AloneCase = (
 
 /// `lsc check` of one file of a folder, whose missing name is declared in a
 /// source beside it, prints a help line naming that source and the folder
-/// to check (compiler/lsc2/driver.lsc, `withAloneHelp`), and the command it
+/// to check (compiler/lsc/driver.lsc, `withAloneHelp`), and the command it
 /// names passes: a struct literal's `...` of a struct in `main.lsc`, from
 /// a test file, the tooling sweep's costliest case (Nov 15); and a
 /// library's file, with no `main` anywhere, whose folder takes `--lib`.
@@ -529,7 +529,7 @@ fn one_file_of_a_folder_is_told_to_check_the_folder() {
 /// `lsc fix` has run on it, so a help line that sends an agent to `lsc fix`
 /// is true: the fix makes an edit that compiles. A new error whose help
 /// names `lsc fix`, but which lsc2's `fix` reads as one it can't repair
-/// (compiler/lsc2/fix_repairs.lsc, `fxUnrepaired`), fails here by name
+/// (compiler/lsc/fix_repairs.lsc, `fxUnrepaired`), fails here by name
 /// rather than standing aside quietly, as the held-capability and wait
 /// lines did on Nov 21 (the maintainers). Its result need not
 /// be the `.fixed.lsc` twin's text. `meant_to_stay` names the programs
@@ -696,7 +696,7 @@ fn wait_programs_check_clean_after_lsc_fix() {
 
 /// A help line that says `lsc fix <file>` adds the wait is true: for each
 /// program in tests/help and tests/errors whose check says it, once `lsc
-/// fix` has run on it, no error left says it (compiler/lsc2/typer_waits.lsc,
+/// fix` has run on it, no error left says it (compiler/lsc/typer_waits.lsc,
 /// `fixAddsWait`). It reads what `lsc check` prints, not the `// help:`
 /// lines, so a program that gains the line where `lsc fix` writes nothing
 /// fails it too. Only a wait error can carry the line (`missingWait` adds
@@ -759,7 +759,7 @@ fn the_lsc_fix_wait_line_is_kept() {
 /// `lsc fix` reads "`fs` in `fs.IoError` is a capability, not a module" as
 /// the link error it can't repair, and leaves the file as it was; main's
 /// "is not an imported module" of a package lsc carries it now repairs
-/// with the import (`missing-import`, compiler/lsc2/fix_missing_import.lsc).
+/// with the import (`missing-import`, compiler/lsc/fix_missing_import.lsc).
 #[test]
 fn lsc_fix_leaves_a_capability_qualifier_and_imports_a_carried_package() {
     let run = |name: &str| {
@@ -783,7 +783,7 @@ fn lsc_fix_leaves_a_capability_qualifier_and_imports_a_carried_package() {
 }
 
 /// The first compiler-internal name in `text`, if any: `lsc2` as a word
-/// (not inside a path such as compiler/lsc2/), or "Rust lsc".
+/// (not inside a path such as compiler/lsc/), or "Rust lsc".
 fn internal_name(text: &str) -> Option<&'static str> {
     if text.contains("Rust lsc") {
         return Some("Rust lsc");
@@ -808,7 +808,7 @@ fn internal_name(text: &str) -> Option<&'static str> {
     None
 }
 
-/// Every reason `lsc fix` gives for standing aside, in compiler/lsc2/fix*.lsc
+/// Every reason `lsc fix` gives for standing aside, in compiler/lsc/fix*.lsc
 /// and fmt_write.lsc,
 /// names no compiler internal: such a reason reaches a program's writer as
 /// "lsc does not support <reason> yet" (front.lsc, `errorOfAside`), and the
@@ -816,9 +816,9 @@ fn internal_name(text: &str) -> Option<&'static str> {
 /// and holds a string literal.
 #[test]
 fn fix_reasons_name_no_compiler_internals() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc2");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc");
     let mut failures = Vec::new();
-    for entry in std::fs::read_dir(&dir).expect("read compiler/lsc2") {
+    for entry in std::fs::read_dir(&dir).expect("read compiler/lsc") {
         let path = entry.expect("dir entry").path();
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         // fmt_write.lsc holds `setuidAside`, which `lsc fix` gives. Target-marked files are now skipped, so sources.lsc

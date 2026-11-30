@@ -2,7 +2,7 @@
 //! `main` that lists only the pieces writes its streams, through `write`,
 //! a Writer and `writeSecret`, natively and on node alike (the node
 //! runtime grants each piece its own stream, `$grantStdio`). The checker's
-//! side is compiler/lsc2/stdio_pieces.test.lsc.
+//! side is compiler/lsc/stdio_pieces.test.lsc.
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

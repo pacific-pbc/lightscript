@@ -34,7 +34,7 @@ pr: 7078
    a pipe `if` with an `| is IoError` arm, compared with `==`, passed to a
    call, returned, or a `let` binding changed with `now`; so does
    a `get` of a local, parameter or field named `env`. Here, lsc's own
-   `lsc test` cache log (compiler/lsc2/tester.lsc, `testCacheLog`) and two
+   `lsc test` cache log (compiler/lsc/tester.lsc, `testCacheLog`) and two
    test programs in tests/run_cache_lease.rs; in a downstream project, the sites
    it wrote by hand.
 3. What they see.

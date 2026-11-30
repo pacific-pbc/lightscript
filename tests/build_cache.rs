@@ -119,7 +119,7 @@ fn a_second_build_is_a_cache_hit_and_copies_the_kept_program_out() {
 }
 
 /// The program the run cache in `dir` keeps: the one file in a key's
-/// folder (`<key>/<name>`, compiler/lsc2/run.lsc, `runEntryPath`).
+/// folder (`<key>/<name>`, compiler/lsc/run.lsc, `runEntryPath`).
 fn kept_run_program(dir: &Path) -> Vec<u8> {
     let run = dir.join("cache/lsc/run");
     let mut found = Vec::new();
@@ -139,7 +139,7 @@ fn kept_run_program(dir: &Path) -> Vec<u8> {
 /// `lsc build` kept keeps the bytes a run's own build gives, so a run's
 /// program never depends on whether a build ran first. On macOS the build
 /// cache keeps a program unnamed and a run's build signs it as `program`
-/// (compiler/lsc2/run.lsc, `builtEntry` and `runBuildName`). The two
+/// (compiler/lsc/run.lsc, `builtEntry` and `runBuildName`). The two
 /// workspaces' folders share a name, so their runs share a name too.
 #[test]
 fn a_run_that_takes_a_builds_program_keeps_a_cold_runs_bytes() {
@@ -163,7 +163,7 @@ fn a_run_that_takes_a_builds_program_keeps_a_cold_runs_bytes() {
 }
 
 /// A confined run never takes the program `lsc build` kept (the cache's
-/// sharing, compiler/lsc2/run.lsc, `builtEntry`): the build cache is the
+/// sharing, compiler/lsc/run.lsc, `builtEntry`): the build cache is the
 /// one the environment names, which a confined program with another
 /// environment may write, and the run would start what it holds with this
 /// run's grants.

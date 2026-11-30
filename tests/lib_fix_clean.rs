@@ -85,7 +85,7 @@ fn lsc_fix_proposes_no_edit_to_a_lib_file() {
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     // Under LSC_COMPILER=lsc2 the stand-aside line is on standard output
-    // (compiler/lsc2/fix.lsc, "stands aside"); scan both streams.
+    // (compiler/lsc/fix.lsc, "stands aside"); scan both streams.
     let refused: Vec<&str> = stdout
         .lines()
         .chain(stderr.lines())

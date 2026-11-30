@@ -1,6 +1,6 @@
 //! `proc.list()`, `proc.info(pid)` and
 //! `proc.children(pid)` under the `proc.read` leaf
-//! (compiler/lsc2/carried/proc_read.lsc; runtime/io.lsc, `procOsRead`).
+//! (compiler/lsc/carried/proc_read.lsc; runtime/io.lsc, `procOsRead`).
 //!
 //! 1. A program lists the processes and finds itself, with this test as
 //!    its parent; `proc.info` of a child it started gives the right

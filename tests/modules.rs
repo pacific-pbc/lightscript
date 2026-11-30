@@ -1923,7 +1923,7 @@ fn main():
 }
 
 /// The switch `lightscript/package-visibility`, off
-/// (`packageVisibilityOn()` false in compiler/lsc2/package_visibility.lsc):
+/// (`packageVisibilityOn()` false in compiler/lsc/package_visibility.lsc):
 /// `pub(package)` means `pub`, so another package names the item and a
 /// `pub` item may name the type. The receipt run builds lsc with the
 /// switch off and runs this with `--ignored`.

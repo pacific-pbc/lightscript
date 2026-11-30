@@ -1,10 +1,10 @@
 # `lsc update`: the system lsc, apart from project pins
 
 `lsc update` is a command of the lsc
-binary (compiler/lsc2/update.lsc). It installs the promoted lsc release for
+binary (compiler/lsc/update.lsc). It installs the promoted lsc release for
 this machine, switches to it with one rename, and keeps the previous
 version for a rollback. It never writes a project's `lightscript.pin`:
-`lsc pin upgrade` (compiler/lsc2/pin.lsc) is the one command that does
+`lsc pin upgrade` (compiler/lsc/pin.lsc) is the one command that does
 ("Project pins").
 
 In the public copy of the repository, `lsc update` is not wired to a public
@@ -222,7 +222,7 @@ command writes one per release, and the release bot records it on main:
       lowercase hex), with a hash-list line of its own, so a signed
       manifest vouches for the list a reader such as lsc-fleet's compiler
       hold fetches from the release bucket. lsc leaves it alone. Releases
-      of a tree without compiler/lsc2/carried.lsc, releases built with
+      of a tree without compiler/lsc/carried.lsc, releases built with
       LSC_RELEASE_COMPILER_INPUTS=off, releases whose listing failed, and
       every release before this field, have none. A reader skips only
       releases older than the first with the field, and fails on a later
@@ -306,7 +306,7 @@ pointer, and `promoted` moves to it when its train PR's merge reaches main.
 `lsc update` itself reads
 these files, then asks the forge for the release commit's commits that main lacks
 and refuses a commit main does not hold ("is not on main",
-compiler/lsc2/update.lsc). That list counts every parent of main's
+compiler/lsc/update.lsc). That list counts every parent of main's
 merges, so a release on a merge's second parent passes and needs nothing
 new here; a train tip's release passes once its train PR's merge reaches
 main, not before. The bot writes them in one commit that changes only
@@ -362,15 +362,15 @@ signature binds every sha256 in the manifest to its tag and commit, so a
 forge token alone cannot make a release that lsc accepts once releases
 are signed.
 
-1. **The keys.** lsc trusts the public keys in `compiler/lsc2/release-keys`,
-   built into it (`updateReleaseKeys` in compiler/lsc2/update.lsc). Nothing at check time reads keys from the
+1. **The keys.** lsc trusts the public keys in `compiler/lsc/release-keys`,
+   built into it (`updateReleaseKeys` in compiler/lsc/update.lsc). Nothing at check time reads keys from the
    forge or main. A key is added or removed only by a reviewed PR, and it
    reaches each machine inside a release.
 2. **The check.** lsc reads the signature at the same main commit as
    the manifest and runs `/usr/bin/ssh-keygen -Y verify`, by that path and
    never from PATH, with an empty environment (so no variable such as
    `LD_PRELOAD` reaches it) and each trusted key in turn
-   (compiler/lsc2/update.lsc, `updateVerifyWithKeys`).
+   (compiler/lsc/update.lsc, `updateVerifyWithKeys`).
    1. This lsc trusts no key: it cannot check a signature, so it goes on
       and prints on standard error `warning: release <tag> is not
       signed: ...`, `... has a signature, ..., but this lsc trusts no
@@ -391,7 +391,7 @@ are signed.
    the recorded one ("The source"), `LSC_UPDATE_RELEASE_KEYS` may name a
    file of keys in the same form to trust instead of lsc's own, and
    `LSC_UPDATE_REVOKED_KEYS` a file of fingerprints in
-   `compiler/lsc2/revoked-keys`'s form to refuse instead of lsc's own
+   `compiler/lsc/revoked-keys`'s form to refuse instead of lsc's own
    (item 5). Each file is read whole, at most 64 KiB,
    and a malformed line refuses all of it. With the recorded forge, lsc
    refuses both variables. The tests use them with throwaway keys.
@@ -453,7 +453,7 @@ are signed.
    release in the order the bot signs them (one more than the highest
    signed one on main; a commit's `lsc-` and `lsc2-` releases share one, and a
    heal keeps it), and `keys`, the fingerprints of the release keys its
-   own lsc trusts (its commit's compiler/lsc2/release-keys). Both rules apply
+   own lsc trusts (its commit's compiler/lsc/release-keys). Both rules apply
    only once a trusted key verifies the signature, so an lsc that trusts
    no key, as every lsc built before the first key (item 6), checks
    neither:
@@ -478,8 +478,8 @@ are signed.
       update.log says so.
    2. Rule 5, for every command that reads a release, `lsc pin upgrade`
       and `--verify-manifest` included: lsc carries a list of revoked key
-      fingerprints, `compiler/lsc2/revoked-keys` (`updateRevokedKeys` in
-      compiler/lsc2/update.lsc, the same lines), one `<name>
+      fingerprints, `compiler/lsc/revoked-keys` (`updateRevokedKeys` in
+      compiler/lsc/update.lsc, the same lines), one `<name>
       SHA256:<base64>` a line. A release signed by a revoked key is
       refused (`release <tag> is signed by the release key <name>
       (<fingerprint>), which this lsc lists as revoked (<name>), ...`),
@@ -515,7 +515,7 @@ are signed.
       is ever published, gives the same sequence as the internal release
       of the same binaries and never mints its own; its commit, URLs, key
       and namespace are a later reviewed design. lsc still
-      trusts this key for manifests (compiler/lsc2/release-keys);
+      trusts this key for manifests (compiler/lsc/release-keys);
       narrowing that to binaries is a separate change.
 
    The revoked list is empty. Once its config carries `release_signing`
@@ -829,7 +829,7 @@ order. The first failure stops the command, and `current` does not move.
      _ <= log.err("ok")
    ```
    It needs the downloaded compiler's own dependencies. Current
-   self-hosted releases run no clang (compiler/lsc2/run.lsc,
+   self-hosted releases run no clang (compiler/lsc/run.lsc,
    `ignoredVariables`).
 9. Only then does lsc rename the staging folder, with the manifest it
    wrote beside the binary as `manifest.json`, to `versions/<commit>`
@@ -959,7 +959,7 @@ order. The first failure stops the command, and `current` does not move.
       line, so they are upgraded with `--no-validate`, and their CI is the
       validation.
 4. `lsc pin upgrade [--to <commit>] [--dry-run] [--no-validate] [--target <triple>] [--keep-tables]`
-   (compiler/lsc2/pin.lsc) upgrades the nearest `lightscript.pin`, from the
+   (compiler/lsc/pin.lsc) upgrades the nearest `lightscript.pin`, from the
    working folder up. It takes `lsc update`'s environment.
    1. It resolves the release as `lsc update` does (the promoted one, or
       `--to`), and runs every check ("The checks before activation", items
@@ -1048,7 +1048,7 @@ order. The first failure stops the command, and `current` does not move.
    The update writes a new folder and moves a symlink. It never writes,
    moves or deletes `versions/A`.
 2. The build caches key on lsc's own identity (`ownBuildIdentity` and
-   `ownIdentity`, compiler/lsc2/build_cache.lsc). A release binary that
+   `ownIdentity`, compiler/lsc/build_cache.lsc). A release binary that
    carries its bound, code and semantic digests is keyed by its semantic digest for
    the run and build caches and every cache a build opens (imports memo,
    units, lowering, link, check and encode) and for `lsc check`'s own
@@ -1057,7 +1057,7 @@ order. The first failure stops the command, and `current` does not move.
    A release with no semantic digest, or any release under
    `LSC_CACHE_IDENTITY=code`, is keyed by its code digest for every cache.
    A binary without bound and code digests is keyed by its executable's identity
-   (compiler/lsc2/cache.lsc, `identityOf`): its resolved path, device,
+   (compiler/lsc/cache.lsc, `identityOf`): its resolved path, device,
    inode, size and modification time, with its bound digest. A switch in
    the middle of a run can change that key, so resolve lsc once (item 3).
 3. A build tool that runs lsc more than once should resolve it once, at
@@ -1174,7 +1174,7 @@ and `ok` for `run`. The acceptance tests map to these:
        item 8.
     8. The help and argument errors: `help_and_usage_name_the_command`.
     9. The pin reader's unit tests, as they were in the Rust lsc's
-       `src/update/pin.rs` (deleted with it; compiler/lsc2/pin.lsc has no
+       `src/update/pin.rs` (deleted with it; compiler/lsc/pin.lsc has no
        unit test file of its own):
        `the_three_shapes_parse_and_keep_every_other_byte` and
        `pins_lsc_cannot_read_are_refused`.
@@ -1200,7 +1200,7 @@ and `ok` for `run`. The acceptance tests map to these:
     name, beside the recovery key's line, installs. In
     `tests/compiler_lsc2_update.rs`,
     `the_release_keys_are_the_kms_release_and_recovery_keys` holds
-    `compiler/lsc2/release-keys` and lsc's built-in copy to the three keys and their
+    `compiler/lsc/release-keys` and lsc's built-in copy to the three keys and their
     fingerprints, which `ssh-keygen -l` prints.
 
 14. Release assets on S3 ("Release assets on S3"), with a fake aws CLI
@@ -1222,7 +1222,7 @@ and `ok` for `run`. The acceptance tests map to these:
     `an_s3_miss_leaves_no_file_for_the_forge_download`,
     `an_s3_hit_still_takes_the_header_version_and_smoke_checks` and
     `s3_is_off_for_another_forge_and_with_off`.
-    `compiler/lsc2/update_s3.test.lsc` holds the miss kind of each real
+    `compiler/lsc/update_s3.test.lsc` holds the miss kind of each real
     aws CLI v2 error line, the aws child's environment, the reader
     section's parsing and its allowed keys, the config path, bucket
     names, the source file's reading and the asset-URL reading, and the

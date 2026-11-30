@@ -233,7 +233,7 @@ fn rootOf[args]() -> str:
 /// as `ioMessageKinds` spells it, and so takes that row's kind
 /// (the maintainers' ruling, Nov 24): a folder renamed
 /// into itself is EINVAL, "I/O failed: invalid argument (EINVAL)", kind
-/// `invalid`, on native and node alike (compiler/lsc2/io_errno_rows.test.lsc).
+/// `invalid`, on native and node alike (compiler/lsc/io_errno_rows.test.lsc).
 #[test]
 fn a_failure_with_no_kind_names_its_errno_and_takes_its_rows_kind() {
     same(

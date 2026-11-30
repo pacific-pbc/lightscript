@@ -503,7 +503,7 @@ fn leading_dot_mistakes_log_their_code() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         // The first error line: a failed check whose error `lsc fix` repairs
         // prints "`lsc fix main.lsc` repairs this error" above it
-        // (compiler/lsc2/tool_output.lsc, `fixFirstLine`).
+        // (compiler/lsc/tool_output.lsc, `fixFirstLine`).
         let first_line = stderr.lines().find(|l| !l.starts_with("`lsc fix ")).unwrap_or("");
         assert!(first_line.contains("main.lsc:"), "{name}: {stderr}");
         assert!(first_line.contains(&format!(": error: {message}")), "{name}: {stderr}");

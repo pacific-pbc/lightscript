@@ -198,7 +198,7 @@ plan:
    tests move to `.test.lsc`.
 4. lsc2 runs test builds. It already parses `describe` and `it` with
    lsc's errors and writes the same `main` from a port of the same text
-   (compiler/lsc2/test_blocks.lsc, from the Rust lsc's `TEST_HELPERS` at
+   (compiler/lsc/test_blocks.lsc, from the Rust lsc's `TEST_HELPERS` at
    46bff09fc4, changed since), infers each test's errors, applies the rules
    on test files, and builds a folder with its test files under
    `--tests` (`lsc2 build --tests`, `lsc2 check --tests`, `lsc2 --tests`,

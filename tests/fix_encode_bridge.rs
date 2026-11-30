@@ -3,7 +3,7 @@
 //! `catch`, an `is json.JsonError` test and a `| is json.JsonError:` arm on
 //! a sure encode's value are the check's errors (`a_dead_check_on_a_sure_
 //! encode_is_an_error`). `lsc fix` takes a `catch` out with its fallback
-//! (compiler/lsc2/fix_repairs.lsc, `fxDropCatch`, the `needless-catch`
+//! (compiler/lsc/fix_repairs.lsc, `fxDropCatch`, the `needless-catch`
 //! fix), a dead `json.JsonError` test with the block it guards, or for `is
 //! not` keeps the block in its place (`fxDropDeadTest`, `dead-type-test`),
 //! an `if` whose whole condition is a `String` test of a sure encode's

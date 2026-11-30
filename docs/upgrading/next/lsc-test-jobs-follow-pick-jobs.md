@@ -37,5 +37,5 @@ Not loud: ☑️ `--jobs`'s default is a command-line default of `lsc test`,
 not anything a program's source says, so no compile error can catch it;
 the tests run as before, only how many at a time changes, and `--jobs`
 sets any count back (the language team, Nov 24: "Use PICK_JOBS when set").
-compiler/lsc2/tester.test.lsc, "lsc test --jobs under a reservation",
+compiler/lsc/tester.test.lsc, "lsc test --jobs under a reservation",
 holds it.

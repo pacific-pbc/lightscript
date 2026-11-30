@@ -166,7 +166,7 @@ surface.
       big-endian codec. LLVM splits the load into byte loads where the
       target needs alignment. Few IR values keep the function's checked
       stack need small (`frame_bytes`).
-   2. lsc2 (`lowerBytesRead` in `compiler/lsc2/lower_bytes.lsc`) emits one
+   2. lsc2 (`lowerBytesRead` in `compiler/lsc/lower_bytes.lsc`) emits one
       unaligned load of the codec's width for a little-endian codec (since
       a later change), and one byte load and a shift for each byte for a big-endian
       one.
@@ -295,7 +295,7 @@ surface.
        `runtime/ed25519.lsc`'s `hiddenMask` keeps its mask.
        `src/runtime_units.rs` checks that the IR keeps both volatile
        accesses. No timing measurement (ctgrind, dudect) has been run.
-    4. lsc2 calls the same export (`compiler/lsc2/lower_bytes.lsc`). Its
+    4. lsc2 calls the same export (`compiler/lsc/lower_bytes.lsc`). Its
        code generator (`compiler/codegen/ops.lsc`) turns each load and
        store into an instruction of its own, so the loop stays as written.
     5. Node: `$bytesEqualSecret` in `src/jsgen-runtime-bytes.js` runs the

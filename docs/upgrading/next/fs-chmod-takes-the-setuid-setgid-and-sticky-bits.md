@@ -31,7 +31,7 @@ From `lsc/proc-os-fs-chown` (a machine broker in a downstream project).
    it asked for; one that matched that message's text sees the new one.
    In this repository, callers that pass a file's own mode from
    `fs.info`, which holds those bits, include `lsc refactor`'s staged
-   write (compiler/lsc2/refactor_files.lsc, `rfModeAside`), which still
+   write (compiler/lsc/refactor_files.lsc, `rfModeAside`), which still
    stands aside at such a file before it calls `fs.chmod`,
    CI's recovery code's temp and backup copies, and the PR sandbox's
    remove step through `ownerWritableMode`, which now get the bits instead

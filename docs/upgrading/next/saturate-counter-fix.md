@@ -14,8 +14,8 @@ From `lsc/fr-saturate` (decision 4 of Nov 5).
    note: ...`, on the terminal and under the edit in its log: the call
    stops at `int.max` instead of overflowing, and if reaching it is a
    bug, write `n.add(1, checked)` and handle `null`. The last line counts
-   the edits with a note. `lsc migrate` makes the same edit and prints
-   the same note (rule `saturate-counter`).
+   the edits with a note. lsc-89a37e35's `lsc migrate` makes the same
+   edit and prints the same note (rule `saturate-counter`).
 2. Only a counter that cannot reach `int.max` within 9.2 × 10^18 steps
    qualifies: a `let` local of the function, `int` or `int64` with no
    range, started at a literal from -2^53 to 2^53, declared once, and

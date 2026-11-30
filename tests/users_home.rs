@@ -3,7 +3,7 @@
 //! /Users the uid owns that holds a Library folder the uid owns
 //! (runtime/darwin.lsc, `usersHome`, which env.homeDir() and the confined
 //! start's `accountFolder` take). It runs the shared cases in
-//! compiler/lsc2/account_home.test.lsc (`usersHomeCases`), which that file
+//! compiler/lsc/account_home.test.lsc (`usersHomeCases`), which that file
 //! runs against the compiler's copy (cache.lsc, `usersOwnedName` on every
 //! case, `ownedUsersHome` on folders made for each), so a change to one
 //! copy that the other lacks fails a test, but for the cases with another
@@ -33,7 +33,7 @@ use std::process::Command;
 
 /// The shared cases' lines, between the two marker comments.
 fn cases() -> Vec<String> {
-    let source = include_str!("../compiler/lsc2/account_home.test.lsc");
+    let source = include_str!("../compiler/lsc/account_home.test.lsc");
     let start = source.find("// users-home-cases: start").expect("start marker");
     let end = source.find("// users-home-cases: end").expect("end marker");
     source[start..end]

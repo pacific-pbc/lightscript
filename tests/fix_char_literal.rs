@@ -1,7 +1,7 @@
 //! A one-character `'x'`, which the lexer refuses: `lsc fix` writes it as
 //! `"x"` (`single-quote-strings`), and where the checker then finds an
 //! integer there, "expected `uint8`, found `str`", as `char'x'`
-//! (`char-literals`, compiler/lsc2/fix_char_literal.lsc). A tuning run's 170
+//! (`char-literals`, compiler/lsc/fix_char_literal.lsc). A tuning run's 170
 //! replay rows of these at lsc-3b079823 held 1,432 literals, every one
 //! whose use the text showed a `str`.
 

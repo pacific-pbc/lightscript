@@ -12,7 +12,7 @@ From the maintainers' ask (Nov 20), after the change that set a test's CPU worke
    `LSC_CPU_WORKERS`, or an empty one, each test now runs with it set
    to the CPUs `env.cpuCount()` counts for `lsc test` (its affinity and
    its cgroup's CPU quota), at least 2 and at most 32
-   (compiler/lsc2/tester.lsc, `testCpuWorkers`), however many tests run
+   (compiler/lsc/tester.lsc, `testCpuWorkers`), however many tests run
    at once. Where the caller set one, each test gets that value as
    before.
 2. What they see. A test's own program, and each LightScript program it

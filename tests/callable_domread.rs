@@ -1,7 +1,7 @@
 //! `dom.read`, a callable's read-only view of the page's document:
 //! 1. A page (`--target dom` without `--callable`) that lists `dom.read`
 //!    does not build, and the error says it is for callables.
-//! 2. The runtime's functions (compiler/lsc2/carried/jsgen-runtime-domread.js)
+//! 2. The runtime's functions (compiler/lsc/carried/jsgen-runtime-domread.js)
 //!    read a page in headless Chrome as the doc says: `$domReadAll` keeps at
 //!    most 512 nodes and counts the rest in `dropped`; `$domReadText` cuts at
 //!    64 Ki code units, never through a surrogate pair, and says
@@ -32,7 +32,7 @@
 //!    the part to `watch` and `after`; and the status reads.
 //!
 //! The surface itself (the operations are the doc's list) is
-//! compiler/lsc2/domread.test.lsc's.
+//! compiler/lsc/domread.test.lsc's.
 //!
 //! A missing Chrome is fetched, or fails the test (tests/support/chrome.rs).
 
@@ -367,7 +367,7 @@ fn the_read_functions_read_a_page_in_headless_chrome() {
         return;
     };
     let runtime =
-        std::fs::read_to_string(root().join("compiler/lsc2/carried/jsgen-runtime-domread.js")).unwrap();
+        std::fs::read_to_string(root().join("compiler/lsc/carried/jsgen-runtime-domread.js")).unwrap();
     let dir = scratch("callable_domread_chrome");
     std::fs::write(dir.join("page.html"), page(&runtime)).unwrap();
     let line = run(&chrome, &dir).unwrap_or_else(|e| panic!("the page gave no result: {e}"));

@@ -7,7 +7,7 @@ pr: 5398
 # `lsc update` and `lsc pin upgrade` require a release signed by one of lsc's release keys
 
 1. What changed. lsc carries its release keys in
-   `compiler/lsc2/release-keys` and lsc2's `updateReleaseKeys`: the release
+   `compiler/lsc/release-keys` and lsc2's `updateReleaseKeys`: the release
    bot's AWS KMS key, `lsc-release-20261111`
    (`SHA256:bG9rAT+aqZTFxRFOtg76GHYLTWNiGzNxOo+TRmGwLKE`), and the
    recovery key, `lsc-release-recovery-20261111`

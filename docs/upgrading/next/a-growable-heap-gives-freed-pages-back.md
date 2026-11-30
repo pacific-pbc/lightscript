@@ -24,7 +24,7 @@ stay at their largest burst.
    sizes keeps reusing them. A large pool goes back in parts, a second
    apart in a program that idles and 10 seconds apart in one that stays
    busy. The blocks stay on the heap's lists; a page given back is zeroed
-   by the kernel when the heap next hands it out (compiler/lsc2/heap.lsc,
+   by the kernel when the heap next hands it out (compiler/lsc/heap.lsc,
    `trimOps`).
 2. What they see. `mem.resident()`'s `r.bytes`, and the process's RSS
    in `ps`, top and its cgroup, fall after a burst is freed, where they

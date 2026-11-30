@@ -1,0 +1,1122 @@
+// lsc's home: the files lsc carries, its lib/, runtime/, the node
+// runtime's compiler/lsc/carried/jsgen-runtime*.js, the hidden modules in
+// compiler/lsc/carried/ and its docs/. (src/ keeps the Rust lsc's frozen
+// copies of the files in compiler/lsc/carried/ until they are deleted;
+// lsc2 reads only its own.) The Rust lsc carries them inside its binary
+// (the Rust lsc's `include_str!`). A release lsc2 carries them too, as a
+// region of its executable that `lsc2 build --home <file>` writes
+// (home_file.lsc): on Linux an ELF section `.lsc_home` that no segment
+// loads, on macOS a read-only segment `__LSC_HOME` that the code signature
+// covers, and bound to the code (`carriedTexts`). lsc2 reads the region
+// from its own file and reads nothing else: a file the region lacks, or
+// one whose text does not match its sha256, is an error that names it,
+// never a read of the disk instead.
+//
+// An executable with no region, such as a stage built in a checkout,
+// reads the checkout it sits in, so it runs from any working directory,
+// as every consumer runs `lsc` (lsc2-shipover, section 4). The home is
+// the nearest directory above the executable's real path that holds
+// runtime/strings.lsc, so `~/code/lightscript/target/lsc2`, and any stage
+// built under the checkout, finds `~/code/lightscript`. An executable
+// outside any checkout has no home, and lsc2 reads the files as the
+// working directory names them, as it did before.
+import gzip
+import sha256
+
+// lsc's home, or null where the executable sits in no checkout.
+fn homeDir[args, fs.read]() -> str | null:
+  // A stage whose file another was renamed over while it ran finds its
+  // home by the path it ran from (`replacedPath`) where its runtime, one
+  // older than args.executable()'s path for such a file, gives null.
+  let given = args.executable()
+  if given is null:
+    replaced <= replacedPath()
+    now given = replaced
+  exe = given ?: return null
+  real <= fs.realPath(exe)
+  if real is IoError: return null
+  let dir = parentOf(real)
+  let levels = 0
+  // 64 levels, as `runtimeDir` walks.
+  while dir != "" and levels < 64:
+    found <= linkedFile(f'${dir}/runtime/strings.lsc')
+    if found: return dir
+    now dir = parentOf(dir)
+    now levels = levels.add(1, saturate)
+  null
+
+// Where lsc's own file `path` is, `path` relative to the home as
+// carried.lsc names it (`lib/csv/csv.lsc`, `runtime/strings.lsc`): under
+// the home, or `path` itself, read from the working directory, where there
+// is no home. An executable that carries its files reads none of these
+// (`carriedTexts`).
+fn homePath[args, fs.read](path: str) -> str:
+  home <= homeDir()
+  if dir := home: return under(dir, path)
+  path
+
+// The text of lsc's own file `path`: from the region the executable
+// carries, where it carries one, else from `homePath`. Null where there is
+// no region and the file is not there or cannot be read; the error that
+// names it where a region does not hold it or is damaged.
+// Unlike `readCarried`, it does not hold the text to carried.lsc's sha256,
+// so it serves files lsc2 reads that the Rust lsc does not carry as such,
+// such as docs/reference.md for `lsc doc`.
+fn homeText[args, fs.read](path: str) -> str | null | CompileError:
+  carried <= carriedTexts([path], true)
+  if carried is CompileError: return carried
+  if region := carried:
+    found = (
+      region.texts.get(path)
+      ?: return CompileError(
+        message: f'the lsc files this executable carries have no ${path}; reinstall lsc'
+      )
+    )
+    return found.text
+  at <= homePath(path)
+  read <= fs.readTextStrict(at)
+  if read is IoError: return null
+  read
+
+// The region's first line, its format and version.
+fn regionMagic() -> str:
+  "lsc-home 1\n"
+
+// The commit of a region that names none: a build that is not a release.
+fn noCommit() -> str:
+  "0000000000000000000000000000000000000000"
+
+// The ELF section that holds the region.
+fn regionSection() -> str:
+  ".lsc_home"
+
+// The Mach-O segment that holds the region, in its one section.
+fn regionSegment() -> str:
+  "__LSC_HOME"
+
+// One of lsc's files, read from the region: its path, its text, and the
+// sha256 its entry names, which the text matched as it was read where the
+// read checks it (`carriedTexts`).
+struct CarriedText:
+  path: str
+  text: str
+  sha256: str
+
+// What `carriedTexts` read from the region: the commit it names, or
+// `noCommit()`, and each file asked for that it holds, by path.
+struct Carried:
+  commit: str
+  texts: Map<str, CarriedText>
+
+// The head of a region (`regionHead`): the commit, how many entries the
+// entry list has and how many bytes it takes, and where it starts, after
+// the head's three lines.
+struct RegionHead:
+  commit: str
+  count: int
+  size: int
+  at: int
+
+// One entry of a region's entry list: a file's path, where its bytes start
+// among the texts, how many bytes it takes there (`length`), the length of
+// its text (`size`), and the sha256 of its text, 64 lowercase hex. Where
+// `length` is less than `size` the bytes are the text deflated (RFC 1951,
+// lib/gzip), each file on its own, so a command inflates only the texts
+// it reads (`expandedSlice`); where they are equal the bytes are the text.
+struct RegionEntry:
+  path: str
+  offset: int
+  length: int
+  size: int
+  sha256: str
+
+// The decimal `text`, digits only, below 2^40; or null.
+fn decimalCount(text: str) -> int | null:
+  bytes = text.bytes()
+  if bytes.length() == 0 or bytes.length() > 12: return null
+  let n = 0
+  for b in bytes:
+    if b < 48 or b > 57: return null
+    now n = n.mul(10, saturate).add(int(b) - 48, saturate)
+  if n >= 1099511627776: return null
+  n
+
+// The head of the region whose first bytes are `bytes` (at least its
+// three lines), or what is wrong with it.
+fn regionHead(bytes: Bytes) -> RegionHead | str:
+  magic = regionMagic().bytes()
+  if not bytes.startsWith(magic): return "it does not start `lsc-home 1`"
+  rest = bytes.slice(magic.length()) ?: return "it is cut short"
+  first = rest.indexOf("\n".bytes()) ?: return "its commit line is cut short"
+  commit = (rest.slice(0, first) ?: Bytes()).textLossy()
+  if not lowerHex(commit, 40): return "its commit is not 40 lowercase hex digits"
+  after = rest.slice(first.add(1, saturate)) ?: return "it is cut short"
+  second = after.indexOf("\n".bytes()) ?: return "its entry count is cut short"
+  counts = (after.slice(0, second) ?: Bytes()).textLossy().split(" ")
+  if counts.length() != 2: return "its entry count is not `<entries> <bytes>`"
+  count = decimalCount(counts.get(0) ?: "") ?: return "its entry count is not a number"
+  size = decimalCount(counts.get(1) ?: "") ?: return "its entry list's size is not a number"
+  at = magic.length().add(first, saturate).add(1, saturate).add(second, saturate).add(1, saturate)
+  RegionHead(commit: commit, count: count, size: size, at: at)
+
+// The entry of `path` in the entry list `entries` (its lines, each
+// `<path> <offset> <length> <sha256>` for a text kept as it is, or
+// `<path> <offset> <stored> <length> <sha256>` for one kept deflated,
+// `<stored>` bytes in the region), null where it has none, or what is
+// wrong with the line. An lsc2 from before the deflated texts refuses the
+// five-field line, so it never reads a deflated text as text.
+fn regionEntry(entries: str, path: str) -> RegionEntry | null | str:
+  let start = 0
+  if not entries.startsWith(path + " "):
+    found = entries.indexOf("\n" + path + " ") ?: return null
+    now start = found.add(1, saturate)
+  line_end = (
+    (entries.slice(start, entries.length()) ?: "").indexOf("\n")
+    ?: return f'its entry for ${path} is cut short'
+  )
+  line = (
+    entries.slice(start, start.add(line_end, saturate))
+    ?: return f'its entry for ${path} is cut short'
+  )
+  fields = line.split(" ")
+  if fields.length() != 4 and fields.length() != 5:
+    return f'its entry for ${path} is not `<path> <offset> <length> <sha256>` or `<path> <offset> <stored> <length> <sha256>`'
+  deflated = fields.length() == 5
+  offset = decimalCount(fields.get(1) ?: "") ?: return f'its entry for ${path} has no offset'
+  length = decimalCount(fields.get(2) ?: "") ?: return f'its entry for ${path} has no length'
+  let size = length
+  if deflated:
+    now size = (
+      decimalCount(fields.get(3) ?: "")
+      ?: return f'its entry for ${path} has no text length'
+    )
+    if length >= size: return f'its entry for ${path} keeps more bytes deflated than its text has'
+  digest = fields.get(if deflated: 4 else: 3) ?: ""
+  if not lowerHex(digest, 64): return f'its entry for ${path} has no sha256'
+  RegionEntry(path: path, offset: offset, length: length, size: size, sha256: digest)
+
+// The running executable's own file, `args.executable()`: the kernel's
+// path of it, with its links resolved, on Linux from /proc/self/exe. The
+// error where it has none: /proc is not mounted, or (with a runtime that
+// gives no path for a replaced file) the file was removed or replaced
+// while it ran, as `lsc update` removes an old version; an
+// executable bound to a region then cannot read it, and reads no other
+// file in its place. lsc's `fs` reads
+// /proc/self/exe itself as a link, to that path.
+//
+// A path that is not UTF-8 reads with one U+FFFD for each maximal
+// subpart of a bad sequence, so it names another file, if any
+// (diag_log.lsc, `diagLossless`): that is an error too, rather than a
+// region that is not bound.
+fn ownFile[args]() -> str | CompileError:
+  own = (
+    args.executable()
+    ?: return CompileError(
+      message: "cannot find this executable's own file to read the lsc files it carries: it was removed or replaced while it ran, or /proc is not mounted; run it again"
+    )
+  )
+  if own.contains("�"):
+    return CompileError(
+      message: f'cannot read the lsc files this executable carries: its path, ${own}, is not UTF-8; move it to a path that is'
+    )
+  own
+
+// Whether this program's own file was renamed over or removed while it
+// ran: on Linux /proc/self/exe then reads "<path> (deleted)", and
+// `args.executable()` gives <path>, the file there now, not this one. A
+// start from an image (a memfd, "/memfd:<name> (deleted)") is not. False
+// where the link cannot be read (macOS, or no /proc). Its callers keep
+// what they did when `args.executable()` gave null for such a file: no
+// identity of the new file for this one (build_cache.lsc, `ownIdentity`),
+// and no server started from the new file (server.lsc, `serverClient`).
+fn ownFileReplaced[fs.read]() -> bool:
+  path <= replacedPath()
+  path is str
+
+// The path this program ran from where its own file was renamed over or
+// removed while it ran (`ownFileReplaced`): /proc/self/exe's link without
+// its " (deleted)"; null where it was not, where it started from an image,
+// or where the link cannot be read. The path a runtime that strips the
+// suffix gives as `args.executable()` (runtime/io.lsc, `executableCall`),
+// for a stage built by one that gives null, as the seed that builds the
+// tests' unbound lsc2 does until a release carries the strip.
+fn replacedPath[fs.read]() -> str | null:
+  link <= fs.readLink("/proc/self/exe")
+  if link is IoError or link.startsWith("/memfd:"): return null
+  path = link.stripSuffix(" (deleted)") ?: return null
+  if path == "": return null
+  path
+
+// The file this executable reads the region it carries from (`read`), and
+// what its messages call it (`name`): on Linux, where /proc is there,
+// `/proc/self/exe`, which lsc's `fs.readBytes` opens as the kernel's own
+// link to the file that runs, even once lsc-follow has renamed the next
+// release over its path (runtime/io.lsc, `openSelf`), named by that path
+// where it still has one; elsewhere `ownFile`.
+struct OwnFile:
+  read: str
+  name: str
+
+fn ownRead[args, fs.read]() -> OwnFile | CompileError:
+  if env.platform == "linux":
+    link <= fs.readLink("/proc/self/exe")
+    if link is str:
+      return OwnFile(read: "/proc/self/exe", name: args.executable() ?: "this executable's file")
+  own = ownFile()
+  if own is CompileError: return own
+  OwnFile(read: own, name: own)
+
+// lsc's files `paths` from the region this executable carries, each
+// checked against its entry's sha256 where `check` holds (else its caller
+// checks the text before it uses it), with the commit the region names;
+// null where the executable carries no region. A path the region does not
+// hold is not in `texts`. An executable that cannot read its own file
+// (`ownFile`), or whose region is damaged, is the error that names what is
+// wrong.
+//
+// Whether this executable carries a region is its own code's to say, not
+// its file's: `lsc2 build --home` binds the region to the code it builds,
+// writing the sha256 of the region's head and entry list into
+// `boundRegion` (home_file.lsc, `bindHome`). An executable bound to none
+// reads no file of its own. One bound to a region reads its own file
+// (`ownRead`: on Linux the file that runs, elsewhere the file at its path)
+// and takes the region there only where it is the one bound, and each
+// text where it matches its entry's sha256, so it never takes another
+// executable's files, as one put at its path while it runs would give it
+// on macOS (a path names a file, not the running one). Then it is the
+// error that says to run it again.
+//
+// It opens the file and reads only the pieces the search needs (`locatedOf`):
+// the header, the section table and names, and the region's head and entry list;
+// then, from that same open, only the texts asked for, each at its entry's
+// offset (`slicesFrom`). Until Nov 24 it read the whole region, about 6.5 MB of
+// a 76.7 MB release, on every command; until Nov 12 it read the whole file with
+// `fs.readBytes` (while a `FileHandle` could not yet be built for macOS), 35-40
+// ms of every command. On Linux, `/proc/self/exe` is a link, which `fs.open`'s
+// default `noFollow: true` refuses (`is a symbolic link`). With `noFollow:
+// false` and no narrowing, the open hands the path to openat(2) as it is
+// (runtime/files.lsc, `fileOpen`, `openWork`), so the kernel follows its link to
+// the file that runs, even once another file was renamed over its path or it was
+// removed, as `fs.readBytes` of it does (tests/compiler_lsc2_home.rs,
+// `a_carried_stage_keeps_working_when_its_file_is_renamed_over`).
+//
+// Each call finds the region again: a large program's no-op build took 2.7 s rather
+// than 0.4 s when its loader called this once per carried lib file (29
+// times) and each read the whole file. A caller that reads several texts
+// holds one `CarriedOnce` and calls `carriedTextsOnce`.
+//
+// It checks the texts one after another. A caller that reads many with
+// the check, as `readUnits` reads the runtime units, calls
+// `carriedTextsInTasks`, which checks each in a task of its own.
+fn carriedTexts[args, fs.read](paths: List<str>, check: bool) -> Carried | null | CompileError:
+  read <= ownTexts(paths)
+  if read is CompileError: return read
+  got = read ?: return null
+  checkedTextsOf(got, check)
+
+// `carriedTexts(paths, check)`, each text checked against its sha256 in a
+// task of its own (`checkedSlices`): the same answer, the same error for
+// the same first path.
+fn carriedTextsInTasks[args, fs.read, task](
+  paths: List<str>
+  check: bool
+) -> Carried | null | CompileError:
+  read <= ownTexts(paths)
+  if read is CompileError: return read
+  got = read ?: return null
+  checked <= checkedSlices(ownFound(got.own), got.sliced, check)
+  if checked is str: return damagedError(got.own.name, checked)
+  checked
+
+// The region this executable is bound to, as `carriedTexts` finds it in
+// its own file: its bound head and entry list (`located`), and, where its
+// texts are not read from the file one call at a time (`ownRegion`), the
+// region's bytes (`held`). `read` is the file it was found in, `name`
+// what messages call it.
+struct OwnRegion:
+  name: str
+  read: str
+  located: LocatedHome
+  held: FoundRegion | null
+
+// A region found and the texts read from it in one open of the file
+// (`ownTexts`).
+struct OwnTexts:
+  own: OwnRegion
+  sliced: RegionSlices
+
+// The region this executable carries and `paths`' texts in it, read from
+// one open of its own file: the bound head and entry list (`locatedOf`),
+// then each text at its entry's offset (`slicesFrom`), never the rest of
+// the region, so every read is of the file whose head was bound. Null
+// where it is bound to none; the error that says what is wrong.
+fn ownTexts[args, fs.read](paths: List<str>) -> OwnTexts | null | CompileError:
+  bound = boundDigest()
+  if bound is CompileError: return bound
+  digest = bound ?: return null
+  found <= ownRead()
+  if found is CompileError: return found
+  own = found.name
+  opened <= fs.open(found.read, noFollow: false)
+  if opened is IoError: return unreadableOwn(own, opened)
+  f = opened
+  located <= locatedOf(f, digest)
+  if located is not LocatedHome:
+    now f.close()
+    if located is IoError: return unreadableOwn(own, located)
+    if located is NotBound: return notBoundError(own, located)
+    return damagedError(own, located)
+  sliced <= slicesFrom(f, located, paths)
+  now f.close()
+  if sliced is IoError: return unreadableOwn(own, sliced)
+  OwnTexts(
+    own: OwnRegion(name: own, read: found.read, located: located, held: null)
+    sliced: sliced
+  )
+
+// The region this executable carries, found once for a `CarriedOnce`
+// (bound, its head and entry list matching the bound sha256); null where
+// it is bound to none; the error that says what is wrong. Where its file
+// is the running one whatever its path names (`/proc/self/exe` on Linux),
+// later calls read each text from it as asked (`ownSlices`). Elsewhere a
+// path can name another file by the next call (an lsc-fleet update
+// renamed over it), so the region's bytes are read now and held, as they
+// were before the lazy read, and every text comes from the region whose
+// head was bound.
+fn ownRegion[args, fs.read]() -> OwnRegion | null | CompileError:
+  bound = boundDigest()
+  if bound is CompileError: return bound
+  digest = bound ?: return null
+  found <= ownRead()
+  if found is CompileError: return found
+  own = found.name
+  opened <= fs.open(found.read, noFollow: false)
+  if opened is IoError: return unreadableOwn(own, opened)
+  f = opened
+  if found.read == "/proc/self/exe":
+    located <= locatedOf(f, digest)
+    now f.close()
+    if located is IoError: return unreadableOwn(own, located)
+    if located is NotBound: return notBoundError(own, located)
+    if located is str: return damagedError(own, located)
+    return OwnRegion(name: own, read: found.read, located: located, held: null)
+  whole <= regionOf(f, digest)
+  now f.close()
+  if whole is IoError: return unreadableOwn(own, whole)
+  if whole is NotBound: return notBoundError(own, whole)
+  if whole is str: return damagedError(own, whole)
+  OwnRegion(name: own, read: found.read, located: whole.located, held: whole.found)
+
+fn unreadableOwn(own: str, failed: IoError) -> CompileError:
+  CompileError(message: f'cannot read ${own} for the lsc files it carries: ${failed.message}')
+
+// The home `locateHomeWith` finds in the open file `f`, bound to
+// `digest`: its head and entry list, checked against the bound sha256,
+// and its span, checked against the file's size, reading only the pieces
+// the search asks for (`NeedBytes`), each once, and none of its texts.
+// A read that ends early is where the file ends.
+fn locatedOf(f: FileHandle, digest: str) -> LocatedHome | NotBound | str | IoError:
+  bound_length = homeLength()
+  if bound_length is str: return bound_length
+  read <= locatedOfWith(f, digest, bound_length)
+  read
+
+// `locatedOf` with the home's length given (`homeLength`; null where the
+// region is all home), as the tests give it.
+fn locatedOfWith(
+  f: FileHandle
+  digest: str
+  bound_length: int | null
+) -> LocatedHome | NotBound | str | IoError:
+  searched <= homeSearch(f, digest, bound_length, false)
+  if searched is HomeSearch: return searched.located
+  searched
+
+// The region in the open file `f` bound to `digest`, with all its bytes,
+// and where it is (`located`): the same search with its texts read, for
+// `ownRegion` to hold where a path may name another file by the next call.
+struct WholeRegion:
+  found: FoundRegion
+  located: LocatedHome
+
+fn regionOf(f: FileHandle, digest: str) -> WholeRegion | NotBound | str | IoError:
+  bound_length = homeLength()
+  if bound_length is str: return bound_length
+  read <= regionOfWith(f, digest, bound_length)
+  read
+
+// `regionOf` with the home's length given, as the tests give it. The
+// search reads the whole home (`read_texts`), so its bytes are in the
+// view; a file that ends first fails the search's size check.
+fn regionOfWith(
+  f: FileHandle
+  digest: str
+  bound_length: int | null
+) -> WholeRegion | NotBound | str | IoError:
+  searched <= homeSearch(f, digest, bound_length, true)
+  if searched is not HomeSearch: return searched
+  located = searched.located
+  region = viewExactly(searched.view, located.at, located.length)
+  if region is not Bytes: return "its region is cut short"
+  WholeRegion(
+    found: FoundRegion(
+      bytes: region
+      head: located.head
+      texts_at: located.texts_at
+      entries: located.entries
+    )
+    located: located
+  )
+
+// A home `homeSearch` found, and the pieces of the file it read.
+struct HomeSearch:
+  located: LocatedHome
+  view: FileView
+
+// `locateHomeWith` over the open file `f`, reading each piece it asks for
+// (`NeedBytes`) once; `read_texts` asks for the whole home with it.
+fn homeSearch(
+  f: FileHandle
+  digest: str
+  bound_length: int | null
+  read_texts: bool
+) -> HomeSearch | NotBound | str | IoError:
+  info <= f.info()
+  if info is IoError: return info
+  mut view = FileView(size: info.size, pieces: [])
+  // Each piece is read once, and the search asks for at most six.
+  let reads = 0
+  while reads < 16:
+    searched = locateHomeWith(view, digest, bound_length, read_texts)
+    if searched is LocatedHome: return HomeSearch(located: searched, view: view)
+    if searched is not NeedBytes: return searched
+    now reads = reads.add(1, saturate)
+    piece <= readFully(f, searched.at, searched.count)
+    if piece is IoError: return piece
+    if piece.length() < searched.count: now view.size = searched.at.add(piece.length(), saturate)
+    now view.pieces.push(FilePiece(at: searched.at, bytes: piece))
+  "its region was not found in 16 reads"
+
+// `count` bytes of `f` from byte `at`, or fewer where the file ends first.
+fn readFully(f: FileHandle, at: int, count: int) -> Bytes | IoError:
+  first <= f.readAt(at, count)
+  read = first!
+  if read.length() == count or read.length() == 0: return read
+  mut out = read
+  while out.length() < count:
+    piece <= f.readAt(at.add(out.length(), saturate), count.sub(out.length(), saturate))
+    got = piece!
+    if got.length() == 0: break
+    now out.append(got)
+  out
+
+// `paths` from the region `own`, which `ownRegion` found, as
+// `carriedTexts` gives them.
+fn textsOf[fs.read](own: OwnRegion, paths: List<str>, check: bool) -> Carried | CompileError:
+  if held := own.held:
+    sliced = regionSlices(held, paths)
+    return checkedTextsOf(OwnTexts(own: own, sliced: sliced), check)
+  sliced <= ownSlices(own, paths)
+  if sliced is CompileError: return sliced
+  checkedTextsOf(OwnTexts(own: own, sliced: sliced), check)
+
+// The `Carried` of texts already cut out (`got`), each held to its entry's
+// sha256, which the bound entry list names, before any is used, where
+// `check` holds.
+fn checkedTextsOf(got: OwnTexts, check: bool) -> Carried | CompileError:
+  read = slicedTexts(ownFound(got.own), got.sliced, check, expandedSlices(got.sliced, check))
+  if read is str: return damagedError(got.own.name, read)
+  read
+
+// The `FoundRegion` that `slicedTexts` and `checkedSlices` read the head
+// of: `own`'s, with its bytes where it holds them.
+fn ownFound(own: OwnRegion) -> FoundRegion:
+  if held := own.held: return held
+  located = own.located
+  FoundRegion(
+    bytes: "".bytes()
+    head: located.head
+    texts_at: located.texts_at
+    entries: located.entries
+  )
+
+// The texts of `paths` in `own`'s region, read from its file, which is the
+// running one (`ownRegion`), one at a time at each entry's offset.
+fn ownSlices[fs.read](own: OwnRegion, paths: List<str>) -> RegionSlices | CompileError:
+  if paths.length() == 0: return RegionSlices(slices: [], failed: null)
+  opened <= fs.open(own.read, noFollow: false)
+  if opened is IoError: return unreadableOwn(own.name, opened)
+  f = opened
+  sliced <= slicesFrom(f, own.located, paths)
+  now f.close()
+  if sliced is IoError: return unreadableOwn(own.name, sliced)
+  sliced
+
+// The texts of `paths` in the region `located` in the open file `f`, in
+// `paths`' order, each read at its entry's offset, so a command reads only
+// the texts it asks for, not the whole region (Nov 24 2026: with
+// lib/sqlite carried, the whole read cost about 3,000 more page faults and
+// 10 ms per lsc command). Each entry is found and bounded as
+// `regionSlices` does it (`slicePlan`), with the same errors in the same
+// order; `locateHomeWith` checked the region's span against the file's
+// size, so a text cut short here is a file that changed since.
+fn slicesFrom(f: FileHandle, located: LocatedHome, paths: List<str>) -> RegionSlices | IoError:
+  if paths.length() == 0: return RegionSlices(slices: [], failed: null)
+  plan = slicePlan(located.entries, located.length.sub(located.texts_at, saturate), paths)
+  texts = located.at.add(located.texts_at, saturate)
+  mut slices: List<RegionSlice> = []
+  for item in plan.items:
+    piece <= readFully(f, texts.add(item.entry.offset, saturate), item.entry.length)
+    bytes = piece!
+    if bytes.length() < item.entry.length:
+      return RegionSlices(
+        slices: slices
+        failed: cutShort(
+          item.path
+          located.texts_at.add(item.entry.offset, saturate)
+          item.entry.length
+        )
+      )
+    now slices.push(RegionSlice(path: item.path, bytes: bytes, entry: item.entry))
+  RegionSlices(slices: slices, failed: plan.failed)
+
+fn notBoundError(own: str, read: NotBound) -> CompileError:
+  CompileError(
+    message: f'${own} does not hold the lsc files this executable carries (${read.why}): it was replaced while this ran, or is damaged; run it again, or reinstall lsc'
+  )
+
+fn damagedError(own: str, why: str) -> CompileError:
+  CompileError(
+    message: f'${own}: the lsc files this executable carries are damaged: ${why}; reinstall lsc'
+  )
+
+// The region `carriedTextsOnce` found (its head and entry list, and on a
+// platform whose path may name another file by then, its bytes), once
+// `read` holds: null where the executable is bound to none, or the error
+// it found.
+struct CarriedOnce:
+  read: bool
+  region: OwnRegion | null | CompileError
+
+// A `CarriedOnce` that has read nothing yet.
+fn carriedOnce() -> CarriedOnce:
+  CarriedOnce(read: false, region: null)
+
+// `carriedTexts(paths, check)`, finding the region's head and entry list
+// only the first time `once` is used, then reading each call's texts from
+// the file (`ownRegion` says where they are held instead): a loader that reads many carried files holds
+// one `CarriedOnce` for the whole load (modules.lsc, `loadPackagesWith`).
+// An error from that read is the answer to every later call too, as
+// reading again would give it.
+fn carriedTextsOnce[args, fs.read](
+  mut once: CarriedOnce
+  paths: List<str>
+  check: bool
+) -> Carried | null | CompileError:
+  if not once.read:
+    region <= ownRegion()
+    now once.region = region
+    now once.read = true
+  held = once.region
+  if held is CompileError: return held
+  own = held ?: return null
+  read <= textsOf(own, paths, check)
+  read
+
+// The place `lsc2 build --home` writes the sha256 of the region it binds
+// an executable to (home_file.lsc, `bindHome`): 16 bytes that mark it,
+// then the sha256 in hex, 64 zeros where it binds none. Only this function
+// holds the text, and no other text holds its zeros, so an executable
+// holds it once.
+fn boundRegion() -> str:
+  "lsc-home-digest 0000000000000000000000000000000000000000000000000000000000000000"
+
+// The sha256 of the region this executable is bound to, null where its
+// zeros say none. Anything else is damage, an error rather than a read of
+// the disk.
+fn boundDigest() -> str | null | CompileError:
+  damaged = CompileError(
+    message: "this executable's sha256 of the lsc files it carries is damaged (home.lsc, `boundRegion`); reinstall lsc"
+  )
+  digest = boundRegion().slice(16, 80) ?: return damaged
+  if digest.bytes() == Bytes(size: 64, fill: 0x30): return null
+  if not lowerHex(digest, 64): return damaged
+  digest
+
+// The place `lsc2 build --home` writes the code's own digest
+// (home_file.lsc, `bindHome`, `codeDigestOf`): 16 bytes that mark it, then
+// a sha256 in hex, 64 zeros where none was written. As `boundRegion`, only
+// this function holds the text. The facts caches and the server key a release
+// lsc2 by it (build_cache.lsc, `ownIdentity`), and so do the run and build
+// caches, and `lsc check`'s own cache, under `LSC_CACHE_IDENTITY=code`.
+fn codeRegion() -> str:
+  "lsc-code-digest 0000000000000000000000000000000000000000000000000000000000000000"
+
+// The digest `bindHome` wrote over `codeRegion`'s zeros: the sha256 of
+// this executable's code and data as its build made them and of the entry
+// list of the region it is bound to, never the region's commit. Null where
+// its zeros say none, as in a stage bound to no region; anything else is
+// damage.
+fn codeDigest() -> str | null | CompileError:
+  damaged = CompileError(
+    message: "this executable's sha256 of its own code is damaged (home.lsc, `codeRegion`); reinstall lsc"
+  )
+  digest = codeRegion().slice(16, 80) ?: return damaged
+  if digest.bytes() == Bytes(size: 64, fill: 0x30): return null
+  if not lowerHex(digest, 64): return damaged
+  digest
+
+// The place `lsc2 build --home` writes the semantic digest
+// (home_file.lsc, `bindHome`, `semDigestOf`): 16 bytes that mark it, then a
+// sha256 in hex, 64 zeros where none was written. As `codeRegion`, only
+// this function holds the text. The program caches (build_cache.lsc,
+// `ownBuildIdentity`) key a release lsc2 by it, so an edit to a comment or
+// to the spacing within a line of lsc's own files keeps their entries.
+fn semRegion() -> str:
+  "lsc-sem-digest  0000000000000000000000000000000000000000000000000000000000000000"
+
+// The digest `bindHome` wrote over `semRegion`'s zeros: the sha256 of the
+// token streams (comments and spacing within a line left out) of the
+// sources this executable was built from and of the files it carries, and
+// the raw bytes of those that are not lsc text. Null where its zeros say
+// none, as in a stage bound to no region; anything else is damage.
+fn semDigest() -> str | null | CompileError:
+  semDigestIn(semRegion())
+
+// `semDigest` of the text `region`, which is `semRegion`'s text as an
+// executable holds it.
+fn semDigestIn(region: str) -> str | null | CompileError:
+  damaged = CompileError(
+    message: "this executable's semantic digest of its own code is damaged (home.lsc, `semRegion`); reinstall lsc"
+  )
+  digest = region.slice(16, 80) ?: return damaged
+  if digest.bytes() == Bytes(size: 64, fill: 0x30): return null
+  if not lowerHex(digest, 64): return damaged
+  digest
+
+// `locateHomeWith`'s answer where the file holds no region, or not the one
+// this executable is bound to: `why`.
+struct NotBound:
+  why: str
+
+// The commit the region of this executable names, null where it carries
+// none or names `noCommit()`, as `lsc --version` prints it.
+fn carriedCommit[args, fs.read]() -> str | null | CompileError:
+  carried <= carriedTexts([], true)
+  if carried is CompileError: return carried
+  region = carried ?: return null
+  if region.commit == noCommit(): return null
+  region.commit
+
+// The full carried commit for a terminal compile summary, or "dev" where
+// it cannot be established. Unlike `carriedCommit`, this reads only the
+// executable metadata and the region's bound head and entry list, not
+// its carried source texts. It checks the same binding and home extent;
+// this is a best-effort identity read, not a check of the carried texts.
+fn compileCommit[args, fs.read]() -> str:
+  bound = boundDigest()
+  if bound is CompileError: return "dev"
+  digest = bound ?: return "dev"
+  found <= ownRead()
+  if found is CompileError: return "dev"
+  opened <= fs.open(found.read, noFollow: false)
+  if opened is IoError: return "dev"
+  handle = opened
+  read <= regionCommitOf(handle, digest)
+  now handle.close()
+  if read is RegionHead and read.commit != noCommit(): return read.commit
+  "dev"
+
+// The bound head of `f`'s carried home, without reading its source texts.
+// Every requested piece is read once (`locatedOf`).
+fn regionCommitOf(f: FileHandle, digest: str) -> RegionHead | NotBound | str | IoError:
+  located <= locatedOf(f, digest)
+  if located is LocatedHome: return located.head
+  located
+
+// `count` bytes of `file` from byte `at`, or what is wrong: fewer are
+// there.
+fn readExactly(file: Bytes, at: int, count: int) -> Bytes | str:
+  file.slice(at, at.add(count, saturate)) ?: f'it ends before byte ${at.add(count, saturate)}'
+
+// An executable's file as the region's search reads it (`locatedOf`):
+// the pieces read so far, each at its offset, and where the file ends
+// (`size`). `ownRegion` reads only the pieces the search asks for
+// (`NeedBytes`): the header, the section table or load commands, the
+// section names and the region, about 6.5 MB of a 76.7 MB release, where
+// it read the whole file before (35-40 ms of
+// every command, most of `lsc --version`).
+struct FileView:
+  size: int
+  pieces: List<FilePiece>
+
+struct FilePiece:
+  at: int
+  bytes: Bytes
+
+// The piece of the file the search needs next, which its view has not
+// read yet.
+struct NeedBytes:
+  at: int
+  count: int
+
+// `count` bytes of `view` from byte `at`, as `readExactly` gives them of
+// the whole file; or the piece to read first, where no piece read holds
+// them.
+fn viewExactly(view: FileView, at: int, count: int) -> Bytes | str | NeedBytes:
+  end = at.add(count, saturate)
+  if end > view.size: return f'it ends before byte ${end}'
+  for p in view.pieces:
+    if p.at <= at and end <= p.at.add(p.bytes.length(), saturate):
+      if got := p.bytes.slice(at.sub(p.at, saturate), end.sub(p.at, saturate)): return got
+  NeedBytes(at: at, count: count)
+
+// The little-endian 64-bit word at byte `at` of `bytes`, or null where it
+// lies outside or is 2^40 or more.
+fn wordAt(bytes: Bytes, at: int) -> int | null:
+  low = bytes.u32Le(at) ?: return null
+  high = bytes.u32Le(at.add(4, saturate)) ?: return null
+  if high >= 256: return null
+  int(high).mul(4294967296, saturate).add(int(low), saturate)
+
+// Where the region is in the ELF file `f`, whose first 64 bytes are
+// `header`: the section `regionSection()`, as (offset, size); null where
+// there is none.
+fn elfRegion(f: FileView, header: Bytes) -> (int, int) | null | str | NeedBytes:
+  shoff = wordAt(header, 0x28) ?: return "its ELF header is not ELF64's"
+  shentsize = header.u16Le(0x3a) ?: return "its ELF header is cut short"
+  shnum = int(header.u16Le(0x3c) ?: 0)
+  strndx = int(header.u16Le(0x3e) ?: 0)
+  if shnum == 0: return null
+  if shentsize != 64 or strndx >= shnum: return "its section headers are not ELF64's"
+  sections = viewExactly(f, shoff, shnum.mul(64, saturate))
+  if sections is str or sections is NeedBytes: return sections
+  table = strndx.mul(64, saturate)
+  names_at = (
+    wordAt(sections, table.add(0x18, saturate))
+    ?: return "its section-name table is not ELF64's"
+  )
+  names_size = (
+    wordAt(sections, table.add(0x20, saturate))
+    ?: return "its section-name table is not ELF64's"
+  )
+  if names_size > 1048576: return "its section-name table is over 1 MiB"
+  names = viewExactly(f, names_at, names_size)
+  if names is str or names is NeedBytes: return names
+  mut wanted = regionSection().bytes()
+  now wanted.push(0)
+  let i = 0
+  while i < shnum:
+    at = i.mul(64, saturate)
+    named = int(sections.u32Le(at) ?: 0)
+    if names.slice(named, named.add(wanted.length(), saturate)) == wanted:
+      offset = (
+        wordAt(sections, at.add(0x18, saturate))
+        ?: return "its `.lsc_home` section is not ELF64's"
+      )
+      size = (
+        wordAt(sections, at.add(0x20, saturate))
+        ?: return "its `.lsc_home` section is not ELF64's"
+      )
+      return (offset, size)
+    now i = i.add(1, saturate)
+  null
+
+// Where the region is in the Mach-O file `f`, whose first 64 bytes are
+// `header`: the one section of the segment `regionSegment()`, as (offset,
+// size); null where there is none.
+fn machoRegion(f: FileView, header: Bytes) -> (int, int) | null | str | NeedBytes:
+  count = int(header.u32Le(16) ?: 0)
+  size = int(header.u32Le(20) ?: 0)
+  if size > 65536: return "its load commands are over 64 KiB"
+  commands = viewExactly(f, 32, size)
+  if commands is str or commands is NeedBytes: return commands
+  mut wanted = regionSegment().bytes()
+  while wanted.length() < 16:
+    now wanted.push(0)
+  let at = 0
+  let i = 0
+  while i < count:
+    command = commands.u32Le(at) ?: return "its load commands are cut short"
+    length = int(commands.u32Le(at.add(4, saturate)) ?: 0)
+    if length < 8: return "a load command is under 8 bytes"
+    // LC_SEGMENT_64 with at least one section.
+    if command == 0x19 and commands.slice(at.add(8, saturate), at.add(24, saturate)) == wanted:
+      if (commands.u32Le(at.add(64, saturate)) ?: 0) == 0:
+        return "its `__LSC_HOME` segment has no section"
+      section = at.add(72, saturate)
+      offset = int(
+        commands.u32Le(section.add(48, saturate)) ?: return "its `__LSC_HOME` section is cut short"
+      )
+      bytes = (
+        wordAt(commands, section.add(40, saturate))
+        ?: return "its `__LSC_HOME` section is cut short"
+      )
+      return (offset, bytes)
+    now at = at.add(length, saturate)
+    now i = i.add(1, saturate)
+  null
+
+// A region found in an executable (`findRegionWith`): its bytes alone, its
+// head, where its texts start among them, and its entry list.
+struct FoundRegion:
+  bytes: Bytes
+  head: RegionHead
+  texts_at: int
+  entries: str
+
+// The region in the executable `f` whose head and entry list have the
+// sha256 `digest`, with its bytes; `NotBound` where it is another or there
+// is none; a String says what is wrong; the piece the search needs next
+// where `f` has not read it. `bound_length` is the home's length bound in
+// the code (`homeLength`), null where the region is all home. The tests,
+// and `regionOf` where `ownRegion` holds the region (off Linux), read a
+// whole region; `ownTexts`, and `ownRegion` on Linux, read only its head
+// and entry list (`locatedOf`).
+fn findRegionWith(
+  f: FileView
+  digest: str
+  bound_length: int | null
+) -> FoundRegion | NotBound | str | NeedBytes:
+  located = locateHomeWith(f, digest, bound_length, true)
+  if located is not LocatedHome: return located
+  region = viewExactly(f, located.at, located.length)
+  if region is NeedBytes: return region
+  if region is str: return f'its region is cut short: ${region}'
+  FoundRegion(
+    bytes: region
+    head: located.head
+    texts_at: located.texts_at
+    entries: located.entries
+  )
+
+// A home's authenticated head and entry list, and its whole span in the
+// executable. The span has been checked against the file's size even
+// where its source texts have not been read (`compileCommit`).
+struct LocatedHome:
+  at: int
+  length: int
+  head: RegionHead
+  texts_at: int
+  entries: str
+
+// `findRegionWith`'s metadata search. `read_texts` keeps the existing
+// reader's single whole-home read; false requests only the bound bytes.
+fn locateHomeWith(
+  f: FileView
+  digest: str
+  bound_length: int | null
+  read_texts: bool
+) -> LocatedHome | NotBound | str | NeedBytes:
+  header = viewExactly(f, 0, 64)
+  if header is NeedBytes: return header
+  // A file under 64 bytes is no ELF file, so it carries nothing.
+  if header is str:
+    return NotBound(why: "it is under 64 bytes")
+  let span: (int, int) | null | str | NeedBytes = null
+  if header.startsWith(Bytes([0x7f, 0x45, 0x4c, 0x46])):
+    now span = elfRegion(f, header)
+  // MH_MAGIC_64, little-endian.
+  elif (header.u32Le(0) ?: 0) == 0xfeedfacf:
+    now span = machoRegion(f, header)
+  if span is null: return NotBound(why: "it holds none")
+  if span is str or span is NeedBytes: return span
+  (at, length) = span
+  // A region that carries checked units after the home's texts
+  // (embedded_units.lsc) has the home's own length bound in the code
+  // (`homeLength`): the search reads that much and never the units, which
+  // only a build that plans them reads. Any other region is all home.
+  home_length = bound_length ?: length
+  if home_length > length: return "its home runs past its region's end"
+  first = viewExactly(f, at, if home_length < 128: home_length else: 128)
+  if first is NeedBytes:
+    // The whole home at once, where the file holds it: the search reads
+    // all of it below.
+    if read_texts and at.add(home_length, saturate) <= f.size:
+      return NeedBytes(at: at, count: home_length)
+    return first
+  if first is str: return f'its region is cut short: ${first}'
+  head = regionHead(first)
+  if head is str: return head
+  texts_at = head.at.add(head.size, saturate)
+  if texts_at > length: return "its entry list runs past its end"
+  // The metadata-only reader needs the complete bound prefix to verify
+  // its hash. Request that prefix now, rather than reading the entry list
+  // once here and then reading it again with its head below. Keep the
+  // same binding, UTF-8 and extent checks as the full reader.
+  if not read_texts:
+    prefix = viewExactly(f, at, texts_at)
+    if prefix is NeedBytes: return prefix
+    if prefix is str: return f'its entry list is cut short: ${prefix}'
+  list = viewExactly(f, at.add(head.at, saturate), head.size)
+  if list is NeedBytes: return list
+  if list is str: return f'its entry list is cut short: ${list}'
+  bound = viewExactly(f, at, texts_at)
+  if bound is NeedBytes: return bound
+  if bound is str or sha256.sha256Hex(bound) != digest: return NotBound(why: "it holds another")
+  entries = list.text()
+  if entries is Utf8Error: return "its entry list is not UTF-8"
+  end = at.add(home_length, saturate)
+  if end > f.size: return f'its region is cut short: it ends before byte ${end}'
+  LocatedHome(at: at, length: home_length, head: head, texts_at: texts_at, entries: entries)
+
+// `paths` from the region `found`, as `carriedTexts` gives them, each text
+// held to its entry's sha256, one after another, where `check` holds.
+fn regionTexts(found: FoundRegion, paths: List<str>, check: bool) -> Carried | str:
+  sliced = regionSlices(found, paths)
+  slicedTexts(found, sliced, check, expandedSlices(sliced, check))
+
+// Each of `sliced`'s texts inflated where it is kept deflated, and held
+// to its sha256 where `check` holds, one after another, in order.
+fn expandedSlices(sliced: RegionSlices, check: bool) -> List<ExpandedSlice>:
+  mut out: List<ExpandedSlice> = []
+  for slice in sliced.slices:
+    now out.push(expandedChecked(slice, check))
+  out
+
+// `regionTexts(found, paths, check)`, each text held to its entry's
+// sha256 in a task of its own: a T2 edit build of a large program spent about 30 ms
+// hashing the runtime units' 2.3 MB one after another (Nov 13 2026).
+// The answer is the one the serial walk gives: the first path in
+// `paths`' order that has anything wrong, whichever step finds it.
+fn checkedRegionTexts[task](found: FoundRegion, paths: List<str>, check: bool) -> Carried | str:
+  read <= checkedSlices(found, regionSlices(found, paths), check)
+  read
+
+// `checkedRegionTexts` of texts already cut out (`sliced`), as
+// `carriedTextsInTasks` reads them from the file (`ownTexts`, `slicesFrom`).
+fn checkedSlices[task](found: FoundRegion, sliced: RegionSlices, check: bool) -> Carried | str:
+  // Each text in a task of its own where any is hashed or inflated.
+  let work = check
+  for slice in sliced.slices:
+    if slice.entry.length != slice.entry.size: now work = true
+  let expanded: List<ExpandedSlice> = []
+  if work:
+    mut handles: List<Task<ExpandedSlice>> = []
+    for slice in sliced.slices:
+      now handles.push(task expandedChecked(slice, check))
+    done <= handles
+    now expanded = done
+  else:
+    mut kept: List<ExpandedSlice> = []
+    for slice in sliced.slices:
+      now kept.push(ExpandedSlice(text: slice.bytes, matched: true))
+    now expanded = kept
+  slicedTexts(found, sliced, check, expanded)
+
+// The `Carried` of the texts `sliced` cut out of the region `found`, or
+// the first thing wrong, in `paths`' order: for each text, in turn,
+// whether it inflates where it is kept deflated, its sha256 where `check`
+// holds (`expanded`, one answer for each, in order), then its UTF-8;
+// after them, what stopped the slicing.
+fn slicedTexts(
+  found: FoundRegion
+  sliced: RegionSlices
+  check: bool
+  expanded: List<ExpandedSlice>
+) -> Carried | str:
+  mut texts = Map<str, CarriedText>()
+  let at = 0
+  for slice in sliced.slices:
+    path = slice.path
+    got = expanded.get(at) ?: ExpandedSlice(text: f'its ${path} was not read', matched: false)
+    now at = at.add(1, saturate)
+    bytes = got.text
+    if bytes is str: return bytes
+    if check and not got.matched: return f'its ${path} does not match its sha256'
+    text = bytes.text()
+    if text is Utf8Error: return f'its ${path} is not UTF-8'
+    now texts[path] = CarriedText(path: path, text: text, sha256: slice.entry.sha256)
+  if failed := sliced.failed: return failed
+  Carried(commit: found.head.commit, texts: texts)
+
+// One text of a region, as `regionSlices` cut it out: its path, its bytes
+// and its entry.
+struct RegionSlice:
+  path: str
+  bytes: Bytes
+  entry: RegionEntry
+
+// The texts of `paths` that a region holds, in `paths`' order, up to the
+// first path whose entry or bytes are wrong, and what is wrong with that
+// one (`failed`), null where none is.
+struct RegionSlices:
+  slices: List<RegionSlice>
+  failed: str | null
+
+// One text `slicePlan` found: its path and entry.
+struct PlannedSlice:
+  path: str
+  entry: RegionEntry
+
+// The entries of `paths` that a region's entry list holds, in `paths`'
+// order, each within the region's texts (`span` bytes), up to the first
+// path whose entry is wrong or runs past the end, and what is wrong with
+// it (`failed`). `regionSlices` and `slicesFrom` cut by it, so both give
+// the same errors in the same order.
+struct SlicePlan:
+  items: List<PlannedSlice>
+  failed: str | null
+
+fn slicePlan(entries: str, span: int, paths: List<str>) -> SlicePlan:
+  mut items: List<PlannedSlice> = []
+  for path in paths:
+    entry = regionEntry(entries, path)
+    if entry is str: return SlicePlan(items: items, failed: entry)
+    if entry is null: continue
+    if entry.offset.add(entry.length, saturate) > span:
+      return SlicePlan(items: items, failed: f'its ${path} runs past its end')
+    now items.push(PlannedSlice(path: path, entry: entry))
+  SlicePlan(items: items, failed: null)
+
+// The error of a text `length` bytes long at byte `at` of the region's
+// texts that the region or the file ends before.
+fn cutShort(path: str, at: int, length: int) -> str:
+  f'its ${path} is cut short: it ends before byte ${at.add(length, saturate)}'
+
+// The texts of `paths` in the region `found`, cut out before any is
+// hashed (`checkedRegionTexts`).
+fn regionSlices(found: FoundRegion, paths: List<str>) -> RegionSlices:
+  length = found.bytes.length()
+  texts_at = found.texts_at
+  plan = slicePlan(found.entries, length.sub(texts_at, saturate), paths)
+  mut slices: List<RegionSlice> = []
+  for item in plan.items:
+    bytes = readExactly(found.bytes, texts_at.add(item.entry.offset, saturate), item.entry.length)
+    if bytes is str:
+      return RegionSlices(
+        slices: slices
+        failed: cutShort(item.path, texts_at.add(item.entry.offset, saturate), item.entry.length)
+      )
+    now slices.push(RegionSlice(path: item.path, bytes: bytes, entry: item.entry))
+  RegionSlices(slices: slices, failed: plan.failed)
+
+// The text of `slice`: its bytes, or, where its entry keeps it deflated
+// (`length` below `size`), its bytes inflated, which must give exactly
+// `size` bytes; or what is wrong with them.
+fn expandedSlice(slice: RegionSlice) -> Bytes | str:
+  entry = slice.entry
+  if entry.length == entry.size: return slice.bytes
+  // A damaged deflated text is one that does not match its sha256, with
+  // the reason after it, so it reads as any damaged text does.
+  inflated = gzip.inflate(slice.bytes, entry.size)
+  if inflated is not Bytes:
+    return f'its ${slice.path} does not match its sha256: its deflated bytes do not inflate'
+  if inflated.length() != entry.size:
+    return f'its ${slice.path} does not match its sha256: it inflates to ${inflated.length()} bytes, not ${entry.size}'
+  inflated
+
+// A text of a region, inflated where it is kept deflated, and whether it
+// matched its sha256 where that was asked (`expandedChecked`).
+struct ExpandedSlice:
+  text: Bytes | str
+  matched: bool
+
+// `slice`'s text (`expandedSlice`) and, where `check` holds, whether it
+// has its entry's sha256: one task's work in `checkedSlices`, so the
+// inflating runs beside the hashing, one text to a task.
+fn expandedChecked(slice: RegionSlice, check: bool) -> ExpandedSlice:
+  text = expandedSlice(slice)
+  if text is str: return ExpandedSlice(text: text, matched: false)
+  matched = not check or sha256.sha256Hex(text) == slice.entry.sha256
+  ExpandedSlice(text: text, matched: matched)

@@ -1,4 +1,4 @@
-//! lsc2's check cache (compiler/lsc2/check_cache.lsc;
+//! lsc2's check cache (compiler/lsc/check_cache.lsc;
 //! the per-module reuse design):
 //! an edit build of a program of modules checks the edited module's
 //! function bodies and replays every other module's check from the build
@@ -313,7 +313,7 @@ fn build_at(directory: &Path, way: &str, extra: &[&str], source: &str) -> Output
             command.env("LSC_CHECK_END_KEPT", "verify");
         }
         // The kill switch of freeing the build's dying values off its
-        // critical path (compiler/lsc2/drop_later.lsc).
+        // critical path (compiler/lsc/drop_later.lsc).
         "freeoff" => {
             command.env("LSC_FREE_OFF_PATH", "off");
         }
@@ -2769,7 +2769,7 @@ fn runs_checked_as_jobs_merge_into_what_checking_every_function_gives() {
 }
 
 /// The fields of each part of the checker's state that the check cache
-/// writes into its keys and entries (compiler/lsc2/check_state.lsc and
+/// writes into its keys and entries (compiler/lsc/check_state.lsc and
 /// check_cache.lsc), as this test last saw them.
 const TYPER_FIELDS: &[&str] = &[
     "program",
@@ -3252,7 +3252,7 @@ fn struct_fields(source: &str, name: &str) -> Vec<String> {
     out
 }
 
-/// The structs inside the checker's state that compiler/lsc2/check_state.lsc
+/// The structs inside the checker's state that compiler/lsc/check_state.lsc
 /// encodes and decodes as struct literals (its `csPut*` and `csTake*`
 /// pairs, and the structs inside those): every struct it builds but its own
 /// `CsCtx` and `CheckLayout`, each with its file and its fields. A decoder builds a full struct literal, so a new field
@@ -3262,18 +3262,18 @@ fn struct_fields(source: &str, name: &str) -> Vec<String> {
 /// `Typer`'s fields are.
 const NESTED: &[(&str, &str, &[&str])] = &[
     (
-        "compiler/lsc2/typer_data.lsc",
+        "compiler/lsc/typer_data.lsc",
         "Binding",
         &["name", "id", "ty", "mutable", "mut_value", "declared_text", "depth", "node"],
     ),
-    ("compiler/lsc2/range.lsc", "Bound", &["negative", "magnitude", "infinite"]),
-    ("compiler/lsc2/typer_data.lsc", "CallInstance", &["name", "args"]),
-    ("compiler/lsc2/typer_data.lsc", "CallSite", &["caller", "call", "route"]),
-    ("compiler/lsc2/typer.lsc", "ClosureDefinition", &["params", "body", "bindings", "depth", "flow"]),
-    ("compiler/lsc2/typer.lsc", "ClosureInfo", &["params", "param_types", "result", "captures", "waits"]),
-    ("compiler/lsc2/types.lsc", "Declared", &["ty", "range", "text"]),
+    ("compiler/lsc/range.lsc", "Bound", &["negative", "magnitude", "infinite"]),
+    ("compiler/lsc/typer_data.lsc", "CallInstance", &["name", "args"]),
+    ("compiler/lsc/typer_data.lsc", "CallSite", &["caller", "call", "route"]),
+    ("compiler/lsc/typer.lsc", "ClosureDefinition", &["params", "body", "bindings", "depth", "flow"]),
+    ("compiler/lsc/typer.lsc", "ClosureInfo", &["params", "param_types", "result", "captures", "waits"]),
+    ("compiler/lsc/types.lsc", "Declared", &["ty", "range", "text"]),
     (
-        "compiler/lsc2/lexer.lsc",
+        "compiler/lsc/lexer.lsc",
         "Diagnostic",
         // `note`, `note_line` and `note_col` need no place in the cache:
         // only the declared-names join in `checkEnd` sets them
@@ -3291,11 +3291,11 @@ const NESTED: &[(&str, &str, &[&str])] = &[
             "note_col",
         ],
     ),
-    ("compiler/lsc2/typer_downcasts.lsc", "Dispatch", &["receiver", "method", "route"]),
-    ("compiler/lsc2/typer_downcasts.lsc", "DispatchSite", &["function", "dispatch"]),
-    ("compiler/lsc2/types.lsc", "FieldInfo", &["name", "declared", "mutable"]),
+    ("compiler/lsc/typer_downcasts.lsc", "Dispatch", &["receiver", "method", "route"]),
+    ("compiler/lsc/typer_downcasts.lsc", "DispatchSite", &["function", "dispatch"]),
+    ("compiler/lsc/types.lsc", "FieldInfo", &["name", "declared", "mutable"]),
     (
-        "compiler/lsc2/typer_data.lsc",
+        "compiler/lsc/typer_data.lsc",
         "Flow",
         &[
             "live",
@@ -3315,25 +3315,25 @@ const NESTED: &[(&str, &str, &[&str])] = &[
             "held",
         ],
     ),
-    ("compiler/lsc2/typer_data.lsc", "GenericCall", &["caller", "call"]),
+    ("compiler/lsc/typer_data.lsc", "GenericCall", &["caller", "call"]),
     (
-        "compiler/lsc2/typer_downcasts.lsc",
+        "compiler/lsc/typer_downcasts.lsc",
         "GenericChange",
         &["function", "name", "declared", "narrowed", "at"],
     ),
     (
-        "compiler/lsc2/typer_downcasts.lsc",
+        "compiler/lsc/typer_downcasts.lsc",
         "GenericTest",
         &["function", "subject", "target", "ranged", "test", "code", "at", "narrows"],
     ),
-    ("compiler/lsc2/runtime_check.lsc", "GlobalFirst", &["used", "line", "col"]),
-    ("compiler/lsc2/typer_sites.lsc", "HeldCaps", &["fid", "held", "used", "via"]),
-    ("compiler/lsc2/typer_data.lsc", "IndexFact", &["list", "local", "constant", "inclusive"]),
-    ("compiler/lsc2/typer_data.lsc", "KeyRequirement", &["ty", "line", "col"]),
-    ("compiler/lsc2/typer_data.lsc", "LocalInfo", &["name", "node", "declared"]),
-    ("compiler/lsc2/range.lsc", "RangeSet", &["pieces"]),
+    ("compiler/lsc/runtime_check.lsc", "GlobalFirst", &["used", "line", "col"]),
+    ("compiler/lsc/typer_sites.lsc", "HeldCaps", &["fid", "held", "used", "via"]),
+    ("compiler/lsc/typer_data.lsc", "IndexFact", &["list", "local", "constant", "inclusive"]),
+    ("compiler/lsc/typer_data.lsc", "KeyRequirement", &["ty", "line", "col"]),
+    ("compiler/lsc/typer_data.lsc", "LocalInfo", &["name", "node", "declared"]),
+    ("compiler/lsc/range.lsc", "RangeSet", &["pieces"]),
     (
-        "compiler/lsc2/typer_data.lsc",
+        "compiler/lsc/typer_data.lsc",
         "Sig",
         &[
             "name",
@@ -3353,18 +3353,18 @@ const NESTED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     (
-        "compiler/lsc2/types.lsc",
+        "compiler/lsc/types.lsc",
         "TypeInfo",
         &["kind", "name", "signed", "bits", "parts", "is_error", "closure", "text", "params", "unit"],
     ),
-    ("compiler/lsc2/typer_data.lsc", "UndecidedWait", &["id", "callee", "no_value", "waited"]),
+    ("compiler/lsc/typer_data.lsc", "UndecidedWait", &["id", "callee", "no_value", "waited"]),
     // The structs inside those, which their decoders build as literals too.
-    ("compiler/lsc2/range.lsc", "Piece", &["lo", "hi"]),
-    ("compiler/lsc2/typer_data.lsc", "FieldFact", &["root", "path", "range"]),
-    ("compiler/lsc2/typer_data.lsc", "Relation", &["less", "more", "strict"]),
-    ("compiler/lsc2/typer_data.lsc", "EndedFact", &["fact", "changed", "at_line", "at_col", "line"]),
-    ("compiler/lsc2/typer.lsc", "Capture", &["name", "declared"]),
-    ("compiler/lsc2/runtime_check.lsc", "GlobalUse", &["form", "ty", "count", "initial", "align"]),
+    ("compiler/lsc/range.lsc", "Piece", &["lo", "hi"]),
+    ("compiler/lsc/typer_data.lsc", "FieldFact", &["root", "path", "range"]),
+    ("compiler/lsc/typer_data.lsc", "Relation", &["less", "more", "strict"]),
+    ("compiler/lsc/typer_data.lsc", "EndedFact", &["fact", "changed", "at_line", "at_col", "line"]),
+    ("compiler/lsc/typer.lsc", "Capture", &["name", "declared"]),
+    ("compiler/lsc/runtime_check.lsc", "GlobalUse", &["form", "ty", "count", "initial", "align"]),
 ];
 
 /// The checker's fields that the check cache leaves out because each
@@ -3372,7 +3372,7 @@ const NESTED: &[(&str, &str, &[&str])] = &[
 /// module therefore never carries.
 const UNCACHED_TYPER_FIELDS: &[&str] = &["receivers", "empty_watch", "empty_confirm", "empty_uses"];
 
-/// The check cache (compiler/lsc2/check_state.lsc and
+/// The check cache (compiler/lsc/check_state.lsc and
 /// check_cache.lsc) reads and writes none of `UNCACHED_TYPER_FIELDS`, so
 /// a change that starts to read one from a kept module, where it would be
 /// stale or missing, fails here until it writes the field into the
@@ -3380,7 +3380,7 @@ const UNCACHED_TYPER_FIELDS: &[&str] = &["receivers", "empty_watch", "empty_conf
 #[test]
 fn the_check_cache_leaves_the_scratch_fields_out() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for file in ["compiler/lsc2/check_state.lsc", "compiler/lsc2/check_cache.lsc"] {
+    for file in ["compiler/lsc/check_state.lsc", "compiler/lsc/check_cache.lsc"] {
         let source = std::fs::read_to_string(root.join(file)).unwrap();
         for field in UNCACHED_TYPER_FIELDS {
             assert!(TYPER_FIELDS.contains(field), "{field} is no field of `TYPER_FIELDS`");
@@ -3406,10 +3406,10 @@ fn the_check_cache_leaves_the_scratch_fields_out() {
 fn the_cache_knows_each_field_of_the_checker_state() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let parts: [(&str, &str, &[&str]); 4] = [
-        ("compiler/lsc2/typer.lsc", "Typer", TYPER_FIELDS),
-        ("compiler/lsc2/types.lsc", "Env", ENV_FIELDS),
-        ("compiler/lsc2/parser.lsc", "Program", PROGRAM_FIELDS),
-        ("compiler/lsc2/parser.lsc", "Node", NODE_FIELDS),
+        ("compiler/lsc/typer.lsc", "Typer", TYPER_FIELDS),
+        ("compiler/lsc/types.lsc", "Env", ENV_FIELDS),
+        ("compiler/lsc/parser.lsc", "Program", PROGRAM_FIELDS),
+        ("compiler/lsc/parser.lsc", "Node", NODE_FIELDS),
     ];
     for &(file, name, known) in parts.iter().chain(NESTED) {
         let source = std::fs::read_to_string(root.join(file)).unwrap();
@@ -3421,7 +3421,7 @@ fn the_cache_knows_each_field_of_the_checker_state() {
             added.is_empty() && removed.is_empty(),
             "{name} ({file}) gained {added:?} and lost {removed:?}: write each new field into the check \
              cache where the check reads or writes it (D(first), a module's content, or a run's delta, \
-             in compiler/lsc2/check_state.lsc and check_cache.lsc), or say in this test why it needs \
+             in compiler/lsc/check_state.lsc and check_cache.lsc), or say in this test why it needs \
              none, then update {} here",
             if NESTED.iter().any(|(_, n, _)| *n == name) {
                 format!("{name}'s row of NESTED")
@@ -4490,7 +4490,7 @@ fn an_edit_inside_the_last_files_slot_keeps_the_groups_that_call_into_it() {
 /// a method, a defaulted field and the hidden `proc` module are in the
 /// program too, but too few to need `csFilePlaces`, `checkSideTexts` or
 /// `moduleLinesOwn` here: this test does not fail without them (their unit
-/// tests in compiler/lsc2/check_cache.test.lsc do). So only a.lsc's group
+/// tests in compiler/lsc/check_cache.test.lsc do). So only a.lsc's group
 /// misses. Before, every later group missed (Nov 29).
 #[test]
 fn lines_added_to_an_earlier_file_keep_the_later_files_groups() {
@@ -6691,7 +6691,7 @@ fn a_check_passes_over_a_memo_it_did_not_write() {
     );
 }
 
-/// The check cache's cutoff file (compiler/lsc2/check_cache.lsc,
+/// The check cache's cutoff file (compiler/lsc/check_cache.lsc,
 /// `checkCutoffTrip`) anywhere under `cache`, if a check wrote one.
 fn cutoff_trip_in(cache: &Path) -> Option<PathBuf> {
     let mut stack = vec![cache.to_path_buf()];
@@ -7344,7 +7344,7 @@ fn digest_reuse(output: &Output) -> (usize, usize, usize, usize) {
 }
 
 /// 16. The check cache's content digests are reused between builds
-///     (compiler/lsc2/check_digest_reuse.lsc): a string edit in main.lsc
+///     (compiler/lsc/check_digest_reuse.lsc): a string edit in main.lsc
 ///     reuses every group's but main's, and an edit in `a` that only the link writes into
 ///     `b` (a defaulted parameter b's call now leaves out: `filled_owners`
 ///     and `filled_left_out` on b's call, b's file untouched) reuses none
@@ -7614,7 +7614,7 @@ fn names_rule_program(directory: &Path) {
 }
 
 /// The declared-names
-/// join (compiler/lsc2/declared_names.lsc) reads `typer.all_calls`, which a
+/// join (compiler/lsc/declared_names.lsc) reads `typer.all_calls`, which a
 /// kept module's run restores. A declaration taken out of `opts` while
 /// `use`, the reader, is kept gives the error a cache-off check gives, and
 /// only `opts` is checked again.
@@ -7960,7 +7960,7 @@ fn closure_digest_ok(digest: &str) -> bool {
     }
 }
 
-/// `LSC_CHECK_ACROSS=count` (compiler/lsc2/check_closure.lsc) prints one closure line per module and
+/// `LSC_CHECK_ACROSS=count` (compiler/lsc/check_closure.lsc) prints one closure line per module and
 /// otherwise checks as `on` does. A module's digest leaves out where it sits,
 /// so `a` gives the same digest in a second program whose root pushes it to
 /// later lines, and `b`, which imports `a`, counts two modules.
@@ -8235,6 +8235,43 @@ fn the_json_codecs_hit_where_their_start_moved() {
     let (_, moved, _) = codec_unit_line(&grown).unwrap_or_else(|| panic!("{}", text(&grown.stderr)));
     assert!(moved > from, "the codecs did not move ({from} then, {moved} now): {}", text(&grown.stderr));
     assert!(codecs_hit(&grown), "{}", text(&grown.stderr));
+    assert_same_executable(&directory, "codecv");
+}
+
+/// The codec unit's end facts are keyed and kept from the codecs' start
+/// too: a module before the codecs that outgrows its slot moves the start,
+/// and the unit's end facts still read back, the same under `verify` as
+/// making them again.
+#[test]
+fn the_json_codecs_end_facts_hit_where_their_start_moved() {
+    let directory = scratch("codec-unit-end-moved");
+    codec_program(&directory);
+    let cold = build_with(&directory, "codecv", &[]);
+    assert!(cold.status.success(), "{}", text(&cold.stderr));
+    let (_, from, _) = codec_unit_line(&cold).unwrap_or_else(|| panic!("{}", text(&cold.stderr)));
+    assert!(
+        text(&cold.stderr).contains("check end-miss the json codecs"),
+        "the cold build kept no codec end facts: {}",
+        text(&cold.stderr)
+    );
+    let ones = vec!["1"; 3000].join(", ");
+    edit(
+        &directory,
+        "a/a.lsc",
+        "pub fn small",
+        &format!("pub fn big() -> int:\n  xs = [{ones}]\n  xs.length()\n\npub fn small"),
+    );
+    let grown = build_with(&directory, "codecv", &[]);
+    assert!(grown.status.success(), "{}", text(&grown.stderr));
+    let (_, moved, _) = codec_unit_line(&grown).unwrap_or_else(|| panic!("{}", text(&grown.stderr)));
+    assert!(moved > from, "the codecs did not move ({from} then, {moved} now): {}", text(&grown.stderr));
+    assert!(codecs_hit(&grown), "{}", text(&grown.stderr));
+    assert!(
+        !text(&grown.stderr).contains("check end-miss the json codecs"),
+        "the codec unit's end facts missed where its start moved: {}",
+        text(&grown.stderr)
+    );
+    assert!(text(&grown.stderr).contains("check end facts: "), "{}", text(&grown.stderr));
     assert_same_executable(&directory, "codecv");
 }
 
@@ -8804,7 +8841,7 @@ enum KeyInput {
 }
 use KeyInput::{Callee, Flag, Interface, Own};
 
-/// Each digest function, by its compiler/lsc2 file and its header's start,
+/// Each digest function, by its compiler/lsc file and its header's start,
 /// with every field of its parameters it reads (`key_inputs_read`) and how
 /// each is classified (`KeyInput`): lowering's G, a run's head, its own
 /// and outer parts, its module key; and check's D(first), run and job
@@ -9286,8 +9323,19 @@ const KEY_INPUTS: &[KeyFunction] = &[
             ("units.bases", Own),
         ],
     ),
-    // a module's end facts' key.
-    ("check_stops.lsc", "fn checkStopsKey(", &[("cache.own", Flag), ("cache.relocate", Flag)]),
+    // a module's end facts' key; the codec unit's from the codecs' start,
+    // this build's own section.
+    (
+        "check_stops.lsc",
+        "fn checkStopsKey(",
+        &[
+            ("cache.own", Flag),
+            ("cache.relocate", Flag),
+            ("place.codec_from", Own),
+            ("place.codec_to", Own),
+            ("place.on", Own),
+        ],
+    ),
     // a module's end facts' key: its appended sections.
     (
         "check_stops.lsc",
@@ -9450,7 +9498,7 @@ fn key_inputs_read(lines: &[&str]) -> Vec<String> {
     out
 }
 
-/// What the table (`KEY_INPUTS`) and `files` (each a compiler/lsc2 file's
+/// What the table (`KEY_INPUTS`) and `files` (each a compiler/lsc file's
 /// name and text) disagree on: each input a listed function reads with no
 /// row, each row it no longer reads, and each listed function not found.
 fn key_inputs_unclassified(files: &[(String, String)]) -> Vec<String> {
@@ -9480,7 +9528,7 @@ fn key_inputs_unclassified(files: &[(String, String)]) -> Vec<String> {
 }
 
 fn key_input_files() -> Vec<(String, String)> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc2");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc");
     let mut files = Vec::new();
     for (file, _, _) in KEY_INPUTS {
         if files.iter().any(|(name, _): &(String, String)| name == file) {

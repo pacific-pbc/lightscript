@@ -2,7 +2,7 @@
 //! `proc.Handle`, a process held by its pidfd; `proc.info(h)` and
 //! `proc.args(h)`, `proc.cwd(h)` and `proc.files(h)` read through it, `proc.sendSignal(h, name)` signals it
 //! under the `proc.signal` leaf, and `h.wait(timeout_ms:)` waits for its
-//! end (compiler/lsc2/carried/proc_grants.lsc and proc_read.lsc;
+//! end (compiler/lsc/carried/proc_grants.lsc and proc_read.lsc;
 //! runtime/io.lsc, `procAttach`, `procOsHeld` and `procSignalHeld`).
 //!
 //! 1. Attach to a process this program did not start: its identity has the

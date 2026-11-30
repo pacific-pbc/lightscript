@@ -355,8 +355,8 @@ until the timeout. Native and node behave the same.
          ``` `proc.output` with `group:`: not yet on the node target ```.
          Node's `detached:` starts a child in a new session, which is not
          a process group of this session. lsc2, which links the module
-         since RC2, does both as lsc does (compiler/lsc2/modules.lsc,
-         `hiddenSource`; compiler/lsc2/js.lsc, `jsFlaggedOutput`).
+         since RC2, does both as lsc does (compiler/lsc/modules.lsc,
+         `hiddenSource`; compiler/lsc/js.lsc, `jsFlaggedOutput`).
    7. `unset:` reaches `proc.start` with and without `cwd:`, so a name
       that `proc.start` refuses (`"A=B"`) fails the same way in both.
    8. `contain: bool`, default `false`, starts
@@ -388,7 +388,7 @@ until the timeout. Native and node behave the same.
          As for `group:`, the linker gives node, and every program none
          of whose calls contains, the hidden module with `contain: false`
          and with `kill` and `wait` for its one `killTree` and one
-         `waitTree`, in code that never runs (compiler/lsc2/modules.lsc,
+         `waitTree`, in code that never runs (compiler/lsc/modules.lsc,
          `hiddenSource`).
       5. It stays opt-in: making it the default is a later step, once
          every CI host can hold it.
@@ -400,7 +400,7 @@ until the timeout. Native and node behave the same.
       nothing. On `--target node`, `nice:` other than the literal `null`
       is a compile error at the call; the linker gives node, and every
       program none of whose calls gives one, the hidden module with
-      `nice: null` (compiler/lsc2/modules.lsc, `hiddenSource`).
+      `nice: null` (compiler/lsc/modules.lsc, `hiddenSource`).
    10. `stop_grace_ms: int`, default `0`,
       makes each kill above SIGTERM first, then SIGKILL once `n` ms have
       passed while the child runs (with `group:`, after the whole
@@ -410,7 +410,7 @@ until the timeout. Native and node behave the same.
       `--target node`, `stop_grace_ms:` other than the literal `0` is a
       compile error at the call; the linker gives every program none of
       whose calls gives one the hidden module with `stop_grace_ms: 0`
-      (compiler/lsc2/modules.lsc, `hiddenSource`).
+      (compiler/lsc/modules.lsc, `hiddenSource`).
 6. It needs `proc`, and `env` with an `inherit:` that is not the literal
    `false`. It waits, so it takes `<=` or `await`. It does not need
    `clock` or `task`, although it keeps a deadline and starts tasks: those
@@ -436,13 +436,13 @@ until the timeout. Native and node behave the same.
    without their callers holding them (`check/capabilities.rs`); on node,
    the entry grants the `clock` root for it (`jsgen/entry.rs`).
    1. lsc2, the self-hosted front end, carries src/proc_output.lsc
-      (compiler/lsc2/carried.lsc) and links it as it links
-      src/ed25519.lsc (compiler/lsc2/modules.lsc, `hiddenModules` and
+      (compiler/lsc/carried.lsc) and links it as it links
+      src/ed25519.lsc (compiler/lsc/modules.lsc, `hiddenModules` and
       `procOutput`): it rewrites the call to `output` or
       `outputInherited` on one `OutputCall` literal in the order written,
       lets the module's functions use `clock` and `task`, grants node's
       `clock` root, and names `proc.output` in the module's errors, with
-      lsc's help line under each label's misuse (compiler/lsc2/typer.lsc).
+      lsc's help line under each label's misuse (compiler/lsc/typer.lsc).
       Its parser reads `proc.output` as lsc's does (the same tree, with
       every default filled, and the same error and help line for each
       misuse). The module reads an `IoError`'s `kind`, which lsc2's
@@ -986,11 +986,11 @@ error that names it.
       5. Node behaves the same. Its runtime checks that it has not
          settled the child as reaped and sends with kill(2), on the one
          thread that also reaps, so no reap comes between the check and
-         the send (compiler/lsc2/carried/jsgen-runtime-proc.js,
+         the send (compiler/lsc/carried/jsgen-runtime-proc.js,
          `$procSendSignal`). Node reaps every child that has ended
          before it runs their `exit` callbacks, one by one, so no task
          runs until the whole batch is delivered (`$sliceHold`,
-         compiler/lsc2/carried/jsgen-runtime-tasks.js): a task never
+         compiler/lsc/carried/jsgen-runtime-tasks.js): a task never
          sees a child reaped and not yet settled.
    ```
    old = proc.umask(0o077)

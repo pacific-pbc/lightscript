@@ -1,4 +1,4 @@
-//! `lsc fix`'s `reassign-now` rule (compiler/lsc2/fix_reassign.lsc): a
+//! `lsc fix`'s `reassign-now` rule (compiler/lsc/fix_reassign.lsc): a
 //! reassignment of a `let` binding written as Python writes it, `n = v`,
 //! takes the `now` its error names, at its line's start or after a block
 //! head's `:`, a block call's block among them. A second `let` and a field

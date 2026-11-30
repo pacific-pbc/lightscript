@@ -195,7 +195,7 @@ docs/upgrading/next/the-rust-lsc-is-gone.md).
    and `lsc update`'s check after an install. lsc prints `lsc <commit>`
    only when it carries lsc's files for that commit: stage 1 wrote them
    with `--write-home --commit <commit>` and stage 2 was built with
-   `--home` (compiler/lsc2/home_file.lsc).
+   `--home` (compiler/lsc/home_file.lsc).
 2. A stage built without `--home` prints `lsc 0.1.0`, which no pin
    accepts.
 3. Every release path builds that way: the release tool's
@@ -206,9 +206,9 @@ docs/upgrading/next/the-rust-lsc-is-gone.md).
    seed (the pinned release's asset for this machine):
 
    ```
-   LSC_BUILD_CACHE=off <seed> build compiler/lsc2 -o stage1
+   LSC_BUILD_CACHE=off <seed> build compiler/lsc -o stage1
    ./stage1 --write-home --commit $(git rev-parse HEAD) -o home
-   LSC_BUILD_CACHE=off ./stage1 build --home home --embedded-units required --target <target> compiler/lsc2 -o lsc
+   LSC_BUILD_CACHE=off ./stage1 build --home home --embedded-units required --target <target> compiler/lsc -o lsc
    ./lsc --version     # lsc <the commit>
    ```
 
@@ -238,10 +238,10 @@ mkdir <empty dir> && git -C <clone> archive <commit> | tar -x -C <empty dir>
 cd <empty dir>
 # <seed>: the asset for this machine of the release that
 # the bootstrap pin file names, with the pin's sha256 for it
-env -i HOME="$HOME" PATH=/usr/bin:/bin LSC_BUILD_CACHE=off <seed> build compiler/lsc2 -o stage1
+env -i HOME="$HOME" PATH=/usr/bin:/bin LSC_BUILD_CACHE=off <seed> build compiler/lsc -o stage1
 env -i HOME="$HOME" PATH=/usr/bin:/bin LSC_BUILD_CACHE=off ./stage1 --write-home --commit <commit> -o home
 env -i HOME="$HOME" PATH=/usr/bin:/bin LSC_BUILD_CACHE=off \
-  ./stage1 build --home home --embedded-units required --target <word> compiler/lsc2 -o lsc-<target>
+  ./stage1 build --home home --embedded-units required --target <word> compiler/lsc -o lsc-<target>
 shasum -a 256 lsc-<target>     # the release's sha256 for <target>
 ```
 
@@ -332,7 +332,7 @@ them, once no pin names it.
 
 1. For `lsc check`, `fmt`, `fix`, `caps` and `diagnostics`: nothing. The
    runtime and the JavaScript runtime that lsc carries into the programs
-   it builds are inside the binary (compiler/lsc2/carried).
+   it builds are inside the binary (compiler/lsc/carried).
 2. For `lsc build` and `lsc run` (native, the default): nothing either.
    lsc writes the machine code and the executable itself (an ELF file on
    Linux, an ad-hoc signed Mach-O file on macOS), and runs no clang,
@@ -341,7 +341,7 @@ them, once no pin names it.
       and `lsc test` say so in one warning line on standard error (N35).
       Within one lsc process, `LSC_CPU_WORKERS` sets the runtime's CPU
       workers (docs/reference.md), and `LSC_CHECK_JOBS` the checker's jobs
-      (compiler/lsc2/check_cache.lsc, `checkJobs`).
+      (compiler/lsc/check_cache.lsc, `checkJobs`).
    2. The Rust lsc, up to its last release lsc-89a37e35, needed clang 16
       or later (19 on x86_64) and `llvm-split` for its native builds; this
       file's git history has its notes.

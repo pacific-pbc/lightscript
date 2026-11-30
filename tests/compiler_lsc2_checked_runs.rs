@@ -1,6 +1,6 @@
 //! lsc2's checked heap in every CI run: the
 //! programs CI already holds lsc2 to, built
-//! again with `--checked-heap` (compiler/lsc2/checked_heap.lsc). A count
+//! again with `--checked-heap` (compiler/lsc/checked_heap.lsc). A count
 //! operation on a freed block or one with no references then stops the
 //! run with the heap's report, and a read of freed bytes that reaches the
 //! output reads poison, in every CI run, rather than as a rare crash that
@@ -24,8 +24,8 @@
 //!    program lsc2 builds.
 //!
 //! 3. Each program of part 2 is built a third time, with lsc2's
-//!    `--text-offset` (compiler/
-//!    lsc2/text_offset.lsc) and its `// build:` flags, and runs as its
+//!    `--text-offset` (compiler/lsc/text_offset.lsc) and its
+//!    `// build:` flags, and runs as its
 //!    plain build does. Under that flag each text that lsc2's main
 //!    allocators make (text_offset.lsc lists them, and those left at 0)
 //!    starts a word into its buffer, after a canary, so a reader or writer

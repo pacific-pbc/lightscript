@@ -14,8 +14,8 @@ pr: lsc/stdlib-time-more
    `formatDurationMs` and `parseDurationMs` (`lsc doc time`).
 2. What they see. `Timestamp`'s new methods, and each of `Date`'s,
    follow N4: beside a function of yours named `hour` that takes a
-   `time.Timestamp`, `t.hour()` is an error, in the root module or
-   another, and `lsc migrate` writes `hour(t)`, which calls yours, as
+   `time.Timestamp`, `t.hour()` is an error, in the root module or another,
+   and lsc-89a37e35's `lsc migrate` writes `hour(t)`, which calls yours, as
    the release did; a function of the name that does not take it leaves the
    method, with no error. `t.format("%Y")` names `strftime` in its help.
 3. Who it hits. No consumer imports `lsc/time`.

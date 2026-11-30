@@ -132,8 +132,8 @@ When either release no longer loads, the line says why:
 
 ## lsc2
 
-`lsc pkg` is Rust-only tooling. compiler/lsc2 has no `pkg` command and
-sets registry dependencies aside (compiler/lsc2/packages.lsc), so the
+`lsc pkg` is Rust-only tooling. compiler/lsc has no `pkg` command and
+sets registry dependencies aside (compiler/lsc/packages.lsc), so the
 check needs nothing there. `check::call_wait` names a rule both compilers
 already had; lsc2's behaviour does not change.
 

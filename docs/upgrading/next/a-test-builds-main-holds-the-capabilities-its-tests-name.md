@@ -13,7 +13,7 @@ From `lsc/lsc2-hup-testmain`.
    which it uses itself, and each capability a test names, as the test
    names it: `fs.read` for a test of `fs.read`. Where one test names `fs`
    and another `fs.read`, it holds `fs`, which covers both. So a package
-   that declares `fs.read` and `fs.write` and not `fs`, as compiler/lsc2
+   that declares `fs.read` and `fs.write` and not `fs`, as compiler/lsc
    does, can test with them (principle 10, least authority).
 2. What they see. A test build of such a package, which `lsc test`,
    `lsc check --tests` and `lsc build --tests` refused, builds:

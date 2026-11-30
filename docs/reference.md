@@ -1474,16 +1474,16 @@ except `modifiedMs`, which it derives from `modifiedNs`.
 One form names an error number in a message: words first, the name last
 in parentheses, "I/O failed: invalid argument (EINVAL)". A native
 program's runtime gives the kind of an error whose code is 0 by matching
-its message against a table of rows (compiler/lsc2/io_kinds.lsc,
+its message against a table of rows (compiler/lsc/io_kinds.lsc,
 `ioMessageKinds`), so an `fs` call's error whose message is exactly a row
 of that table takes that row's kind: EINVAL `InvalidError`, EPIPE and
 ECONNRESET `ClosedError`, ELOOP `IsLinkError`, ETIMEDOUT `TimedOutError`,
 ECONNREFUSED `RefusedError`, EADDRINUSE `AddressInUseError`; any other is
 `OtherIoError`, as is a message that names a path before the words, such
 as a lock call's, "I/O failed: open /x/lock: invalid argument (EINVAL)"
-(the language team's ruling, Nov 24). compiler/lsc2/io_errno_rows.test.lsc
+(the language team's ruling, Nov 24). compiler/lsc/io_errno_rows.test.lsc
 fails if a native `errno_` row spells an errno unlike `ioMessageKinds`;
-node's copies in compiler/lsc2/carried are not checked by it. Test the member, never the message.
+node's copies in compiler/lsc/carried are not checked by it. Test the member, never the message.
 
 Rulings on these errors (the maintainers, November 2026; they may be revisited):
 
@@ -3896,7 +3896,7 @@ true
        worker's queue (hosted preemption).
        Each loop of the program checks at its head on every pass: a
        `while`, a `for` over a list, bytes or a range, a generator's loop
-       and a walk over a map (compiler/lsc2/lower_tasks.lsc, `safePoint`).
+       and a walk over a map (compiler/lsc/lower_tasks.lsc, `safePoint`).
        A small loop that makes no call runs two passes a trip, a counted
        one two or four, and checks once a trip (compiler/codegen/unroll.lsc,
        unroll_counted.lsc). tests/m7_tasks.rs shows a `while` and a `for`
@@ -3997,7 +3997,8 @@ pub fn area(side: int in 0..1000) -> int:
    items ``, whose help names `pub(package)` and `pub`, and `lsc fix`: its
    `pub-between-modules` rule writes `pub(package)` before the item's declaration
    (`pub` where a `pub` item names it in what it exports), and its
-   `package-only` rule (`lsc fix --rule package-only`, never a plain fix) narrows a `pub` item that only the modules of its
+   `package-only` rule (`lsc fix --rule package-only`, never a plain fix, and an ordinary fix only: a mode that makes
+   one rewrite, `--saturate` or `--errors-only` with it is refused) narrows a `pub` item that only the modules of its
    package use to `pub(package)` where the repo's `lightscript.package-uses`
    shows no other package names it. Another package's item
    that is not `pub` is the error `` … another package can use only its
@@ -4286,7 +4287,7 @@ fn main():
   words = ["a", "b"]
   print(words.join(","))
 // error: `words.join(...)` is `List<str>`'s built-in method `join`, not your function `join`, which takes this receiver too
-// fix: call yours as `join(words, ",")`, which `lsc migrate` writes in code written for an earlier lsc; or rename yours to call the built-in `join`.
+// fix: call yours as `join(words, ",")`, which lsc-89a37e35's `lsc migrate` wrote in code written for an earlier lsc; or rename yours to call the built-in `join`.
 ```
 
 1. A built-in method always wins: `x.m(args)`, where `x`'s type has a
@@ -4515,7 +4516,7 @@ unset
 | `stdio.readSecret(prompt)` | stdio | `str \| IoError`, waits; a line from the terminal with echo off; see "Terminals" below |
 | `gpu.upload(xs)`, `gpu.zeros(n)`, `gpu.run(kernel, n, ...)` | gpu | waits; `lsc check` only: every target refuses it until the GPU milestone |
 | `camera.list()`, `camera.open(id, format)` | camera | waits; `lsc check` only: every target refuses it until the camera milestone |
-| `dom.writeText(text)` | dom.tree | `null`; replaces what the page's root holds with one text node. Only a page's code has `dom`: a `.dom.lsc` file, or a build with `--target dom`, whose `main` may hold `dom`, `task`, `log`, `clock`, `random`, `net`, `storage` and `cpu` ("The `dom` target" in docs/j1-js-backend.md). A view's loop is `lsc/page`'s, over `lsc/ui`'s trees ("The app loop" there). A server's page may load several page modules, each from its own script with its own root: an island whose root is, holds or is inside another island's, or whose script shares `data-lsc-title`, `data-lsc-html` or `data-lsc-history` with another island's, does not start (its script marked `data-lsc-host="failed"`, one console line), and history is the island's whose script has `data-lsc-history` (compiler/lsc2/carried/jsgen-runtime-dom.js, header item 5). An island stops whole when its `main` fails, or when the page dispatches `lsc-unmount` on its script (`script.dispatchEvent(new Event("lsc-unmount"))`): its tasks are asked to stop, its open layers close and give focus back, and its listeners go; a failed root keeps its last view, marked `failed`, and an unmounted one gets back the server's paint and its own values of the style properties the membrane set on it, marked `unmounted` (header item 6). An island whose script carries `data-lsc-unmount` when its `main` would start, which a page sets to end an island that may not have loaded yet, never starts: its root keeps the server's paint, marked `unmounted` (its script is marked when `main` holds no `dom` or names no root that shows text, or one that is, holds or sits inside another island's root, whose mark stays). `lsc build --target dom --callable x.dom.lsc -o x` builds a `.dom.lsc` file with no `main` as a callable instead: `x.callable.js`, one function expression for CDP's `Runtime.callFunctionOn`, and `x.callable.sha256`, its digest; it may list `clock`, `dom.read` and `dom.status` (its reads) only, and the flag is refused with any other target ("A callable for CDP (`--callable`)" in docs/j1-js-backend.md) |
+| `dom.writeText(text)` | dom.tree | `null`; replaces what the page's root holds with one text node. Only a page's code has `dom`: a `.dom.lsc` file, or a build with `--target dom`, whose `main` may hold `dom`, `task`, `log`, `clock`, `random`, `net`, `storage` and `cpu` ("The `dom` target" in docs/j1-js-backend.md). A view's loop is `lsc/page`'s, over `lsc/ui`'s trees ("The app loop" there). A server's page may load several page modules, each from its own script with its own root: an island whose root is, holds or is inside another island's, or whose script shares `data-lsc-title`, `data-lsc-html` or `data-lsc-history` with another island's, does not start (its script marked `data-lsc-host="failed"`, one console line), and history is the island's whose script has `data-lsc-history` (compiler/lsc/carried/jsgen-runtime-dom.js, header item 5). An island stops whole when its `main` fails, or when the page dispatches `lsc-unmount` on its script (`script.dispatchEvent(new Event("lsc-unmount"))`): its tasks are asked to stop, its open layers close and give focus back, and its listeners go; a failed root keeps its last view, marked `failed`, and an unmounted one gets back the server's paint and its own values of the style properties the membrane set on it, marked `unmounted` (header item 6). An island whose script carries `data-lsc-unmount` when its `main` would start, which a page sets to end an island that may not have loaded yet, never starts: its root keeps the server's paint, marked `unmounted` (its script is marked when `main` holds no `dom` or names no root that shows text, or one that is, holds or sits inside another island's root, whose mark stays). `lsc build --target dom --callable x.dom.lsc -o x` builds a `.dom.lsc` file with no `main` as a callable instead: `x.callable.js`, one function expression for CDP's `Runtime.callFunctionOn`, and `x.callable.sha256`, its digest; it may list `clock`, `dom.read` and `dom.status` (its reads) only, and the flag is refused with any other target ("A callable for CDP (`--callable`)" in docs/j1-js-backend.md) |
 | `dom.links.push(path)`, `dom.links.replace(path)` | dom.links | `null \| IoError`; moves the page's URL to `path`, one of the paths its script's `data-lsc-links` declares, through `history`; any other path, or a call once a full load has started (`dom.links.load`), is a `sandbox` error; on a page with several islands, a call from one whose script lacks `data-lsc-history` (no value; the page grants it to one island) is a `sandbox` error too |
 | `dom.links.path()`, `dom.links.query(name)` | dom.links | `str`, the URL's path and query; `str \| null`, one query parameter |
 | `dom.links.next()` | dom.links | `str \| null`, waits: the declared path that Back or Forward moved to, oldest first; on a page with several islands, only the one whose script has `data-lsc-history` hears Back and Forward, and on another island it waits for nothing |
@@ -4729,14 +4730,14 @@ unset
       imports as `lsc/<pkg>` with no `Dep`, has no manifest in a build:
       lsc reads only its .lsc files, so the `capabilities:` in its
       lib/<pkg>/package.lsc does nothing and no importer grants it
-      anything (compiler/lsc2/modules.lsc, `libFiles`; the carried
+      anything (compiler/lsc/modules.lsc, `libFiles`; the carried
       library joins a build as one package with no manifest,
-      compiler/lsc2/pkg_sources.lsc, `pkgSeeingCarried`). Each of its
+      compiler/lsc/pkg_sources.lsc, `pkgSeeingCarried`). Each of its
       functions holds only what its caller passes, as capabilities item 1
-      says (compiler/lsc2/typer_waits.lsc, `requireCapabilitiesWalking`), and
+      says (compiler/lsc/typer_waits.lsc, `requireCapabilitiesWalking`), and
       the importer holds only what it holds itself: in a package.lsc
       build, what its package.lsc declares (docs/p1-manifests.md,
-      "Declared capabilities", items 1 and 3; compiler/lsc2/packages.lsc,
+      "Declared capabilities", items 1 and 3; compiler/lsc/packages.lsc,
       `checkDeclared`), and in a script with no package.lsc, what `main`
       lists, or what `--grant` gives it (capabilities item 1), so a
       carried package reaches nothing its importer does not hold. An optional capability
@@ -4749,12 +4750,12 @@ unset
       holds `fs` and `clock`, and lsc/svc's `start` runs where its caller
       holds `proc` and `clock`. tests/packages.rs pins both rules. Two
       exceptions, neither of which widens that: the hidden modules lsc
-      builds in (compiler/lsc2/carried/) may use `clock` and `task` in
+      builds in (compiler/lsc/carried/) may use `clock` and `task` in
       `proc.output`'s stream readers and `log` in `writeSecret` without
       the caller holding them, capabilities with no value at run time
       (typer_waits.lsc); and lsc/page may call operations other code may
       not, each of which still needs `dom.tree` or `net` from its caller
-      (compiler/lsc2/typer_operations.lsc, `pagePrefix`). For example,
+      (compiler/lsc/typer_operations.lsc, `pagePrefix`). For example,
       `http.send(s, req)` needs no capability: the function that dials
       with `net.connect(host, port)` lists `[net]`, and the program's
       package.lsc declares `net`, or, in a script, `main` lists it. A path dependency on a copy of the same
@@ -4940,7 +4941,7 @@ true
     1 MiB or more is a mapping of its own, given back as before.
     `LSC_HEAP_TRIM=0` in the program's environment turns this off; a
     `--memory` build, a `--checked-heap` build, and macOS, bare metal and
-    wasm32 builds never do it (compiler/lsc2/heap.lsc, `trimOps`).
+    wasm32 builds never do it (compiler/lsc/heap.lsc, `trimOps`).
 
 ### Handles
 
@@ -8348,7 +8349,7 @@ CryptoError(message: "crypto.rsaPublicKeyFromSpki: the DER has no SubjectPublicK
 
 1. The namespaces need no import. Each is a module of LightScript that
    `lsc` carries, written once for both targets (hash.lsc, hmac.lsc,
-   hkdf.lsc, uuid.lsc and crypto.lsc in compiler/lsc2/carried/). It links only into a
+   hkdf.lsc, uuid.lsc and crypto.lsc in compiler/lsc/carried/). It links only into a
    program where a name reaches it, as `hash.sha256` does: a program whose
    only `uuid` is a local or a parameter links nothing, so it builds as
    it did for every target, `--target aarch64-none` included.
@@ -9096,14 +9097,14 @@ fn main[log]() -> null | ParseError | bigint.BigIntError:
 2: invalid BigInt
 ```
 
-`lsc/migrate` makes each step of an app's migrations once, as `lsc
-migrate` makes the compiler's rewrites of code once: steps in the order
-they run, each with an id that never changes, and a record of which have
-run. The record runs each step's `body`, such as SQL, with its mark as
-one, through the handle it holds, so the package needs no capability;
-the caller gives the time to record. The top of lib/migrate/migrate.lsc
-has a SQLite record, with its `lsc_migrations(id TEXT PRIMARY KEY, at
-TEXT)` table.
+`lsc/migrate` makes each step of an app's migrations once, as
+lsc-89a37e35's `lsc migrate` made the compiler's rewrites of code once:
+steps in the order they run, each with an id that never changes, and a
+record of which have run. The record runs each step's `body`, such as
+SQL, with its mark as one, through the handle it holds, so the package
+needs no capability; the caller gives the time to record. The top of
+lib/migrate/migrate.lsc has a SQLite record, with its
+`lsc_migrations(id TEXT PRIMARY KEY, at TEXT)` table.
 
 This example uses `Memory`, which runs no body: it only records marks,
 as a test of a plan does. Its steps' SQL never runs, so a real app's
@@ -11649,7 +11650,7 @@ milliseconds, any of 1 to 9 digits), `%s` Unix seconds, `%z` `-0500`,
    (`--target aarch64-none`) there is no clock: a function that holds
    `clock` is refused ("the `clock` capability needs an OS, a driver, or a
    device"), so a bare-metal program never reads `monoNs` or `monoMs`
-   (compiler/lsc2/bare.lsc, `bareCapability`).
+   (compiler/lsc/bare.lsc, `bareCapability`).
    tests/clock_mono.rs, `mono_ns_has_one_origin_for_every_process_natively`,
    checks that a parent, which sleeps a second before its first reading,
    reads the clock before and after a child whose reading falls between,
@@ -12308,7 +12309,7 @@ lsc test                         # run every test under this folder
    before its check and build start and gives it back before the test runs,
    so the test builds of every `lsc test` that names the folder stay within
    the pool, however many run; a program a test builds itself takes no slot
-   (compiler/lsc2/build_pool.lsc). A build that waits says so on standard
+   (compiler/lsc/build_pool.lsc). A build that waits says so on standard
    error after 3 s and each 30 s, its verdict says how long it waited, and
    where some build waited a second or more, a last line on standard
    error gives the run's waits in all; a value that is not a pool refuses
@@ -13465,11 +13466,11 @@ the path lsc took before (a kill switch), and `verify` takes both and
 fails on a difference. A variable whose value is a path, a number, a
 label or a list is not a switch, and is described where it is used.
 
-The table is written from compiler/lsc2/lsc_switches.lsc (`lscSwitches`)
+The table is written from compiler/lsc/lsc_switches.lsc (`lscSwitches`)
 by `lsc run tools/switch-docs.lsc -- write`: change a switch there, not
 here.
 
-<!-- switch-docs: table, written from compiler/lsc2/lsc_switches.lsc by `lsc run tools/switch-docs.lsc -- write` -->
+<!-- switch-docs: table, written from compiler/lsc/lsc_switches.lsc by `lsc run tools/switch-docs.lsc -- write` -->
 
 | Switch | Values | Unset or empty | What it does |
 | --- | --- | --- | --- |
@@ -14030,7 +14031,7 @@ fn main[log]():
 
 ```lsc-error
 // error: this loop goes round again after an error
-// fix: `while chunk <:= s.read(max: 4096)!:` returns the error, `if chunk is IoError: break` in the body stops at it, and `if chunk is IoError: continue` goes on. Testing only `chunk is Bytes` does not handle the error. `lsc migrate` writes the loop as it was: `while true:`, then `chunk <= s.read(max: 4096)` and `if chunk is null: break`.
+// fix: `while chunk <:= s.read(max: 4096)!:` returns the error, `if chunk is IoError: break` in the body stops at it, and `if chunk is IoError: continue` goes on. Testing only `chunk is Bytes` does not handle the error. lsc-89a37e35's `lsc migrate` wrote the loop as it was: `while true:`, then `chunk <= s.read(max: 4096)` and `if chunk is null: break`.
 fn main[proc]() -> null | IoError:
   p <= proc.start("/bin/echo", args: ["hi"])
   child = p!

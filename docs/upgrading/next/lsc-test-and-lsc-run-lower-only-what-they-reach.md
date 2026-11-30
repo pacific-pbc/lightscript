@@ -9,7 +9,7 @@ pr: 16130
 1. What changed. `lsc test` and `lsc run --dev` pass `--reached-only` to their
    build child. That build binds, lowers
    and encodes only the functions it reaches from `main`
-   (compiler/lsc2/reach.lsc). A test that imports a module of 200k lines
+   (compiler/lsc/reach.lsc). A test that imports a module of 200k lines
    now lowers the few functions it calls. A plain `lsc build` lowers every
    function, as before, unless it is given `--reached-only` itself. Since
    its first stage it also checks only the library bodies

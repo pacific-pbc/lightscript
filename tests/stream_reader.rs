@@ -2,7 +2,7 @@
 //! `lsc doc streams`): `r = s.reader()`, then `readLine`, `lines`,
 //! `readUntil`, `readAll` and `readText`, each with `max_bytes:` and a
 //! `timeout_ms:` deadline for the whole call. The hidden module
-//! `compiler/lsc2/carried/stream_reader.lsc` implements it for both targets.
+//! `compiler/lsc/carried/stream_reader.lsc` implements it for both targets.
 //!
 //! Each program runs natively, on node, and on node under
 //! `tests/golden_node.rs`'s poisoned prelude plus its `PROC_GATES`, as

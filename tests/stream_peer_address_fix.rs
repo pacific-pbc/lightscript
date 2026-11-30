@@ -52,7 +52,7 @@ fn own_and_imported_peer_address_help_and_fix_agree() {
             assert!(!before.status.success(), "own peerAddress unexpectedly compiled");
             assert!(said.contains("not your function `peerAddress`"), "{said}");
             assert!(said.contains("`lsc fix` writes it so"), "{said}");
-            assert!(!said.contains("`lsc migrate` writes it so"), "{said}");
+            assert!(!said.contains("`lsc migrate` wrote it so"), "{said}");
             let fix = lsc(&["fix", src.to_str().unwrap()]);
             let said =
                 format!("{}{}", String::from_utf8_lossy(&fix.stdout), String::from_utf8_lossy(&fix.stderr));

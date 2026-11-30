@@ -191,7 +191,7 @@ fn a_programs_own_secret_is_renamed_by_lsc_fix() {
 #[test]
 fn the_secret_module_is_formatted() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for half in ["compiler/lsc2/carried/secret.lsc", "compiler/lsc2/carried/secret_write.lsc"] {
+    for half in ["compiler/lsc/carried/secret.lsc", "compiler/lsc/carried/secret_write.lsc"] {
         let out = lsc(root, &["fmt", "--check", half]);
         assert!(out.status.success(), "{half}: {}{}", text(&out.stdout), text(&out.stderr));
     }
@@ -344,7 +344,7 @@ fn a_local_named_log_or_stdio_keeps_its_own_secret_methods() {
 /// In a
 /// program of modules, which builds through link.lsc's
 /// `linkLoadedReusing`, one module's own `stdio` does not drop the hidden
-/// `secret` module's second half, compiler/lsc2/carried/secret_write.lsc,
+/// `secret` module's second half, compiler/lsc/carried/secret_write.lsc,
 /// while another module calls the built-in `stdio.output.writeSecret`: the
 /// program builds and writes the value natively, and its wasm32 build meets
 /// that half's StackCheck refusal, so the half is there.

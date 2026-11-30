@@ -19,10 +19,10 @@ pr: 28111
 3. **Who it hits.** Tests that expect upper-case hex in text made with
    `json.quote`. In LightScript that is lib/json's own tests,
    the pins that compare another quoter with `json.quote`
-   (compiler/lsc2/json_quoters.test.lsc, lib/jsonpath, lib/http and
+   (compiler/lsc/json_quoters.test.lsc, lib/jsonpath, lib/http and
    lib/log's tests, and the tests of two tools), and the secret registry's
    JSON needle (runtime/secrets.lsc, its node copy in
-   compiler/lsc2/carried/jsgen-runtime-bytes.js, and tests/secret_registry.rs),
+   compiler/lsc/carried/jsgen-runtime-bytes.js, and tests/secret_registry.rs),
    all fixed in this PR; the needle had to follow, or a secret holding
    such a byte, written through lsc/json, would no longer be scrubbed. A sweep of our downstream projects on
    Nov 26 found seven test expectations in two projects (three in one

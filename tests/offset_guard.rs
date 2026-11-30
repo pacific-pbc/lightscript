@@ -1,5 +1,5 @@
 //! A comparison `i + k < n` or `k + i <= n` bounds `i` only where `k`'s least value is 0 or more
-//! (compiler/lsc2/typer_statements.lsc, `narrowOffset`; a survey, Nov 23). The accepted shapes are
+//! (compiler/lsc/typer_statements.lsc, `narrowOffset`; a survey, Nov 23). The accepted shapes are
 //! tests/programs/offset-guard-counters.lsc; each case here must still refuse, as before: the
 //! counter's step `now i = i + 1`, or, in an `if`, a sum the narrowing must not prove.
 
@@ -87,7 +87,7 @@ fn a_bare_inclusive_limit_refuses_the_step_as_the_offset_form_does() {
 }
 
 /// The narrowing applies only in the true branch of `<` and `<=`
-/// (compiler/lsc2/typer_statements.lsc, `narrowOffset`): under `>=`, and in
+/// (compiler/lsc/typer_statements.lsc, `narrowOffset`): under `>=`, and in
 /// the false branch of `<`, `i + 1` still does not fit `int in 0..10`.
 /// tests/programs/offset-guard-counters.lsc's `next` is the true branch,
 /// accepted.

@@ -19,7 +19,7 @@ as the whole capability.
    folder could write any file the user may, outside lsc's own folders,
    wherever the language's checks were bypassed (a bug, an `asm` block,
    a program it starts). The path is resolved once, as the run starts
-   (links resolved, made absolute; compiler/lsc2/run.lsc, `osPathNames`).
+   (links resolved, made absolute; compiler/lsc/run.lsc, `osPathNames`).
    `proc.grantsOf` takes the same names with an absolute path, and
    `proc.Grants` has the fields `fs_read_under` and `fs_write_under`
    (runtime/sandbox.lsc, `landlockPrepare`). A plain `fs`, `fs.read` or

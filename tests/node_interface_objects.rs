@@ -280,7 +280,7 @@ pub fn spinGreet[task](g: Greeter, n: int in 0..10_000) -> str:
 const PRE: &str = r#"
 import { writeSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-// The clock of a slice's 5 ms budget (`$now`, compiler/lsc2/carried/jsgen-runtime-tasks.js),
+// The clock of a slice's 5 ms budget (`$now`, compiler/lsc/carried/jsgen-runtime-tasks.js),
 // which the library captures at load: it never moves, so a slice ends only
 // at its 1,000-step cap. The poisoned run needs each call's work to end in
 // the slices that run inside the calls: under the poisoned prelude, node's
@@ -289,7 +289,7 @@ import { runInNewContext } from "node:vm";
 // a loaded host could pass 5 ms by a slice's 64th step, where the runtime
 // first reads it (`spinGreet`'s first slice takes 89 steps), and that throw
 // ended the host. The same clock sets the deadlines of
-// `clock.sleepMs` and the runtime's timers (compiler/lsc2/carried/jsgen-runtime-caps.js), so
+// `clock.sleepMs` and the runtime's timers (compiler/lsc/carried/jsgen-runtime-caps.js), so
 // a library in this file that sleeps would never wake: give such a test a
 // host of its own, without this line.
 performance.now = () => 0;

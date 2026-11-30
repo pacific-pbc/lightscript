@@ -1,4 +1,4 @@
-//! `lsc fix`'s `list-destructure` rule (compiler/lsc2/parser.lsc,
+//! `lsc fix`'s `list-destructure` rule (compiler/lsc/parser.lsc,
 //! `listDestructureAt`; fix_syntax.lsc): Python's list destructure,
 //! `[a, b] = parts`, is the parse error "expected a new line, found `=`",
 //! whose help gives LightScript's list pattern, `if [a, b] := parts: ...`;
@@ -271,7 +271,7 @@ fn lsc_fix_binds_items_written_out_as_a_tuple() {
 }
 
 /// A failed build's own fix (`--errors-only`) makes the edit too: the
-/// rule is in `fxBuildRules` (compiler/lsc2/fix_on_build.lsc).
+/// rule is in `fxBuildRules` (compiler/lsc/fix_on_build.lsc).
 #[test]
 fn errors_only_fix_writes_the_pattern() {
     let source = "fn main():\n  parts = \"k=v\".split(\"=\")\n  [k, v] = parts\n  print(k + v)\n";

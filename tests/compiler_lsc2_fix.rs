@@ -1,4 +1,4 @@
-//! `lsc2 fix` (compiler/lsc2/fix.lsc and fix_sources.lsc), for one file, a
+//! `lsc2 fix` (compiler/lsc/fix.lsc and fix_sources.lsc), for one file, a
 //! program of modules, a folder or several sources.
 //!
 //! 1. `lsc2_fix_stands_aside_where_it_does_not_rewrite_yet` and the
@@ -139,12 +139,12 @@ fn files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// lsc2 carries lsc/base64's last text, which lsc's fix compiles to
-/// rewrite its calls: compiler/lsc2/fix_retired.lsc's
+/// rewrite its calls: compiler/lsc/fix_retired.lsc's
 /// `fxRetiredBase64` writes tests/fixtures/retired/base64.lsc's lines, each a string.
 #[test]
 fn lsc2_carries_lsc_base64s_last_text() {
     let lsc2 =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc2/fix_retired.lsc"))
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc/fix_retired.lsc"))
             .unwrap();
     // Its head spells the string type `String` or `str` (`lsc fix --str`).
     let (_, start) =
@@ -284,7 +284,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
         // The same in the later file of a module of two, whose files the
         // loader lays out at line slots of their own: the place is the
         // file's own, read in `lsc fix`'s layout, in a row
-        // (compiler/lsc2/fix_sources.lsc, `fxSourcesPass`).
+        // (compiler/lsc/fix_sources.lsc, `fxSourcesPass`).
         (
             "rename-after-map-pairs-on-its-line-in-a-later-file",
             vec![

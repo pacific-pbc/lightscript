@@ -1,5 +1,5 @@
 //! The help under an `x = v`, plain or after `let`, `mut` or `let mut`,
-//! whose `x` is a `for` loop's variable, a parameter or a `:=` name (compiler/lsc2/typer_scope.lsc, `rebindError`)
+//! whose `x` is a `for` loop's variable, a parameter or a `:=` name (compiler/lsc/typer_scope.lsc, `rebindError`)
 //! names a line that gives the new value a new name. tests/help_lines.rs
 //! checks that `lsc check` prints each `tests/help/rebind-*.lsc` program's
 //! help lines exactly, and builds and runs its `.fixed.lsc` twin. This

@@ -28,13 +28,14 @@ pr:
    both, in every module, for a function imported by name
    (`import util.{clamp}`) and for a module's own; docs/upgrading/next/builtin-methods-win.md shows it. lsc
    will not switch such a call to the built-in without a word.
-   `lsc migrate` writes the plain call, `clamp(x, 0, 9)`, which calls
-   yours as the release did; a changing call gets `mut`, as
+   lsc-89a37e35's `lsc migrate` writes the plain call, `clamp(x, 0, 9)`,
+   which calls yours as the release did; a changing call gets `mut`, as
    `pushUtf8(mut b, s)` (its rule `builtin-methods-win`; `lsc fix` leaves
    the call and says to run `lsc migrate`). So too for `lsc/time`: beside
    a function of yours named `hour` that takes a `time.Timestamp`,
-   `t.hour()` is an error, and `lsc migrate` writes `hour(t)` (N12). A function of the name that does not take
-   the receiver leaves the built-in method, with no error. One old
+   `t.hour()` is an error, and lsc-89a37e35's `lsc migrate` writes
+   `hour(t)` (N12). A function of the name that does not take the
+   receiver leaves the built-in method, with no error. One old
    spelling is left for you: `xs.sortWith(f)` beside your own
    `sortedWith` that takes the List stays an error whose help says to
    rename that function first, and `lsc fix` leaves it (N21).

@@ -1,6 +1,6 @@
 //! An unknown type that a package of the `lsc` library declares `pub` gets one
 //! more help line naming the package and both ways to write it
-//! (compiler/lsc2/driver.lsc, `withLibTypeHelp`). `RegexError` was told only
+//! (compiler/lsc/driver.lsc, `withLibTypeHelp`). `RegexError` was told only
 //! "did you mean `TreeError`?", with or without `import lsc/regex` (release
 //! lsc f93b3957; a survey of Nov 16 to 22 2026). The line is added,
 //! never in place of a did-you-mean, which may be the program's own name.

@@ -11,7 +11,7 @@
 //!
 //! lsc2's stage 1 (tests/support/lsc2.rs) carries no runtime. It reads the
 //! runtime/ of the nearest directory above its executable that has one
-//! (compiler/lsc2/home.lsc and units_read.lsc, `readUnits`). So the home
+//! (compiler/lsc/home.lsc and units_read.lsc, `readUnits`). So the home
 //! gets a copy of runtime/ to change, links to this checkout's lib/,
 //! compiler/ and docs/ (by the checkout's canonical path), and stage 1 in
 //! its bin/: a copy of its own on macOS (`place_by_copy`), a hard link

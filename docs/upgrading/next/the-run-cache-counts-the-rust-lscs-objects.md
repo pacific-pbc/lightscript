@@ -13,7 +13,7 @@ From the run-cache prune change.
    cache in it, `lsc/run/objects/`, now counts toward the limit with
    lsc2's programs. While the cache is past its limit, its `<key>.o`
    objects go in their turn, oldest last use first, with the programs.
-   A `.write-` file there a day old is removed (compiler/lsc2/cache.lsc,
+   A `.write-` file there a day old is removed (compiler/lsc/cache.lsc,
    `runObjectsScan`). An `objects/` that is a link is passed over, and
    the prune removes only in the folder it opened; a name there that
    is not UTF-8 is passed over and not counted. Before,

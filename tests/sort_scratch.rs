@@ -1,6 +1,6 @@
 //! `sorted`, `sortedBy` and `sortedWith` allocate their merge's scratch
 //! buffers only once the in-order pass finds a pair out of order
-//! (compiler/lsc2/lower_order.lsc, `sortScratch`): a list already in order
+//! (compiler/lsc/lower_order.lsc, `sortScratch`): a list already in order
 //! takes the heap bytes of its copy (and, for `sortedBy`, its keys) and no
 //! scratch. A run prints the same either way, so this reads `mem.taken()`
 //! around one sort of a 300,000-int list (2.4 MB). Blocks of 1 MiB or more

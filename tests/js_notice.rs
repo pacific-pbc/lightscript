@@ -1,4 +1,4 @@
-//! A node build keeps the licence of each package it links (compiler/lsc2/js_notice.lsc): the root's `LICENSE` and a path
+//! A node build keeps the licence of each package it links (compiler/lsc/js_notice.lsc): the root's `LICENSE` and a path
 //! dependency's, each once, as a `/*!` comment after the code and before the
 //! source map's comment. lsc/icons's carried licence is tests/lib_icons.rs's.
 

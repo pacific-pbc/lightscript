@@ -1,5 +1,5 @@
 //! `==` or `!=` between a negative literal and a value whose range has no
-//! negative number is an error (compiler/lsc2/typer_fixed_compare.lsc;
+//! negative number is an error (compiler/lsc/typer_fixed_compare.lsc;
 //! tests/help/position-never-*.lsc and never-negative-*.lsc pin its
 //! messages). This test holds the comparisons it must leave alone: a value
 //! whose type has no range, as a plain `int | null`, may be any `int`,

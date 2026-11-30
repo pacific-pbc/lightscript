@@ -3,7 +3,7 @@
 //! names, else the `lsc` on `PATH`; it was the Rust lsc until that went),
 //! stage 2 is lsc2 as stage 1 builds it, and stage 3 is lsc2 as stage 2
 //! builds it. Stage 3 is stage 2, byte for byte: this checkout's lsc2,
-//! built by itself, checks and lowers all of compiler/lsc2 as the release's
+//! built by itself, checks and lowers all of compiler/lsc as the release's
 //! build of it does, within its heap.
 
 #[path = "support/comments.rs"]
@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use shared_lsc2::{cpu_limit, lsc2};
 
-/// The CPU time a stage's build of compiler/lsc2 may take: about ten
+/// The CPU time a stage's build of compiler/lsc may take: about ten
 /// times what one takes. On Oct 13 on a build host, at load 35, stage 1 built
 /// stage 2 in 55 s and 700 MB, and stage 2 built stage 3 in 64 s and
 /// 1.9 GB. CPU time grows with the host's load, so 300 s failed on busy
@@ -63,16 +63,13 @@ fn scratch() -> PathBuf {
     shared_lsc2::homed_scratch("compiler-lsc2-n12-stages")
 }
 
-/// `compiler` builds compiler/lsc2 for `target` to `out`; `what` names the
+/// `compiler` builds compiler/lsc for `target` to `out`; `what` names the
 /// build in a failure.
 fn build(compiler: &Path, target: &str, out: &Path, what: &str) {
     let mut command = Command::new(compiler);
     // A stack arena, as tests/support/lsc2.rs builds stage 1: lsc2 is a
     // scheduled program.
-    command
-        .current_dir(root())
-        .args(["--stack", "1_gib", "--target", target, "compiler/lsc2", "-o"])
-        .arg(out);
+    command.current_dir(root()).args(["--stack", "1_gib", "--target", target, "compiler/lsc", "-o"]).arg(out);
     let output = cpu_limit::run(&mut command, STAGE_LIMIT).unwrap_or_else(|error| panic!("{what}: {error}"));
     assert!(
         output.status.success(),
@@ -92,8 +89,8 @@ fn lsc2_builds_itself_to_the_same_bytes() {
     let directory = scratch();
     let stage2 = directory.join("stage2");
     let stage3 = directory.join("stage3");
-    build(lsc2(), target, &stage2, "stage 1's build of compiler/lsc2");
-    build(&stage2, target, &stage3, "stage 2's build of compiler/lsc2");
+    build(lsc2(), target, &stage2, "stage 1's build of compiler/lsc");
+    build(&stage2, target, &stage3, "stage 2's build of compiler/lsc");
     let two = std::fs::read(&stage2).unwrap();
     let three = std::fs::read(&stage3).unwrap();
     let first = two.iter().zip(&three).position(|(a, b)| a != b).unwrap_or(two.len().min(three.len()));
@@ -137,10 +134,10 @@ fn stage2_commands_run(stage2: &Path, directory: &Path) {
     }
 }
 
-/// The directories lsc2 is built from: compiler/lsc2, each package its
+/// The directories lsc2 is built from: compiler/lsc, each package its
 /// package.lock names, and runtime/, which every program holds.
 fn lsc2_sources() -> Vec<PathBuf> {
-    let package = root().join("compiler/lsc2");
+    let package = root().join("compiler/lsc");
     let lock = std::fs::read_to_string(package.join("package.lock")).unwrap();
     let mut directories = vec![package.clone(), root().join("runtime")];
     for line in lock.lines() {
@@ -153,11 +150,11 @@ fn lsc2_sources() -> Vec<PathBuf> {
 
 /// Each `.lsc` file under `directory`, less tests: `tests` directories and
 /// `.test.lsc` files, which no build of lsc2 reads. Less
-/// compiler/lsc2/carried/ too, which `carried_modules` reads by its own
+/// compiler/lsc/carried/ too, which `carried_modules` reads by its own
 /// rule: a hidden module there joins a program only when the program uses
 /// it.
 fn sources_in(directory: &Path, files: &mut Vec<PathBuf>) {
-    let carried = root().join("compiler/lsc2/carried");
+    let carried = root().join("compiler/lsc/carried");
     for entry in std::fs::read_dir(directory).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -171,7 +168,7 @@ fn sources_in(directory: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-/// The hidden modules in compiler/lsc2/carried/ that lsc2's own build may
+/// The hidden modules in compiler/lsc/carried/ that lsc2's own build may
 /// link (modules.lsc, `hiddenModules`): every one but fs_walk.lsc, the
 /// half of the `fs` module that only a program calling `fs.walk` links.
 /// lsc2 links the other half, fs_listing.lsc, into itself, since
@@ -179,7 +176,7 @@ fn sources_in(directory: &Path, files: &mut Vec<PathBuf>) {
 /// function of a module it links, called or not.
 fn carried_modules() -> Vec<PathBuf> {
     let mut modules = Vec::new();
-    for entry in std::fs::read_dir(root().join("compiler/lsc2/carried")).unwrap() {
+    for entry in std::fs::read_dir(root().join("compiler/lsc/carried")).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         if name.ends_with(".lsc") && name != "fs_walk.lsc" {

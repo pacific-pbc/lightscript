@@ -1,8 +1,8 @@
 //! lsc2's own unit tests: the `describe` and `it` blocks of every test file
-//! of compiler/lsc2, `*.test.lsc`, which build with the folder's other
+//! of compiler/lsc, `*.test.lsc`, which build with the folder's other
 //! files and so see its private functions (docs/l10-test-tool.md). Each
 //! test file says what it covers in its own top comment, so adding one
-//! needs no line here. Every other build of compiler/lsc2, lsc's and
+//! needs no line here. Every other build of compiler/lsc, lsc's and
 //! lsc2's own, leaves the test files out.
 //!
 //! The `lsc` under test (`lsc_test_compiler::path()`) builds and runs them,
@@ -20,13 +20,13 @@
 //! compiler/lscinstall/tests, which takes the package by its deps.lsc and
 //! sees its `pub` names.
 //!
-//! Beside them, a guard reads compiler/lsc2's sources: every string that
+//! Beside them, a guard reads compiler/lsc's sources: every string that
 //! says `yet` is a refusal at a gap of lsc2's own, with the gap's mark,
 //! ` [lsc gap]`, or a stand-aside, or is listed with why it is neither
 //! (`NOT_GAPS`), so a new refusal of something lsc has not ported cannot
 //! miss the mark and pass for an error in the user's program: a marked
 //! error passes through as it is, mark and all, and `stoodAside`
-//! (compiler/lsc2/front.lsc) counts it as lsc2's gap, apart from the
+//! (compiler/lsc/front.lsc) counts it as lsc2's gap, apart from the
 //! stand-aside lines that `lsc` rewrites as `lsc does not support <what>
 //! yet`. The guard on the heap's `grow` helper read the Rust parser's syntax trees, and went
 //! with the Rust lsc's sources.
@@ -68,9 +68,9 @@ fn lsc_test(root: &Path, cache: &Path, args: &[&str], targets: &[String]) -> Out
         .checked_output()
 }
 
-/// compiler/lsc2's test files run in `LSC2_UNIT_SHARDS` shards, each its
+/// compiler/lsc's test files run in `LSC2_UNIT_SHARDS` shards, each its
 /// own `lsc test` of its share of the files (`lsc2_unit_share`) with a
-/// cache home of its own. As one `lsc test compiler/lsc2` they built in
+/// cache home of its own. As one `lsc test compiler/lsc` they built in
 /// about 50 s and then ran their 2,293 tests in one program for 362 to
 /// 376 s, cold cache or warm (a run on an 8-core build host, Nov 28 2026), and
 /// took 441 to 522 s in our CI's whole-suite pull runs, where they started
@@ -83,7 +83,7 @@ fn lsc_test(root: &Path, cache: &Path, args: &[&str], targets: &[String]) -> Out
 /// any other; locally, set it in the shell.
 const LSC2_UNIT_SHARDS: usize = 8;
 
-/// compiler/lsc2's test files that ran longest alone, with their seconds
+/// compiler/lsc's test files that ran longest alone, with their seconds
 /// (a run on a build host, Nov 28 2026): `lsc2_unit_share` deals them first, each
 /// to the share with the least so far, and every other file after them at
 /// one second each. A file missing from here only loses its weight.
@@ -95,7 +95,7 @@ const LSC2_UNIT_SLOW: &[(&str, u32)] = &[
     ("method_kinds.test.lsc", 2),
 ];
 
-/// The test files of compiler/lsc2 that shard `shard` of `shards` runs:
+/// The test files of compiler/lsc that shard `shard` of `shards` runs:
 /// the files of `files` dealt longest first (`LSC2_UNIT_SLOW`, else one
 /// second), each to the share with the least time so far, ties to the
 /// lowest share, names in order within a weight.
@@ -122,9 +122,9 @@ fn share_by_weight(files: &[String], slow: &[(&str, u32)], shard: usize, shards:
     mine
 }
 
-/// One shard of compiler/lsc2's unit tests (`LSC2_UNIT_SHARDS`).
+/// One shard of compiler/lsc's unit tests (`LSC2_UNIT_SHARDS`).
 fn lsc2_unit_shard(shard: usize) {
-    let dir = "compiler/lsc2";
+    let dir = "compiler/lsc";
     let scratch = format!("compiler_lsc2_unit_shard_{shard}");
     if std::env::var("LSC2_UNIT_SHARDS").as_deref() == Ok("whole") {
         if shard == 0 {
@@ -165,7 +165,7 @@ lsc2_unit_shards!(
     the_lsc2_unit_tests_pass_shard_7: 7,
 );
 
-/// The shards take each of compiler/lsc2's test files once, each of
+/// The shards take each of compiler/lsc's test files once, each of
 /// `LSC2_UNIT_SLOW`'s files is on a shard of its own among them, and
 /// `link_item_names.test.lsc`, which ran 81 s alone, is alone on its shard.
 #[test]
@@ -173,7 +173,7 @@ fn the_lsc2_unit_shards_take_each_test_file_once() {
     assert_eq!(LSC2_UNIT_LISTED, (0..LSC2_UNIT_SHARDS).collect::<Vec<_>>());
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut all: Vec<String> =
-        test_files(&root.join("compiler/lsc2")).into_iter().map(|(name, _)| name).collect();
+        test_files(&root.join("compiler/lsc")).into_iter().map(|(name, _)| name).collect();
     all.sort();
     let mut taken: Vec<String> =
         (0..LSC2_UNIT_SHARDS).flat_map(|k| lsc2_unit_share(&all, k, LSC2_UNIT_SHARDS)).collect();
@@ -182,7 +182,7 @@ fn the_lsc2_unit_shards_take_each_test_file_once() {
     for (name, _) in LSC2_UNIT_SLOW {
         assert!(
             all.iter().any(|f| f == name),
-            "LSC2_UNIT_SLOW names {name}, which compiler/lsc2 does not hold"
+            "LSC2_UNIT_SLOW names {name}, which compiler/lsc does not hold"
         );
     }
     let shards: Vec<Vec<String>> =
@@ -331,40 +331,40 @@ fn the_list_check_names_a_test_file_whose_tests_are_not_listed() {
     );
     assert_eq!(it_blocks(source), 2);
     let files = [("a.test.lsc".to_string(), 2), ("b.test.lsc".to_string(), 1)];
-    let a = "compiler/lsc2/a.test.lsc:2 a one\ncompiler/lsc2/a.test.lsc:5 a two\n";
-    let b = "compiler/lsc2/b.test.lsc:3 b one\n";
-    assert!(unlisted("compiler/lsc2", &files, &format!("{a}{b}")).is_empty());
+    let a = "compiler/lsc/a.test.lsc:2 a one\ncompiler/lsc/a.test.lsc:5 a two\n";
+    let b = "compiler/lsc/b.test.lsc:3 b one\n";
+    assert!(unlisted("compiler/lsc", &files, &format!("{a}{b}")).is_empty());
     assert_eq!(
-        unlisted("compiler/lsc2", &files, a),
-        ["compiler/lsc2/b.test.lsc: 0 of its 1 `it` blocks listed"]
+        unlisted("compiler/lsc", &files, a),
+        ["compiler/lsc/b.test.lsc: 0 of its 1 `it` blocks listed"]
     );
     assert_eq!(
-        unlisted("compiler/lsc2", &files, &format!("compiler/lsc2/a.test.lsc:2 a one\n{b}")),
-        ["compiler/lsc2/a.test.lsc: 1 of its 2 `it` blocks listed"]
+        unlisted("compiler/lsc", &files, &format!("compiler/lsc/a.test.lsc:2 a one\n{b}")),
+        ["compiler/lsc/a.test.lsc: 1 of its 2 `it` blocks listed"]
     );
     // Another file's name that ends with this one's lists none of its tests.
     assert_eq!(
-        unlisted("compiler/lsc2", &files[1..], "compiler/lsc2/ab.test.lsc:3 ab one\n"),
-        ["compiler/lsc2/b.test.lsc: 0 of its 1 `it` blocks listed"]
+        unlisted("compiler/lsc", &files[1..], "compiler/lsc/ab.test.lsc:3 ab one\n"),
+        ["compiler/lsc/b.test.lsc: 0 of its 1 `it` blocks listed"]
     );
     // A test file that opens no `it` block is still named at least once.
     assert_eq!(
-        unlisted("compiler/lsc2", &[("c.test.lsc".to_string(), 0)], a),
-        ["compiler/lsc2/c.test.lsc: 0 of its 0 `it` blocks listed"]
+        unlisted("compiler/lsc", &[("c.test.lsc".to_string(), 0)], a),
+        ["compiler/lsc/c.test.lsc: 0 of its 0 `it` blocks listed"]
     );
 }
 
-/// Every string of compiler/lsc2 that says `yet`, as in "lsc has no
+/// Every string of compiler/lsc that says `yet`, as in "lsc has no
 /// `rt.x` yet", and that the front door does not already count as lsc2's
 /// (`marked`), with why it carries no gap's mark: the file, a piece of the string, and the
 /// reason. A refusal of lsc2's at a gap of its own (the program is valid,
 /// but lsc has no code for it yet) ends with ` [lsc gap]`, made by
-/// `gapText(...)` (compiler/lsc2/front.lsc): it passes through as it is,
+/// `gapText(...)` (compiler/lsc/front.lsc): it passes through as it is,
 /// and `stoodAside` (front.lsc) counts it as lsc2's gap; an internal error
 /// of lsc2's, a broken invariant, has no mark and fails loudly. Neither
 /// belongs here. This list holds the rest: lsc's own refusals, which the
 /// Rust lsc gave word for word (each reason cites its file as it was at
-/// 46bff09fc4, compiler/lsc2/README.md, "Cites of the Rust lsc's
+/// 46bff09fc4, compiler/lsc/README.md, "Cites of the Rust lsc's
 /// sources"); stand-asides that reach `fxAside` through a name or a
 /// helper; and text that is no refusal.
 const NOT_GAPS: &[(&str, &str, &str)] = &[
@@ -496,7 +496,7 @@ const NOT_GAPS: &[(&str, &str, &str)] = &[
     (
         "rewrite_builtin.lsc",
         "this rule cannot yet tell",
-        "no refusal: a line of compiler/lsc2/rules/fluent.lscq's doc comment, which lsc2 carries as text",
+        "no refusal: a line of compiler/lsc/rules/fluent.lscq's doc comment, which lsc2 carries as text",
     ),
     (
         "target_flag.lsc",
@@ -830,11 +830,11 @@ fn marked(literal: &Literal) -> bool {
 /// The guard on the gap's mark: a refusal of lsc2's for
 /// something it has not ported yet that lacks the mark passes for an
 /// error in the user's program, where `stoodAside` (front.lsc) would count
-/// a marked one as lsc2's gap. So every string of compiler/lsc2 that says `yet` is marked (`marked`) or listed in
+/// a marked one as lsc2's gap. So every string of compiler/lsc that says `yet` is marked (`marked`) or listed in
 /// `NOT_GAPS` with its reason, and every entry there still names one.
 #[test]
 fn every_yet_refusal_of_lsc2s_carries_the_gap_mark() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc2");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc");
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -846,7 +846,7 @@ fn every_yet_refusal_of_lsc2s_carries_the_gap_mark() {
     let mut unmarked = Vec::new();
     for name in &names {
         let source = std::fs::read_to_string(dir.join(name)).unwrap();
-        let found = literals(&source).unwrap_or_else(|why| panic!("compiler/lsc2/{name}: {why}"));
+        let found = literals(&source).unwrap_or_else(|why| panic!("compiler/lsc/{name}: {why}"));
         for literal in found {
             if !says_yet(&literal.text) {
                 continue;
@@ -865,14 +865,14 @@ fn every_yet_refusal_of_lsc2s_carries_the_gap_mark() {
                 .position(|(file, piece, _)| *file == listed_as && literal.text.contains(piece))
             {
                 Some(at) => used[at] = true,
-                None => unmarked.push(format!("compiler/lsc2/{name}:{}: {}", literal.line, literal.text)),
+                None => unmarked.push(format!("compiler/lsc/{name}:{}: {}", literal.line, literal.text)),
             }
         }
     }
     assert!(
         unmarked.is_empty(),
         "these strings say `yet` with no gap's mark. Where the program is valid and lsc has no code for it \
-         yet, wrap the message in `gapText(...)` (compiler/lsc2/front.lsc), so it ends with the gap's mark and \
+         yet, wrap the message in `gapText(...)` (compiler/lsc/front.lsc), so it ends with the gap's mark and \
          the front door counts it as lsc2's gap. Where it is lsc's own refusal, word for word, or no refusal, add it to NOT_GAPS in \
          tests/compiler_lsc2_unit.rs with its reason. Word an internal error of lsc2's without `yet`.\n{}",
         unmarked.join("\n")
@@ -885,7 +885,7 @@ fn every_yet_refusal_of_lsc2s_carries_the_gap_mark() {
         .collect();
     assert!(
         stale.is_empty(),
-        "NOT_GAPS names strings compiler/lsc2 no longer has: drop them\n{}",
+        "NOT_GAPS names strings compiler/lsc no longer has: drop them\n{}",
         stale.join("\n")
     );
     // The walk found the marked refusals, so it read the strings.

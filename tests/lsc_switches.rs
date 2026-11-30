@@ -1,5 +1,5 @@
 //! Every `LSC_*` switch is read once, before any work, by one parser
-//! (compiler/lsc2/lsc_switches.lsc): a value a switch takes keeps what it
+//! (compiler/lsc/lsc_switches.lsc): a value a switch takes keeps what it
 //! did, unset keeps the default, and any other value stops lsc with one
 //! line naming the variable, the value and what it takes, and exit 1.
 

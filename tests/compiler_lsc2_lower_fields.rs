@@ -1,5 +1,5 @@
-//! Every `mut` field of lsc2's `Lowering` (compiler/lsc2/lower.lsc) is one
-//! the jobs of a split lowering cannot lose (compiler/lsc2/lower_jobs.lsc): each job
+//! Every `mut` field of lsc2's `Lowering` (compiler/lsc/lower.lsc) is one
+//! the jobs of a split lowering cannot lose (compiler/lsc/lower_jobs.lsc): each job
 //! lowers its functions from a copy of the stage's start, so a field one
 //! function writes and a later one reads must either start afresh at each
 //! function (`startFunction`) or be joined back in order (`mergeJob`).
@@ -58,8 +58,8 @@ fn each_mut_lowering_field_starts_afresh_or_is_merged() {
         ("ops", "each function's ops are taken out of the lowering when it ends (`takeOps`)"),
         ("facts", "whatever narrows it restores it before the function ends"),
     ];
-    let lower = source("compiler/lsc2/lower.lsc");
-    let jobs = source("compiler/lsc2/lower_jobs.lsc");
+    let lower = source("compiler/lsc/lower.lsc");
+    let jobs = source("compiler/lsc/lower_jobs.lsc");
     let fields: Vec<&str> = item(&lower, "struct Lowering:")
         .iter()
         .filter_map(|line| line.strip_prefix("  mut "))

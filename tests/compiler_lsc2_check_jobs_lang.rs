@@ -1,4 +1,4 @@
-//! lsc2's body check in parallel jobs (compiler/lsc2/check_cache.lsc,
+//! lsc2's body check in parallel jobs (compiler/lsc/check_cache.lsc,
 //! `LSC_CHECK_JOBS`): the language tests of the whole-state comparison.
 //! The check-jobs corpus test holds the same comparison on a corpus of
 //! every program in the repository (its part 1), with the machinery that
@@ -21,7 +21,7 @@
 //! The parts keep the numbers they have in the corpus test;
 //! part 1 is there.
 //!
-//! 2. lsc2 itself (compiler/lsc2), and the program that runs its tests,
+//! 2. lsc2 itself (compiler/lsc), and the program that runs its tests,
 //!    pass the same comparison.
 //! 3. The programs of tests/check_jobs, built under verify at 2, 4 and 16
 //!    jobs, give the executable that a build with the build cache off
@@ -53,10 +53,10 @@
 //!
 //! Which test fails when one of the merge's checks is taken out (each a
 //! build of lsc2 without it, on the gate's repository programs at 4 jobs,
-//! and `lsc test compiler/lsc2`): the started-task check, with the
+//! and `lsc test compiler/lsc`): the started-task check, with the
 //! guess forced either way, fails verify here; check 1.1, check 1.2, a key
 //! an earlier run wrote, a tracked read, check 1.3 and a failed job fail
-//! compiler/lsc2/check_cache.test.lsc. No valid program reaches the first
+//! compiler/lsc/check_cache.test.lsc. No valid program reaches the first
 //! four, and the merge checks the last two again for another reason too: a
 //! job that fails is unclean, and a loud one writes no delta to read back.
 
@@ -109,7 +109,7 @@ fn lsc2_checked_as_jobs_matches() {
     let counts = Counts::default();
     let mut failures = Vec::new();
     for flag in ["--dev", "--tests"] {
-        let candidate = Candidate { flag, path: "compiler/lsc2".to_string() };
+        let candidate = Candidate { flag, path: "compiler/lsc".to_string() };
         failures.extend(check_failures(&root(), &candidate, &directory, LSC2_LIMIT, &counts, "verify"));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));

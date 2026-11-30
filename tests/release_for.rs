@@ -1,4 +1,4 @@
-//! `lsc release-for <commit>` (compiler/lsc2/release_for.lsc) end to end,
+//! `lsc release-for <commit>` (compiler/lsc/release_for.lsc) end to end,
 //! in a throwaway git repository: four commits on main, then a commit of
 //! release records, as the release records folder holds them, with commit 1
 //! in both streams (`lsc-` and `lsc2-`) and commit 3 with an asset that is
@@ -80,11 +80,11 @@ fn release_for_finds_the_newest_release_of_its_stream_on_the_first_parent_line()
     }
     let releases = repo.join("release-hashes/releases");
     std::fs::create_dir_all(&releases).unwrap();
-    std::fs::create_dir_all(repo.join("compiler/lsc2")).unwrap();
+    std::fs::create_dir_all(repo.join("compiler/lsc")).unwrap();
     std::fs::write(releases.join("lsc-c1.json"), record(&commits[0], "lsc-c1", "available")).unwrap();
     std::fs::write(releases.join("lsc2-c1.json"), record(&commits[0], "lsc2-c1", "available")).unwrap();
     std::fs::write(releases.join("lsc-c3.json"), record(&commits[2], "lsc-c3", "missing")).unwrap();
-    std::fs::write(repo.join("compiler/lsc2/keep"), "").unwrap();
+    std::fs::write(repo.join("compiler/lsc/keep"), "").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "records"]);
     let c1 = &commits[0];
@@ -107,7 +107,7 @@ fn release_for_finds_the_newest_release_of_its_stream_on_the_first_parent_line()
     assert!(!stderr.contains("lsc-c3"), "{stderr}");
 
     // From a folder below the top: the same answer.
-    let out = release_for(&repo.join("compiler/lsc2"), &[c4, "--from", "HEAD"]);
+    let out = release_for(&repo.join("compiler/lsc"), &[c4, "--from", "HEAD"]);
     let (stdout, stderr) = said(&out);
     assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
     assert_eq!(stdout, format!("lsc-c1 {c1} sha-lsc-c1 https://x/lsc-c1\n"));

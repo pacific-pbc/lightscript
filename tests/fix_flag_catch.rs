@@ -1,4 +1,4 @@
-//! `lsc fix --flag-catch` (compiler/lsc2/fix_flag_catch.lsc): the opt-in
+//! `lsc fix --flag-catch` (compiler/lsc/fix_flag_catch.lsc): the opt-in
 //! repair of a `catch` after one of lsc/flags' getters.
 //!
 //! A `getX("n") catch d` reads the flag's value where the chosen command's

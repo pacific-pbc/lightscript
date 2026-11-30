@@ -41,7 +41,7 @@ codes, and what is not built yet.
    another by its bare name, `import tokenize`. In the library lsc
    carries, a bare import in a folder of a lib/ package names the
    package's own module, or lib/'s where only that exists, and is an
-   error where both exist (compiler/lsc2/modules.lsc, `nestedLibImport`),
+   error where both exist (compiler/lsc/modules.lsc, `nestedLibImport`),
    so no layer here may share a name with a lib/ package. It is pure: it
    holds no capability, so a program with only in-memory databases grants
    it nothing.

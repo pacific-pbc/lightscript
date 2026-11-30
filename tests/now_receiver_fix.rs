@@ -1,4 +1,4 @@
-//! `lsc fix`'s `now-receiver` rule (compiler/lsc2/fix_now_receiver.lsc): a
+//! `lsc fix`'s `now-receiver` rule (compiler/lsc/fix_now_receiver.lsc): a
 //! call of a changing method, written without `now`,
 //! takes the `now` its error names, before the receiver, a name or a field
 //! path, wherever the call stands: a statement, a value, after a block

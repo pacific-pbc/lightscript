@@ -1,4 +1,4 @@
-//! Stage 2's thin path: `compiler/lsc2`, a
+//! Stage 2's thin path: `compiler/lsc`, a
 //! LightScript compiler for the M1 subset (`int`, `bool`, `print`, functions,
 //! `if`, `while`), written in LightScript and built with this repository's
 //! `lsc`. `lsc2 <file.lsc> -o <out>` writes a static x86_64 ELF executable
@@ -159,9 +159,9 @@ fn lsc2_compiles_every_subset_program() {
 /// made a float, is outside what lsc2 compiles: lsc2 says so, writes
 /// nothing and fails. For Linux the refusal is the typed path's: N5's
 /// path has no scheduler, so lsc2 no longer takes it there
-/// (compiler/lsc2/main.lsc, `compile`). The refusal names the file, line
+/// (compiler/lsc/main.lsc, `compile`). The refusal names the file, line
 /// and column of the node the lowering refused at, the second `.to`, in
-/// lsc's `<file>:<line>:<col>: error:` shape (compiler/lsc2/lower.lsc,
+/// lsc's `<file>:<line>:<col>: error:` shape (compiler/lsc/lower.lsc,
 /// `placedRefusal`). (Structs, lists, maps, with `Bytes` keys last,
 /// and `math.sin` were refused here until lsc2's typed path lowered them.)
 #[test]
@@ -249,7 +249,7 @@ mod on_x86_64_linux {
     /// descriptor 0, 1 or 2 before `main`, so its `print` writes nowhere
     /// rather than failing with EBADF, which the design makes status 1.
     /// lsc2's `hello` is not scheduled, so its `main`'s exit status function
-    /// fills them (compiler/lsc2/heap.lsc, `stdioStatusOps`), as `startOps`
+    /// fills them (compiler/lsc/heap.lsc, `stdioStatusOps`), as `startOps`
     /// does for a scheduled program.
     #[test]
     fn a_closed_standard_output_is_filled_in_both_programs() {
@@ -458,7 +458,7 @@ fn lsc2_compiles_every_subset_program_for_arm64_macos() {
         // 0x80000000 by `movz x16, #0x8000, lsl #16`, after `movz x3, #2`),
         // which points TPIDRRO_EL0 at the main thread's block: every
         // program has thread-locals now that every Mac program is
-        // scheduled (compiler/lsc2/units.lsc, `schedulesEveryProgram`).
+        // scheduled (compiler/lsc/units.lsc, `schedulesEveryProgram`).
         let platform = |i: usize| i > 1 && words[i - 1] == 0xd2b0_0010 && words[i - 2] == 0xd280_0043;
         // A Mach trap of runtime/darwin.lsc's (`machTrapN`), which the
         // scheduler's threads and clocks call: its number in x16 just

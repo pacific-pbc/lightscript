@@ -868,7 +868,7 @@ fn run_within(dir: &Path, exe: &Path, env: &[(&str, &str)], secs: u64) -> (Outpu
     (out, timed_out)
 }
 
-/// The named top-level functions of compiler/lsc2/carried/proc_output.lsc,
+/// The named top-level functions of compiler/lsc/carried/proc_output.lsc,
 /// the module lsc links into every program that calls `proc.output`, as
 /// that file writes them: each from its `fn` line to the next line that
 /// starts in column 0 with neither `)` nor nothing. The carried module
@@ -876,7 +876,7 @@ fn run_within(dir: &Path, exe: &Path, env: &[(&str, &str)], secs: u64) -> (Outpu
 /// user program must write (the two checkers disagree), so that
 /// one call takes its `await` here.
 fn carried(names: &[&str]) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc2/carried/proc_output.lsc");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc/carried/proc_output.lsc");
     let source = std::fs::read_to_string(path).unwrap();
     let lines: Vec<&str> = source.lines().collect();
     let mut out = String::new();

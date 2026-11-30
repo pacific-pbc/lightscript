@@ -9,7 +9,7 @@ pr: 8153
 1. What changed. Before, runs that missed the run cache on the same key
    at the same time each built the whole program. Now the first takes the
    key's flight, an exclusive flock(2) on `<key>.flight` in the run cache
-   (compiler/lsc2/cache.lsc, `cacheFlight`), and builds; the others wait
+   (compiler/lsc/cache.lsc, `cacheFlight`), and builds; the others wait
    for it, then run the program it kept. A builder that dies, or that a
    signal stops (a caller's `timeout`, Ctrl-C), lets one waiter build
    instead, or every waiter where the key's last build under the flight

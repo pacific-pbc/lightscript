@@ -1,10 +1,10 @@
-//! Borrowed element locals (compiler/lsc2/borrow_fields.lsc, element
+//! Borrowed element locals (compiler/lsc/borrow_fields.lsc, element
 //! locals): a plain `x = r.get(i) ?: fallback` borrows the element
 //! where the list's buffer holds it, with no copy and no counts, where
 //! nothing in `x`'s scope can write the list (`LSC_BORROW_ELEMENTS`).
 //!
 //! 1. Each way the rule can go wrong, planted, must fail. lsc2's
-//!    `--plant-heap-bug` (compiler/lsc2/checked_heap.lsc) takes two kinds
+//!    `--plant-heap-bug` (compiler/lsc/checked_heap.lsc) takes two kinds
 //!    for this test: `borrow-writes` borrows a field or an element whatever
 //!    its scope writes of the field or the list, and `borrow-owned`
 //!    releases a borrowed element at its scope's end as if it held
@@ -248,7 +248,7 @@ fn an_element_local_across_an_await_runs_as_its_plain_build() {
 fn the_report_counts_the_element_local_as_borrowed() {
     let directory = scratch("report");
     let (source, _) = ACROSS_AWAIT;
-    // `lsc build` prints the report (compiler/lsc2/build.lsc,
+    // `lsc build` prints the report (compiler/lsc/build.lsc,
     // `printBorrowReport`), with no cache to give the build back.
     let mut command = Command::new(lsc2());
     command

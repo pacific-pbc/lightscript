@@ -1,4 +1,4 @@
-//! The load warning (compiler/lsc2/load_warning.lsc; docs/reference.md,
+//! The load warning (compiler/lsc/load_warning.lsc; docs/reference.md,
 //! "Commands", item 18): `lsc build`, `check` and `test` print one line
 //! saying to run the work on a PR-isolated build host when the host's 1-minute load is above twice its
 //! online CPUs. When writing the warning succeeds, stdout, the rest of

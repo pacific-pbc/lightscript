@@ -20,7 +20,7 @@ this item covers every built-in method.
 
    ```
    main.lsc:5:14: error: `words.join(...)` is `List<String>`'s built-in method `join`, not your function `join`, which takes this receiver too
-     help: a built-in method wins over your own function of its name, and lsc will not switch a call from yours to it unannounced: to call yours, write `join(words, ...)`; `lsc migrate` writes it so in code written for an earlier lsc
+     help: a built-in method wins over your own function of its name, and lsc will not switch a call from yours to it unannounced: to call yours, write `join(words, ...)`; lsc-89a37e35's `lsc migrate` wrote it so in code written for an earlier lsc
      help: or, to call `List<String>`'s method `join` here, rename your function (`lsc doc names`, "Methods and your own functions")
    the language reference on this error: `lsc doc names`; all topics: `lsc doc`
    ```
@@ -39,10 +39,11 @@ this item covers every built-in method.
    the call stopped reaching your function:
    1. `builtin-methods-win`, this release's: a method added since the
       2026-11 release (N4), and any call outside the root module, which
-      named the module's own function until now. `lsc migrate` makes it
-      for code of every earlier version (`--from 2026-11` too) until
-      the rule is stamped with this release's commit. Not for String's
-      `compact` (docs/upgrading/next/string-compact.md), a Map's `reserve`
+      named the module's own function until now. lsc-89a37e35's
+      `lsc migrate` makes it for code of every earlier version
+      (`--from 2026-11` too) until the rule is stamped with this release's
+      commit. Not for String's `compact`
+      (docs/upgrading/next/string-compact.md), a Map's `reserve`
       (docs/upgrading/next/a-map-takes-reserve.md), a List's `reserve`
       (docs/upgrading/next/a-list-takes-reserve.md), a Bytes' `wipe`, a
       Stream's `peer` or `closeWrite`, a DirHandle's `listRaw`, a

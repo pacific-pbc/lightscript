@@ -1,5 +1,5 @@
 //! A request for more bytes than any heap holds is refused, never served a
-//! small block (compiler/lsc2/heap.lsc, `largestRequest`).
+//! small block (compiler/lsc/heap.lsc, `largestRequest`).
 //!
 //! `alloc` and `tryAlloc` round a request up with its header, `bytes + 55`
 //! to a multiple of 16. Before the fix, a request within 55 of 2^64 wrapped

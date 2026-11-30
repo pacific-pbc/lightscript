@@ -61,7 +61,7 @@ does not change then.
    the first source; a built binary keeps its grants. The grants are an
    input of the build, as a source is, and `lsc run`'s cache keys them.
    lsc2 compiles them itself (the doc's follow-up 6,
-   compiler/lsc2/launch_grants.lsc): `main` makes a link for each
+   compiler/lsc/launch_grants.lsc): `main` makes a link for each
    narrowed grant in its own frame, and lsc2's check, build, lowering and
    run caches key the grants. lsc2's native cross targets, as `--target
    arm64-linux`, take them too. tests/launch_grants.rs has the cases.
@@ -372,7 +372,7 @@ does, so `lsc check` warns of a capability that is listed and not used.
    but the three -grants programs, native only, since node takes no
    grants),
    tests/errors/optional-capability-*.lsc, tests/fmt/optional-capabilities,
-   compiler/lsc2/js_optional.test.lsc, tests/node_capabilities.rs,
+   compiler/lsc/js_optional.test.lsc, tests/node_capabilities.rs,
    whose forced checks run seven `fs`, `proc`, `net` and `listen`
    operations and four of `mem`'s on an absent value, and a page in
    Chrome (tests/dom_target.rs) and a `--target js` library
@@ -408,7 +408,7 @@ does, so `lsc check` warns of a capability that is listed and not used.
     tests/packages.rs (optional capabilities), tests/m21_fix_modules.rs,
     tests/add_update.rs (publish, add, update), tests/audit.rs
     (`require_review` and the log's words),
-    compiler/lsc2/optional_caps.test.lsc, pkg_registry.test.lsc and
+    compiler/lsc/optional_caps.test.lsc, pkg_registry.test.lsc and
     pkg_surface.test.lsc.
 
 ## Removed

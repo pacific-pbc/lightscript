@@ -1,6 +1,6 @@
 //! An overflow error at a site `lsc fix --saturate` rewrites (the shapes of its
 //! design) says so: "help: `lsc fix --saturate <file>` writes
-//! `saturate` here" (compiler/lsc2/fix_saturate.lsc, `fxSaturateHelped`).
+//! `saturate` here" (compiler/lsc/fix_saturate.lsc, `fxSaturateHelped`).
 //! The sites are the fix's own, read from the check's errors, in a lone
 //! file that `lsc fix` fixes on its own, in `lsc check`, `lsc build` and
 //! `lsc run` alike. The diagnostics log marks such an error with

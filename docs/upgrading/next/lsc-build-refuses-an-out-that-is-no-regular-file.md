@@ -10,7 +10,7 @@ From a change's follow-up items 1 and 2.
 
 1. What changed. `lsc build -o <out>` and lsc's own build form,
    `lsc <source> -o <out>`, write the program to a new file beside
-   `<out>` and rename it over `<out>` (compiler/lsc2/driver.lsc,
+   `<out>` and rename it over `<out>` (compiler/lsc/driver.lsc,
    `writeProgram`). Now:
    1. Where `<out>`, after any links, is there and is not a regular file
       (a FIFO, a socket, a device such as `/dev/null`, or a folder named

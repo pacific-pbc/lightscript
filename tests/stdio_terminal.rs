@@ -1659,7 +1659,7 @@ fn scrubbed_node(name: &str, source: &str, mutant: &[(&str, &str)]) -> Option<Co
 
 /// A program's own partial-line prompt, then `readSecret("")`.
 const EMPTY_PROMPT: &str = "fn main[log, stdio]():
-  _ <= log.errBytes(\"my-prompt> \".bytes())
+  _ <= stdio.error.write(\"my-prompt> \".bytes())
   s <= stdio.readSecret(\"\")
   if s is IoError:
     log(\"error\")
@@ -1678,9 +1678,9 @@ fn on_node_a_secret_read_with_an_empty_prompt_shows_the_held_prompt() {
 }
 
 /// Another task's partial line, written while the secret read waits.
-const DELAYED_PROMPT: &str = "fn late[log, clock]():
+const DELAYED_PROMPT: &str = "fn late[stdio.error, clock]():
   await clock.sleepMs(300)
-  _ <= log.errBytes(\"late> \".bytes())
+  _ <= stdio.error.write(\"late> \".bytes())
 
 fn main[log, stdio, clock, task]():
   h = task late()
@@ -1707,9 +1707,9 @@ fn on_node_a_partial_line_written_while_a_secret_read_waits_shows() {
 /// for a child, on node's event loop (a `clock.sleepMs` would block the
 /// thread, and a signal would wait for it), and a line
 /// that says the program lived through it.
-const LINE_THEN_WAIT: &str = "fn main[log, proc]():
-  _ <= log.errBytes(\"partial\".bytes())
-  _ <= log.errBytes(\" line\\n\".bytes())
+const LINE_THEN_WAIT: &str = "fn main[log, stdio.error, proc]():
+  _ <= stdio.error.write(\"partial\".bytes())
+  _ <= stdio.error.write(\" line\\n\".bytes())
   p <= proc.start(\"/bin/sleep\", args: [\"2\"])
   if p is Process:
     code <= p.wait()
@@ -1854,7 +1854,7 @@ fn main[log, stdio, clock, fs]():
   else:
     log(\"got\")
   log.error(\"read-done\")
-  _ <= log.errBytes(\"after-read \".bytes())
+  _ <= stdio.error.write(\"after-read \".bytes())
   await waitFor(\"{}\")
   log(f'${{\"ab\".repeat(1500000000).length()}}')
 ",
@@ -2047,7 +2047,7 @@ fn on_node_a_flood_during_a_secret_read_is_dropped_and_sigterm_restores_the_term
 /// within 5 s.
 fn terminal_write_keeps_its_deadline(name: &str, mutant: &[(&str, &str)]) -> Option<(bool, bool)> {
     let source = "fn main[log, stdio, clock]():
-  _ <= log.errBytes(\"held \".bytes())
+  _ <= stdio.error.write(\"held \".bytes())
   r <= stdio.output.write(\"x\".repeat(1000000).bytes(), timeout_ms: 500)
   log.error(if r is IoError: \"write: \" + r.message else: \"write: done\")
   await clock.sleepMs(30000)
@@ -2109,11 +2109,12 @@ fn on_node_a_stream_write_to_a_stalled_terminal_keeps_its_deadline_and_sigterm()
 }
 
 /// The test's hooks in a node build (as tests/secret_scan.rs's `REG:` and
-/// `DIE:`): `log.errBytes` of `REG:` and a value registers the value as
-/// `stdio.readSecret`'s line does, and of `DIE:` and a text takes the
-/// runtime's fatal path with that text; neither writes anything itself.
+/// `DIE:`): `stdio.error.write` of `REG:` and a value registers the value
+/// as `stdio.readSecret`'s line does, and of `DIE:` and a text takes the
+/// runtime's fatal path with that text; neither writes anything itself,
+/// and the write gives no error.
 const SCRUB_REGISTER: (&str, &str) = (
-    "function $logErrBytes(w) {\n  $grant($capLog, \"log\");\n",
+    "function $streamWriteOf(h, w, ms, some) {\n  const t = $current;\n",
     "function $scrubTestRegister(w) {
   const rec = $bytesRecord(w);
   const u8 = rec.buf.u8;
@@ -2127,9 +2128,9 @@ const SCRUB_REGISTER: (&str, &str) = (
   else $abort(new Error(value));
   return true;
 }
-function $logErrBytes(w) {
-  $grant($capLog, \"log\");
-  if ($scrubTestRegister(w)) return null;
+function $streamWriteOf(h, w, ms, some) {
+  const t = $current;
+  if ($streamOf(h).sFd === 2 && $scrubTestRegister(w)) { t.input = some ? BigInt($bytesRecord(w).len) : null; return $YIELD; }
 ",
 );
 
@@ -2145,7 +2146,7 @@ fn terminal_refusal_answers(name: &str, mutant: &[(&str, &str)]) -> Option<(bool
         "fn main[log, stdio, clock, args]():
   if args.list().length() > 1000000:
     _ <= stdio.readSecret(\"never\")
-  _ <= log.errBytes(\"REG:{key}\".bytes())
+  _ <= stdio.error.write(\"REG:{key}\".bytes())
   r <= stdio.output.write(((\"s\".repeat(99) + \"\\n\").repeat(2000) + \"leak {key}\\n\").bytes())
   log.error(if r is IoError: \"answer: error\" else: \"answer: done\")
   await clock.sleepMs(30000)
@@ -2191,7 +2192,9 @@ fn fatal_on_a_terminal(name: &str, fill: bool, mutant: &[(&str, &str)]) -> Optio
         source.push_str("  r <= stdio.error.write(\"x\".repeat(1000000).bytes(), timeout_ms: 300)\n");
     }
     source.push_str("  log(\"before-fatal\")\n");
-    source.push_str("  _ <= log.errBytes(\"DIE:fatal-line-shown\".bytes())\n  await clock.sleepMs(30000)\n");
+    source.push_str(
+        "  _ <= stdio.error.write(\"DIE:fatal-line-shown\".bytes())\n  await clock.sleepMs(30000)\n",
+    );
     let mut patches = vec![SCRUB_REGISTER];
     patches.extend_from_slice(mutant);
     let mut command = scrubbed_node(name, &source, &patches)?;

@@ -199,7 +199,7 @@ fn siblings_define_the_same_pub_functions() {
     }
     // Block parameters whose results differ: the message gives each
     // signature as source writes it, the block type in parentheses
-    // (compiler/lsc2/targets.lsc, `sourceTypeText`), so a refusal
+    // (compiler/lsc/targets.lsc, `sourceTypeText`), so a refusal
     // for another reason can't pass for this one.
     let block = |text: &str, result: &str| {
         text.replace("(text: str)", &format!("(text: str, body: (.Html, int) -> {result})"))

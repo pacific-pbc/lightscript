@@ -14,7 +14,7 @@ change.
    on a read-only home, the run refused. Now it builds in a fresh folder,
    mode 0700, in `/var/tmp/lsc-<uid>`, for the process's real uid, runs
    the program from it and removes it, keeping nothing
-   (compiler/lsc2/run.lsc, `buildScratchDir` and `confinedScratchIn`).
+   (compiler/lsc/run.lsc, `buildScratchDir` and `confinedScratchIn`).
    The folder's place is fixed, never from `TMPDIR` or another variable,
    and lsc makes it, mode 0700, where it is missing, and checks at each
    use, without following a link at its name, that it is a folder this

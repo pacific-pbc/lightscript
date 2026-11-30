@@ -13,7 +13,7 @@ confined run's kept programs.
    meta files and `main-grants` files in the account's own lsc folder,
    `<home>/.cache/lsc`, with `<home>` the home /etc/passwd gives the
    process's uid, whatever `XDG_CACHE_HOME` or `HOME` say
-   (compiler/lsc2/cache.lsc, `accountCacheHomeDir`). Before, it kept
+   (compiler/lsc/cache.lsc, `accountCacheHomeDir`). Before, it kept
    them where the environment named, an absolute `XDG_CACHE_HOME`, else
    `HOME/.cache`, and each confined start left only that folder out of
    the child's writes. So a confined run with one `XDG_CACHE_HOME` could
@@ -26,7 +26,7 @@ confined run's kept programs.
    there for the same sources, and its build and check children keep
    their check, lowering and link caches in the account's folder too
    (`XDG_CACHE_HOME=<home>/.cache` in their environment;
-   compiler/lsc2/run.lsc, `childCacheHome`). Without the flag, and
+   compiler/lsc/run.lsc, `childCacheHome`). Without the flag, and
    under cargo (`CARGO_PKG_NAME=lsc`, lsc's own tests), `lsc run` keeps
    its cache where the environment names, as before.
 2. What they see. Two cases change. Where `HOME` is not the account's

@@ -1,5 +1,5 @@
 //! lsc2's loader parses each file of a module of several alone, side by
-//! side, and joins the trees (compiler/lsc2/parse_parts.lsc). The joined
+//! side, and joins the trees (compiler/lsc/parse_parts.lsc). The joined
 //! tree must be the one a parse of the module's joined text gives: the same
 //! node ids, nodes, positions, names, spans and lines, in the same order.
 //! And where a file does not parse alone, holds test blocks, or the joined
@@ -10,7 +10,7 @@
 //! 1. Every directory of this checkout with two or more module files
 //!    (`.lsc` files but its package.lsc and deps.lsc, which lsc2's loader
 //!    leaves out: `module_file`): all of them, and all but its test files,
-//!    each sorted. That covers compiler/lsc2 itself, a private tool folder
+//!    each sorted. That covers compiler/lsc itself, a private tool folder
 //!    (`FUZZED`) where the checkout has it, and the test fixtures, broken
 //!    ones too. Each comparison must also be over
 //!    a tree: one that says "same, 0 nodes" compared nothing and fails,
@@ -23,7 +23,7 @@
 //!    between them that is empty, blank or only a comment; the second
 //!    starting indented; the first ending in a block's `:`. The suite runs
 //!    it over `FUZZED` (a private tool folder outside the public copy) and every
-//!    tenth directory but compiler/lsc2, whose fuzz takes minutes, each
+//!    tenth directory but compiler/lsc, whose fuzz takes minutes, each
 //!    without its test files, which always go to one parse, and enough of
 //!    the changes must join;
 //!    `LSC_PARSE_PARTS_ALL=1` runs it over every directory.
@@ -144,7 +144,7 @@ fn parse_parts_at(files: &[PathBuf], line: u32) -> Output {
 }
 
 /// Whether a file named `name` is one of a module's files, as lsc2's
-/// loader takes them (compiler/lsc2/modules.lsc, `moduleFilesWith`): a
+/// loader takes them (compiler/lsc/modules.lsc, `moduleFilesWith`): a
 /// `.lsc` file, but not one named `.lsc`, nor package.lsc or deps.lsc,
 /// which are a package's and a folder's lists, never source. Taken into a
 /// module, such a list stops its text parsing, so the comparison would
@@ -207,7 +207,7 @@ fn node_counts(out: &Output) -> Option<Vec<u64>> {
 /// module unparsed). Neither way gives a tree, and the comparison says
 /// "same, 0 nodes". Any other module that compares 0 nodes compared
 /// nothing, and fails: until this check, 102 modules did so unseen,
-/// compiler/lsc2 and most of lib/ among them, because the walk took their
+/// compiler/lsc and most of lib/ among them, because the walk took their
 /// package.lsc, or tools/devplat's deps.lsc (since cut), into them (`module_file`). A
 /// module listed here that gives a tree, or whose parts join, fails too, so
 /// the list never hides one. Folders of tools the language does not ship
@@ -601,8 +601,8 @@ fn a_folder_s_lists_are_not_its_module_files() {
 }
 
 /// The directory the suite fuzzes besides every tenth: the largest module
-/// of several files but compiler/lsc2, whose fuzz takes minutes (the
-/// module shards compare compiler/lsc2 as it is). The public copy of the
+/// of several files but compiler/lsc, whose fuzz takes minutes (the
+/// module shards compare compiler/lsc as it is). The public copy of the
 /// tree does not have this folder, so there it is not fuzzed.
 const FUZZED: &str = "tools/ci/core";
 
@@ -644,8 +644,8 @@ const FUZZ_WINDOW: usize = 12;
 const FUZZ_SHARDS: usize = 24;
 
 /// The folders to fuzz, by their path from the checkout, and their files:
-/// FUZZED, every tenth folder of several files but compiler/lsc2, whose
-/// fuzz takes minutes (the module comparisons compare compiler/lsc2 as it
+/// FUZZED, every tenth folder of several files but compiler/lsc, whose
+/// fuzz takes minutes (the module comparisons compare compiler/lsc as it
 /// is), or, with LSC_PARSE_PARTS_ALL=1, every folder of several files.
 /// The folders are picked by all their `.lsc` files; each one's files are
 /// then those but its test files (`*.test.lsc`), as a module's "no tests"
@@ -664,7 +664,7 @@ fn fuzzed_folders(root: &Path) -> Vec<(String, Vec<PathBuf>)> {
     let mut chosen = Vec::new();
     for (k, (dir, files)) in dirs.iter().filter(|(_, files)| files.len() >= 2).enumerate() {
         let name = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy().into_owned();
-        if every || name == FUZZED || (k % 10 == 0 && name != "compiler/lsc2") {
+        if every || name == FUZZED || (k % 10 == 0 && name != "compiler/lsc") {
             let lone: Vec<PathBuf> =
                 files.iter().filter(|f| !f.to_string_lossy().ends_with(".test.lsc")).cloned().collect();
             chosen.push((name, lone));

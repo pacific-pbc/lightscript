@@ -1,9 +1,9 @@
 //! Unit U4a: the checker types each operation of the `arch`
 //! capability and applies the `[irq]` rules to them
-//! (compiler/lsc2/typer_operations.lsc, `archOperation`;
-//! compiler/lsc2/irq.lsc, `irqArchRefusal`), as the Rust lsc did
+//! (compiler/lsc/typer_operations.lsc, `archOperation`;
+//! compiler/lsc/irq.lsc, `irqArchRefusal`), as the Rust lsc did
 //! (src/check/arch.rs; src/check/irq.rs, `arch_refusal`; cited here and
-//! below as they were at 46bff09fc4, compiler/lsc2/README.md). These are
+//! below as they were at 46bff09fc4, compiler/lsc/README.md). These are
 //! the checks that the Rust lsc's tests/freestanding_image.rs made through
 //! its library's `compile_to_ir_freestanding`, and src/check/irq.rs's unit
 //! tests through its `check_source`, both gone with its sources
@@ -11,7 +11,7 @@
 //! (`lsc_test_compiler::path()`).
 //!
 //! `lsc check` takes no target: `arch` and `[irq]` code check as native
-//! (src/check/targets.rs, `Target`; compiler/lsc2/targets.lsc), and only a
+//! (src/check/targets.rs, `Target`; compiler/lsc/targets.lsc), and only a
 //! native or node build refuses them. So each source gets `fn main(): pass`
 //! after it, and is checked as a dev build (`--dev`), as the library's
 //! build is, so that `print` in `[irq]` code meets the `[irq]` rule, not

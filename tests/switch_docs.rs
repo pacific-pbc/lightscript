@@ -1,6 +1,6 @@
 //! docs/reference.md's table of lsc's environment switches ("Commands",
 //! "Switches") is written from the registry `main` reads them by,
-//! compiler/lsc2/lsc_switches.lsc's `lscSwitches`, by
+//! compiler/lsc/lsc_switches.lsc's `lscSwitches`, by
 //! tools/switch-docs.lsc, so nobody keeps it by hand.
 //!
 //! 1. `check` passes on this checkout: the table is what `write` would
@@ -20,7 +20,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 const WRITE: &str = "lsc run tools/switch-docs.lsc -- write";
-const OPEN: &str = "<!-- switch-docs: table, written from compiler/lsc2/lsc_switches.lsc by \
+const OPEN: &str = "<!-- switch-docs: table, written from compiler/lsc/lsc_switches.lsc by \
                     `lsc run tools/switch-docs.lsc -- write` -->";
 const CLOSE: &str = "<!-- /switch-docs: table -->";
 
@@ -89,7 +89,7 @@ fn the_switch_table_is_written_from_the_registry() {
     let (ok, out) = tool(&root(), "check");
     assert!(
         ok,
-        "docs/reference.md's table of switches is not what compiler/lsc2/lsc_switches.lsc says: \
+        "docs/reference.md's table of switches is not what compiler/lsc/lsc_switches.lsc says: \
          run `{WRITE}` and commit it:\n{out}"
     );
 }
@@ -221,7 +221,7 @@ fn doc_around(table: &str) -> String {
 /// A copy with the registry above and a doc around `table`.
 fn small_copy(name: &str, table: &str) -> PathBuf {
     let dir = scratch(name);
-    write(dir.join("compiler/lsc2/lsc_switches.lsc"), REGISTRY);
+    write(dir.join("compiler/lsc/lsc_switches.lsc"), REGISTRY);
     write(dir.join("docs/reference.md"), &doc_around(table));
     dir
 }
@@ -258,7 +258,7 @@ fn a_row_the_tool_cannot_read_is_refused_with_its_line() {
         ("Whether a is on", "Whether a is ${on}", "lsc_switches.lsc:6: a dollar sign"),
     ] {
         let dir = small_copy("unread", TABLE);
-        let registry = dir.join("compiler/lsc2/lsc_switches.lsc");
+        let registry = dir.join("compiler/lsc/lsc_switches.lsc");
         assert!(REGISTRY.contains(from), "{from}");
         write(&registry, &REGISTRY.replacen(from, to, 1));
         let (ok, out) = tool(&dir, "write");

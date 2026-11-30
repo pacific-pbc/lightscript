@@ -800,7 +800,7 @@ fn struct_check_rejects_a_different_struct_type() {
 }
 
 // A struct is made by the runtime's `$Struct` class, whose prototype the runtime empties and freezes
-// (compiler/lsc2/carried/jsgen-runtime.js). A host must reach no constructor from a struct, so it cannot
+// (compiler/lsc/carried/jsgen-runtime.js). A host must reach no constructor from a struct, so it cannot
 // brand objects of its own, and it must not change the prototype chain, so a field store in `$make_Point`
 // cannot reach a host's setter. Without `delete $structProto.constructor` the first checks fail; without
 // `$ObjectFreeze($structProto)` the frozen and `setPrototypeOf` checks, and `readPoint`, fail.

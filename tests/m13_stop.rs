@@ -428,8 +428,8 @@ fn main[signals, stdio, task, proc, args, log]() -> int in 0..255:
 /// then SIGHUP arrive, so both stay in the kernel; the program's three
 /// zero-wait asks read `hup`, `term`, then none. Until Nov 21 2026 a
 /// zero-wait `next` read only what the thread had handled, so all three
-/// timed out while it was held: a CI host picker's carry check let a SIGINT
-/// through on a loaded CI host that way (test_e2e_carry, 299de1b2).
+/// timed out while it was held: an end-to-end test missed a SIGINT
+/// on a loaded CI host that way (test_e2e_carry, 299de1b2).
 /// The program's end waits for the release, as above. Where this machine
 /// refuses ptrace (outside CI), the thread runs freely and may hand over
 /// the two in the order they came, so only that both come is checked.

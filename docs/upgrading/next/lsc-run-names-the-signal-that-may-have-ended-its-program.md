@@ -8,7 +8,7 @@ pr: 6747
 
 1. What changed. `lsc run` now prints one line on its standard error
    before it exits 1, as before, when its program ends with a status from
-   131 to 192 other than 137, 141 and 143 (compiler/lsc2/run.lsc,
+   131 to 192 other than 137, 141 and 143 (compiler/lsc/run.lsc,
    `signalLine`). That range is how `p.wait()` gives a signal's end: 128
    plus the signal's number. The line reads:
    `lsc run: the program ended with status 139: signal 11 (SIGSEGV), unless it exited with 139 itself`.

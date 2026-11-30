@@ -3,7 +3,7 @@
 //!
 //! The program caches key a release lsc2 by its semantic digest, which
 //! leaves out the comments of its sources and so the line numbers of
-//! compiler/ (compiler/lsc2/build_cache.lsc, `ownBuildIdentity`). That holds
+//! compiler/ (compiler/lsc/build_cache.lsc, `ownBuildIdentity`). That holds
 //! only while no message, help line or cached warning a user sees carries a
 //! place in a compiler source: a comment line deleted from one of them would
 //! then give another message under an unchanged identity. A byte-compare of
@@ -228,8 +228,8 @@ fn the_scan_finds_a_foreign_place() {
     let none = Vec::<String>::new();
     assert_eq!(foreign_places("main.lsc:4:3: error: x\n  at f (main.lsc:2)", 5), none);
     assert_eq!(
-        foreign_places("main.lsc:4:3: error: x (compiler/lsc2/typer.lsc:812)", 5),
-        ["compiler/lsc2/typer.lsc"]
+        foreign_places("main.lsc:4:3: error: x (compiler/lsc/typer.lsc:812)", 5),
+        ["compiler/lsc/typer.lsc"]
     );
     assert_eq!(foreign_places("at lsc::json::f (lsc/json/parse.lsc:16)", 5), ["lsc/json/parse.lsc"]);
     // lsc2's own entry file is `main.lsc` in a trace named from the program's folder.

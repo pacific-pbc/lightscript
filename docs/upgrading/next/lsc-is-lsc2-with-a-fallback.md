@@ -11,7 +11,7 @@ Superseded: the Rust lsc is gone, and lsc hands it nothing
 from when lsc handed off to lsc2 until then, for code that pinned a release of that time.
 
 1. What changed. lsc2, the self-hosted compiler, now has a front door
-   (compiler/lsc2/front.lsc): started as `lsc` with the Rust lsc beside
+   (compiler/lsc/front.lsc): started as `lsc` with the Rust lsc beside
    it as `lsc-rust` (or named in `LSC_RUST`), it does each command it
    can and hands the rest to the Rust lsc: `lsc msl`, `lsc ir`, the
    package registry commands, `--target aarch64-none` (which lsc2

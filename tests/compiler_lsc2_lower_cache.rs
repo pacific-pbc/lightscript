@@ -1,4 +1,4 @@
-//! lsc2's lowering cache (compiler/lsc2/lower_cache.lsc): a build
+//! lsc2's lowering cache (compiler/lsc/lower_cache.lsc): a build
 //! that misses the executable keeps each module's lowering, keyed by
 //! everything the module's job reads, and lowers again only the modules
 //! whose key changed.
@@ -95,13 +95,13 @@ fn fields(file: &str, name: &str) -> Vec<String> {
 
 /// The state a lowering job reads, and where each struct is declared.
 const AUDITED: [(&str, &str); 7] = [
-    ("Lowering", "compiler/lsc2/lower.lsc"),
-    ("Checked", "compiler/lsc2/check.lsc"),
-    ("TypeFacts", "compiler/lsc2/lower_typed.lsc"),
-    ("Waiting", "compiler/lsc2/lower_cancel.lsc"),
-    ("Traces", "compiler/lsc2/lower_traces.lsc"),
-    ("Program", "compiler/lsc2/parser.lsc"),
-    ("Env", "compiler/lsc2/types.lsc"),
+    ("Lowering", "compiler/lsc/lower.lsc"),
+    ("Checked", "compiler/lsc/check.lsc"),
+    ("TypeFacts", "compiler/lsc/lower_typed.lsc"),
+    ("Waiting", "compiler/lsc/lower_cancel.lsc"),
+    ("Traces", "compiler/lsc/lower_traces.lsc"),
+    ("Program", "compiler/lsc/parser.lsc"),
+    ("Env", "compiler/lsc/types.lsc"),
 ];
 
 /// How the audit may classify a field (lower_cache.lsc, at its end).
@@ -109,7 +109,7 @@ const CLASSES: [&str; 5] = ["L", "G", "L G", "scratch", "none"];
 
 #[test]
 fn each_field_a_job_reads_has_an_audit_line() {
-    let cache = source("compiler/lsc2/lower_cache.lsc");
+    let cache = source("compiler/lsc/lower_cache.lsc");
     let mut lines: Vec<(String, String, String)> = Vec::new();
     for line in cache.lines() {
         let Some(rest) = comments::directive(line, " audit ") else { continue };
@@ -134,7 +134,7 @@ fn each_field_a_job_reads_has_an_audit_line() {
     }
     assert!(
         missing.is_empty(),
-        "{missing:?} have no `// audit` line at the end of compiler/lsc2/lower_cache.lsc. A lowering job \
+        "{missing:?} have no `// audit` line at the end of compiler/lsc/lower_cache.lsc. A lowering job \
          may read them, and the lowering cache keeps a module's lowering by a key of what its job \
          reads: say which part of the key holds each one (L, G, L G), or that it is a job's own \
          (scratch) or that no job reads it (none), and put it in `localDigest` or `globalDigest` \
@@ -153,7 +153,7 @@ fn each_field_a_job_reads_has_an_audit_line() {
     // A scratch field of `Lowering` is a job's own only where the job sets
     // it before it reads it: `startFunction` resets it, or `mergeJob`
     // renumbers what the job made (tests/compiler_lsc2_lower_fields.rs).
-    let jobs = source("compiler/lsc2/lower_jobs.lsc");
+    let jobs = source("compiler/lsc/lower_jobs.lsc");
     let start = item(&jobs, "fn startFunction(");
     let mut unset = Vec::new();
     for (owner, field, class) in &lines {
@@ -3724,7 +3724,7 @@ fn function_lines(text: &str, headers: &[&str]) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-/// Where `files`, each a compiler/lsc2 file's name and text, read `Waiting`
+/// Where `files`, each a compiler/lsc file's name and text, read `Waiting`
 /// by name other than as the module keys hold it (lower_cancel.lsc,
 /// `WaitReads`): `Waiting`'s names or generators outside lower_cancel.lsc's
 /// `readsWait` and lower_cache.lsc's `globalDigest`, `lowerRunKeys` and
@@ -3792,7 +3792,7 @@ fn wait_reads_stray(files: &[(String, String)]) -> Vec<String> {
 /// `readsWait`'s read of the names pasted into another function fails.
 #[test]
 fn the_lowering_reads_waits_by_name_through_reads_wait_alone() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc2");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc");
     let mut files = Vec::new();
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
@@ -3809,7 +3809,7 @@ fn the_lowering_reads_waits_by_name_through_reads_wait_alone() {
          `nodeWaitReads` gives and each run's module key holds it (lower_cancel.lsc, `WaitReads`)"
     );
     // The same line, pasted into another function of the file, is found.
-    let cancel = source("compiler/lsc2/lower_cancel.lsc");
+    let cancel = source("compiler/lsc/lower_cancel.lsc");
     let copied = "    if waitsAs(l.waiting.names, name): return true";
     assert!(cancel.contains(&format!("{copied}\n")), "readsWait no longer holds `{copied}`");
     let header = "fn noWaitReads() -> WaitReads:\n";

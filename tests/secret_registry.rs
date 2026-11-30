@@ -2,7 +2,7 @@
 //! scrub-on-write reads. Only `stdio.readSecret` registers,
 //! and no program can read the set, so these
 //! checks build their programs against a copy of runtime/ of their own
-//! (tests/secret_registry/): there `log.errBytes(b)` registers `b` as
+//! (tests/secret_registry/): there `stdio.error.write(b)` registers `b` as
 //! `readSecret`'s line registers, and writes the registry's state on
 //! standard error in place of `b` (probe.lsc, print-probe.lsc). Every value
 //! here is made up.
@@ -37,7 +37,7 @@
 //! 9. One snapshot held across several publications stays whole.
 //!
 //! The arm64 lowering the hazard slots' ordering rests on is held by
-//! compiler/lsc2/secret_ordering.test.lsc.
+//! compiler/lsc/secret_ordering.test.lsc.
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
@@ -94,10 +94,12 @@ const NODE_SWITCH_ON: &str = "function $scrubOn() {\n  return true;\n}";
 const NODE_SWITCH_OFF: &str = "function $scrubOn() {\n  return false;\n}";
 
 /// lsc2 in a home of its own whose runtime/ is this checkout's with the
-/// probe in: secrets.lsc with probe.lsc after it, and print.lsc whose
-/// `logBytesWait` gives its export to print-probe.lsc's. lsc2 reads its
+/// probe in: secrets.lsc with probe.lsc after it, streams.lsc whose
+/// `streamWriteAll` gives its export to tests/secret_routes/streams-hook.lsc's,
+/// and print.lsc whose `logBytesWait` gives its export to print-probe.lsc's,
+/// with print-probe.lsc's Stream hook after it. lsc2 reads its
 /// units from the runtime/ of the nearest directory above its executable
-/// that has one (compiler/lsc2/home.lsc); its home is `runtime_home`'s
+/// that has one (compiler/lsc/home.lsc); its home is `runtime_home`'s
 /// (tests/support/patched_runtime.rs).
 fn probed_lsc2() -> PathBuf {
     let home = scratch("home");
@@ -124,6 +126,17 @@ fn probed_lsc2() -> PathBuf {
         let text = std::fs::read_to_string(&scrub).unwrap();
         assert_eq!(text.matches(SWITCH_ON).count(), 1, "runtime/scrub.lsc holds the switch once");
         std::fs::write(&scrub, text.replacen(SWITCH_ON, SWITCH_OFF, 1)).unwrap();
+        // Standard error's Stream writes ask print-probe.lsc's hook first
+        // (tests/secret_routes/streams-hook.lsc).
+        let streams = runtime.join("streams.lsc");
+        let text = unexported(
+            &std::fs::read_to_string(&streams).unwrap(),
+            "streams.lsc",
+            "lsc_stream_write",
+            "streamWriteAll",
+        );
+        let hook = std::fs::read_to_string(root().join("tests/secret_routes/streams-hook.lsc")).unwrap();
+        std::fs::write(&streams, format!("{text}\n{hook}")).unwrap();
         let print = runtime.join("print.lsc");
         let text = unexported(
             &std::fs::read_to_string(&print).unwrap(),
@@ -173,11 +186,11 @@ fn probe_count(stderr: &str, name: &str) -> Option<u64> {
 
 /// A program that hands each of `values` to the registry, then `DUMP`.
 fn registering(values: &[&str]) -> String {
-    let mut source = String::from("fn main[log]():\n");
+    let mut source = String::from("fn main[stdio.error]():\n");
     for value in values {
-        source.push_str(&format!("  _ <= log.errBytes({}.bytes())\n", literal(value)));
+        source.push_str(&format!("  _ <= stdio.error.write({}.bytes())\n", literal(value)));
     }
-    source.push_str("  _ <= log.errBytes(\"DUMP\".bytes())\n");
+    source.push_str("  _ <= stdio.error.write(\"DUMP\".bytes())\n");
     source
 }
 
@@ -485,7 +498,7 @@ fn a_long_value_with_a_break_is_its_lines_then_its_ends_in_one_attempt() {
     assert!(state.starts_with("probe entries=4 ") && state.ends_with(" refused=0"), "{state}");
     assert_eq!(needles, want, "native");
     let source = format!(
-        "fn main[log]():\n  let i = 0\n  while i < 4095:\n    _ <= log.errBytes(f'cap-${{i.add(10000, saturate)}}-x'.bytes())\n    now i = i.add(1, saturate)\n  _ <= log.errBytes({}.bytes())\n  _ <= log.errBytes(\"DUMP\".bytes())\n  _ <= log.errBytes(\"cap-99999-x\".bytes())\n  _ <= log.errBytes(\"DUMP\".bytes())\n",
+        "fn main[stdio.error]():\n  let i = 0\n  while i < 4095:\n    _ <= stdio.error.write(f'cap-${{i.add(10000, saturate)}}-x'.bytes())\n    now i = i.add(1, saturate)\n  _ <= stdio.error.write({}.bytes())\n  _ <= stdio.error.write(\"DUMP\".bytes())\n  _ <= stdio.error.write(\"cap-99999-x\".bytes())\n  _ <= stdio.error.write(\"DUMP\".bytes())\n",
         literal(&value)
     );
     let stderr = probed("long-break-cap", &source);
@@ -519,7 +532,7 @@ fn a_long_value_with_a_break_is_its_lines_then_its_ends_in_one_attempt() {
 /// The node runtime's JSON needle for a value holding ESC is the native
 /// one: lower-case `\u001b`, the bytes `json.quote` writes on node too.
 /// With upper-case hex in
-/// compiler/lsc2/carried/jsgen-runtime-bytes.js's `$secretJson` this fails.
+/// compiler/lsc/carried/jsgen-runtime-bytes.js's `$secretJson` this fails.
 #[test]
 fn node_registers_a_control_byte_values_json_needle_as_native_does() {
     if !node_available() {
@@ -588,13 +601,13 @@ fn a_long_line_registers_its_first_and_last_4_kib() {
 }
 
 /// The cap's program: 4,097 values, then the first again, then `DUMP`.
-const CAP_PROGRAM: &str = "fn main[log]():
+const CAP_PROGRAM: &str = "fn main[stdio.error]():
   let i = 0
   while i < 4097:
-    _ <= log.errBytes(f'cap-${i.add(10000, saturate)}-x'.bytes())
+    _ <= stdio.error.write(f'cap-${i.add(10000, saturate)}-x'.bytes())
     now i = i.add(1, saturate)
-  _ <= log.errBytes(\"cap-10000-x\".bytes())
-  _ <= log.errBytes(\"DUMP\".bytes())
+  _ <= stdio.error.write(\"cap-10000-x\".bytes())
+  _ <= stdio.error.write(\"DUMP\".bytes())
 ";
 
 /// The attempts cap's line: it names the budget that ran out, not the
@@ -618,12 +631,12 @@ fn past_the_cap_every_registration_is_refused_and_counted() {
 /// The same value 4,097 times: the cap counts each registration as it
 /// counts a new value's, so the 4,097th is refused with the same line,
 /// though the set holds one entry (membership-blind).
-const SAME_PROGRAM: &str = "fn main[log]():
+const SAME_PROGRAM: &str = "fn main[stdio.error]():
   let i = 0
   while i < 4097:
-    _ <= log.errBytes(\"same-key-0001\".bytes())
+    _ <= stdio.error.write(\"same-key-0001\".bytes())
     now i = i.add(1, saturate)
-  _ <= log.errBytes(\"DUMP\".bytes())
+  _ <= stdio.error.write(\"DUMP\".bytes())
 ";
 
 #[test]
@@ -667,17 +680,17 @@ fn registration_racing_scans_never_frees_a_held_snapshot() {
 
 /// 8 tasks, each registering 300 values between scans of both hazard
 /// slots (probe.lsc's `STRESS:` path), then `DUMP`.
-const STRESS_PROGRAM: &str = "fn stress[log](base: int):
+const STRESS_PROGRAM: &str = "fn stress[stdio.error](base: int):
   let i = 0
   while i < 300:
-    _ <= log.errBytes(f'STRESS:${base}:${i}:key'.bytes())
+    _ <= stdio.error.write(f'STRESS:${base}:${i}:key'.bytes())
     now i = i.add(1, saturate)
 
-fn main[task, log]():
+fn main[task, stdio.error]():
   tasks.all:
     for n in [1, 2, 3, 4, 5, 6, 7, 8]:
       task stress(n)
-  _ <= log.errBytes(\"DUMP\".bytes())
+  _ <= stdio.error.write(\"DUMP\".bytes())
 ";
 
 /// The stress run held: no torn scan, no snapshot left unfreed, every
@@ -725,7 +738,7 @@ fn a_refused_allocation_keeps_the_old_set_and_fills_the_registry() {
     let kept = "alloc-key-AAAA-1";
     for site in ["1", "2"] {
         let source = format!(
-            "fn main[log]():\n  _ <= log.errBytes({}.bytes())\n  _ <= log.errBytes(\"FAIL:{site}\".bytes())\n  _ <= log.errBytes(\"alloc-key-BBBB-2\".bytes())\n  _ <= log.errBytes(\"FAIL:0\".bytes())\n  _ <= log.errBytes({}.bytes())\n  _ <= log.errBytes(\"abc\".bytes())\n  _ <= log.errBytes(\"EMPTY\".bytes())\n  _ <= log.errBytes(\"DUMP\".bytes())\n",
+            "fn main[stdio.error]():\n  _ <= stdio.error.write({}.bytes())\n  _ <= stdio.error.write(\"FAIL:{site}\".bytes())\n  _ <= stdio.error.write(\"alloc-key-BBBB-2\".bytes())\n  _ <= stdio.error.write(\"FAIL:0\".bytes())\n  _ <= stdio.error.write({}.bytes())\n  _ <= stdio.error.write(\"abc\".bytes())\n  _ <= stdio.error.write(\"EMPTY\".bytes())\n  _ <= stdio.error.write(\"DUMP\".bytes())\n",
             literal(kept),
             literal(kept)
         );
@@ -758,7 +771,9 @@ fn node_counts_a_registration_that_throws() {
     if !node_available() {
         return;
     }
-    let source = READ_PROGRAM.replace("_ <= log.errBytes(\"DUMP\".bytes())", "log.error(\"read\")");
+    let source = READ_PROGRAM
+        .replace("fn main[stdio]", "fn main[stdio, log]")
+        .replace("_ <= stdio.error.write(\"DUMP\".bytes())", "log.error(\"read\")");
     let tail = "$secretRegisterValue = () => { throw new Error(\"no memory\"); };\nprocess.on(\"exit\", () => $probeDump());\n";
     let js = node_script("node-throw", &source, tail);
     let mut node = Command::new("node");
@@ -784,12 +799,13 @@ fn node_counts_a_registration_that_throws() {
 fn a_held_snapshot_survives_several_publications() {
     let values: Vec<String> = (0..6).map(|i| format!("held-key-{i}-Zq9")).collect();
     let mut source = String::from(
-        "fn main[log]():\n  _ <= log.errBytes(\"held-key-first-Zq9\".bytes())\n  _ <= log.errBytes(\"HOLD\".bytes())\n",
+        "fn main[stdio.error]():\n  _ <= stdio.error.write(\"held-key-first-Zq9\".bytes())\n  _ <= stdio.error.write(\"HOLD\".bytes())\n",
     );
     for value in &values {
-        source.push_str(&format!("  _ <= log.errBytes({}.bytes())\n", literal(value)));
+        source.push_str(&format!("  _ <= stdio.error.write({}.bytes())\n", literal(value)));
     }
-    source.push_str("  _ <= log.errBytes(\"DROP\".bytes())\n  _ <= log.errBytes(\"DUMP\".bytes())\n");
+    source
+        .push_str("  _ <= stdio.error.write(\"DROP\".bytes())\n  _ <= stdio.error.write(\"DUMP\".bytes())\n");
     let stderr = probed("held", &source);
     assert_eq!(probe_count(&stderr, "held-whole"), Some(1), "{stderr}");
     assert_eq!(probe_count(&stderr, "held-publications"), Some(6), "{stderr}");
@@ -887,7 +903,7 @@ fn a_duplicate_and_a_new_value_cross_the_cap_alike() {
     // The attempts cap: 4,096 attempts in, then the first again or a new one.
     let program = |last: &str| {
         format!(
-            "fn main[log]():\n  let i = 0\n  while i < 4096:\n    _ <= log.errBytes(f'cap-${{i.add(10000, saturate)}}-x'.bytes())\n    now i = i.add(1, saturate)\n  _ <= log.errBytes({}.bytes())\n  _ <= log.errBytes(\"DUMP\".bytes())\n",
+            "fn main[stdio.error]():\n  let i = 0\n  while i < 4096:\n    _ <= stdio.error.write(f'cap-${{i.add(10000, saturate)}}-x'.bytes())\n    now i = i.add(1, saturate)\n  _ <= stdio.error.write({}.bytes())\n  _ <= stdio.error.write(\"DUMP\".bytes())\n",
             literal(last)
         )
     };
@@ -929,7 +945,7 @@ fn node_crosses_the_cap_alike() {
 /// same lines, refusals and publications.
 fn guess_program(guess: &str) -> String {
     format!(
-        "fn main[log]():\n  let i = 0\n  while i < 4095:\n    _ <= log.errBytes(f'cap-${{i.add(10000, saturate)}}-x'.bytes())\n    now i = i.add(1, saturate)\n  _ <= log.errBytes({}.bytes())\n  _ <= log.errBytes(\"fresh-key-7Qz-after\".bytes())\n  _ <= log.errBytes(\"DUMP\".bytes())\n",
+        "fn main[stdio.error]():\n  let i = 0\n  while i < 4095:\n    _ <= stdio.error.write(f'cap-${{i.add(10000, saturate)}}-x'.bytes())\n    now i = i.add(1, saturate)\n  _ <= stdio.error.write({}.bytes())\n  _ <= stdio.error.write(\"fresh-key-7Qz-after\".bytes())\n  _ <= stdio.error.write(\"DUMP\".bytes())\n",
         literal(guess)
     )
 }
@@ -1011,7 +1027,7 @@ fn a_long_line_is_one_attempt_of_two_pieces() {
     let mut all = vec![long.clone()];
     all.append(&mut shorts);
     let source = format!(
-        "fn main[log]():\n  _ <= log.errBytes({}.bytes())\n  let i = 0\n  while i < 4095:\n    _ <= log.errBytes(f'cap-${{i.add(10000, saturate)}}-x'.bytes())\n    now i = i.add(1, saturate)\n  _ <= log.errBytes(\"DUMP\".bytes())\n  _ <= log.errBytes(\"cap-99999-x\".bytes())\n  _ <= log.errBytes(\"DUMP\".bytes())\n",
+        "fn main[stdio.error]():\n  _ <= stdio.error.write({}.bytes())\n  let i = 0\n  while i < 4095:\n    _ <= stdio.error.write(f'cap-${{i.add(10000, saturate)}}-x'.bytes())\n    now i = i.add(1, saturate)\n  _ <= stdio.error.write(\"DUMP\".bytes())\n  _ <= stdio.error.write(\"cap-99999-x\".bytes())\n  _ <= stdio.error.write(\"DUMP\".bytes())\n",
         literal(&long)
     );
     let stderr = probed("long-attempt", &source);
@@ -1033,7 +1049,7 @@ fn a_long_line_is_one_attempt_of_two_pieces() {
     assert_eq!(stderr.lines().filter(|l| l.starts_with("secret registry")).collect::<Vec<_>>(), [FULL_LINE]);
     // A refused allocation after the long line alone: one attempt admitted.
     let source = format!(
-        "fn main[log]():\n  _ <= log.errBytes({}.bytes())\n  _ <= log.errBytes(\"FAIL:1\".bytes())\n  _ <= log.errBytes(\"alloc-key-BBBB-2\".bytes())\n  _ <= log.errBytes(\"DUMP\".bytes())\n",
+        "fn main[stdio.error]():\n  _ <= stdio.error.write({}.bytes())\n  _ <= stdio.error.write(\"FAIL:1\".bytes())\n  _ <= stdio.error.write(\"alloc-key-BBBB-2\".bytes())\n  _ <= stdio.error.write(\"DUMP\".bytes())\n",
         literal(&long)
     );
     let stderr = probed("long-oom", &source);
@@ -1086,7 +1102,7 @@ fn node_counts_a_long_line_as_one_attempt() {
 #[test]
 fn the_thousandth_refusal_writes_the_second_line() {
     let second = "secret registry full (4,096 registration attempts): 1000 attempts after the cap";
-    let source = "fn main[log]():\n  let i = 0\n  while i < 5096:\n    _ <= log.errBytes(f'cap-${i.add(10000, saturate)}-x'.bytes())\n    now i = i.add(1, saturate)\n  _ <= log.errBytes(\"DUMP\".bytes())\n";
+    let source = "fn main[stdio.error]():\n  let i = 0\n  while i < 5096:\n    _ <= stdio.error.write(f'cap-${i.add(10000, saturate)}-x'.bytes())\n    now i = i.add(1, saturate)\n  _ <= stdio.error.write(\"DUMP\".bytes())\n";
     let stderr = probed("thousandth", source);
     let lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("secret registry")).collect();
     assert_eq!(lines, [FULL_LINE, second]);
@@ -1359,9 +1375,9 @@ impl Drop for Reaped {
 const TYPED_KEY: &str = "pty-Key_7x9Q2mZ";
 
 /// Reads a secret on the terminal, then asks for the registry's state.
-const READ_PROGRAM: &str = "fn main[stdio, log]():
+const READ_PROGRAM: &str = "fn main[stdio]():
   s <= stdio.readSecret(\"Key: \")
-  if s is str: _ <= log.errBytes(\"DUMP\".bytes())
+  if s is str: _ <= stdio.error.write(\"DUMP\".bytes())
 ";
 
 /// `stdio.readSecret` itself registers its line, natively: the state after
@@ -1385,8 +1401,10 @@ fn read_secret_registers_its_line_on_node() {
     if !node_available() {
         return;
     }
-    // node's `log.errBytes` writes, so the state comes at the exit.
-    let source = READ_PROGRAM.replace("_ <= log.errBytes(\"DUMP\".bytes())", "log(\"read\")");
+    // node's `stdio.error.write` writes, so the state comes at the exit.
+    let source = READ_PROGRAM
+        .replace("fn main[stdio]", "fn main[stdio, log]")
+        .replace("_ <= stdio.error.write(\"DUMP\".bytes())", "log(\"read\")");
     let js = node_script("pty-node", &source, "process.on(\"exit\", () => $probeDump());\n");
     let mut node = Command::new("node");
     node.arg(&js);

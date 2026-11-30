@@ -109,8 +109,8 @@ merge commit's message records how it resolved each conflict.
    placeholder; part 5's lib/tls/error.lsc gave way to tlserror.lsc;
    lib/tls depended on lsc/base64 too (until main retired it: see
    "Merging with main"); doc topics for both packages
-   (src/doc.rs and compiler/lsc2/doc_topics.lsc); locks and
-   compiler/lsc2/carried.lsc written again.
+   (src/doc.rs and compiler/lsc/doc_topics.lsc); locks and
+   compiler/lsc/carried.lsc written again.
 
 ### Merging with main
 
@@ -1081,7 +1081,7 @@ review) replaces items 4 to 8 above:
    dc59cb3a (3557c76e, a fresh clone on CI host A;
    part 9 changes no runtime or codegen, so no full nextest): build,
    `cargo fmt --check` and `cargo clippy --workspace --tests -- -D
-   warnings` clean; compiler/lsc2/carried.lsc current; 75 locks current;
+   warnings` clean; compiler/lsc/carried.lsc current; 75 locks current;
    `lsc test lib` 26 of 26 natively, and 25 and 1 skipped on node; and
    the binaries l6_http, every l8_* (l8_tls_interop and l8_https among
    them), web, catalog_web, compiler_lsc2_n7, compiler_lsc2_driver,
@@ -1578,7 +1578,7 @@ part 6a, every input is public: a key, a signature and the signed bytes.
       one;
    2. with part 3: its constant-time build's skip list becomes
       x25519.lsc and signature.lsc;
-   3. lib/tls/tests/package.lock and compiler/lsc2/carried.lsc hold
+   3. lib/tls/tests/package.lock and compiler/lsc/carried.lsc hold
       lib/tls's hashes, and are written again after the merge.
 
 ## Certificates (part 5)
@@ -2067,7 +2067,7 @@ load.
    2. `lsc2 --ast` matches `lsc ast` (N6);
    3. both pass the two programs the test assembles.
 
-   compiler/lsc2/carried.lsc lists the six new lib/tls files.
+   compiler/lsc/carried.lsc lists the six new lib/tls files.
 4. Review round 2 checked this again, with lsc2 built from commit
    6ee47903:
    1. `lsc2 --ast` matches `lsc ast` on chain.lsc, der.lsc, x509.lsc,
@@ -2168,10 +2168,10 @@ for the maintainers:
 8. lib/tls/tests/main.lsc and tests/l8_tls.rs: `parseRoots` and
    `serverKey` through the package's public names, natively and on
    node.
-9. C8: docs/reference.md, src/doc.rs, compiler/lsc2/doc_topics.lsc,
+9. C8: docs/reference.md, src/doc.rs, compiler/lsc/doc_topics.lsc,
    src/check/menus.rs, tests/help/bytes-pem.lsc and string-pem.lsc with
    their fixed twins, tests/lsc_doc.rs, docs/script-mode.md and
-   compiler/lsc2/carried.lsc.
+   compiler/lsc/carried.lsc.
 
 ### The interface
 
@@ -2658,7 +2658,7 @@ Results on build host A (Linux x86_64, node v22.23.3, OpenSSL 3.0.13), Nov 5
    checked one of `systemPem`, and rows for `lsc/tls` and
    `lsc/tls_roots` in "Libraries".
 2. `lsc doc`: an unknown method on a `tls.` type names the topic `tls`
-   (src/doc.rs and compiler/lsc2/doc_topics.lsc, the same lines as part
+   (src/doc.rs and compiler/lsc/doc_topics.lsc, the same lines as part
    4's, so the two merge cleanly).
 3. menus.rs: `b.parsePem()`, `s.x509()` and their kin on `Bytes` or
    `String` name `tls.parseRoots` (tests/help/bytes-pem.lsc and
@@ -2677,7 +2677,7 @@ Results on build host A (Linux x86_64, node v22.23.3, OpenSSL 3.0.13), Nov 5
       tls_roots harness and lib/tls/tests) and the reference's two
       examples.
 
-   compiler/lsc2/carried.lsc carries lib/tls/roots.lsc and
+   compiler/lsc/carried.lsc carries lib/tls/roots.lsc and
    lib/tls_roots/roots.lsc.
 
    Round 2, lsc2 built again from the branch (Nov 5 2026): the same
@@ -2787,7 +2787,7 @@ Under X, the merge:
    tests/l8_tls_roots.rs and tests/l8_tls_x509.rs rewrite lib/tls's
    `capabilities: []`, which still holds. Lock lib/tls, lib/tls/tests
    and lib/tls_client again.
-7. compiler/lsc2/carried.lsc and doc_topics.lsc, and src/doc.rs: part 4
+7. compiler/lsc/carried.lsc and doc_topics.lsc, and src/doc.rs: part 4
    changed them for lsc/tls_client. Keep both parts' lines, and write
    carried.lsc again after the merge.
 
@@ -2811,13 +2811,13 @@ Rules 1 and 4 come from lsc2.
 1. lsc2 lowers its `Select` to a test and a conditional jump on x86_64
    (compiler/codegen/target_x86_64.lsc:521-529). On arm64 it is a `csel`
    (compiler/codegen/target_arm64.lsc:779-785).
-2. compiler/lsc2/lower_typed.lsc emits a `Select` for:
+2. compiler/lsc/lower_typed.lsc emits a `Select` for:
    1. a saturating add, sub or mul (1349, 1359, 1364);
    2. the count guard of every shift (1383, 1387, 1397);
    3. a saturating conversion (1430-1431);
    4. `abs` (1514, 1517), `min` and `max` (1524);
    5. the divisor of an unsigned checked multiply (1285).
-3. compiler/lsc2/lower.lsc:478 and :481 emit two more, for a saturating
+3. compiler/lsc/lower.lsc:478 and :481 emit two more, for a saturating
    int multiply.
 4. So under lsc2 on x86_64, each shift branches on its count. X25519's
    counts are public: the ladder's bit position. A secret count would
@@ -3020,12 +3020,12 @@ The namespace is `crypto`. The reasons:
 Part 3a built this with the Rust lsc, whose src/ files went with it;
 the paths below are lsc2's, as of Nov 14 2026.
 
-1. compiler/lsc2/carried/crypto.lsc is the hidden module, linked into a
+1. compiler/lsc/carried/crypto.lsc is the hidden module, linked into a
    program that names `crypto`, as `hash` is
-   (compiler/lsc2/modules.lsc, `hiddenModules`). It holds every check and
+   (compiler/lsc/modules.lsc, `hiddenModules`). It holds every check and
    every message, once for both targets. Only it calls the engines, which
    the checker types in a function of `lsc-builtin::crypto::` only
-   (compiler/lsc2/typer_receivers.lsc, `cryptoEngine`):
+   (compiler/lsc/typer_receivers.lsc, `cryptoEngine`):
    `crypto.engineX25519`, `crypto.engineSeal` and `crypto.engineOpen`
    (part 3a; AES-128-GCM is their algorithm 2, part 3b),
    `crypto.engineP256` and `crypto.engineP256Verify` ("P-256 ECDSA"), and
@@ -3037,16 +3037,16 @@ the paths below are lsc2's, as of Nov 14 2026.
    `lsc_crypto_cbc`, `lsc_crypto_p256` and `lsc_crypto_rsa`),
    runtime/crypto-x25519.lsc, runtime/crypto-chacha20.lsc,
    runtime/crypto-aes.lsc, runtime/crypto-p256.lsc and
-   runtime/crypto-rsa.lsc, joined (compiler/lsc2/units.lsc). lsc2 links
+   runtime/crypto-rsa.lsc, joined (compiler/lsc/units.lsc). lsc2 links
    it beside a program that calls an engine, and
-   compiler/lsc2/lower_crypto.lsc builds a packet for each call and runs
+   compiler/lsc/lower_crypto.lsc builds a packet for each call and runs
    the entry through `lsc_system_call`, as lower_ed25519.lsc does.
 3. Ports. X25519 is Monocypher 4.0.3's `scalarmult`, on the field code of
    runtime/ed25519.lsc, copied so that a program that agrees on a key
    links no Ed25519. ChaCha20 is RFC 8439 section 2.3; Poly1305 is
    Monocypher's `poly_blocks` and `crypto_poly1305_final`. Monocypher is
    CC0 1.0.
-4. node: compiler/lsc2/carried/jsgen-runtime-crypto.js maps the engines
+4. node: compiler/lsc/carried/jsgen-runtime-crypto.js maps the engines
    to `node:crypto`: `diffieHellman` on keys made from RFC 8410 DER,
    `createCipheriv` with `chacha20-poly1305` and `aes-128-gcm`, P-256's
    ECDH, hashes and HMACs ("P-256 ECDSA"), and `aes-128-cbc`,
@@ -3081,7 +3081,7 @@ the paths below are lsc2's, as of Nov 14 2026.
       tests/l8_tls.rs.
 5. Freestanding: a call of the module is refused, "the `crypto` runtime
    unit, which the freestanding link does not carry"
-   (compiler/lsc2/bare_check.lsc).
+   (compiler/lsc/bare_check.lsc).
 
 ### Constant time and secrets
 
@@ -3143,7 +3143,7 @@ the paths below are lsc2's, as of Nov 14 2026.
       client request that Valgrind ignored fails the test.
 7. When part 3a was built, lsc2 built no program that called the
    engines natively, so the claim covered builds by the Rust lsc, as
-   risk 1 says. lsc2 builds them now (compiler/lsc2/lower_crypto.lsc),
+   risk 1 says. lsc2 builds them now (compiler/lsc/lower_crypto.lsc),
    and the claim is held by item 6's checks of lsc2's build.
 
 The ctgrind run, Nov 4 2026, on build host E (x86_64 Ubuntu, Valgrind 3.22.0,
@@ -3207,13 +3207,13 @@ The control, the same binary with the argument `control`:
 
 lsc2 has the namespace, its checks and its engines:
 
-1. Like lsc: the namespace and its members (compiler/lsc2/modules.lsc),
+1. Like lsc: the namespace and its members (compiler/lsc/modules.lsc),
    the engines' types (typer.lsc, `cryptoEngine`), the node target's
    module, byte for byte (js_gen.lsc and main.lsc, after `add_crypto`),
    and the `lsc doc crypto` topic.
 2. The native engines (Nov 6 2026, until then lsc2
    refused them with "lsc2 has no code for `crypto.engineX25519` yet"):
-   compiler/lsc2/lower_crypto.lsc builds each engine's packet as
+   compiler/lsc/lower_crypto.lsc builds each engine's packet as
    src/codegen/crypto_host.rs does and runs the unit's entry through
    `lsc_system_call`, and the unit's six files are an lsc2 unit
    (units.lsc). The results and the nulls are lsc's:
@@ -3497,7 +3497,7 @@ What they show:
    the two functions, and carried.lsc pins the new src/crypto.lsc and
    src/jsgen-runtime-crypto.js, so lsc2's node module of a program that
    seals with AES-128-GCM is lsc's, byte for byte. Checked on the Mac
-   with lsc2 built from this branch (`lsc build compiler/lsc2`): the
+   with lsc2 built from this branch (`lsc build compiler/lsc`): the
    node modules of tests/l8_crypto/vectors.lsc (504,221 bytes) and of the
    speed probe (503,790 bytes) are lsc's, byte for byte, and a call of
    `crypto.aes128GcmSeal` with one argument fails with lsc's first error
@@ -3706,7 +3706,7 @@ only. docs/reference.md, "Crypto", items 25 and 26, has the rules.
    check with e; a fault put in the signature isolates that one
    (tests/compiler_lsc2_secrets.rs). Each CRT field must fit in half the
    modulus's byte length.
-6. compiler/lsc2/carried/crypto.lsc reads the DER (PKCS #8, PKCS #1 and
+6. compiler/lsc/carried/crypto.lsc reads the DER (PKCS #8, PKCS #1 and
    SPKI, with lengths of up to two bytes) and PEM, checks n and e, and
    writes the layouts. It reads no byte of a secret INTEGER, whose
    encoding the unit checks, and looks at a PEM
@@ -4228,7 +4228,7 @@ The reviewers' findings on b31e0123, and what changed:
 1. docs/reference.md has rows for `lsc/tls` and `lsc/tls_client` in
    "Libraries" and the topic "TLS" (`lsc doc tls`) for the client, whose
    example tests/reference_doc.rs checks.
-2. src/doc.rs and compiler/lsc2/doc_topics.lsc map lsc/tls_client's
+2. src/doc.rs and compiler/lsc/doc_topics.lsc map lsc/tls_client's
    types to that topic, so an unknown method of a `TlsStream` ends with
    `lsc doc tls` (tests/lsc_doc.rs).
 3. src/check/menus.rs lists the methods of the builtin types only; a
@@ -4238,8 +4238,8 @@ The reviewers' findings on b31e0123, and what changed:
 
 ### lsc2
 
-1. compiler/lsc2/carried.lsc pins the lib/tls_client files, and
-   compiler/lsc2/doc_topics.lsc names the `tls` topic as src/doc.rs does.
+1. compiler/lsc/carried.lsc pins the lib/tls_client files, and
+   compiler/lsc/doc_topics.lsc names the `tls` topic as src/doc.rs does.
 2. lsc2 parses and checks each new file alone as lsc does (the N6 and
    N7 checks, run by hand on the Mac with lsc2 built from this branch):
    no file joins tests/compiler_lsc2_n7/unmatched.
@@ -4843,7 +4843,7 @@ otherwise.
        later (`mut key = p.key` ... `now p.key = key`; src/codegen/moves.rs,
        item 3), so the local is the buffer's only holder; otherwise the
        change copies the buffer and zeroes the copy. Earlier lsc2 had
-       the other two moves (compiler/lsc2/lower_moves.lsc) but not this
+       the other two moves (compiler/lsc/lower_moves.lsc) but not this
        one, so a client that lsc2 built zeroed copies and left keys in
        freed memory, which the memory test found under stage-2 lsc2 once
        lsc2 could build its program. lsc2 now moves the field as lsc does

@@ -498,7 +498,7 @@ Each likely misuse in a program has an error that names the fix
    adds `` help: only `flags.Parsed` has `getBool`, and the value may be `flags.Help`: test it first, as in `if read is flags.Help: return ...` `` (the receiver's name, or `v` when the receiver is not a name the source wrote).
    Any union of structs where only some have the method gets this help.
    An unknown method on an `lsc/flags` type names the `lsc doc flags` topic
-   (src/doc.rs and compiler/lsc2/doc_topics.lsc). The topic is matched by
+   (src/doc.rs and compiler/lsc/doc_topics.lsc). The topic is matched by
    type name, so a program's own module named `flags` with a type named
    `Command`, `Flag`, `Arg`, `Parsed` or `Help` gets it too, as a module
    named `json` with a `Doc` gets `lsc doc json`.

@@ -1,4 +1,4 @@
-// Just enough of a page's DOM for a callable's runtime (compiler/lsc2/carried/
+// Just enough of a page's DOM for a callable's runtime (compiler/lsc/carried/
 // jsgen-runtime-domread.js) to load and run under node's `vm`, where an
 // isolated world's `document`, `MutationObserver`, event targets and timers
 // do not exist: tests/callable_target.rs builds the world from `make(vm,

@@ -7,7 +7,7 @@
 //!    whose held bytes the program's root writes after `main`, with exit
 //!    status 141 for a broken pipe of standard output or error and 1 for any other
 //!    failure there (by the naming rulings); the hidden module
-//!    compiler/lsc2/carried/stream_writer.lsc implements it for both targets, and a write
+//!    compiler/lsc/carried/stream_writer.lsc implements it for both targets, and a write
 //!    and a listing cost the same however large the buffer and however
 //!    many Writers hold bytes;
 //! 3. `line <= stdio.prompt(question)`;

@@ -3,14 +3,14 @@
 //! with `<home>` from the accounts file, out of the child's writes,
 //! whatever `XDG_CACHE_HOME` or `HOME` say (runtime/sandbox.lsc,
 //! `accountCacheFolder`). That is where a confined `lsc run` keeps
-//! its builds, kept programs and grants files (compiler/lsc2/cache.lsc,
+//! its builds, kept programs and grants files (compiler/lsc/cache.lsc,
 //! `accountCacheHomeDir`), so a confined run whose environment names
 //! another cache home can't write another confined run's kept programs.
 //! The probe is built with a patched runtime whose accounts file
 //! (`accountsFile`) is a fixture here, mapping this process's uid to a
 //! temporary home, so nothing writes the CI account's own `~/.cache`.
 //! lsc2's own choice of folder is tested as a function, with the
-//! fixture's text (compiler/lsc2/account_home.test.lsc): a patched
+//! fixture's text (compiler/lsc/account_home.test.lsc): a patched
 //! runtime reaches only programs the stage-1 compiler builds, not lsc2.
 //! Linux only, where the kernel has Landlock: elsewhere each test says
 //! why it ran nothing.
@@ -361,7 +361,7 @@ fn cache_file_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
 /// For an account the accounts file gives no home, a confined start leaves
 /// out `<folder>/lsc`, the folder the account-cache file names for its uid
 /// (runtime/sandbox.lsc, `accountCacheFileFolder`), where a confined `lsc
-/// run` keeps its state (compiler/lsc2/cache.lsc, `accountCacheFileHome`):
+/// run` keeps its state (compiler/lsc/cache.lsc, `accountCacheFileHome`):
 /// the child's write there is refused, with `keep_out_starter` and
 /// without, and the start goes on; beside it the child writes. With no
 /// line for the uid in either file, a start with `keep_out_starter` fails

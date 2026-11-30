@@ -7,8 +7,8 @@
 //! lsc2 compile, and each compile runs more threads of its own: lsc2's scheduler starts one CPU worker per CPU, at
 //! most PICK_JOBS and 64 (runtime/tasks.lsc, `workerCount`; 48 on a 48-core host
 //! before an earlier change), and its lowering splits
-//! into 16 tasks (compiler/lsc2/lower_jobs.lsc) and its check, cold, into
-//! one job per CPU less one, up to 16 (compiler/lsc2/check_cache.lsc,
+//! into 16 tasks (compiler/lsc/lower_jobs.lsc) and its check, cold, into
+//! one job per CPU less one, up to 16 (compiler/lsc/check_cache.lsc,
 //! `checkJobs`). On a build host on Nov 8 a suite against a 16-job reservation ran
 //! 16 lsc2 at once at 140% to 280% CPU each. So, where `PICK_JOBS` holds a
 //! count of 1 or more:

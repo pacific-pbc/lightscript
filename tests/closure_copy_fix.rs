@@ -1,7 +1,7 @@
 //! A sweep of Nov 21: "a closure may capture only constants;
 //! `x` is mutable" came back 12 times on 9 programs in 48 hours, each
 //! fixed by hand as its help says. `lsc fix` now makes that copy (rule
-//! `closure-copy`, compiler/lsc2/fix_repairs.lsc, `fxClosureCopy`):
+//! `closure-copy`, compiler/lsc/fix_repairs.lsc, `fxClosureCopy`):
 //! `x_now = x` on a line of its own above the statement that holds the
 //! closure, at its indentation, and the closure reads `x_now`. The fixed
 //! program checks clean, prints what it should and needs no more fixing.

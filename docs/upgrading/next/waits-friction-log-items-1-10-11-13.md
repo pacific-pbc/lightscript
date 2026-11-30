@@ -58,18 +58,19 @@ migrate` migrates it. The rest accept more programs or move an error.
    error members its own code names, so a caller's `T` that holds an
    `IoError` is not caught there.
    1. What to do: decide what the loop does at an error, with one of
-      those. `lsc migrate` (its `loops-go-on` migration; `lsc migrate
-      main.lsc` for one program) writes each such loop as the loop it
-      was, which goes on after an error: `while true:`, then `x <= f()`
-      and `if x is null: break` (and `if not (more): break` for
-      `while (x <:= f()) and more:`). It adds lines, in every module of
-      the program, moves a head written over several lines one level
-      deeper with the body. It leaves three kinds of loop, which keep
-      their error for you to write by hand: one whose body is on the
-      head's line, a bracketed head rule with its own `and`, as
-      `while (x <= f() and more):`, and a bracketed head with a comment
-      between the `(` and the name. `lsc fix` leaves such a loop, exits
-      1 and says to run `lsc migrate`.
+      those. lsc-89a37e35's `lsc migrate` (its `loops-go-on` migration;
+      `lsc migrate main.lsc` for one program) writes each such loop as
+      the loop it was, which goes on after an error: `while true:`,
+      then `x <= f()` and `if x is null: break` (and
+      `if not (more): break` for `while (x <:= f()) and more:`). It
+      adds lines, in every module of the program, moves a head written
+      over several lines one level deeper with the body. It leaves
+      three kinds of loop, which keep their error for you to write by
+      hand: one whose body is on the head's line, a bracketed head rule
+      with its own `and`, as `while (x <= f() and more):`, and a
+      bracketed head with a comment between the `(` and the name.
+      `lsc fix` leaves such a loop, exits 1 and says to run
+      `lsc migrate`.
    2. Which projects: none found. A text scan of three downstream projects (161, 10
       and 21 loops) finds 192 `while x <:= s.read(...)` loops,
       and each one's body stops at the error, returns it or passes it up,

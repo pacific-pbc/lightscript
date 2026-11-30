@@ -15,11 +15,11 @@ pr: lsc/shims-checker
    N20's is, and `lsc fix` rewrites each call. `sortedWith` is a new
    name, so, as N4 says of the methods added since RC3, beside a
    function of yours named `sortedWith` that takes the List,
-   `xs.sortedWith(f)` is an error, and `lsc migrate` writes the plain
-   call.
-   The errors that name the sort say `sortedWith`: "`sortedWith` needs
-   a comparator that returns a signed integer", and `sorted`'s "use
-   `sortedWith` with a comparator".
+   `xs.sortedWith(f)` is an error, and lsc-89a37e35's `lsc migrate`
+   writes the plain call. The errors that name the sort say
+   `sortedWith`: "`sortedWith` needs a comparator that returns a
+   signed integer", and `sorted`'s "use `sortedWith` with a
+   comparator".
 2. What they see:
 
    ```

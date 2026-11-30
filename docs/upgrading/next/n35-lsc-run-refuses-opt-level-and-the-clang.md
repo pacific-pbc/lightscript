@@ -29,7 +29,7 @@ with the release that ships lsc2, the self-hosted compiler, as `lsc`.
    process, `LSC_CPU_WORKERS` sets the runtime's CPU workers
    (docs/reference.md; every LightScript program reads it, so under
    `lsc run` the program gets it too), and `LSC_CHECK_JOBS` sets the
-   checker's jobs (compiler/lsc2/check_cache.lsc, `checkJobs`), which
+   checker's jobs (compiler/lsc/check_cache.lsc, `checkJobs`), which
    `lsc test` otherwise shares out among the tests it builds at once.
    The run cache is as it was: its place, its modes, its `lsc run:
    cache hit`, `cache miss`, `cache off` and `building without the

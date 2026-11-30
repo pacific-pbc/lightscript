@@ -1,6 +1,6 @@
 //! A dropped value that does nothing ("this value is dropped and does
-//! nothing", compiler/lsc2/typer_statements.lsc, `noEffectValue`): `lsc fix`
-//! removes it (compiler/lsc2/fix_repairs.lsc, `fxDropValue`, the
+//! nothing", compiler/lsc/typer_statements.lsc, `noEffectValue`): `lsc fix`
+//! removes it (compiler/lsc/fix_repairs.lsc, `fxDropValue`, the
 //! `dropped-value` fix) and keeps what the program does.
 
 #[path = "support/lsc_test_compiler.rs"]

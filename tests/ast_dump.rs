@@ -1,4 +1,4 @@
-//! `lsc ast <file>`, the syntax tree as text (compiler/lsc2/dump.lsc), in
+//! `lsc ast <file>`, the syntax tree as text (compiler/lsc/dump.lsc), in
 //! the format the Rust lsc's src/ast_dump.rs printed:
 //!
 //! 1. each tests/ast/<name>.lsc dumps to <name>.ast;
@@ -109,9 +109,9 @@ fn a_parse_error_prints_as_lsc_check_prints_it() {
         assert!(!check.status.success(), "lsc check accepted {}", source.display());
         // `lsc check` ends a failure with the `lsc doc` line (src/doc.rs),
         // and starts one whose error `lsc fix` repairs with the line that
-        // says so (compiler/lsc2/tool_output.lsc, `fixFirstLine`); after a
+        // says so (compiler/lsc/tool_output.lsc, `fixFirstLine`); after a
         // plain `'...'`, it adds the error the quote hides
-        // (compiler/lsc2/quote_next.lsc). `lsc ast` serves lsc2's compare
+        // (compiler/lsc/quote_next.lsc). `lsc ast` serves lsc2's compare
         // test, and prints none of them.
         let check_text = String::from_utf8_lossy(&check.stderr).into_owned();
         let before_next = check_text

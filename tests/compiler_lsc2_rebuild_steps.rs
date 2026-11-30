@@ -1,7 +1,7 @@
-//! `LSC_REBUILD_STEPS` (compiler/lsc2/rebuild_steps.lsc): after the build,
+//! `LSC_REBUILD_STEPS` (compiler/lsc/rebuild_steps.lsc): after the build,
 //! each step's edits are made and the program is built again in the same
 //! process from the last build's link, which the link patch takes where it
-//! may (compiler/lsc2/link_patch.lsc). Under `LSC_LINK_PATCH=verify` every
+//! may (compiler/lsc/link_patch.lsc). Under `LSC_LINK_PATCH=verify` every
 //! patch is checked against a full link.
 //!
 //! 1. A body edit of an imported module patches, and so does going back;

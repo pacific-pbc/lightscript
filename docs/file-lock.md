@@ -103,7 +103,7 @@ instant never finds the check in its way, as it would a take and release.
   2026), so read this as a limit to design for, not a measured rate. A
   caller that acts on `false` (removes a lock holder's files, starts a
   holder of its own, or counts the holder gone) confirms it with
-  `fs.tryLock` and drops the lock at once, as compiler/lsc2's server
+  `fs.tryLock` and drops the lock at once, as compiler/lsc's server
   does (server.lsc, `serverLockHeld`, after
   `a_server_that_answers_but_keeps_its_lock_stops_the_asks` turned main
   red on busy CI hosts, Nov 27 2026). `true` needs no confirming: a
@@ -188,7 +188,7 @@ on the filesystem and mount configuration.
 and `FileLock` and builds them for x86_64 and arm64 Linux and for arm64 macOS
 through runtime/file-locks.lsc (tests/programs/file-lock.lsc). Such a program
 runs on the tasks unit's scheduler, where the heap unit's release closes a
-`FileLock` at its last reference (compiler/lsc2/units.lsc, `isScheduled`: an
+`FileLock` at its last reference (compiler/lsc/units.lsc, `isScheduled`: an
 export of the file-locks unit schedules a program), on macOS too, with raw Mach
 threads. tests/compiler_lsc2_n9.rs
 builds file-lock.lsc for arm64 macOS among `RUN_BY_SCHEDULER` and checks its
@@ -203,7 +203,7 @@ caddy-pin gate rely on it on macOS. On Nov 11
 and run on a Mac, took a `FileLock`, got `null` for a second open while
 it was held, took it again once it was closed, and got an `IoError` for a
 directory at the lock's path.
-The node build refuses it at compile time (compiler/lsc2/js.lsc,
+The node build refuses it at compile time (compiler/lsc/js.lsc,
 `jsFileLockRefusal`).
 
 References: [Apple flock(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html)

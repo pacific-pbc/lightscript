@@ -988,7 +988,7 @@ fn the_worker_reads_a_copy_only_up_to_its_cap() {
         eprintln!("`node` is not on PATH: the bounded-read test is skipped");
         return;
     }
-    let runtime = include_str!("../compiler/lsc2/carried/jsgen-runtime-offline.js");
+    let runtime = include_str!("../compiler/lsc/carried/jsgen-runtime-offline.js");
     let cut = |name: &str| -> &str {
         let at = runtime
             .find(&format!("async function {name}("))

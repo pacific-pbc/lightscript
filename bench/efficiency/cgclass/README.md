@@ -38,7 +38,7 @@ From the repository root:
    with `f`, as the doc's figures do.
 2. `--slots jsonTape` lists one function's value slots by their rbp
    displacement, by slot kind. lsc2's allocation report
-   (`LSC_ALLOC_REPORT=jsonTape`, compiler/lsc2/alloc_report.lsc) gives each
+   (`LSC_ALLOC_REPORT=jsonTape`, compiler/lsc/alloc_report.lsc) gives each
    value's slot at the same displacement, so the two join: which values
    the slot instructions are on, and why each is in its slot.
 3. `--leaf` prints frame setup in leaves (no `call`) and in functions that

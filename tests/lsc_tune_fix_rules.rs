@@ -1,5 +1,5 @@
 //! The `lsc fix` rules asked for from the `lsc fix` tuning arm
-//! on lsc-d90e1eee (compiler/lsc2/fix_syntax.lsc), each on the shape the
+//! on lsc-d90e1eee (compiler/lsc/fix_syntax.lsc), each on the shape the
 //! arm's samples showed: a `{name}` in an f-string becomes `${name}`
 //! (`f-string-placeholders`); `List<T>()` becomes `[]` with its type
 //! (`empty-list-literal`); `lo < x < hi` becomes `lo < x and x < hi`
@@ -422,7 +422,7 @@ fn each_file_takes_the_placeholder_rule_of_its_own_project() {
 /// no edit, since the file holds none.
 /// `lsc fix` printed no summary here before that fix too, since it prints
 /// one only where a file changed (fix_report.lsc, `fxFinishWith`); the
-/// unit tests in compiler/lsc2/fix_partial_places.test.lsc show the
+/// unit tests in compiler/lsc/fix_partial_places.test.lsc show the
 /// counts `fxWritePartial` now drops.
 #[test]
 fn a_fix_that_writes_nothing_counts_no_edit() {
@@ -437,7 +437,7 @@ fn a_fix_that_writes_nothing_counts_no_edit() {
 
 /// Where the type is known, a
 /// codec called at once is the direct call. `lsc fix` (rule
-/// `codec-direct`, compiler/lsc2/codec_direct.lsc) rewrites
+/// `codec-direct`, compiler/lsc/codec_direct.lsc) rewrites
 /// `json.codec<T>().decode(x)` to `json.decode<T>(x)` and `.encode(v)` to
 /// `json.encode<T>(v)`, inside an `f'...'` string's `${...}` too, and leaves a codec bound to
 /// a name, which is the codec's use. `Config` can't fail to encode, so the

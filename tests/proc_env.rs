@@ -1,6 +1,8 @@
 //! The port gaps for bash rewrites: `env.list()`, `proc.start` with
 //! `inherit:`, `unset:`, `cwd:` and a bare name looked up on `PATH`, and
-//! `log.errBytes(b)` (docs/m8-processes-sockets.md, "Ports from bash").
+//! standard error's byte write, here `stdio.error.write(b)`
+//! (docs/m8-processes-sockets.md, "Ports from bash", item 6, which names it
+//! `log.errBytes`).
 //! Each program runs natively, on node, and on node under
 //! `tests/golden_node.rs`'s poisoned prelude plus its `PROC_GATES`, as
 //! tests/node_proc.rs does; standard output, standard error and the exit
@@ -638,19 +640,19 @@ fn main[proc, env, log]():
     assert_eq!(readable::unreadable(&dir), Vec::<PathBuf>::new(), "left unreadable");
 }
 
-/// `log.errBytes(b)` writes the bytes unchanged, invalid UTF-8 and NUL
-/// included, with no newline; `log.err` after it adds its own line.
+/// `stdio.error.write(b)` writes the bytes unchanged, invalid UTF-8 and NUL
+/// included, with no newline; `log.error` after it adds its own line.
 #[test]
 fn stderr_bytes_arrive_unchanged() {
     if !node_available() {
         return;
     }
-    let source = "fn main[log]():
+    let source = "fn main[log, stdio.error]():
   print(\"before\")
-  _ <= log.errBytes(\"no newline\".bytes())
-  _ <= log.errBytes(Bytes.fromU32Be(4278255361))
-  _ <= log.errBytes(\"\".bytes())
-  _ <= log.errBytes(\"|\".bytes())
+  _ <= stdio.error.write(\"no newline\".bytes())
+  _ <= stdio.error.write(Bytes.fromU32Be(4278255361))
+  _ <= stdio.error.write(\"\".bytes())
+  _ <= stdio.error.write(\"|\".bytes())
   log.error(\"line\")
   print(\"after\")
 ";
@@ -663,7 +665,7 @@ fn stderr_bytes_arrive_unchanged() {
 }
 
 /// The parent's environment is authority: `inherit:` needs `env` as well as
-/// `proc`, `log.errBytes` takes `Bytes`, and `cwd:` takes a `String`.
+/// `proc`, `stdio.error.write` takes `Bytes`, and `cwd:` takes a `String`.
 #[test]
 fn the_checker_guards_the_new_options() {
     for (source, error) in [
@@ -671,7 +673,7 @@ fn the_checker_guards_the_new_options() {
             "fn main[proc]():\n  p <= proc.start(\"/bin/true\", args: [], inherit: true)\n",
             "`proc.start` with `inherit:` needs `env`; `main` does not hold it",
         ),
-        ("fn main[log]():\n  _ <= log.errBytes(\"text\")\n", "expected `Bytes`, found `str`"),
+        ("fn main[stdio.error]():\n  _ <= stdio.error.write(\"text\")\n", "expected `Bytes`, found `str`"),
         (
             "fn main[proc]():\n  p <= proc.start(\"/bin/true\", args: [], cwd: 1)\n",
             "expected `str`, found `int`",

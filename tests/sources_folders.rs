@@ -1,4 +1,4 @@
-//! `lsc sources` (compiler/lsc2/schema.lsc, `sourcesTool`): sources in more
+//! `lsc sources` (compiler/lsc/schema.lsc, `sourcesTool`): sources in more
 //! than one folder are one program, as `lsc check` loads them, and the list
 //! is what a combined build of them reads; a stand-aside writes its
 //! reason on standard error and nothing on standard output, so that standard

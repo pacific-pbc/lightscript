@@ -1,4 +1,4 @@
-//! `lsc fix`'s `tuple-parens` rule (compiler/lsc2/parser.lsc,
+//! `lsc fix`'s `tuple-parens` rule (compiler/lsc/parser.lsc,
 //! `tupleParensRange`; fix_syntax.lsc): Python's tuple binding, `a, b = x`,
 //! is refused with an error that says how LightScript binds a tuple's
 //! parts, and `lsc fix` puts the names, and a value of several parts, in

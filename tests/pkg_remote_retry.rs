@@ -1,5 +1,5 @@
 //! `lsc pkg` reads a served registry through `curl`
-//! (compiler/lsc2/pkg_remote.lsc). A read whose connection ended before
+//! (compiler/lsc/pkg_remote.lsc). A read whose connection ended before
 //! the registry sent any of its answer (refused, reset or closed in the
 //! TLS handshake, or closed before the status line) is a GET, so `lsc`
 //! tries it again, at most twice, 200 ms and then 1 s later, with a line

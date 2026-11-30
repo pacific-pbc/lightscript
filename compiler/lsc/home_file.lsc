@@ -1,0 +1,596 @@
+// The home file: lsc's own files as one region of bytes, which `lsc2
+// build --home <file>` writes into the executable it builds (`carryHome`)
+// and home.lsc reads back from the running executable. `lsc2 --write-home
+// [--commit <40 hex>] -o <file>` makes one from lsc2's own home: the
+// region it carries, else the checkout above it, else the working
+// directory, as every read of lsc's files goes (home.lsc). Both are for
+// lsc's release build, which runs, with stage 1
+// built in the checkout without `--home`:
+//
+//   stage1 --write-home --commit <40 hex> -o <dir>/home
+//   stage1 build --home <dir>/home --target <target> compiler/lsc -o <dir>/stage2
+//   stage2 build --home <dir>/home --target <target> compiler/lsc -o <dir>/stage3
+//
+// with no `--memory`, so the lsc2 a release ships has the growable heap
+// (`stageWords`). Neither is a user command, and `lsc --help` lists
+// neither.
+//
+// The bytes, version 1, all text but the texts' own bytes:
+//
+//   lsc-home 1
+//   <the commit: 40 lowercase hex digits, or 40 zeros where the build is
+//   not a release's>
+//   <entries> <bytes of the entry list>
+//   <the entry list: one line per file, sorted by path in byte order, no
+//   path twice: `<path> <offset> <stored> <length> <sha256>` for a text
+//   kept deflated (RFC 1951, lib/gzip's `deflate` at level 9, each file
+//   on its own; `deflatesHome` says which files), `<stored>` bytes in the
+//   region, or `<path> <offset> <length> <sha256>` for one kept as it is,
+//   where it is not one of those or deflating does not make it shorter;
+//   `<length>` and `<sha256>` are the text's own; each
+//   offset counts from the first text's first byte, and each file's bytes
+//   start where the last's end>
+//   <the files' bytes, in the entry list's order>
+//
+// A file is deflated on its own, not the region as one blob, so a command
+// inflates only the texts it reads, when it reads them (home.lsc,
+// `expandedSlice`). An lsc2 from before them refuses an entry line of five
+// fields, so it never takes a deflated text for text; the region's first
+// line stays `lsc-home 1`, which our CI's restamping finds the commit by
+// (lsc2cache.lsc, bazeltests.lsc).
+//
+// Beside the home it writes `<file>.units`, the runtime units checked for
+// each target lsc's release builds (embedded_units.lsc), which `--home`
+// carries after the home's texts.
+//
+// The files (`homeFiles`): every file of carried.lsc (lib/, and the hidden
+// modules and node runtime in compiler/lsc/carried/), runtime/'s unit
+// files that lsc2 compiles (units.lsc, `unitNames` and `unitPaths`),
+// docs/reference.md and docs/lightscript.md.
+import elf
+import gzip
+import macho
+import sha256
+
+// runtime/'s files of the units lsc2 compiles, in `unitNames` order: all
+// but lsc2's own unit, which is text inside lsc2.
+fn runtimeFiles() -> List<str>:
+  mut out: List<str> = []
+  for name in unitNames():
+    if name == "lsc2": continue
+    for file in unitPaths(name):
+      now out.push(f'runtime/${file}')
+  // The bare-metal image's boot stub, assembly that lsc2 assembles
+  // (units_read.lsc, `bootStubUnit`; image.lsc).
+  now out.push(f'runtime/${bootStubFile()}')
+  out
+
+// The files a home holds, sorted by path in byte order, each once.
+fn homeFiles() -> List<str>:
+  mut paths: List<str> = []
+  for file in carriedFiles():
+    if not paths.contains(file.path): now paths.push(file.path)
+  for path in runtimeFiles():
+    if not paths.contains(path): now paths.push(path)
+  for path in ["docs/reference.md", "docs/lightscript.md"]:
+    if not paths.contains(path): now paths.push(path)
+  paths.sorted()
+
+// A file of a home: its path, its bytes and their sha256.
+struct HomeFileText:
+  path: str
+  bytes: Bytes
+  sha256: str
+
+// Whether the home keeps `path` deflated (where that makes it shorter):
+// the files a command reads only when it asks for them, lib/'s modules as
+// a program imports them, docs/ for `lsc doc`, and the node runtime's
+// `.js` for a JS target. runtime/'s unit files and the hidden modules,
+// which nearly every command reads, stay as they are, so no command pays
+// to inflate them: deflating every file made a hello-world build 4 ms
+// (about 22%) slower on a PR host, Nov 25 2026, against the maintainers' bar of
+// no build slower beyond the spread.
+fn deflatesHome(path: str) -> bool:
+  if path.startsWith("lib/") or path.startsWith("docs/"): return true
+  path.startsWith("compiler/lsc/carried/") and path.endsWith(".js")
+
+// The home file of `files`, already sorted by path, naming `commit`: each
+// file `deflatesHome` names deflated on its own where that makes it
+// shorter.
+fn homeBytes(commit: str, files: List<HomeFileText>) -> Bytes:
+  mut kept: List<Bytes> = []
+  for file in files:
+    if not deflatesHome(file.path):
+      now kept.push(file.bytes)
+      continue
+    packed = gzip.deflate(file.bytes, 9)
+    now kept.push(if packed.length() < file.bytes.length(): packed else: file.bytes)
+  let list = ""
+  let offset = 0
+  let at = 0
+  for file in files:
+    bytes = kept.get(at) ?: file.bytes
+    now at = at.add(1, saturate)
+    if bytes.length() < file.bytes.length():
+      now list = (
+        list
+        + f'${file.path} ${offset} ${bytes.length()} ${file.bytes.length()} ${file.sha256}\n'
+      )
+    else:
+      now list = list + f'${file.path} ${offset} ${file.bytes.length()} ${file.sha256}\n'
+    now offset = offset.add(bytes.length(), saturate)
+  head = regionMagic() + commit + "\n" + f'${files.length()} ${list.bytes().length()}\n'
+  mut out = Bytes.withCapacity(
+    head.bytes().length().add(list.bytes().length(), saturate).add(offset, saturate)
+  )
+  now out.append(head.bytes())
+  now out.append(list.bytes())
+  for bytes in kept:
+    now out.append(bytes)
+  out
+
+// What is wrong with the home file `bytes`, or null where it is one: its
+// head, an entry list sorted by path with no path twice, each text where
+// its entry says, UTF-8 and matching its sha256, and nothing after the
+// last. It holds this lsc2's files: each of `homeFiles()` and no other,
+// and each file carried.lsc lists as the text it names, so an executable
+// that carries it finds every file it reads.
+fn homeProblem(bytes: Bytes) -> str | null:
+  first = bytes.slice(0, if bytes.length() < 128: bytes.length() else: 128) ?: return "it is empty"
+  head = regionHead(first)
+  if head is str: return head
+  texts_at = head.at.add(head.size, saturate)
+  list_bytes = bytes.slice(head.at, texts_at) ?: return "its entry list runs past its end"
+  list = list_bytes.text()
+  if list is Utf8Error: return "its entry list is not UTF-8"
+  if head.size > 0 and not list.endsWith("\n"): return "its entry list does not end a line"
+  lines = list.split("\n")
+  // The last piece is the empty one after the last line feed.
+  if lines.length().sub(1, saturate) != head.count:
+    return f'its entry list has ${lines.length().sub(1, saturate)} lines, not ${head.count}'
+  wanted = homeFiles()
+  listed = carriedFiles()
+  let previous = ""
+  let expected = 0
+  let at = 0
+  while at < head.count:
+    line = lines.get(at) ?: ""
+    now at = at.add(1, saturate)
+    fields = line.split(" ")
+    path = fields.get(0) ?: ""
+    entry = regionEntry(line + "\n", path)
+    if entry is str: return entry
+    if entry is null or path == "":
+      return f'its entry `${line}` is not `<path> <offset> <length> <sha256>` or `<path> <offset> <stored> <length> <sha256>`'
+    if at > 1 and not (path > previous):
+      return f'its entries are not sorted by path, with no path twice, at ${path}'
+    if not wanted.contains(path): return f'it holds ${path}, which is not one of lsc\'s files'
+    for file in listed:
+      if file.path == path and file.sha256 != entry.sha256:
+        return f'its ${path} is not the text this lsc carries (compiler/lsc/carried.lsc): write the home with an lsc built from the same tree'
+    now previous = path
+    if entry.offset != expected: return f'its ${path} does not start where the text before it ends'
+    end = expected.add(entry.length, saturate)
+    kept = (
+      bytes.slice(texts_at.add(entry.offset, saturate), texts_at.add(end, saturate))
+      ?: return f'its ${path} runs past its end'
+    )
+    text = expandedSlice(RegionSlice(path: path, bytes: kept, entry: entry))
+    if text is str: return text
+    if text.text() is Utf8Error: return f'its ${path} is not UTF-8'
+    if sha256.sha256Hex(text) != entry.sha256: return f'its ${path} does not match its sha256'
+    now expected = end
+  if texts_at.add(expected, saturate) != bytes.length(): return "it has bytes after its last text"
+  // Its paths are sorted, each once and each wanted, so all are there
+  // where there are as many.
+  if head.count != wanted.length():
+    for path in wanted:
+      if regionEntry(list, path) is null: return f'it has no ${path}'
+  null
+
+// `lsc2 --write-home [--commit <40 hex>] -o <file>`: the home file of
+// `homeFiles()`, read as lsc2 reads lsc's files, naming the commit, 40
+// zeros where none is given. Each file carried.lsc lists must be the text
+// it names: a home written from another tree would carry texts this lsc2
+// was not built with. Beside it, `<file>.units`: each runtime unit in it,
+// checked by this lsc2 for each of `embeddedTargets` (embedded_units.lsc).
+fn writeHomeTool[args, fs.read, fs.write, log, task](given: List<str>) -> int in 0..255 | null:
+  usage = "usage: lsc --write-home [--commit <40 hex>] -o <file>"
+  let commit = noCommit()
+  let commit_given = false
+  let out: str | null = null
+  let at = 0
+  while at < given.length():
+    word = given.get(at) ?: ""
+    now at = at.add(1, saturate)
+    if word == "--commit" and not commit_given:
+      value = given.get(at) ?: return await failed(usage, false)
+      now at = at.add(1, saturate)
+      if not lowerHex(value, 40):
+        return await failed(f'--commit takes 40 lowercase hex digits, not `${value}`', false)
+      now commit = value
+      now commit_given = true
+    elif word == "-o" and out is null:
+      now out = given.get(at) ?: return await failed(usage, false)
+      now at = at.add(1, saturate)
+    else:
+      return await failed(usage, false)
+  file = out ?: return await failed(usage, false)
+  paths = homeFiles()
+  carried <= carriedTexts(paths, true)
+  if carried is CompileError: return await failed(carried.message, false)
+  mut files: List<HomeFileText> = []
+  for path in paths:
+    let bytes = Bytes.withCapacity(0)
+    let shown = path
+    if region := carried:
+      found = (
+        region.texts.get(path)
+        ?: return await failed(
+          f'the lsc files this executable carries have no ${path}; reinstall lsc'
+          false
+        )
+      )
+      now bytes = found.text.bytes()
+    else:
+      on_disk <= homePath(path)
+      now shown = on_disk
+      read <= fs.readBytes(on_disk)
+      if read is IoError: return await failed(f'cannot read ${on_disk}: ${read.message}', false)
+      if read.text() is Utf8Error: return await failed(f'${on_disk} is not UTF-8', false)
+      now bytes = read
+    digest = sha256.sha256Hex(bytes)
+    for listed in carriedFiles():
+      if listed.path == path and listed.sha256 != digest:
+        return await failed(
+          f'${shown} is not the text this lsc carries (compiler/lsc/carried.lsc): write the home with an lsc built from the same tree'
+          false
+        )
+    now files.push(HomeFileText(path: path, bytes: bytes, sha256: digest))
+  home = homeBytes(commit, files)
+  wrote <= fs.writeBytes(file, home)
+  if wrote is IoError: return await failed(f'cannot write ${file}: ${wrote.message}', false)
+  units = homeUnits(home)
+  if units is str: return await failed(f'cannot read the runtime units of ${file}: ${units}', false)
+  checked <= embeddedUnitsFile(units)
+  if checked is str:
+    return await failed(f'cannot check the runtime units for ${file}.units: ${checked}', false)
+  wrote_units <= fs.writeBytes(unitsFileOf(file), checked)
+  if wrote_units is IoError:
+    return await failed(f'cannot write ${unitsFileOf(file)}: ${wrote_units.message}', false)
+  null
+
+// Where `--write-home -o <file>` writes the checked units, and `--home
+// <file>` reads them.
+fn unitsFileOf(home_file: str) -> str:
+  home_file + ".units"
+
+// The runtime units of the home file `home`, which `homeProblem` passed or
+// `homeBytes` wrote, as `readUnits` reads them from a region: each file
+// with its sha256, and lsc2's own unit.
+fn homeUnits(home: Bytes) -> List<Unit> | str:
+  first = home.slice(0, if home.length() < 128: home.length() else: 128) ?: return "it is empty"
+  head = regionHead(first)
+  if head is str: return head
+  texts_at = head.at.add(head.size, saturate)
+  list = (home.slice(head.at, texts_at) ?: return "its entry list runs past its end").text()
+  if list is Utf8Error: return "its entry list is not UTF-8"
+  found = FoundRegion(bytes: home, head: head, texts_at: texts_at, entries: list)
+  carried = regionTexts(found, runtimeFiles(), true)
+  if carried is str: return carried
+  mut units: List<Unit> = []
+  for name in unitNames():
+    unit = carriedUnit(carried, name)
+    if unit is CompileError: return unit.message
+    now units.push(unit)
+  units
+
+// `--home <file>` or `--home=<file>` taken from the words of `given`
+// before `--` (driver.lsc, `flagsEnd`): the other words, and the file,
+// null where none is given.
+struct HomeTaken:
+  rest: List<str>
+  file: str | null
+
+// `takeHome`'s result, or the error's message. A word after `--home` that
+// starts with `--` is another flag, or the `--` that ends lsc's flags,
+// not a file: it is refused, so `--home` never swallows a flag such as
+// `--grant` and the build goes on without it (`./--x` names such a file).
+fn takeHome(given: List<str>) -> HomeTaken | str:
+  end = flagsEnd(given)
+  mut rest: List<str> = []
+  let file: str | null = null
+  let at = 0
+  while at < given.length():
+    word = given.get(at) ?: ""
+    now at = at.add(1, saturate)
+    if at > end or (word != "--home" and not word.startsWith("--home=")):
+      now rest.push(word)
+      continue
+    if file is str: return "`--home` is given twice"
+    if word == "--home":
+      named = (
+        given.get(at)
+        ?: return "--home needs a home file, as `lsc --write-home -o <file>` writes one"
+      )
+      if named == "--":
+        return "--home needs a home file, as `lsc --write-home -o <file>` writes one, not the flag `--`, which ends lsc's flags; name a file called `--` as `./--`"
+      if named.startsWith("--"):
+        return f'--home needs a home file, as `lsc --write-home -o <file>` writes one, not the flag `${named}`; name a file that starts with `-` as `./${named}`'
+      now file = named
+      now at = at.add(1, saturate)
+    else:
+      now file = word.slice(7, word.length()) ?: ""
+  HomeTaken(rest: rest, file: file)
+
+// The home file at `file`, checked whole (`homeProblem`), or the error's
+// message.
+fn readHome[fs.read](file: str) -> Bytes | str:
+  read <= fs.readBytes(file)
+  if read is IoError: return f'cannot read ${file}: ${read.message}'
+  if problem := homeProblem(read):
+    return f'${file} is not a home file, as `lsc --write-home` writes one: ${problem}'
+  read
+
+// The executable `image`, built for `target`, carrying the home file
+// `home` as its region (home.lsc), bound to it (`bindHome`), or `image`
+// itself where `home` is null: a build without `--home` is byte for byte
+// what it was. On Linux the region is the ELF section `.lsc_home`
+// (compiler/elf, `withSection`); on macOS the segment `__LSC_HOME`, whose
+// one section is `__lsc_home` (compiler/macho, `withSegment`, which signs
+// the bound bytes).
+//
+// `units`, a block of checked units for `target` (embedded_units.lsc), goes
+// after the home's texts in the same region, bound as `bindHome` says.
+// `built_from` are the sources the image was built from (sem_digest.lsc,
+// `semSourcesOf`), for the semantic digest.
+fn carryHome(
+  image: Bytes
+  target: str
+  home: Bytes | null
+  units: Bytes | null = null
+  built_from: List<SemFile> = []
+) -> Bytes | str:
+  home_bytes = home ?: return image
+  bound = bindHome(image, home_bytes, units, built_from)
+  if bound is str: return bound
+  let region = home_bytes
+  if block := units:
+    mut joined = Bytes.withCapacity(home_bytes.length().add(block.length(), saturate))
+    now joined.append(home_bytes)
+    now joined.append(block)
+    now region = joined
+  if target == "arm64-macos":
+    signed = macho.withSegment(bound, regionSegment(), "__lsc_home", region)
+    if signed is macho.MachoError: return signed.message
+    return signed
+  carried = elf.withSection(bound, regionSection(), region)
+  if carried is elf.ElfError: return carried.message
+  carried
+
+// The program `bytes`, built for `target`, as it is written to `out`: an
+// arm64 macOS program's ad-hoc signature names it for its file, the part
+// of `out` after its last `/`, as Apple's ld64 and `ld64.lld` name a
+// program for `-o` (`macho.signedAs`), so `-o build/app` gives
+// `Identifier=app` in `codesign -dvvv`. A name is the file's exactly,
+// odd or not; `out` is text, so the name is UTF-8. It is `out`'s as
+// written, as ld64 takes `-o`'s, where `writeProgram` writes through a
+// link to another file. A program that carries
+// lsc's files (`carries`, `--home`, `carryHome`) is lsc, and keeps the
+// `lsc` compiler/macho signs every program with, whatever its file is
+// called: lsc's release builds its stages under several names and holds
+// them to one sha256 (the release tool's `buildChain`), and a release
+// rebuilds to its bytes under any name (docs/install.md, "Rebuilding a
+// release binary"). An `out` with nothing after its last `/`, which
+// `writeProgram` refuses, keeps `lsc` too. The build cache keeps each
+// program before this (build_cache.lsc), so a hit under one name has the
+// bytes a fresh build of that name has. Another target's program is
+// `bytes`; an error is its message.
+fn signedFor(bytes: Bytes, target: str, out: str, carries: bool) -> Bytes | str:
+  if target != "arm64-macos" or carries: return bytes
+  let name = out
+  if at := out.lastIndexOf("/"): now name = out.slice(at + 1, out.length()) ?: ""
+  if name == "": return bytes
+  signed = macho.signedAs(bytes, name)
+  if signed is macho.MachoError: return signed.message
+  signed
+
+// The executable `image` bound to the home file `home`: the sha256 of the
+// home's head and entry list written over the zeros of home.lsc's
+// `boundRegion` text, so the lsc2 it is reads only that region
+// (`carriedTexts`). An lsc2 holds the text once, however it is built (one
+// folder, its files, any comments), so its build is never left unbound,
+// reading its checkout. A program that holds none is no lsc2, and reads no
+// region: `--home` is refused, so no program carries a region it does not
+// read, and no build is bound by a guess at whether it is lsc2's.
+// The text twice is an error: which one the
+// code reads cannot be told. It is looked for with its zeros, as every
+// build compiles it, not as this lsc2's own, which its own build bound.
+//
+// With `units`, a block of checked units (embedded_units.lsc), the sha256
+// of its head and entry list goes over `unitsRegion`'s zeros too, so the
+// lsc2 reads only that block, and in the code digest after the home's
+// entry list and in the semantic digest (`semDigestOf`), so the caches'
+// identity changes with the units. A program that holds no such place
+// carries none: `--home` refuses it.
+//
+// With `built_from`, the sources the image was built from, the semantic
+// digest (sem_digest.lsc, `semDigestOf`) goes over home.lsc's `semRegion`
+// zeros, where the program holds that place. A program that holds it and is
+// given no sources is refused: its digest would not cover its code.
+fn bindHome(
+  image: Bytes
+  home: Bytes
+  units: Bytes | null = null
+  built_from: List<SemFile> = []
+) -> Bytes | str:
+  mut marker = (boundRegion().slice(0, 16) ?: "").bytes()
+  now marker.append(Bytes(size: 64, fill: 0x30))
+  at = (
+    image.indexOf(marker)
+    ?: return "`--home` binds them to lsc, whose code holds the place for their sha256 (home.lsc, `boundRegion`), and this program holds none"
+  )
+  rest = image.slice(at.add(marker.length(), saturate), image.length()) ?: Bytes()
+  if rest.indexOf(marker) is int:
+    return "it holds the place for their sha256 (home.lsc, `boundRegion`) twice"
+  first = (
+    home.slice(0, if home.length() < 128: home.length() else: 128)
+    ?: return "the home file is empty"
+  )
+  head = regionHead(first)
+  if head is str: return head
+  bound = (
+    home.slice(0, head.at.add(head.size, saturate))
+    ?: return "the home file's entry list runs past its end"
+  )
+  mut written_home = Bytes.withCapacity(image.length())
+  now written_home.append(image.slice(0, at.add(16, saturate)) ?: Bytes())
+  now written_home.append(sha256.sha256Hex(bound).bytes())
+  now written_home.append(rest)
+  // `bound` is the head and the entry list, so this slice is in it.
+  mut listed = bound.slice(head.at, bound.length()) ?: Bytes()
+  let out = written_home
+  let sem_units = Bytes()
+  if block := units:
+    units_head = embeddedHead(block, 0)
+    if units_head is str: return f'its checked units: ${units_head}'
+    if units_head is EmbeddedNeed: return "its checked units are cut short"
+    units_bound = block.slice(0, units_head.at) ?: return "its checked units are cut short"
+    mut units_marker = (unitsRegion().slice(0, 16) ?: "").bytes()
+    now units_marker.append(Bytes(size: 64, fill: 0x30))
+    units_at = (
+      written_home.indexOf(units_marker)
+      ?: return "`--home` binds checked units to lsc, whose code holds the place for their sha256 (embedded_units.lsc, `unitsRegion`), and this program holds none"
+    )
+    units_rest = (
+      written_home.slice(units_at.add(units_marker.length(), saturate), written_home.length())
+      ?: Bytes()
+    )
+    if units_rest.indexOf(units_marker) is int:
+      return "it holds the place for its checked units' sha256 (embedded_units.lsc, `unitsRegion`) twice"
+    mut with_units = Bytes.withCapacity(written_home.length())
+    now with_units.append(written_home.slice(0, units_at.add(16, saturate)) ?: Bytes())
+    now with_units.append(sha256.sha256Hex(units_bound).bytes())
+    now with_units.append(units_rest)
+    // The home's length, so home.lsc reads the home and never the units.
+    mut length_marker = (homeLengthRegion().slice(0, 16) ?: "").bytes()
+    now length_marker.append(Bytes(size: 20, fill: 0x30))
+    length_at = (
+      with_units.indexOf(length_marker)
+      ?: return "`--home` binds checked units to lsc, whose code holds the place for its home's length (embedded_units.lsc, `homeLengthRegion`), and this program holds none"
+    )
+    length_rest = (
+      with_units.slice(length_at.add(length_marker.length(), saturate), with_units.length())
+      ?: Bytes()
+    )
+    if length_rest.indexOf(length_marker) is int:
+      return "it holds the place for its home's length (embedded_units.lsc, `homeLengthRegion`) twice"
+    let digits = home.length().text()
+    while digits.length() < 20:
+      now digits = "0" + digits
+    mut with_length = Bytes.withCapacity(with_units.length())
+    now with_length.append(with_units.slice(0, length_at.add(16, saturate)) ?: Bytes())
+    now with_length.append(digits.bytes())
+    now with_length.append(length_rest)
+    now out = with_length
+    now listed.append("\nchecked units\n".bytes())
+    now listed.append(units_bound)
+    now sem_units = units_bound
+  // the code's own digest, over home.lsc's `codeRegion` zeros, where
+  // the program holds that place.
+  code_at = codePlace(image)
+  if code_at is str: return code_at
+  sem_at = semPlace(image)
+  if sem_at is str: return sem_at
+  let result = out
+  if place := code_at:
+    digest = codeDigestOf(image, listed)
+    mut written = Bytes.withCapacity(out.length())
+    now written.append(out.slice(0, place.add(16, saturate)) ?: Bytes())
+    now written.append(digest.bytes())
+    now written.append(out.slice(place.add(80, saturate), out.length()) ?: Bytes())
+    now result = written
+  // the semantic digest, over home.lsc's `semRegion` zeros, where the
+  // program holds that place. The home's texts are the carried files, and
+  // the checked units' head and entry list go in beside them.
+  if place := sem_at:
+    if built_from.length() == 0:
+      return "it holds the place for its semantic digest (home.lsc, `semRegion`) and was given no sources to bind it to"
+    texts = homeSemFiles(home)
+    if texts is str: return texts
+    sem = semDigestOf(built_from, texts, sem_units)
+    mut sem_written = Bytes.withCapacity(result.length())
+    now sem_written.append(result.slice(0, place.add(16, saturate)) ?: Bytes())
+    now sem_written.append(sem.bytes())
+    now sem_written.append(result.slice(place.add(80, saturate), result.length()) ?: Bytes())
+    now result = sem_written
+  result
+
+// Where `image` holds home.lsc's `semRegion` text with its zeros, null
+// where it holds none, or the error where it holds it twice.
+fn semPlace(image: Bytes) -> int | null | str:
+  mut marker = (semRegion().slice(0, 16) ?: "").bytes()
+  now marker.append(Bytes(size: 64, fill: 0x30))
+  at = image.indexOf(marker) ?: return null
+  rest = image.slice(at.add(marker.length(), saturate), image.length()) ?: Bytes()
+  if rest.indexOf(marker) is int:
+    return "it holds the place for its semantic digest (home.lsc, `semRegion`) twice"
+  at
+
+// Each file of the home file `home`, as it is carried: its path and its
+// inflated bytes, for the semantic digest; or what is wrong with the home.
+fn homeSemFiles(home: Bytes) -> List<SemFile> | str:
+  first = (
+    home.slice(0, if home.length() < 128: home.length() else: 128)
+    ?: return "the home file is empty"
+  )
+  head = regionHead(first)
+  if head is str: return head
+  texts_at = head.at.add(head.size, saturate)
+  list_bytes = home.slice(head.at, texts_at) ?: return "its entry list runs past its end"
+  list = list_bytes.text()
+  if list is Utf8Error: return "its entry list is not UTF-8"
+  mut out: List<SemFile> = []
+  for line in list.split("\n"):
+    if line == "": continue
+    path = (line.split(" ")).get(0) ?: ""
+    entry = regionEntry(line + "\n", path)
+    if entry is str: return entry
+    if entry is null: return f'its entry `${line}` is not a home entry'
+    end = entry.offset.add(entry.length, saturate)
+    kept = (
+      home.slice(texts_at.add(entry.offset, saturate), texts_at.add(end, saturate))
+      ?: return f'its ${path} runs past its end'
+    )
+    text = expandedSlice(RegionSlice(path: path, bytes: kept, entry: entry))
+    if text is str: return text
+    now out.push(SemFile(path: path, bytes: text))
+  out
+
+// Where `image` holds home.lsc's `codeRegion` text with its zeros, null
+// where it holds none (a program that is not lsc2 but holds
+// `boundRegion`'s text, as tests build), or the error where it holds it
+// twice.
+fn codePlace(image: Bytes) -> int | null | str:
+  mut marker = (codeRegion().slice(0, 16) ?: "").bytes()
+  now marker.append(Bytes(size: 64, fill: 0x30))
+  at = image.indexOf(marker) ?: return null
+  rest = image.slice(at.add(marker.length(), saturate), image.length()) ?: Bytes()
+  if rest.indexOf(marker) is int:
+    return "it holds the place for its code's sha256 (home.lsc, `codeRegion`) twice"
+  at
+
+// The code digest `bindHome` writes: the sha256 of a version line, the
+// executable `image` as its build made it, both places (`boundRegion`,
+// `codeRegion`) still zeros, and the entry list `list` of the home it is
+// bound to: each carried file's path, offset, length and sha256, but not
+// the home's commit. So two releases whose code and carried files are the
+// same have the same digest, and the caches keep their entries across
+// them (build_cache.lsc, `ownIdentity`).
+fn codeDigestOf(image: Bytes, list: Bytes) -> str:
+  mut h = hash.sha256()
+  now h.update("lsc2 code digest 1\n".bytes())
+  now h.update(image)
+  now h.update(f'\n${list.length()}\n'.bytes())
+  now h.update(list)
+  h.finish().hex()

@@ -63,7 +63,7 @@ pub fn wall_limit(limit: Duration) -> Duration {
 /// test: compiler_lsc2_gaps' `QUIET_LARGEST` and
 /// compiler_lsc2_check_jobs' `QUIET_LARGEST_CHECK`. Measure with an empty
 /// cache at an absolute path, or none: lsc2 ignores a relative
-/// `XDG_CACHE_HOME` (compiler/lsc2/cache.lsc, `cacheHomeDir`), and a warm
+/// `XDG_CACHE_HOME` (compiler/lsc/cache.lsc, `cacheHomeDir`), and a warm
 /// cache moves the time.
 pub const LOADED_SMT_FACTOR: u32 = 6;
 

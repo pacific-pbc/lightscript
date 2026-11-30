@@ -691,7 +691,7 @@ fn print_and_stream_writes_to_a_pipe_all_arrive() {
 // close go nowhere with or without that reset (`kindFor` says why a stale type is safe), so only
 // the system calls show it: under strace, each descriptor gets exactly one fstat after the dup3
 // that retires it, the next line's, and none more, since the type it reads is kept again. Without
-// the reset it gets none. On Linux every program is scheduled (compiler/lsc2/units.lsc,
+// the reset it gets none. On Linux every program is scheduled (compiler/lsc/units.lsc,
 // `schedulesEveryProgram`), so these lines take the routed path, `lsc.log_line_try` and so
 // `lineTry`, the one that keeps the type.
 

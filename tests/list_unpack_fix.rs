@@ -1,4 +1,4 @@
-//! `lsc fix`'s `list-unpack-guarded` rule (compiler/lsc2/fix_list_unpack.lsc):
+//! `lsc fix`'s `list-unpack-guarded` rule (compiler/lsc/fix_list_unpack.lsc):
 //! Python's `name, ms, outcome = parts` of a split is an error ("tuple
 //! destructuring needs a tuple"); where an exact length check stands before
 //! it, or it is in the block of `if parts.length() == N:`, the bind becomes

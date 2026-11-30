@@ -1,5 +1,5 @@
 //! `lsc check --each <source>...` checks each source as a program of its
-//! own, side by side, in one command (compiler/lsc2/check_each.lsc), where
+//! own, side by side, in one command (compiler/lsc/check_each.lsc), where
 //! a shell loop of `lsc check` checked them one after another. Each
 //! program's output is printed whole, in the order named; the last line
 //! counts the programs and names each that failed; the exit status is 1
@@ -260,7 +260,7 @@ fn refusals_name_the_flag() {
 fn each_child_logs_its_record_and_the_parent_none_but_a_refusal() {
     let dir = scratch("log", &[("a.lsc", FAILS), ("b.lsc", FAILS)]);
     // lsc makes each log's folder, mode 0700, as it must be for a named
-    // log (compiler/lsc2/diag_log.lsc, `diagPrivateDir`).
+    // log (compiler/lsc/diag_log.lsc, `diagPrivateDir`).
     let alone = dir.join("alone/log.jsonl");
     lsc_logged(&dir, &alone, &["check", "a.lsc"]);
     lsc_logged(&dir, &alone, &["check", "b.lsc"]);
@@ -323,7 +323,7 @@ fn neither_a_passing_batch_nor_help_resolves_a_logged_failure() {
 
 /// The test compiler copied to `<dir>/bin/lsc`, so that it starts as
 /// `lsc`, the name it ships under, behind the front door
-/// (compiler/lsc2/front.lsc), where a stand-aside is the user's error.
+/// (compiler/lsc/front.lsc), where a stand-aside is the user's error.
 fn as_lsc(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();

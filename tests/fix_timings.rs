@@ -1,5 +1,5 @@
 //! `LSC_FIX_TIMINGS=on` makes `lsc fix` say on stderr how long each pass of
-//! a program's fix took (compiler/lsc2/fix_sources.lsc, `fxTimed`), so the
+//! a program's fix took (compiler/lsc/fix_sources.lsc, `fxTimed`), so the
 //! next slow fix can be split in one run. A no-op `lsc fix` of
 //! a large tool program took 122 s on a PR build host: 6 s to load,
 //! 17 s for the per-file imports, 17 s and 15 s for its two links, 26 s and
@@ -7,7 +7,7 @@
 //! variable it says nothing more; any value but `on` is refused before a
 //! source is read, as `LSC_FIX_LOG`'s is. Each pass's lines name the pass:
 //! `root`, `module <path>` for a module the root does not reach, or `lone
-//! file` for a file fixed alone (compiler/lsc2/fix.lsc, `fxRunLone`); each
+//! file` for a file fixed alone (compiler/lsc/fix.lsc, `fxRunLone`); each
 //! pass that ends with its fix also says its checks of a whole program
 //! (`<label>: pass: checks: <n>`).
 
@@ -240,7 +240,7 @@ fn lsc_fix_prod_says_each_passs_checks() {
 
 /// A file fixed alone (it imports nothing and has no test blocks) has no
 /// program passes; its own pass says its time and its checks, labelled
-/// `lone file` (compiler/lsc2/fix.lsc, `fxRunLone`).
+/// `lone file` (compiler/lsc/fix.lsc, `fxRunLone`).
 #[test]
 fn lsc_fix_times_a_lone_file() {
     let dir = workspace("lone");
@@ -288,7 +288,7 @@ fn lsc_fix_prod_times_a_lone_files_second_pass() {
 }
 
 /// A pass that ends with an error says no checks line, as a program's
-/// passes say it only at a fix they return (compiler/lsc2/fix.lsc,
+/// passes say it only at a fix they return (compiler/lsc/fix.lsc,
 /// `fxRunLone`; fix_sources.lsc, `fxSayChecks`); its time line still prints.
 #[test]
 fn lsc_fix_says_no_checks_for_a_lone_pass_that_fails() {

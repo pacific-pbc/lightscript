@@ -11,7 +11,7 @@ From the service-handle counting fix.
 1. What changed. lsc2 counts a service's handle as it counts a task's.
    When the last place that holds it goes, the service's queue closes,
    its runner answers what is queued and ends, and its state is freed
-   with what its fields hold (compiler/lsc2/lower_services.lsc). Before,
+   with what its fields hold (compiler/lsc/lower_services.lsc). Before,
    each instance, its runner and its state lived to the program's end,
    about 17 KiB for each service made.
 2. What they see. A program that makes services as it runs, such as one

@@ -1,6 +1,6 @@
 //! A module in a folder of a lib/ package (lib/sqlite/api) resolves a bare
 //! import to its package's own module (lib/sqlite/value) or to lib/'s
-//! (lib/json), and refuses one both hold (compiler/lsc2/modules.lsc,
+//! (lib/json), and refuses one both hold (compiler/lsc/modules.lsc,
 //! `nestedLibImport` in loadPackagesWith, and link's `importTarget`). The
 //! carried library takes the own-package case in every build of
 //! lsc/sqlite; these run all three over a fixture given as

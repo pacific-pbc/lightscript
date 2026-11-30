@@ -48,5 +48,5 @@ to its share of the cores (at least 1, so within the cores in all), and `--jobs`
 Not loud: ☑️ the limit is an environment setting of the run, not anything
 a program's source says, so no compile error can catch it; the tests and
 checks run as before, only how many at a time changes, and a caller's own
-`LSC_CPU_WORKERS` sets the worker share back. compiler/lsc2/tester.test.lsc,
+`LSC_CPU_WORKERS` sets the worker share back. compiler/lsc/tester.test.lsc,
 "LSC_JOBS", holds it.

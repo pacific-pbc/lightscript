@@ -1,7 +1,7 @@
 //! Fast start: a hit of `lsc2 run`
 //! whose manifest finds each file and folder of the load as it was runs the
 //! kept program without loading, parsing or hashing its sources
-//! (compiler/lsc2/run_manifest.lsc). `LSC_RUN_CACHE_LOG=2` says what the
+//! (compiler/lsc/run_manifest.lsc). `LSC_RUN_CACHE_LOG=2` says what the
 //! manifest did. Each change that can change the build is a miss, never a
 //! stale hit. Each step changes only what it names: every file starts an
 //! hour old, and a step gives that age only to the file it writes and the

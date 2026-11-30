@@ -5,7 +5,7 @@
 > names are the Rust lsc's files as they were at 46bff09fc4, the last commit
 > before that deletion, readable with `git show 46bff09fc4:<path>`. The
 > decisions about runtime/ still hold; lsc2 now reads, checks and links the
-> units itself: compiler/lsc2/units_read.lsc, unit_typing.lsc and
+> units itself: compiler/lsc/units_read.lsc, unit_typing.lsc and
 > runtime_check.lsc (`lsc2 --check-unit`), units.lsc and embedded_units.lsc.
 
 It was ruled on Oct 11 2026: LightScript uses no C anywhere and no Rust escape.
@@ -520,7 +520,7 @@ its generated `runtime-tasks-macos.ll`, `runtime-tasks-linux.ll` and
       register, so the TPIDRRO_EL0 or TPIDR_EL1 read would first move the
       checked entry's first argument out of x0. A unit form for a read in
       place, which lsc2's checked entries already make
-      (compiler/lsc2/stacks.lsc), would let the unit define it.
+      (compiler/lsc/stacks.lsc), would let the unit define it.
 6. The C library calls that stay are in the next section. The arena's
    `mmap` and `getrlimit` are `lsc_sys_mmap` and `lsc_sys_getrlimit` now.
 7. A program runs with the threads that start. The C, and
@@ -1334,7 +1334,7 @@ one `openat2` first, the walk where it fails), and names the last
 component relative to that descriptor. So a directory swapped for a link
 after the check is never followed (`the_walk_refuses_a_directory_swapped_for_a_link`), and `fs.removeTree`
 needs no /proc re-check. The error texts and path constants are globals
-that compiler/lsc2/lower_io.lsc defines (`ioTexts`, `ioBytes`) and the unit reads with
+that compiler/lsc/lower_io.lsc defines (`ioTexts`, `ioBytes`) and the unit reads with
 `rt.external`. The second part is the host resolver,
 `runtime/resolver.lsc`, a unit of its own after `io`: in
 one unit with io.lsc it added 759 M instructions to `lsc ir`, against

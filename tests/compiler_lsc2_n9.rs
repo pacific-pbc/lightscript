@@ -1,5 +1,5 @@
 //! Stage 2's whole language (N9): lsc2's typed path, which
-//! lowers what N7's checker types (`compiler/lsc2/instances.lsc`,
+//! lowers what N7's checker types (`compiler/lsc/instances.lsc`,
 //! `lower_typed.lsc`, `lower_strings.lsc`, `lower_lists.lsc`,
 //! `lower_list_methods.lsc`, `lower_list_reshape.lsc`,
 //! `lower_maps.lsc`, `lower_equality.lsc`, `lower_floats.lsc`,
@@ -1265,7 +1265,7 @@ fn the_compiles_shards_take_each_program_once() {
 /// this machine and the program prints its expected lines: with `--target
 /// arm64-macos` on arm64 macOS, which the other tests here only compile
 /// for, and with lsc2's default target on x86_64 Linux. Until
-/// compiler/lsc2/lower_bytes.lsc lowered the builtins (`base64Text`,
+/// compiler/lsc/lower_bytes.lsc lowered the builtins (`base64Text`,
 /// `fromBase64`), lsc2 refused such a program, and no test ran one. On
 /// another machine the test says it skips.
 #[test]
@@ -1296,7 +1296,7 @@ fn lsc2_builds_and_runs_a_base64_builtins_program() {
 }
 
 /// A program that starts no task runs `main` on the scheduler's
-/// stack segments on arm64 macOS as on Linux (compiler/lsc2/units.lsc,
+/// stack segments on arm64 macOS as on Linux (compiler/lsc/units.lsc,
 /// `schedulesEveryProgram`). Before, its `main` ran on the operating
 /// system's stack on a Mac, and a recursion past `ulimit -s` died by
 /// SIGSEGV with no line: lib/jsonpath's 600-deep jq `down` under the
@@ -1361,7 +1361,7 @@ fn lsc2_runs_main_on_stack_segments_on_this_machine() {
 
 /// `value ?: fallback` whose value is never null while the whole is a union
 /// (`x ?: null` of a plain String is `String | null`). Until
-/// `lowerCoalesce` (compiler/lsc2/lower_typed.lsc) fitted such a value to
+/// `lowerCoalesce` (compiler/lsc/lower_typed.lsc) fitted such a value to
 /// the whole's type, the program died with SIGSEGV or read null
 /// (a downstream project's report, Nov 13 2026: a model
 /// router test under lsc 84ed5e0b; also d47c1fca, 38c57d9a and
@@ -1454,7 +1454,7 @@ fn lsc2_reports_an_error_in_a_module_as_lsc_does() {
 /// yet (here an `int128` made a float, as tests/compiler_lsc2_n5.rs's
 /// `what_lsc2_cannot_lower_is_refused` has it): lsc2 refuses it at the
 /// module's file, line and column, in lsc's `<file>:<line>:<col>: error:`
-/// shape, both bare and as `lsc2 build --dev` (compiler/lsc2/main.lsc,
+/// shape, both bare and as `lsc2 build --dev` (compiler/lsc/main.lsc,
 /// `builtOrRefused`), and writes no file. N5's path builds no
 /// program of modules.
 #[test]
@@ -1532,7 +1532,7 @@ fn lsc2_builds_fs_open_in_a_program_of_modules() {
 /// `x is named.Name` in `isName<T>` looks inside it and prints `true`.
 /// The program's own file writes no `as` and names no
 /// built-in interface, but the module joins the one linked program, so
-/// `castsWithAs` (compiler/lsc2/types.lsc) reads its `as Text`, the check
+/// `castsWithAs` (compiler/lsc/types.lsc) reads its `as Text`, the check
 /// marks the look inside, and the code generator does not refuse it
 /// (lower_interfaces.lsc, `unflaggedInside`). A package given with `--dep`
 /// is linked the same way.
@@ -1719,7 +1719,7 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
     assert!(said.contains(refusal), "split fold: {said}");
     // Nor does a closure made in a generator's body, whose bindings keep
     // their references (lower_frees.lsc, `frees`), so an environment made
-    // there would stay (compiler/lsc2/bind.lsc, `bind`).
+    // there would stay (compiler/lsc/bind.lsc, `bind`).
     let source = directory.join("generator.lsc");
     std::fs::write(
         &source,
@@ -1828,7 +1828,7 @@ fn lsc2_finds_the_runtime_above_the_current_directory() {
 }
 
 /// `--timings` prints one line per phase on stderr, as `lsc build
-/// --timings` does (`lsc timing: <phase> <ms> ms`, compiler/lsc2/timings.lsc),
+/// --timings` does (`lsc timing: <phase> <ms> ms`, compiler/lsc/timings.lsc),
 /// in the order the phases run, and changes no byte of the executable.
 /// Without it, a build prints nothing. Given twice, it is refused.
 #[test]
@@ -1879,7 +1879,7 @@ fn lsc2_timings_print_each_phase_and_change_nothing() {
 
 /// Lowering in jobs gives the serial walk's executable however the jobs
 /// split the functions: one job (`--lower-jobs 1`, the serial walk), a job
-/// per function (0), two, 128, and the default (compiler/lsc2/lower_jobs.lsc;
+/// per function (0), two, 128, and the default (compiler/lsc/lower_jobs.lsc;
 /// the parallel lower-and-encode design). The
 /// programs make the functions whose merge has the most to renumber:
 /// generators with their drops, closures, task runs, `==`, interface
@@ -1940,7 +1940,7 @@ fn lsc2_lower_jobs_change_nothing() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid job count `-1`"), "{refused:?}");
 }
 
-/// arm64's encoding in parts (compiler/lsc2/main.lsc, `arm64InParts`) gives
+/// arm64's encoding in parts (compiler/lsc/main.lsc, `arm64InParts`) gives
 /// the serial walk's executable, for Linux and macOS, however the jobs
 /// split the functions, as `lsc2_lower_jobs_change_nothing` checks for
 /// x86_64. N12's arm64 arms check lsc2 itself, at the default. Two of the
@@ -2088,7 +2088,7 @@ const FREE_METHOD: &str = "fn compare(a: int, b: int) -> int:\n  42\n\nfn equals
 /// no `int128` to a float yet and refuses the program at that conversion,
 /// so N5's path goes on. The test builds it with `lsc build --target
 /// wasm32`, the one target that still takes N5's path, since its `main`
-/// is never scheduled (compiler/lsc2/driver.lsc, `wasmTarget`): for Linux
+/// is never scheduled (compiler/lsc/driver.lsc, `wasmTarget`): for Linux
 /// and arm64 macOS, where every build is scheduled, lsc2 refuses it with
 /// the typed path's error instead
 /// (`lsc2_takes_no_n5_path_for_any_native_target`). (No build reaches
@@ -2124,7 +2124,7 @@ fn lsc2_refuses_a_builtin_method_on_n5s_path() {
 
 /// A `==` on a type of which no value can open a frame on the work stack
 /// is `eq.T`'s call alone, with no work record and no `lsc_eq_finish`
-/// (compiler/lsc2/lower_equality.lsc, fast path 3): on a struct of
+/// (compiler/lsc/lower_equality.lsc, fast path 3): on a struct of
 /// scalars, a `List<int>` and a struct with a `List<int>` field, the
 /// runtime calls that `lsc2 --lower` lists hold neither `lsc_eq_push` nor
 /// `lsc_eq_finish`, and it zeroes no work record. A `==` on a
@@ -2210,7 +2210,7 @@ fn lsc2_copies_an_absent_optional_mem_in_a_closure_of_a_program_that_does_not_sp
 /// any other field that `print` shows the typed path refuses, as `--lower`
 /// says, so `-o` writes no program that would leave its line out. The
 /// function that writes the fields is lsc2's own, with no node, so the
-/// refusal names the file alone, `<file>: error:` (compiler/lsc2/main.lsc,
+/// refusal names the file alone, `<file>: error:` (compiler/lsc/main.lsc,
 /// `builtOrRefused`).
 #[test]
 fn lsc2_refuses_a_main_error_field_it_cannot_write_yet() {
@@ -2246,7 +2246,7 @@ fn lsc2_refuses_a_main_error_field_it_cannot_write_yet() {
 }
 
 /// Every Linux and arm64 macOS program runs `main` on the scheduler's
-/// stack segments (compiler/lsc2/units.lsc, `schedulesEveryProgram`;
+/// stack segments (compiler/lsc/units.lsc, `schedulesEveryProgram`;
 /// macOS too), which this checks with no QEMU and no Mac:
 /// `--lower --target` of a program that starts no task lists the
 /// scheduler's start among the runtime calls its code makes for
@@ -2275,7 +2275,7 @@ fn lsc2_schedules_every_program_for_each_target() {
 }
 
 /// N5's path has no scheduler, so lsc2 never takes it for Linux or arm64
-/// macOS, where every program is scheduled (compiler/lsc2/main.lsc,
+/// macOS, where every program is scheduled (compiler/lsc/main.lsc,
 /// `compile`; macOS too): a program whose typed path has
 /// no code yet, here an `int128` to a float, is refused for each with the
 /// typed path's error at its place, and writes no file, rather than
@@ -2325,11 +2325,11 @@ fn before_trace(stderr: &str) -> &str {
 /// The other way to N5's path, where N7's checker stands aside: a Linux
 /// build of a program with a changing method on a field of a binding that a
 /// test narrowed from a union holding an error family, which the checker
-/// stands aside at (compiler/lsc2/typer.lsc, `placeReceiver`;
+/// stands aside at (compiler/lsc/typer.lsc, `placeReceiver`;
 /// `lsc2_stands_aside_at_changes_through_a_family_narrowed_binding`), stops
 /// at that aside, with lsc2's `stands aside` line and no N5
 /// message, and writes no file; a build that went on to N5's path would end
-/// in N5's refusal instead (compiler/lsc2/main.lsc, `compile`). No
+/// in N5's refusal instead (compiler/lsc/main.lsc, `compile`). No
 /// program of tests/programs makes the checker stand aside since it checks
 /// a struct test of a type parameter, and `build.get`, this test's
 /// source until lsc2 checked it, no longer does. Where lsc2 builds
@@ -2361,7 +2361,7 @@ fn lsc2_stands_aside_with_no_n5_path_for_linux() {
 /// lsc2 compiles `source` to `out` for `target` with `--scheduled`: the
 /// tasks unit's scheduler runs `main` as its first task, after the
 /// runtime's start, and the program's functions check their stack
-/// (compiler/lsc2/units.lsc, `linkWithUnits`). It takes the program's
+/// (compiler/lsc/units.lsc, `linkWithUnits`). It takes the program's
 /// `// build:` flags after `--scheduled`, as lsc2 takes them.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn lsc2_build_scheduled(target: &str, source: &Path, out: &Path) {
@@ -2480,7 +2480,7 @@ fn lsc2_checks_and_builds_registered_cleanups() {
 }
 
 /// lsc2's checked entries test the stack in place
-/// (compiler/lsc2/stacks.lsc, `codegen.StackCheck`), where the Rust lsc's
+/// (compiler/lsc/stacks.lsc, `codegen.StackCheck`), where the Rust lsc's
 /// call the tasks unit's `lsc.tasks.stack_fits`, so they read a worker's
 /// stack limit at an offset of their own, stacks.lsc's `workerLimit`. It is
 /// the offset that runtime/tasks.lsc's list of layouts gives a worker's
@@ -2488,12 +2488,12 @@ fn lsc2_checks_and_builds_registered_cleanups() {
 #[test]
 fn lsc2_checked_entries_read_the_stack_limit_where_the_tasks_unit_keeps_it() {
     let read = |path: &str| std::fs::read_to_string(root().join(path)).unwrap();
-    let stacks = read("compiler/lsc2/stacks.lsc");
+    let stacks = read("compiler/lsc/stacks.lsc");
     let ours: u64 = stacks
         .split_once("fn workerLimit() -> int:\n")
         .and_then(|(_, rest)| rest.lines().next())
         .and_then(|line| line.trim().parse().ok())
-        .expect("compiler/lsc2/stacks.lsc's `workerLimit` returns a number on its next line");
+        .expect("compiler/lsc/stacks.lsc's `workerLimit` returns a number on its next line");
     let tasks = read("runtime/tasks.lsc");
     let layouts = tasks
         .lines()
@@ -2514,7 +2514,7 @@ fn lsc2_checked_entries_read_the_stack_limit_where_the_tasks_unit_keeps_it() {
     assert_eq!(
         reserve(&stacks, "fn stackReserve() -> int:\n"),
         reserve(&tasks, "fn stackReserve() -> uint64:\n"),
-        "compiler/lsc2/stacks.lsc's and runtime/tasks.lsc's `stackReserve`"
+        "compiler/lsc/stacks.lsc's and runtime/tasks.lsc's `stackReserve`"
     );
     assert!(reserve(&stacks, "fn stackReserve() -> int:\n").is_some(), "stacks.lsc's `stackReserve`");
     for (what, text) in [
@@ -2528,7 +2528,7 @@ fn lsc2_checked_entries_read_the_stack_limit_where_the_tasks_unit_keeps_it() {
 /// Where a function whose address is taken runs, as the review of
 /// the stack-bounds-through-addresses design
 /// found it. A call through an address adds nothing to a checked
-/// entry's bound (compiler/lsc2/stacks.lsc), so a function that runs in
+/// entry's bound (compiler/lsc/stacks.lsc), so a function that runs in
 /// place on a task's segment needs an entry of its own.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Runs {
@@ -2567,16 +2567,16 @@ use Runs::*;
 const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     // lsc2's own unit's routed print and log writes: a
     // line's wait and a log's bytes on an I/O thread (`lsc_system_call`).
-    ("compiler/lsc2/lower_io.lsc", "bytesWaitWork", OffSegment),
-    ("compiler/lsc2/lower_io.lsc", "capDrop", Entry),
-    ("compiler/lsc2/lower_io.lsc", "lineWaitWork", OffSegment),
+    ("compiler/lsc/lower_io.lsc", "bytesWaitWork", OffSegment),
+    ("compiler/lsc/lower_io.lsc", "capDrop", Entry),
+    ("compiler/lsc/lower_io.lsc", "lineWaitWork", OffSegment),
     // Scrub-on-write's writers, which the scrub's choke point, release and
     // fatal path call (runtime/scrub.lsc; the scrub design):
     // lsc2's own unit's in a program with no tasks; the print unit's on an
     // I/O thread, a system stack or a thread of the runtime's own (a
     // line's wait, `main`'s report through `lsc_main_error`, a stop, the
     // scheduler's lines).
-    ("compiler/lsc2/lower_io.lsc", "writeCode", OffSegment),
+    ("compiler/lsc/lower_io.lsc", "writeCode", OffSegment),
     // The SHA-256 kill switch's read on arm64 macOS (`switchValue`):
     // `getenv` is only tested for null (a scheduled program's is the weak
     // null function), then called directly, as linux.lsc's is.
@@ -2847,7 +2847,7 @@ const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     ("runtime/watch.lsc", "watchDrop", Entry),
 ];
 
-/// Each `codegen.FuncAddr` of compiler/lsc2, by file and the text of its
+/// Each `codegen.FuncAddr` of compiler/lsc, by file and the text of its
 /// callee, and where the function runs.
 const LSC2_ADDRESSES: &[(&str, &str, Runs)] = &[
     // The heap's stop (`stopSiteOps`) takes the addresses of the
@@ -2954,11 +2954,11 @@ const DROPS_PASSED: &[(&str, &str, &str, &str)] = &[
 const DROP_TAKERS: &[&str] =
     &["rt.alloc", "rt.tryAlloc", "taskAllocate", "stackAllocate", "stackAllocateRange"];
 
-/// The runtime unit of runtime/ file `file`, as compiler/lsc2/units.lsc's
+/// The runtime unit of runtime/ file `file`, as compiler/lsc/units.lsc's
 /// `unitPaths` makes them, or lsc2's own for lower_io.lsc; a file of no
 /// unit lsc2 links is a unit of its own.
 fn unit_of(file: &str) -> String {
-    if file == "compiler/lsc2/lower_io.lsc" {
+    if file == "compiler/lsc/lower_io.lsc" {
         return "lsc2".to_string();
     }
     let stem = file.trim_start_matches("runtime/").trim_end_matches(".lsc");
@@ -2974,7 +2974,7 @@ fn unit_of(file: &str) -> String {
 /// The files of `unit`, as `unit_of` names them.
 fn unit_files(unit: &str) -> Vec<String> {
     match unit {
-        "lsc2" => vec!["compiler/lsc2/lower_io.lsc".to_string()],
+        "lsc2" => vec!["compiler/lsc/lower_io.lsc".to_string()],
         "strings" => ["strings", "numbers", "unicode-tables"].map(|f| format!("runtime/{f}.lsc")).to_vec(),
         "system" => ["linux", "darwin"].map(|f| format!("runtime/{f}.lsc")).to_vec(),
         "core" => {
@@ -3001,10 +3001,10 @@ fn lsc_files(directory: &str) -> Vec<String> {
 
 /// stacks.lsc's `checkedCallbacks`: each unit and function name.
 fn checked_callbacks() -> Vec<(String, String)> {
-    let stacks = std::fs::read_to_string(root().join("compiler/lsc2/stacks.lsc")).unwrap();
+    let stacks = std::fs::read_to_string(root().join("compiler/lsc/stacks.lsc")).unwrap();
     let (_, body) = stacks
         .split_once("fn checkedCallbacks() -> List<UnitFunction>:\n")
-        .expect("compiler/lsc2/stacks.lsc has `checkedCallbacks`");
+        .expect("compiler/lsc/stacks.lsc has `checkedCallbacks`");
     let listed: Vec<(String, String)> = body
         .lines()
         .take_while(|line| line.starts_with("  "))
@@ -3015,7 +3015,7 @@ fn checked_callbacks() -> Vec<(String, String)> {
             Some((unit.to_string(), name.to_string()))
         })
         .collect();
-    assert!(!listed.is_empty(), "compiler/lsc2/stacks.lsc's `checkedCallbacks` lists nothing");
+    assert!(!listed.is_empty(), "compiler/lsc/stacks.lsc's `checkedCallbacks` lists nothing");
     listed
 }
 
@@ -3103,7 +3103,7 @@ fn defined_params(unit: &str, name: &str) -> Option<usize> {
 }
 
 /// The stack-bounds-through-addresses design: every function that runtime/ and lsc2's own unit take the address
-/// of with `rt.function(X)`, and every `codegen.FuncAddr` of compiler/lsc2,
+/// of with `rt.function(X)`, and every `codegen.FuncAddr` of compiler/lsc,
 /// is listed with where it runs, so a new one fails here until someone says
 /// where it runs; and each that runs in place on a task's segment is on
 /// stacks.lsc's `checkedCallbacks`, so it checks its own bound.
@@ -3112,7 +3112,7 @@ fn lsc2_lists_every_address_taken_function_with_where_it_runs() {
     let callbacks = checked_callbacks();
     let mut found: Vec<(String, String)> = Vec::new();
     let mut files = lsc_files("runtime");
-    files.extend(lsc_files("compiler/lsc2"));
+    files.extend(lsc_files("compiler/lsc"));
     for file in &files {
         let text = std::fs::read_to_string(root().join(file)).unwrap();
         for (_, args) in calls_in(&text, "rt.function") {
@@ -3130,13 +3130,13 @@ fn lsc2_lists_every_address_taken_function_with_where_it_runs() {
     let gone: Vec<_> = listed.iter().filter(|one| !found.contains(one)).collect();
     assert!(
         new.is_empty() && gone.is_empty(),
-        "add each new `rt.function(X)` to ADDRESS_TAKEN with where X runs, and a function that runs in place on a task's segment to compiler/lsc2/stacks.lsc's `checkedCallbacks`; drop each gone one\nnew: {new:?}\ngone: {gone:?}"
+        "add each new `rt.function(X)` to ADDRESS_TAKEN with where X runs, and a function that runs in place on a task's segment to compiler/lsc/stacks.lsc's `checkedCallbacks`; drop each gone one\nnew: {new:?}\ngone: {gone:?}"
     );
     for (file, name, runs) in ADDRESS_TAKEN {
         if *runs == Entry {
             assert!(
                 callbacks.iter().any(|(_, listed)| listed == name),
-                "{file}'s `{name}` runs in place with an entry, but compiler/lsc2/stacks.lsc's `checkedCallbacks` does not list it"
+                "{file}'s `{name}` runs in place with an entry, but compiler/lsc/stacks.lsc's `checkedCallbacks` does not list it"
             );
         }
         assert!(
@@ -3146,14 +3146,14 @@ fn lsc2_lists_every_address_taken_function_with_where_it_runs() {
     }
 
     let mut sites: Vec<(String, String)> = Vec::new();
-    for file in lsc_files("compiler/lsc2") {
+    for file in lsc_files("compiler/lsc") {
         let text = std::fs::read_to_string(root().join(&file)).unwrap();
         for (line, args) in calls_in(&text, "codegen.FuncAddr") {
             let callee = top_level_args(args)
                 .into_iter()
                 .find_map(|arg| arg.strip_prefix("callee:"))
                 .unwrap_or_else(|| panic!("{file}:{line}: a `codegen.FuncAddr` with no `callee:`"));
-            sites.push((file.trim_start_matches("compiler/lsc2/").to_string(), callee.trim().to_string()));
+            sites.push((file.trim_start_matches("compiler/lsc/").to_string(), callee.trim().to_string()));
         }
     }
     sites.sort();
@@ -3165,7 +3165,7 @@ fn lsc2_lists_every_address_taken_function_with_where_it_runs() {
     let gone: Vec<_> = known.iter().filter(|one| !sites.contains(one)).collect();
     assert!(
         new.is_empty() && gone.is_empty(),
-        "add each new `codegen.FuncAddr` of compiler/lsc2 to LSC2_ADDRESSES with where its callee runs; drop each gone one\nnew: {new:?}\ngone: {gone:?}"
+        "add each new `codegen.FuncAddr` of compiler/lsc to LSC2_ADDRESSES with where its callee runs; drop each gone one\nnew: {new:?}\ngone: {gone:?}"
     );
 }
 
@@ -3392,7 +3392,7 @@ fn method_only_lines(text: &str) -> Vec<(String, String)> {
 }
 
 /// `x?.m(args)` lowers, where `x` is not null, as the method call
-/// `x.m(args)` under the `?.` call's own node id (compiler/lsc2/
+/// `x.m(args)` under the `?.` call's own node id (compiler/lsc/
 /// lower_typed.lsc, `lowerOptionalCall`), so a check in the lowering that
 /// reads that node by id, or a scan of the tree for a unit's exports, finds
 /// an `optional-method-call` there. Six checks that took only a method
@@ -3411,8 +3411,8 @@ fn method_only_lines(text: &str) -> Vec<(String, String)> {
 #[test]
 fn lsc2_lowering_checks_of_method_calls_take_optional_calls() {
     let mut found: Vec<MethodOnlyLine> = Vec::new();
-    for file in lsc_files("compiler/lsc2") {
-        let name = file.trim_start_matches("compiler/lsc2/").to_string();
+    for file in lsc_files("compiler/lsc") {
+        let name = file.trim_start_matches("compiler/lsc/").to_string();
         if !name.starts_with("lower") && name != "units.lsc" {
             continue;
         }
@@ -3533,7 +3533,7 @@ fn lsc2_method_only_scan_finds_the_checks_that_missed_optional_calls() {
 fn lsc2_gives_every_drop_callback_an_entry() {
     let callbacks = checked_callbacks();
     let mut files = lsc_files("runtime");
-    files.push("compiler/lsc2/lower_io.lsc".to_string());
+    files.push("compiler/lsc/lower_io.lsc".to_string());
     let mut passed: Vec<(String, String, String)> = Vec::new();
     let mut seen = 0;
     for file in &files {
@@ -3551,7 +3551,7 @@ fn lsc2_gives_every_drop_callback_an_entry() {
                 {
                     assert!(
                         callbacks.contains(&(unit.clone(), name.to_string())),
-                        "{file}:{line}: the drop callback `{name}` is not on compiler/lsc2/stacks.lsc's `checkedCallbacks` for unit `{unit}`"
+                        "{file}:{line}: the drop callback `{name}` is not on compiler/lsc/stacks.lsc's `checkedCallbacks` for unit `{unit}`"
                     );
                     assert_eq!(
                         defined_params(&unit, name),
@@ -3579,7 +3579,7 @@ fn lsc2_gives_every_drop_callback_an_entry() {
     for (unit, name) in &callbacks {
         assert!(
             defined_params(unit, name).is_some(),
-            "compiler/lsc2/stacks.lsc's `checkedCallbacks` lists `{name}`, which unit `{unit}` ({:?}) does not define",
+            "compiler/lsc/stacks.lsc's `checkedCallbacks` lists `{name}`, which unit `{unit}` ({:?}) does not define",
             unit_files(unit)
         );
     }
@@ -3980,7 +3980,7 @@ mod on_x86_64_linux {
 
     /// lsc2 runs every program's `main` as the Rust lsc did, as the
     /// scheduler's first task on stack segments that grow, without
-    /// `--scheduled` (compiler/lsc2/units.lsc, `schedulesEveryProgram`).
+    /// `--scheduled` (compiler/lsc/units.lsc, `schedulesEveryProgram`).
     /// Under `ulimit -s 1024`, whose 1 MiB the 100,000 frames of `deep`
     /// would overrun on the operating system's stack, `deep` runs with the
     /// default stacks and with `--stack 256_mib`; and `too-deep`, 1,000,000
@@ -4022,7 +4022,7 @@ mod on_x86_64_linux {
     fn lsc2_runs_the_jsonpath_cases_on_stack_segments() {
         // The copy sits in a `tests` folder, as the original does, so the
         // hand-json check exempts its JSON literals the same way
-        // (compiler/lsc2/hand_json.lsc, `handJsonExemptPath`) wherever the
+        // (compiler/lsc/hand_json.lsc, `handJsonExemptPath`) wherever the
         // target folder is and whatever LSC_HAND_JSON says.
         let directory = scratch("jsonpath").join("tests");
         std::fs::create_dir_all(&directory).unwrap();
@@ -4050,7 +4050,7 @@ mod on_x86_64_linux {
     /// (runtime/tasks.lsc, `workerCount`) in an lsc2-built program as in
     /// the Rust lsc's. lsc2's own `getenv` read the environment only once
     /// the first task ran, after the scheduler had started a worker for
-    /// each CPU whatever the variable said (compiler/lsc2/units.lsc,
+    /// each CPU whatever the variable said (compiler/lsc/units.lsc,
     /// `planUnits`). Now lsc2's build writes the Rust lsc's build's line
     /// on stderr for a value that is not a count, and its log line for
     /// `LSC_CPU_WORKERS=1`.
@@ -4090,7 +4090,7 @@ mod on_x86_64_linux {
     /// text, as tests/node_net.rs's `a_refused_socket_call_names_the_os_error`
     /// expected of the Rust lsc's programs. lsc2's `net.connect` resolves
     /// the name through runtime/resolver.lsc's `lsc_getaddrinfo`, and
-    /// `ioTexts` (compiler/lsc2/lower_io.lsc) holds the OS errors' texts,
+    /// `ioTexts` (compiler/lsc/lower_io.lsc) holds the OS errors' texts,
     /// ECONNREFUSED's among them (when it had fewer, that text was empty). The
     /// connection by name is checked only for its start: where /etc/hosts
     /// gives `localhost` ::1 too and IPv6 is off, the error is the last
@@ -4545,7 +4545,7 @@ fn main[net, log]():
     /// takes and fails on in clang.
     /// `drops-string-lists-reuse.lsc`: a list of Strings dropped on one task
     /// gives its blocks back to the heap's lists past the thread's cache
-    /// (compiler/lsc2/heap.lsc, `dropBlocksOps`), so a task on another
+    /// (compiler/lsc/heap.lsc, `dropBlocksOps`), so a task on another
     /// thread reuses them. It lives here, not in tests/programs, because
     /// tests/compiler_lsc2_checked_runs.rs builds every program there with
     /// `--checked-heap` too, whose heap reuses blocks its own way and prints
@@ -5035,7 +5035,7 @@ fn main[net, log]():
     /// the freed blocks that lie side by side and cuts a block from them
     /// where neither a free list nor the budget's room gives one, and that
     /// no thread keeps freed blocks to itself under a budget below 16 MiB
-    /// (compiler/lsc2/heap.lsc, `reclaimOps`, `threadCachesFrom`). Its sums
+    /// (compiler/lsc/heap.lsc, `reclaimOps`, `threadCachesFrom`). Its sums
     /// say that no block overlaps another. Without the merge it stops at
     /// its first such block with the budget's line.
     #[test]
@@ -5046,7 +5046,7 @@ fn main[net, log]():
     /// `stopped-wait-family.lsc`'s tasks are stopped, by `within` and by
     /// `h.cancel()`, while they wait on another task's `int | Failure` and
     /// `int | IoError`, so its expected lines say that the stop check comes
-    /// before the wait's trace place (compiler/lsc2/lower.lsc,
+    /// before the wait's trace place (compiler/lsc/lower.lsc,
     /// `lowerNodeAs`) and the stopped call's zero value is never read. With
     /// the place first, its build crashed with SIGSEGV. Since the
     /// Rust lsc's fix, it is in `OWN` too.
@@ -5159,7 +5159,7 @@ fn main[net, log]():
     ///   whose result is a new String.
     ///
     /// So its expected lines say that the place each result fills releases
-    /// it (compiler/lsc2/lower_lists.lsc, `freshIn`) and that a service's
+    /// it (compiler/lsc/lower_lists.lsc, `freshIn`) and that a service's
     /// `?.` call is a request (lower_services.lsc, `isServiceCall`). Until
     /// Nov 13 2026 the program stopped in the cancel-after-a-wait loop with
     /// the budget's line (the lsc2 team's `--checked-heap` probes: 1 block
@@ -5183,7 +5183,7 @@ fn main[net, log]():
 
     /// `frees-optional-capabilities.lsc`'s loops run operations on optional
     /// capabilities, whose value, where the capability is present, is the
-    /// plain operation's (compiler/lsc2/lower_optional.lsc,
+    /// plain operation's (compiler/lsc/lower_optional.lsc,
     /// `lowerOptionalCapabilityCall`), under an 8 MiB budget: 200,000
     /// `random?.bytes(64)` draws, 20,000 `fs?.writeText` writes and 50,000
     /// `fs?.info` and `env?.get` lookups of a new argument, 10,000
@@ -5211,7 +5211,7 @@ fn main[net, log]():
 
     /// `optional-capability-debug-map.lsc`'s only form of a map is
     /// `log?.debug(m)`, so its expected lines say that the call links the
-    /// maps unit's exports that a map's form reads (compiler/lsc2/
+    /// maps unit's exports that a map's form reads (compiler/lsc/
     /// lower_show.lsc, `printsMap`). Until Nov 14 2026 lsc2 refused it:
     /// "found no label for the runtime export `lsc_map_used`".
     #[test]
@@ -5377,7 +5377,7 @@ fn main[net, log]():
 
     /// `stdio-streams.lsc` reads `stdio.input`, at its end, and writes
     /// `stdio.output` and `stdio.error`, each the Stream that the core
-    /// unit's `lsc_stdio_stream` gives (compiler/lsc2/lower_io.lsc,
+    /// unit's `lsc_stdio_stream` gives (compiler/lsc/lower_io.lsc,
     /// `stdioField`). It is not in `OWN`: for arm64 macOS, lsc2 cannot
     /// compile the core unit's runtime/streams.lsc yet (`` unknown function
     /// `eventDataAt` ``), so no program that holds a Stream builds there.
@@ -5396,7 +5396,7 @@ fn main[net, log]():
     /// A scheduled program's start opens /dev/null onto each of descriptors
     /// 0 to 2 that is closed at launch, before the signal pipe or an open of
     /// the program's can take its number, as the Rust lsc's `main` does
-    /// first (compiler/lsc2/heap.lsc, `startOps`, calls the io unit's
+    /// first (compiler/lsc/heap.lsc, `startOps`, calls the io unit's
     /// `lsc_stdio_fill`). With 0 and 2 closed, `stdio-streams.lsc` reads
     /// the end of input at once and its write to `stdio.error` succeeds, so
     /// it prints what it prints with stdin from /dev/null. It runs with no
@@ -5408,7 +5408,7 @@ fn main[net, log]():
 
     /// `frees-reshape.lsc`'s loops would pass a 64 MiB heap if stdlib
     /// S2-08's list methods, a map's `getOr` or `lookup` kept what they
-    /// make or read (compiler/lsc2/lower_list_reshape.lsc): a `fold`'s old
+    /// make or read (compiler/lsc/lower_list_reshape.lsc): a `fold`'s old
     /// totals, a new list's copies, a new receiver, a `zip`'s or a
     /// `concat`'s new other list, which lsc2 kept before, or a new `getOr`
     /// fallback. Its last lines say that the new lists' strings keep their
@@ -5420,7 +5420,7 @@ fn main[net, log]():
 
     /// `frees-flat-by.lsc`'s loops would pass a 64 MiB heap if the
     /// `flatMap`, `flatten`, `minBy` or `maxBy` kept what they make
-    /// or read (compiler/lsc2/lower_list_reshape.lsc): the closure's lists,
+    /// or read (compiler/lsc/lower_list_reshape.lsc): the closure's lists,
     /// a new receiver, a losing key or the best one. The keys are tuples of
     /// new Strings nested four deep, whose release after the scan once read
     /// a garbage address. Its last lines say that
@@ -5523,6 +5523,18 @@ fn main[net, log]():
         prints_its_lines_within("frees-map-keys", 16_384);
     }
 
+    /// `frees-map-copies.lsc`'s `remove`, `reserve` and put loops would
+    /// each pass a 16 MiB heap on its own if the copy that the runtime
+    /// makes of a shared map kept the maps unit's drop callback rather than
+    /// the map's own drops (runtime/maps.lsc, `writable`), which lsc2 no
+    /// longer stores after each of them. Its set `add` loop stays within
+    /// the heap either way, and keeps that path's copies freed. lsc2 builds it for this machine only, so `OWN` does not
+    /// list it, as `frees-map-keys.lsc`.
+    #[test]
+    fn lsc2_map_copies_release() {
+        prints_its_lines_within("frees-map-copies", 16_384);
+    }
+
     /// `frees-sets.lsc`'s loops would pass a 16 MiB heap if a set's `add`,
     /// `remove`, `has`, `Set(xs)`, `union`, `intersection`, `difference`,
     /// `toList`, a list's `unique`, a set in a struct or a set that a map's
@@ -5595,7 +5607,7 @@ fn main[net, log]():
     }
 
     /// `optional-calls-like-methods.lsc` calls methods only through `?.`,
-    /// whose method call has the `?.` node's id (compiler/lsc2/
+    /// whose method call has the `?.` node's id (compiler/lsc/
     /// lower_typed.lsc, `lowerOptionalCall`): 200,000 passes of a map's
     /// `getOr` with a new fallback channel, under an 8 MiB budget, then a
     /// channel's `tryReceive`, `trySend` and timed `receive`, a list's
@@ -5695,7 +5707,7 @@ fn main[net, log]():
     /// and up to four I/O threads, each started when work needs it
     /// (runtime/tasks.lsc, `startWanted`), each with an 8 MiB stack
     /// (runtime/linux.lsc, `threadStackBytes`). It runs every lsc2
-    /// program's `main` (compiler/lsc2/units.lsc, `schedulesEveryProgram`).
+    /// program's `main` (compiler/lsc/units.lsc, `schedulesEveryProgram`).
     const SCHEDULER_THREADS_KIB: u32 = 5 * 8_192;
 
     /// `name`.lsc, built by lsc2, prints its expected lines in an address

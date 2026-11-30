@@ -54,5 +54,5 @@ and on macOS any time the signal is still pending on that thread.
 
 Not loud: ☑️ whether a signal lands before main's exit is a matter of
 timing at run time, which no compile error can see, and a program that
-caught the signal had already been asked to end (the flake check, Nov 21
+caught the signal had already been asked to end (a CI flake, Nov 21
 2026, the maintainers' call).

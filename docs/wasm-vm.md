@@ -126,9 +126,9 @@ r = wasm.invoke(mut store, main.address, [], 1_000_000)  // args as slots, then 
    allocator get it.
 7. Natively only, for now. On node and in a browser the runtime has no
    reference counts: each write to a Bytes builds a new buffer of the
-   whole thing (compiler/lsc2/carried/jsgen-runtime-bytes.js,
+   whole thing (compiler/lsc/carried/jsgen-runtime-bytes.js,
    `$bytesWrite`), and binding a List from a field copies it
-   (compiler/lsc2/js_gen.lsc). The VM binds lists a module can make
+   (compiler/lsc/js_gen.lsc). The VM binds lists a module can make
    large (its code, tables, segments and type lists) on paths that fuel
    and the validation budget can't price one by one, so on a JS target
    `validate` and `instantiate` refuse with a message that says so

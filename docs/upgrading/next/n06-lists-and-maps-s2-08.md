@@ -13,7 +13,7 @@ pr: lsc/stdlib-collections-more
 2. What they see. The list of a List's or a Map's methods under "unknown
    method" names them. Beside a function of yours of one of those names
    that takes the receiver, a method call of the name is an error, and
-   `lsc migrate` writes the plain call (N4).
+   lsc-89a37e35's `lsc migrate` writes the plain call (N4).
 3. Who it hits. No consumer calls one of these names with method syntax
    on a List or a Map: so found a scan of project F, project P, project Q
    and project N at the commits above, and of the CI host's copies of

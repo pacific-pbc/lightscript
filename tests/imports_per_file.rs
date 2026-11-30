@@ -547,7 +547,7 @@ fn a_name_that_files_import_from_different_modules_is_left_to_the_writer() {
         &format!("{error}the language reference on this error: `lsc doc modules`; all topics: `lsc doc`\n"),
     );
     // `lsc fix` can't choose here, so the check names no `lsc fix` command
-    // above the error (compiler/lsc2/tool_output.lsc, `fixRepairsHelp`).
+    // above the error (compiler/lsc/tool_output.lsc, `fixRepairsHelp`).
     let check = lsc(&dir, &["check", "--dev", "src"]);
     assert!(text(&check.stderr).starts_with("src/c.lsc:2:3: error: "), "{}", text(&check.stderr));
     for args in [&["fix", "--check", "src"][..], &["fix", "src"]] {

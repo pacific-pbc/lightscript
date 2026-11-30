@@ -30,5 +30,5 @@ pr: 35259
 4. Why. `pub` was one level: the mark that lets a sibling module see an
    item also let every other package see it.
 5. Way back. The switch `lightscript/package-visibility`: a change that
-   makes `packageVisibilityOn()` (compiler/lsc2/package_visibility.lsc)
+   makes `packageVisibilityOn()` (compiler/lsc/package_visibility.lsc)
    false reads `pub(package)` as `pub`. The marks written stay valid.

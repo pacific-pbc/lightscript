@@ -17,7 +17,7 @@ on the 256-CPU hosts with 256 workers each (Nov 24 2026).
    are fewer. `LSC_CPU_WORKERS` still sets the count, over every cap.
 2. What they see. On a host with more than 64 CPUs, or under a host reservation with
    fewer jobs than CPUs, a program runs on fewer workers. On the 256-CPU
-   CI hosts lsc building compiler/lsc2 after an edit took the same
+   CI hosts lsc building compiler/lsc after an edit took the same
    time at 64 as at 256, with about a third less CPU; a large application's build after
    an edit took up to about 16% longer there in two of three rounds,
    and no longer on a quieter host (per-run data was kept). `LSC_CPU_WORKERS_LOG=1`'s line ends with

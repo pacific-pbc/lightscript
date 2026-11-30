@@ -192,7 +192,7 @@ fn a_passing_builds_skip_of_several_lines_shows_whole() {
 }
 
 /// Each local and parameter of the functions a test build writes (its
-/// helpers and its `main`, compiler/lsc2/test_blocks.lsc) is also a name
+/// helpers and its `main`, compiler/lsc/test_blocks.lsc) is also a name
 /// the test file imports: the build still checks and runs, passing, failing
 /// and skipping as it does without them. A helper's local `shown` once
 /// met an import of `shown` and the build refused it. `args`, a
@@ -597,7 +597,7 @@ fn node_runs_the_same_tests_with_the_same_blocks() {
 
 /// A test program's `# lsc runs:` line (or `// lsc runs:`) names a program
 /// it starts with `lsc run`: lsc test builds and keeps that program in the
-/// run cache before the test's clock starts (compiler/lsc2/tester.lsc,
+/// run cache before the test's clock starts (compiler/lsc/tester.lsc,
 /// `prebuildTools`, with run.lsc's `LSC_RUN_BUILD_ONLY`) and starts
 /// nothing of it, so a later `lsc run` of it is a hit. A named program
 /// that doesn't build fails the test by name, before it runs. Harm:
@@ -650,7 +650,7 @@ fn a_test_programs_declared_lsc_run_is_built_before_its_clock() {
     assert!(said.contains("tools/broken.lsc"), "{said}");
 }
 
-/// `LSC_RUN_BUILD_ONLY=1 lsc run` builds and starts nothing (compiler/lsc2/
+/// `LSC_RUN_BUILD_ONLY=1 lsc run` builds and starts nothing (compiler/lsc/
 /// run.lsc, `runBuildOnly`): on a miss, which keeps the program; on a hit;
 /// and with the run cache off, which keeps nothing. Each exits 0, and the
 /// program's marker never appears.
@@ -689,7 +689,7 @@ fn lsc_run_build_only_starts_nothing() {
 }
 
 /// A test program that starts `lsc run` (a list that opens
-/// `["run", <program>, "--"`, compiler/lsc2/tester.lsc `startsLscRun`) and
+/// `["run", <program>, "--"`, compiler/lsc/tester.lsc `startsLscRun`) and
 /// names no program on a `# lsc runs:` line gets one warning line from lsc
 /// test, and passes as before; one that names its program gets none, and
 /// so does one that writes `# lsc runs: -` (it runs only programs it

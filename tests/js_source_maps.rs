@@ -945,7 +945,7 @@ for (const line of {queries:?}) {{
 }
 
 /// A library whose code calls `json.encode<T>` and `json.decode<T>`, so the
-/// linker writes their codecs (compiler/lsc2/json_codec.lsc): a struct of
+/// linker writes their codecs (compiler/lsc/json_codec.lsc): a struct of
 /// ints, a list and a nullable field, and a union, whose decoder tries each
 /// member.
 const CODECS: &str = "import lsc/json

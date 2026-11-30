@@ -80,7 +80,7 @@ fn refuses(dir: &Path, args: &[&str], expected: &str) {
 }
 
 /// The most a `page.events` read gives at once (`$pageStreamPiece`,
-/// compiler/lsc2/carried/jsgen-runtime-dom.js).
+/// compiler/lsc/carried/jsgen-runtime-dom.js).
 const STREAM_PIECE: usize = 65536;
 
 /// The host app's Content Security Policy as a script page gets it (tests/dom_membrane.rs).

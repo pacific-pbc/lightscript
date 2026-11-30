@@ -1,4 +1,4 @@
-//! `lsc fix`'s `reader-lines` rule (compiler/lsc2/fix_reader_lines.lsc):
+//! `lsc fix`'s `reader-lines` rule (compiler/lsc/fix_reader_lines.lsc):
 //! `while line <:= r.readLine():`, which does not compile, as `readLine()`
 //! ends with `End` and `<:=` tests for `null`, is `for line in r.lines():`
 //! (lsc-tune's replay on lsc-a8ae6bb0, Nov 24 2026: 15 programs).

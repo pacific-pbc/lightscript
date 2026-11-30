@@ -18,7 +18,7 @@ agent box, where agents meant to see whether the files parse, or meant
    and its folder, or `deps.lsc` beside a source): each file that is not
    formatted is named on standard error, and the last line names the
    command that formats them, `lsc fmt --write <the same paths>`
-   (compiler/lsc2/fmt_tool.lsc).
+   (compiler/lsc/fmt_tool.lsc).
 2. What they see. These runs no longer print formatted source. A run
    that refused before, one whose paths resolve to several sources
    (several files, or a folder holding more than one), now checks them. A folder holding one formatted file gives empty standard

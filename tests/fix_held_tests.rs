@@ -1,7 +1,7 @@
 //! A test block that does not hold a capability its body's calls need,
 //! "`note` needs `log`; `test$1` does not hold it": its help names the
 //! test's own list, `it "..." [log]:`, not a `fn test$1[log](...)` no one
-//! can write, and `lsc fix` writes it there (compiler/lsc2/fix_held.lsc,
+//! can write, and `lsc fix` writes it there (compiler/lsc/fix_held.lsc,
 //! `fxHeldTest`). A function whose callers include a test block keeps its
 //! "`lsc fix <file>` makes this edit" line, since `lsc fix` writes the
 //! test's list in turn (typer_waits.lsc, `chainWalk`). After release
@@ -196,7 +196,7 @@ fn lsc_fix_lists_a_capability_after_a_trailing_comma() {
 
 /// A `pub(package) fn` is listed in as a `pub fn` is: the held-capability
 /// edit skips the whole mark (four tokens) to reach the `fn`
-/// (compiler/lsc2/fix_held.lsc, `fxPastVisibility`).
+/// (compiler/lsc/fix_held.lsc, `fxPastVisibility`).
 #[test]
 fn lsc_fix_lists_a_capability_in_a_pub_package_fn() {
     for mark in ["pub", "pub(package)"] {

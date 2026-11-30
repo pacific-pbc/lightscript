@@ -282,7 +282,7 @@ belongs to no compile request.
    line that holds `||` and fails a type check is not tagged. A syntax
    match takes precedence over a message match, because it names the
    cause.
-4. `from` is set only where a fixed table in `compiler/lsc2/diag_log.lsc` names the
+4. `from` is set only where a fixed table in `compiler/lsc/diag_log.lsc` names the
    language: the syntax table above, and tables of foreign method, name
    and type names, such as `toUpperCase` (javascript), `to_uppercase`
    (rust), `startswith` (python), `Vec` (rust) and `None` (python).
@@ -296,7 +296,7 @@ belongs to no compile request.
    rendered error line never shows the code; only the record does.
 2. The compiler gives a diagnostic its code where it builds it
    (`Diagnostic::with_code` in `src/diag.rs`, `leadingDotted` in
-   `compiler/lsc2/lexer.lsc`), never by matching the message's words.
+   `compiler/lsc/lexer.lsc`), never by matching the message's words.
    `src/diag.rs` lists the codes (`CODES`).
 3. `leading-dot`: a `.` that starts
    a line, or a case value `.name`, that resolves to nothing, or to
@@ -414,7 +414,7 @@ Its diagnostic counts, caller groups and failure-retention window are unchanged.
 4. lsc2 rotates under the record lock of `<path>.lock`, a file it makes
    beside the log with mode 0644 reduced by the process umask, and looks
    at the log's size again once it holds the lock
-   (compiler/lsc2/diag_log.lsc, `diagRotate`). So two lsc2 processes
+   (compiler/lsc/diag_log.lsc, `diagRotate`). So two lsc2 processes
    that both find the log full rotate it once: the second finds the
    first's new, short log below the limit and leaves it, rather than
    renaming it over the full `<path>.1`. Where the lock can't be had (a
@@ -493,7 +493,7 @@ Its diagnostic counts, caller groups and failure-retention window are unchanged.
    waits for it and, given it, leaves a log another writer rotated
    meanwhile; a lock held past half a second lets the rotation go on
    unlocked; a FIFO at `<path>.lock` does not hang the command.
-4. Unit tests in `compiler/lsc2/diag_log.test.lsc` cover the writer: a
+4. Unit tests in `compiler/lsc/diag_log.test.lsc` cover the writer: a
    rotation under the lock leaves a log another writer rotated, a record
    appended by path is kept, the lock is released, an empty log at a limit
    of 0 keeps `.1`, a wider mode is corrected, and the owner's write-only

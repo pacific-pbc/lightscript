@@ -7,7 +7,7 @@ pr: 26305
 # A mistyped `LSC_*` switch stops lsc, naming the value and what the switch takes
 
 1. What changed. lsc reads each of its 42 environment switches once,
-   before any work (compiler/lsc2/lsc_switches.lsc). A switch is an
+   before any work (compiler/lsc/lsc_switches.lsc). A switch is an
    `LSC_*` variable whose value picks a mode, such as `LSC_FIX_VERIFY`,
    `LSC_NODE_GAPS` or `LSC_LINK_CACHE`. Each takes the values it lists,
    matched exactly, case and all. Unset or empty gives its default, as

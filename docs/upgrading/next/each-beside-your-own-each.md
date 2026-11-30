@@ -19,7 +19,7 @@ pr: 3771
 
    ```
    main.lsc:13:8: error: `words.each()` is `List<String>`'s built-in method `each`, not your function `each`, which takes this receiver too
-     help: a built-in method wins over your own function of its name, and lsc will not switch a call from yours to it unannounced: to call yours, write `each(words): ...`; `lsc migrate` writes it so in code written for an earlier lsc
+     help: a built-in method wins over your own function of its name, and lsc will not switch a call from yours to it unannounced: to call yours, write `each(words): ...`; lsc-89a37e35's `lsc migrate` wrote it so in code written for an earlier lsc
      help: or, to call `List<String>`'s method `each` here, rename your function (`lsc doc names`, "Methods and your own functions")
    ```
 

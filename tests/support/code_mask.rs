@@ -4,7 +4,7 @@
 //! `char'x'`, `raw'...'`, `raw#'...'#`), `#` and `//` comments, `###`
 //! block comments, `'''` docstrings and a `#!` header. Each blanked byte
 //! becomes a space and each line break stays, so lines, byte columns and
-//! byte offsets are the source's. It follows compiler/lsc2/lexer.lsc's
+//! byte offsets are the source's. It follows compiler/lsc/lexer.lsc's
 //! rules for where each starts and ends, and panics, naming the line, on
 //! what that lexer refuses or what this reader can't follow (an unclosed
 //! literal, docstring or block comment, a plain `'...'`, the old `r'`/`c'`

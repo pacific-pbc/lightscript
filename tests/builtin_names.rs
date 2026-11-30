@@ -1281,7 +1281,7 @@ fn the_built_in_method_takes_only_what_is_its_own() {
 /// A nest of closures, each a call beside a function of its name that does
 /// not take it, at the receiver or in a branch, checks in time: a receiver
 /// that has one type in any context is not tried again with the function's
-/// parameter as its context (compiler/lsc2/typer_receivers.lsc,
+/// parameter as its context (compiler/lsc/typer_receivers.lsc,
 /// `contextFree`), nor is a receiver of another kind than the parameter's
 /// (`fixedKind`), and each probe is made once (`own_probes`). It must check
 /// in under 1 s of CPU time, or in under three times the CPU time the same
@@ -1449,19 +1449,19 @@ fn a_folder_s_rename_counts_one_place() {
 
 /// A package whose root needs a capability repair, beside a module the
 /// root does not import that calls an engine function of lsc's own crypto
-/// module, as compiler/lsc2/carried/crypto.lsc does, and declares a name
+/// module, as compiler/lsc/carried/crypto.lsc does, and declares a name
 /// that takes a built-in name. `lsc fix` renames such a name by linking
 /// the module with no package.lsc's rules, and that link fails there
 /// (`crypto.engineX25519` is not defined). Before, that one failure ended
 /// the whole fix with "lsc does not support ... yet" and wrote nothing,
 /// though `lsc check` said "`lsc fix app` repairs this error" (in
 /// a survey, Nov 23: a capability refactor of
-/// compiler/lsc2, 100 errors, was one such `lsc fix` run). Now it leaves
+/// compiler/lsc, 100 errors, was one such `lsc fix` run). Now it leaves
 /// that module as it is, says why and what to do, and makes the root's
 /// repair.
 #[test]
 fn a_failed_rename_link_leaves_its_module_and_the_rest_is_fixed() {
-    // compiler/lsc2/carried/crypto.lsc's call, inline, so the case holds
+    // compiler/lsc/carried/crypto.lsc's call, inline, so the case holds
     // whatever that file becomes.
     let crypto =
         "pub fn shared(scalar: Bytes, u: Bytes) -> Bytes | null:\n  crypto.engineX25519(scalar, u)\n";
@@ -1570,7 +1570,7 @@ fn an_accessor_ending_in_a_built_in_method_a_module_names_calls_the_built_in() {
 /// where another of its modules already calls it by the new name: the
 /// fix's renaming link stops at that new name and the fix stands aside, so
 /// the help says the rename waits, and `lsc fix` writes nothing
-/// (compiler/lsc2/modules.lsc, `renameWaits`).
+/// (compiler/lsc/modules.lsc, `renameWaits`).
 #[test]
 fn an_own_module_s_rename_that_stops_at_its_new_name_waits() {
     let main = "import core\n\nfn main():\n  print(core.myWithin(1))\n";

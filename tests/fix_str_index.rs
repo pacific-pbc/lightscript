@@ -1,5 +1,5 @@
 //! `s[i]` on a `str`, which has no index: `lsc fix`'s `str-index`
-//! (compiler/lsc2/fix_str_index.lsc). (a) A loop whose counter starts at 0, steps by one, stops at
+//! (compiler/lsc/fix_str_index.lsc). (a) A loop whose counter starts at 0, steps by one, stops at
 //! `s.length()` and only indexes `s` becomes `for c in s.chars():`; (b)
 //! anywhere else `s[e]` is `(s.chars().get(e) ?: return OutOfRange())`, with
 //! `| OutOfRange` up the call chain. Each shape runs on ASCII text and on

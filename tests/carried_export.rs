@@ -1,5 +1,5 @@
 //! `lsc carried export [--with-deps] <package>... <dir>`
-//! (compiler/lsc2/carried_export.lsc): it writes the named packages of the
+//! (compiler/lsc/carried_export.lsc): it writes the named packages of the
 //! `lsc` library byte for byte as the running lsc carries them, each in
 //! `<dir>/<name>/`, and a stamp, `<dir>/lightscript.carried`.
 //!
@@ -68,7 +68,7 @@ fn lsc(compiler: &Path, dir: &Path, args: &[&str]) -> Output {
 /// The files carried.lsc lists under lib/<name>/, as paths under that
 /// folder, sorted.
 fn carried_files(name: &str) -> BTreeSet<String> {
-    let listed = std::fs::read_to_string(root().join("compiler/lsc2/carried.lsc")).unwrap();
+    let listed = std::fs::read_to_string(root().join("compiler/lsc/carried.lsc")).unwrap();
     let prefix = format!("path: \"lib/{name}/");
     listed
         .lines()

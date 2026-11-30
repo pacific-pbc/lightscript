@@ -13,7 +13,7 @@ pr: 2480
    `lsc update` and `lsc pin upgrade` read
    the release's `<tag>.json.sig` file beside the release manifest
    on main and check it against the release keys built into lsc
-   (`compiler/lsc2/release-keys`; docs/update.md, "Signed manifests"). In a
+   (`compiler/lsc/release-keys`; docs/update.md, "Signed manifests"). In a
    keyless lsc that list is empty, so each update prints a warning on
    standard error and installs as before, and `lsc update --check`
    prints a `signature:` line. `LSC_UPDATE_RELEASE_KEYS` names a file of

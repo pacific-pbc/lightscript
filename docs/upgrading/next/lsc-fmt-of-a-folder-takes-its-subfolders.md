@@ -15,7 +15,7 @@ fmt test failed on that folder's core/*.lsc.
    and `node_modules`, and doesn't follow a link to a folder. Below the
    folder named, lsc fmt lists, reads and writes through directory
    handles opened one name at a time without following a link, so a
-   link swapped in there is refused (compiler/lsc2/fmt_tool.lsc,
+   link swapped in there is refused (compiler/lsc/fmt_tool.lsc,
    `fmtFolderFiles`, `fmtWalk` and `fmtParent`).
 2. What they see. `lsc fmt --check tools/x` now also names an unformatted
    tools/x/core/a.lsc, as the repo's fmt test does, instead of passing.

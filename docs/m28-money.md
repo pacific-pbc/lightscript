@@ -32,7 +32,7 @@ fn main[log]():
 
 1. Each ISO 4217 currency with a minor unit is a built-in unit, named by
    its code in lower case: `usd`, `eur`, `gbp`, `jpy`, `kwd`, 165 in all
-   (src/currencies.rs and compiler/lsc2/currencies.lsc, which a test
+   (src/currencies.rs and compiler/lsc/currencies.lsc, which a test
    keeps the same). A currency is its own dimension, so no `.to` turns
    one into another.
 2. `Money<usd>` is an `int` (64-bit) count of the currency's minor unit,
@@ -100,7 +100,7 @@ fn main[log]():
    the two methods in 64-bit words, with no 128-bit division on any
    target; node's `$moneyText`, `$mulRatio` and `$moneySplit` compute the
    same in BigInt.
-2. lsc2: compiler/lsc2/currencies.lsc is its copy of the table. The lexer
+2. lsc2: compiler/lsc/currencies.lsc is its copy of the table. The lexer
    reads money literals beside unit literals, measures.lsc adds the
    currencies as base units, and unit_typing.lsc holds the rules beside
    lsc's. lower_typed.lsc lowers `mulRatio` and `split`, and

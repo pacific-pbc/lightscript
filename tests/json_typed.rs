@@ -83,7 +83,7 @@ fn calls_of_one_type_share_one_codec_value() {
 /// `f'...'` string's `${...}` too, in the order of
 /// the program's files, that names the
 /// direct call; a codec bound to a name or handed on is not
-/// (compiler/lsc2/codec_direct.lsc). `lsc check` passes, and `lsc fix`
+/// (compiler/lsc/codec_direct.lsc). `lsc check` passes, and `lsc fix`
 /// rewrites it (tests/lsc_tune_fix_rules.rs).
 #[test]
 fn a_codec_called_at_once_warns_of_the_direct_call() {
@@ -121,7 +121,7 @@ fn hand_workspace(name: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 /// `lsc check file` in `dir`, with `LSC_HAND_JSON` set to `switch` (the
-/// check is on by default: compiler/lsc2/lsc_switches.lsc).
+/// check is on by default: compiler/lsc/lsc_switches.lsc).
 fn hand_check_with(dir: &Path, file: &str, switch: &str) -> Output {
     Command::new(lsc_test_compiler::path())
         .current_dir(dir)
@@ -1208,7 +1208,7 @@ fn a_secret_is_no_member_of_a_union() {
 /// decode wraps it.
 #[test]
 fn a_union_member_leaves_its_secret_out_unless_it_sends_it() {
-    let source = "import lsc/json\n\nstruct Card:\n  number: Secret<str>\n  last4: str\n\n@wire(secrets: send)\nstruct Login:\n  password: Secret<str>\n\ntype Auth = Card | Login\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  card: Auth = Card(number: Secret(\"4242424242424242\"), last4: \"4242\")\n  login: Auth = Login(password: Secret(\"hunter2\"))\n  log(json.encode<List<Auth>>([card, login]))\n  back = json.decode<Auth>(\"{\\\"type\\\": \\\"login\\\", \\\"password\\\": \\\"p\\\"}\")!\n  if back is Login: _ <= log.outSecret(Secret(f'${back.password} ${back.password.reveal()}'))\n  null\n";
+    let source = "import lsc/json\n\nstruct Card:\n  number: Secret<str>\n  last4: str\n\n@wire(secrets: send)\nstruct Login:\n  password: Secret<str>\n\ntype Auth = Card | Login\n\nfn main[log, stdio.output]() -> null | json.JsonError | json.DecodeError:\n  card: Auth = Card(number: Secret(\"4242424242424242\"), last4: \"4242\")\n  login: Auth = Login(password: Secret(\"hunter2\"))\n  log(json.encode<List<Auth>>([card, login]))\n  back = json.decode<Auth>(\"{\\\"type\\\": \\\"login\\\", \\\"password\\\": \\\"p\\\"}\")!\n  if back is Login: _ <= stdio.output.writeSecret(Secret((f'${back.password} ${back.password.reveal()}' + \"\\n\").bytes()))\n  null\n";
     let out = run("union_secret", source);
     assert_eq!(
         out,
@@ -2942,7 +2942,7 @@ fn hand_built_json_stops_run_build_and_test() {
 
 /// A program `lsc test` kept in the run cache with the check off is not
 /// taken by a test the check stops: the baseline checks run before the
-/// entry's hit, as `lsc run`'s do (compiler/lsc2/tester.lsc,
+/// entry's hit, as `lsc run`'s do (compiler/lsc/tester.lsc,
 /// `testLoadPhase`). The cache key holds neither LSC_HAND_JSON nor the
 /// baseline file, and since keys are shared across folders a
 /// kept pass reached the next run's check-on test on main (Nov 27 2026).
@@ -3113,7 +3113,7 @@ fn a_baselines_file_does_not_judge_another_checkouts_module() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// The facts a check keeps per module (compiler/lsc2/hand_json_facts.lsc):
+/// The facts a check keeps per module (compiler/lsc/hand_json_facts.lsc):
 /// a second check reads them, gives the same errors, and an edit to the text
 /// is scanned again.
 #[test]

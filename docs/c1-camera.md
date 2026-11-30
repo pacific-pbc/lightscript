@@ -134,7 +134,7 @@ Oct 3 2026). "The camera calls (C2b)" says how.
    when a function lists it, when it calls `camera.list`, `camera.open`,
    `next` or `close`, when it narrows `camera`, or when a value, parameter,
    result or struct field holds a `Camera` handle
-   (compiler/lsc2/refusals.lsc, `cameraRefusal`).
+   (compiler/lsc/refusals.lsc, `cameraRefusal`).
    1. A plain `CameraFormat`, `CameraBudget`, `CameraInfo`, `CameraFrame`
       or `CameraError` value is data, and no target refuses it, as none
       refuses `GpuBudget`.
@@ -147,7 +147,7 @@ Oct 3 2026). "The camera calls (C2b)" says how.
 4. Every target but arm64 macOS refuses it with `` the camera capability
    needs macOS (AVFoundation); this target has no camera backend ``. That
    is the node target and every native build for another target
-   (compiler/lsc2/refusals.lsc, `cameraRefusal`, which build.lsc's
+   (compiler/lsc/refusals.lsc, `cameraRefusal`, which build.lsc's
    `buildCameraRefusal` calls). `lsc build` and `lsc run` refuse it
    before code generation. The text is unchanged from when macOS had a
    backend.

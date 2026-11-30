@@ -1,5 +1,5 @@
 //! `lsc2_name_characters_are_rusts` checks that lsc2's table of name
-//! characters (compiler/lsc2/refactor_names.lsc) is Rust's, which decides
+//! characters (compiler/lsc/refactor_names.lsc) is Rust's, which decides
 //! whether a file outside the program says the old name in `lsc refactor
 //! rename`.
 //!
@@ -24,13 +24,13 @@ fn name_ranges() -> Vec<(u32, u32)> {
     ranges
 }
 
-/// compiler/lsc2/refactor_names.lsc lists Rust's ranges of name characters,
+/// compiler/lsc/refactor_names.lsc lists Rust's ranges of name characters,
 /// so lsc2's `rfNamesWord` finds a whole name where the Rust lsc's
 /// `names_word` did. Where a new Rust's Unicode differs, this fails with the
 /// list to write.
 #[test]
 fn lsc2_name_characters_are_rusts() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc2/refactor_names.lsc");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc/refactor_names.lsc");
     let text = std::fs::read_to_string(&path).unwrap();
     let list = text.split("  [\n").nth(1).and_then(|rest| rest.split("\n  ]").next()).expect("the list");
     let listed: Vec<u32> = list
@@ -45,7 +45,7 @@ fn lsc2_name_characters_are_rusts() {
         .collect();
     assert!(
         listed == want,
-        "compiler/lsc2/refactor_names.lsc does not list Rust's name characters; between `[` and `]` write\n{}",
+        "compiler/lsc/refactor_names.lsc does not list Rust's name characters; between `[` and `]` write\n{}",
         lines.join("\n")
     );
 }

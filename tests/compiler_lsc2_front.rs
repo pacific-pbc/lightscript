@@ -1,4 +1,4 @@
-//! lsc2's front door (compiler/lsc2/front.lsc;
+//! lsc2's front door (compiler/lsc/front.lsc;
 //! docs/upgrading/next/the-rust-lsc-is-gone.md): started as `lsc`, lsc2 is
 //! the only lsc. It hands nothing to a Rust lsc, which is gone; until the
 //! Rust lsc's sources went, it handed what it could not do yet to one
@@ -202,7 +202,7 @@ fn commands_lsc2_lacks_and_the_switches() {
         assert!(text(&msl.stderr).contains("`lsc msl` is not in this lsc yet"), "{}", show(&msl));
     }
     // `lsc ir` is gone, with any words, before any flag of it is read
-    // (compiler/lsc2/refusals.lsc, `irGone`).
+    // (compiler/lsc/refusals.lsc, `irGone`).
     let gone = "error: `lsc ir` is gone: lsc makes no LLVM IR, since it builds machine code itself; to read that \
                 code, disassemble a build, as `objdump -d` does (docs/upgrading)\n";
     for (words, extra) in [
@@ -324,7 +324,7 @@ fn write_asides(dir: &Path) {
 }
 
 /// What a stand-aside's line, `<path>: stands aside: <what>`, becomes where
-/// no Rust lsc takes the command over (compiler/lsc2/front.lsc,
+/// no Rust lsc takes the command over (compiler/lsc/front.lsc,
 /// `errorOfAside`).
 fn aside_error(line: &str) -> String {
     let (path, what) =
@@ -581,7 +581,7 @@ fn lsc2_under_another_name_stays_strict() {
 /// A program that lsc2 refused at a gap of block calls until it was closed, and so
 /// handed to the Rust lsc: a closure in a block function's body whose
 /// copies in two regions carry different capability values, since one
-/// caller holds `fs` whole and the other narrowed (compiler/lsc2/bind.lsc, `regionClosing`).
+/// caller holds `fs` whole and the other narrowed (compiler/lsc/bind.lsc, `regionClosing`).
 const BLOCK_GAP: &str = "fn later[fs.read](path: str) -> str:\n  r <= fs.readTextStrict(path)\n  if r is IoError: return \"missing\"\n  \"read \" + r\n\nfn eachRead[fs.read](paths: List<str>, body: (str) -> unit):\n  read = p => later(p).await\n  for p in paths:\n    body(read(p))\n\nfn jailed[fs.read, log]():\n  await eachRead([\"/lsc2-gap-none/a\"]): text =>\n    log(\"jailed: \" + text)\n\nfn main[fs, log]():\n  await eachRead([\"/lsc2-gap-none/b\"]): text =>\n    log(\"main: \" + text)\n  await jailed[fs.read.under(\"/lsc2-gap-none\"), log]()\n";
 
 /// The block-call program that once was handed to the Rust lsc at its gap is lsc2's own now: the front door builds and runs it with lsc2,

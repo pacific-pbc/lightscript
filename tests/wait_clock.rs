@@ -166,7 +166,7 @@ fn proc_output_whose_clock_fails_mid_call_stops_its_child() {
 }
 
 /// Both of `proc.output`'s drains end and only its final
-/// `remaining()` finds the clock gone (compiler/lsc2/carried/
+/// `remaining()` finds the clock gone (compiler/lsc/carried/
 /// proc_output.lsc, `collect`). The call gives the clock's error, and
 /// stops and waits for its child, which closed its pipes and runs on:
 /// the child never makes its file. The hook's `monoNs:<n>` fails the

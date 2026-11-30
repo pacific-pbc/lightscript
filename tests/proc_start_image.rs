@@ -3,7 +3,7 @@
 //! so no file name lies between the bytes the starter holds and the exec
 //! (for `lsc run`'s confined
 //! starts). The label is lsc's own, not public: only a function named
-//! exactly `lscRunImageStart` (compiler/lsc2/typer_help.lsc,
+//! exactly `lscRunImageStart` (compiler/lsc/typer_help.lsc,
 //! `imageStarter`) may give it, so each program here starts from one of
 //! that name.
 //!

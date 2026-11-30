@@ -1,4 +1,4 @@
-//! `lsc fix`'s `closure-param-types` rule (compiler/lsc2/fix_closures.lsc;
+//! `lsc fix`'s `closure-param-types` rule (compiler/lsc/fix_closures.lsc;
 //! a survey of Nov 21 2026): a closure written
 //! with typed parameters, or a typed return, is written without them, and
 //! the program then runs.

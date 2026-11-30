@@ -1,4 +1,4 @@
-//! lsc2 as the `lsc` command line (compiler/lsc2/driver.lsc): `lsc2 build`, `--version` and
+//! lsc2 as the `lsc` command line (compiler/lsc/driver.lsc): `lsc2 build`, `--version` and
 //! `--help` take lsc's words and flags, so lsc2 can ship as `lsc`.
 //!
 //! 1. `lsc2 build` refuses each bad command line, with exit status 1.
@@ -28,7 +28,7 @@
 //!     Apple's ld64 names it (`-o build/app` gives `Identifier=app`), in
 //!     both build forms and from the build cache, which keeps no name.
 //! 11. `LSC_ALLOC_REPORT=<function>` prints that function's allocation
-//!     report (compiler/lsc2/alloc_report.lsc) on a build whose executable
+//!     report (compiler/lsc/alloc_report.lsc) on a build whose executable
 //!     the build cache holds: it skips only the executable's lookup, and
 //!     the executable is the same bytes.
 //!
@@ -941,7 +941,7 @@ fn build_takes_several_sources() {
             // Each phase's line as it ends, then the whole build's.
             let lines = text(&got.stderr);
             // `--timings` ends with the summary line
-            // (compiler/lsc2/timings.lsc, `buildSummaryWanted`).
+            // (compiler/lsc/timings.lsc, `buildSummaryWanted`).
             let summary = lines.lines().last().unwrap_or_default();
             assert!(summary.starts_with(&format!("built {out}")), "{lines}");
             let phases: Vec<&str> = lines
@@ -1027,7 +1027,7 @@ fn env_platform_and_machine_name_the_target() {
 }
 
 /// `lsc2 build` logs to the diagnostics log as `lsc build` does
-/// (compiler/lsc2/diag_log.lsc): nothing for a build that passes, and a
+/// (compiler/lsc/diag_log.lsc): nothing for a build that passes, and a
 /// record for one that fails, with the error where it names a `.lsc`
 /// position.
 #[test]
@@ -1140,7 +1140,7 @@ fn build_refuses_camera_as_lsc_does() {
 /// where lsc2 schedules every program (`schedulesEveryProgram`), so it
 /// links the heap unit, whose
 /// `lsc.terminal_hook` the read's cleanup before a fatal stop sets, and it
-/// reads on an I/O thread, as lsc's does (compiler/lsc2/units.lsc,
+/// reads on an I/O thread, as lsc's does (compiler/lsc/units.lsc,
 /// `isScheduled`). Before, lsc found no label for that export.
 /// The Mach-O's own run is a macOS check: tests/stdio_terminal.rs.
 #[test]
@@ -1162,7 +1162,7 @@ fn build_takes_a_lone_secret_read_for_arm64_macos() {
 /// `GpuBuffer` handle in a signature, in a service method's body and in a
 /// service field's initializer that nothing uses. lsc's visitor took the
 /// initializers after every function and method, and lsc2 used to leave
-/// them out (compiler/lsc2/refusals.lsc, `gpuHostRefusal`), so a
+/// them out (compiler/lsc/refusals.lsc, `gpuHostRefusal`), so a
 /// function's handle is the one refused even where a service field before
 /// it holds one too. A kernel called directly builds.
 #[test]
@@ -1875,7 +1875,7 @@ fn reached_only_is_given_once_and_only_to_a_native_build() {
     }
 }
 
-/// `--reached-only`'s check (compiler/lsc2/reach_check.lsc) of a
+/// `--reached-only`'s check (compiler/lsc/reach_check.lsc) of a
 /// linked build whose only skipped bodies are a hidden module's: `hash`'s,
 /// which `hash.sha256` links. The library module `shapes` is all reached,
 /// so it skips none of its own. A skipped body may look inside an interface

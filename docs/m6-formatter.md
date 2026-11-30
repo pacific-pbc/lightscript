@@ -237,7 +237,7 @@ of it (`git checkout forge/main -- <file>`) unless you meant to format
 it. Don't resolve a conflict by taking your whole file: that drops main's
 changes to it since your last merge. On Nov 6 the driver left 1 of 19, 0
 of 5 and 1 of 14 conflicting `.lsc` files in three open branches, with
-each branch's changes kept. compiler/lsc2/carried.lsc, the sha256 of each
+each branch's changes kept. compiler/lsc/carried.lsc, the sha256 of each
 file lsc carries, conflicts whenever both sides change lib/: take either
 side, then write it again with `LSC2_WRITE_CARRIED=1 cargo test --test
 compiler_lsc2_n7 the_carried_table`.

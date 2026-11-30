@@ -84,7 +84,7 @@ fn run(name: &str, source: &str, memory: &str) -> Output {
 /// ENOMEM with no page touched, and the exact stderr below still fails it.
 #[test]
 #[ignore = "lsc2 gap: `lsc build --memory` refuses a budget over the build machine's physical memory \
-            (compiler/lsc2/driver.lsc, `budgetRefusal`), so no build reaches the runtime's own check"]
+            (compiler/lsc/driver.lsc, `budgetRefusal`), so no build reaches the runtime's own check"]
 fn runtime_rejects_a_budget_larger_than_physical_memory_before_mapping() {
     let output = run("physical-memory", "fn main[log](): print(123)\n", &i64::MAX.to_string());
     assert_eq!(output.status.code(), Some(1));

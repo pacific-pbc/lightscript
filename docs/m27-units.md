@@ -83,7 +83,7 @@ fn main[log]():
    resolves to `Method::UnitScale`; codegen/units.rs and jsgen's
    `unit_scale` compute it in 256-bit and BigInt arithmetic.
 2. lsc2: the lexer and parser make a `unit-int` token and node, as lsc
-   does. compiler/lsc2/measures.lsc keeps the units, and
+   does. compiler/lsc/measures.lsc keeps the units, and
    unit_typing.lsc the rules, beside lsc's; a `TypeInfo` holds its unit's
    name. lower_typed.lsc lowers a conversion, and lower_strings.lsc and
    js_gen.lsc write the unit in text.

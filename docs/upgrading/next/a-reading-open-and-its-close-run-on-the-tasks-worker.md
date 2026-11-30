@@ -24,7 +24,7 @@ From the lsc2 speed work (a cached `lsc run`'s hit, Nov 13).
    6,634 futex calls in all on main, and about 250 in the manifest check with this change
    (runtime/files.lsc, `workerCall`). A hit of
    `lsc run` also reads each folder its manifest lists through the
-   folder held open (compiler/lsc2/run_manifest.lsc, `dirBlock`), not by
+   folder held open (compiler/lsc/run_manifest.lsc, `dirBlock`), not by
    paths resolved from the root again for each name.
 2. What they see. Speed. Nothing that compiled stops compiling, and the
    results are the same. While such an open or close runs in place, the

@@ -67,9 +67,9 @@ files share their `fn`s, structs and other items; only imports change.
    3. `lsc fix` keeps every other byte of a file it adds imports to:
       each line keeps its line break, `\r\n` or `\n`, and the new lines
       take the file's first one. An empty file gets nothing. An `as`
-      name that `lsc migrate` takes off comes off in `${...}` of an
-      f-string too; where it cannot show the program the same without
-      it, it keeps the name and says so:
+      name that lsc-89a37e35's `lsc migrate` takes off comes off in
+      `${...}` of an f-string too; where it cannot show the program
+      the same without it, it keeps the name and says so:
       `` lsc migrate: kept `as c2` on `import creds` in `src/main.lsc`: it could not show the program the same without it ``.
 3. Newly allowed: two files of one folder may each import the same
    module, as an application's `chat.lsc` beside `commands.lsc`

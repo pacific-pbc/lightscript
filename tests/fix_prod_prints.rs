@@ -1,6 +1,6 @@
 //! A failed prod build's own fix rewrites `print(x)` as `_ <= log.out(x)`
 //! for a number, a bool or a string, the edit `lsc fix --prod` makes
-//! (compiler/lsc2/fix_on_build.lsc, `fixProdPrintsIn`; fix_prod.lsc,
+//! (compiler/lsc/fix_on_build.lsc, `fixProdPrintsIn`; fix_prod.lsc,
 //! `FixRules.prod_prints`; the maintainers, Nov 27 2026, from a Qwen
 //! tuning run on lsc 5a0b3e18). The maintainers' condition: for each of the three types,
 //! the program run as `--dev` with `print(x)` and the rewritten program run

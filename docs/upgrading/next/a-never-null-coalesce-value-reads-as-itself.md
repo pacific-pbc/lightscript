@@ -10,7 +10,7 @@ pr: 6717
    union, so it is never null, and the fallback adds a type, the whole is
    a union: `s ?: null` of a String is `String | null`, and `s ?: 0` is
    `String | int`. lsc2 put the plain value into that union without
-   fitting it, as it does the fallback (compiler/lsc2/lower_typed.lsc,
+   fitting it, as it does the fallback (compiler/lsc/lower_typed.lsc,
    `lowerCoalesce`). It now fits it.
 2. What they see. Such a program crashed with SIGSEGV, or read the
    wrong member of the union, typically null where the value was

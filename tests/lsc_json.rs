@@ -1,5 +1,5 @@
 //! `lsc json [flags] '<jq program>' [file ...]`: jq's command line over
-//! lib/jsonpath's jq (compiler/lsc2/json_tool.lsc), so a script's `jq` call ports one for one. Each
+//! lib/jsonpath's jq (compiler/lsc/json_tool.lsc), so a script's `jq` call ports one for one. Each
 //! flag, files and standard input, the exit statuses, and, where the host has `jq`,
 //! agreement with it on filters taken from real shell scripts.
 //!

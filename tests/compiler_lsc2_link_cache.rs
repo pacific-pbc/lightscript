@@ -1,4 +1,4 @@
-//! lsc2's link cache (compiler/lsc2/link_cache.lsc): a native build of
+//! lsc2's link cache (compiler/lsc/link_cache.lsc): a native build of
 //! modules keeps each module's link, keyed by everything that link reads,
 //! and links again only the modules whose key changed.
 //!
@@ -390,8 +390,8 @@ fn is_declaration(line: &str) -> bool {
 
 #[test]
 fn each_linker_field_has_an_audit_line_held_where_it_says() {
-    let cache = source("compiler/lsc2/link_cache.lsc");
-    let modules = source("compiler/lsc2/modules.lsc");
+    let cache = source("compiler/lsc/link_cache.lsc");
+    let modules = source("compiler/lsc/modules.lsc");
     let mut lines: Vec<(String, String)> = Vec::new();
     for (line, rest) in audit_lines(&cache, " audit ") {
         let (name, class) =
@@ -402,7 +402,7 @@ fn each_linker_field_has_an_audit_line_held_where_it_says() {
         assert!(CLASSES.contains(&class.as_str()), "`{line}`: the class is one of {CLASSES:?}");
         lines.push((field.to_string(), class));
     }
-    let linker = fields("compiler/lsc2/modules.lsc", "Linker");
+    let linker = fields("compiler/lsc/modules.lsc", "Linker");
     let mut missing = Vec::new();
     let mut twice = Vec::new();
     for field in &linker {
@@ -415,7 +415,7 @@ fn each_linker_field_has_an_audit_line_held_where_it_says() {
     assert!(
         missing.is_empty(),
         "Linker's {missing:?} have no audit line (`// audit Linker.<field>: <class>`, or after `#`) at the \
-         end of compiler/lsc2/link_cache.lsc. A module's \
+         end of compiler/lsc/link_cache.lsc. A module's \
          link may read them, and the link cache keeps a module's link by a key of what it reads: say how \
          the cache holds each one (G, P, M, kept, refused, scratch, after, fix, cache), and put it there. \
          Where unsure, G"
@@ -430,7 +430,7 @@ fn each_linker_field_has_an_audit_line_held_where_it_says() {
     let done = body_code(&cache, "linkDone(");
     let put_renamed = body_code(&modules, "putRenamed(");
     let start = body_code(&modules, "startModule(");
-    let scratch = fields("compiler/lsc2/link_cache.lsc", "LinkScratch");
+    let scratch = fields("compiler/lsc/link_cache.lsc", "LinkScratch");
     let mut wrong = Vec::new();
     for (field, class) in &lines {
         let read = format!("l.{field}");
@@ -527,7 +527,8 @@ fn outcome(directory: &Path, vars: &[(&str, &str)]) -> (Vec<u8>, Output) {
 }
 
 /// What the link cache said of each module, in the modules' order: its
-/// name and whether it hit.
+/// name and whether it hit. A miss line may end with the reason the module
+/// is not kept (` (not kept: route-touched)`); it is not part of the name.
 fn modules_said(output: &Output) -> Vec<(String, bool)> {
     text(&output.stderr)
         .lines()
@@ -536,7 +537,9 @@ fn modules_said(output: &Output) -> Vec<(String, bool)> {
             if let Some(name) = rest.strip_prefix("hit ") {
                 Some((name.to_string(), true))
             } else {
-                rest.strip_prefix("miss ").map(|name| (name.to_string(), false))
+                rest.strip_prefix("miss ").map(|name| {
+                    (name.strip_suffix(" (not kept: route-touched)").unwrap_or(name).to_string(), false)
+                })
             }
         })
         .collect()
@@ -1238,6 +1241,18 @@ fn a_program_with_a_typed_route_keeps_its_codecs() {
     let (bytes, built) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
     codecs_equal_fresh(&directory, &bytes, "an unrelated body");
+    // The module that makes the typed call is never kept, and its miss line
+    // says why; the others carry no reason.
+    let log = text(&built.stderr);
+    let why: Vec<&str> = log.lines().filter(|l| l.contains("(not kept: route-touched)")).collect();
+    assert_eq!(why.len(), 1, "one module's miss names the route: {log}");
+    assert!(
+        why[0].ends_with("main.lsc (not kept: route-touched)"),
+        "the reason is on main.lsc's line: {log}"
+    );
+    // The helper that reads the lines still finds the routed module by name.
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "main.lsc")].1, "main.lsc is a miss: {log}");
 
     // A route's reply type.
     edit(
@@ -1571,12 +1586,12 @@ fn a_module_grown_past_its_slot_keeps_the_codecs() {
 /// be left out of a kept module's requests (as `warnings` once was).
 #[test]
 fn every_codec_request_field_is_in_the_link_cache() {
-    let cache = source("compiler/lsc2/link_cache.lsc");
+    let cache = source("compiler/lsc/link_cache.lsc");
     let digest = body_code(&cache, "linkCodecDigest(");
     let written = body_code(&cache, "encodeLinkEntry(");
     let read = body_code(&cache, "decodeLinkEntry(");
     let mut missing = Vec::new();
-    for field in fields("compiler/lsc2/json_codec.lsc", "CodecRequest") {
+    for field in fields("compiler/lsc/json_codec.lsc", "CodecRequest") {
         // The digest keys the requests by what changes the codecs; a
         // place (`line`, `col`) is the entry's alone.
         let in_digest = digest.contains(&format!("r.{field}")) || field == "line" || field == "col";
@@ -1594,7 +1609,8 @@ fn every_codec_request_field_is_in_the_link_cache() {
 /// support (the names the generated codecs call bare) does not reach the
 /// codecs: their walk resolves such a name in lsc/json (its own scope), and
 /// a bare name that lsc/json lacks but the root has is refused as a root
-/// leak, never bound. So changing those root functions keeps the kept codecs,
+/// leak, never bound (the next test drives that refusal). So changing those
+/// root functions keeps the kept codecs,
 /// with a fresh build's bytes and `LSC_LINK_CODECS=verify` clean.
 #[test]
 fn root_items_named_like_codec_helpers_do_not_reach_the_codecs() {
@@ -1629,11 +1645,98 @@ fn root_items_named_like_codec_helpers_do_not_reach_the_codecs() {
     assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
     codecs_equal_fresh(&directory, &bytes, "root items changed");
 
-    // And one more of those names added by the edit.
+    // And one more root function, a name lsc/json does not define, added by the edit.
     let mut more = std::fs::read_to_string(directory.join("main.lsc")).unwrap();
     more.push_str("\nfn typedBadExtra() -> int:\n  3\n");
     std::fs::write(directory.join("main.lsc"), more).unwrap();
     let (bytes, built) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
     codecs_equal_fresh(&directory, &bytes, "a root item added");
+}
+
+/// The manifest of `a_codec_name_lsc_json_lacks_but_the_root_defines_is_refused`'s
+/// app, whose `json` is the copy of lib/json beside it.
+const ROOT_LEAK_PACKAGE: &str = "Package(
+  name: \"lsc/codec_root_leak\"
+  version: \"0.1.0\"
+  capabilities: [log]
+  deps: [Dep(name: \"json\", path: \"../json\")]
+)
+";
+
+/// That app's root: a `json.encode<Point>` of a struct of one int, which
+/// can't fail, so its entry calls `typedSureOut()` bare (json_codec.lsc,
+/// `writeCodecs`), and a root function of that name.
+const ROOT_LEAK_MAIN: &str = "import json
+
+struct Point:
+  x: int
+
+fn main[log]():
+  text = json.encode<Point>(Point(x: 1))
+  if text is str: log(text)
+
+fn typedSureOut() -> int:
+  1
+";
+
+/// A bare name the codecs call that lsc/json lacks but the root module
+/// defines is refused as a root leak (modules.lsc, `rootLeak` from `item`),
+/// wrapped as the codecs' internal error (`codecInternal`, in `codecsWalk`),
+/// and binds nothing: the build writes no output. Without the refusal the
+/// codecs' bare call would name the root's `typedSureOut`, whose linked name
+/// is its bare one. The lsc/json is a copy of lib/json as a path dependency,
+/// whose manifest names it `lsc/json` (modules.lsc, `isJsonUnit`), as
+/// compiler_lsc2_codecs.rs's `an_lsc_json_item_named_as_a_codec_is_refused`
+/// makes it. With its own `typedSureOut`, which nothing in lsc/json calls,
+/// the app builds (the walk takes lsc/json's); with that function left out,
+/// the app is refused.
+#[test]
+fn a_codec_name_lsc_json_lacks_but_the_root_defines_is_refused() {
+    let typed = source("lib/json/typed.lsc");
+    let helper = "fn typedSureOut() -> TypedSureOut:\n  TypedSureOut(text: \"\")\n";
+    assert_eq!(typed.matches(helper).count(), 1, "lsc/json's `typedSureOut`, which this test leaves out");
+    // A fresh folder with its own caches: a copy of lib/json with
+    // `typed_text` as its typed.lsc, and the app. The lock's output where it
+    // fails (`pkg lock` checks the program too), else the build's.
+    let build = |name: &str, typed_text: &str| -> (PathBuf, Output) {
+        let top = scratch_dir(name);
+        let json = top.join("json");
+        std::fs::create_dir_all(&json).unwrap();
+        let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/json");
+        for entry in std::fs::read_dir(&lib).unwrap() {
+            let path = entry.unwrap().path();
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            if file == "package.lsc" || (file.ends_with(".lsc") && !file.ends_with(".test.lsc")) {
+                std::fs::copy(&path, json.join(&file)).unwrap();
+            }
+        }
+        std::fs::write(json.join("typed.lsc"), typed_text).unwrap();
+        let app = top.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("package.lsc"), ROOT_LEAK_PACKAGE).unwrap();
+        std::fs::write(app.join("main.lsc"), ROOT_LEAK_MAIN).unwrap();
+        let lock = build_with(&top, &["pkg", "lock", "app"], &[]);
+        if !lock.status.success() {
+            return (top, lock);
+        }
+        let built = build_with(&top, &["build", "app", "-o", "out"], &[]);
+        (top, built)
+    };
+    let (top, plain) = build("codecs-root-leak-kept", &typed);
+    assert!(plain.status.success(), "the copy of lib/json: {}{}", text(&plain.stdout), text(&plain.stderr));
+    assert!(top.join("out").exists(), "the copy of lib/json wrote no output");
+
+    let (top, refused) = build("codecs-root-leak-refused", &typed.replace(helper, ""));
+    let said = format!("{}{}", text(&refused.stdout), text(&refused.stderr));
+    assert!(!refused.status.success(), "a codec's call of the root's `typedSureOut` built:\n{said}");
+    // modules.lsc's `rootLeak`, as `codecInternal` words it.
+    let internal = "internal error in the codecs of `json.encode` and `json.decode`: ";
+    let leak = "`typedSureOut` is not defined in module ";
+    let root = ": it belongs to the root module, which no module can import";
+    assert!(
+        said.lines().any(|line| line.contains(&format!("{internal}{leak}")) && line.contains(root)),
+        "{said}"
+    );
+    assert!(!top.join("out").exists(), "the refused build wrote an output:\n{said}");
 }

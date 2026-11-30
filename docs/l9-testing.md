@@ -205,26 +205,26 @@ and `lsc run --dev` of any one needs no flag (friction log, toolchain 5).
 ## lsc2
 
 lsc2 checks `debugText` and the `Equal` bound as lsc does, with lsc's
-errors and help lines (compiler/lsc2/typer.lsc, `equalConforms`,
+errors and help lines (compiler/lsc/typer.lsc, `equalConforms`,
 `dataStandIn` and the `debugText` call), and builds them natively
 (lower_show.lsc, `lowerDebugText`) and on node (js_gen.lsc) as lsc does.
 
-lsc2 links `callerLocation()` as lsc does (compiler/lsc2/modules.lsc,
+lsc2 links `callerLocation()` as lsc does (compiler/lsc/modules.lsc,
 `callerLocations`): each function that calls it takes the hidden last
 parameter, each call passes its own `file:line`, natively and on node,
 and a node export passes `(JavaScript)`; it refuses each misuse with
 lsc's error. A file that calls it links even alone, as one whose item
-takes a built-in's name does (compiler/lsc2/main.lsc, `linksAlone`).
+takes a built-in's name does (compiler/lsc/main.lsc, `linksAlone`).
 It refuses the new builtin names as lsc does.
 
 `main`'s error prints its other fields from lsc2's programs too. On node,
 every field, through the same `$mainError` and with the same show helpers
-after `main` (compiler/lsc2/js.lsc), so the module is lsc's byte for
-byte; lsc2's `IoError` has `kind` and `path` (compiler/lsc2/types.lsc),
+after `main` (compiler/lsc/js.lsc), so the module is lsc's byte for
+byte; lsc2's `IoError` has `kind` and `path` (compiler/lsc/types.lsc),
 so their entries come from its fields as any struct's do. On native, a
 String, integer, bool or `String | null` field (an `IoError`'s `path`),
 through the `mainError` helper, as lsc's runtime writes them
-(compiler/lsc2/heap.lsc, `mainFieldOps`); any other field that `print`
+(compiler/lsc/heap.lsc, `mainFieldOps`); any other field that `print`
 shows (a float, Bytes, a list, a map, a tuple, another union or a struct)
 lsc2 refuses to build, rather than leave its line out. Both leave
 out a field that `print` cannot show, as lsc does (typer.lsc,

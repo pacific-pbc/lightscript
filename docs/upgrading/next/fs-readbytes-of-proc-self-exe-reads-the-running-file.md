@@ -26,7 +26,7 @@ pr: 4113
    it runs, not the new file's.
 3. Who it hits. Programs that read their own file. In this repo:
    lsc2, which reads the lsc files it carries from its own file
-   (compiler/lsc2/home.lsc), and CI, which compares its new build
+   (compiler/lsc/home.lsc), and CI, which compares its new build
    with `/proc/self/exe` to decide whether to hand over
    (the CI tool's main program); both want the running file. The consumers were
    not scanned.

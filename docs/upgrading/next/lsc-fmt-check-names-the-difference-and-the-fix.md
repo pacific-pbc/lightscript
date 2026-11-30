@@ -19,7 +19,7 @@ looked for the command and for what differed.
    holds only white space; a single final LF changing to CRLF is shown as
    a line difference), then the
    command that fixes the file, its path quoted for the shell and with
-   `./` before a name that starts with `-` (compiler/lsc2/fmt_tool.lsc,
+   `./` before a name that starts with `-` (compiler/lsc/fmt_tool.lsc,
    `notFormattedReport`). The first line and
    the exit status are unchanged.
 2. What they see. Standard error of `lsc fmt --check` for a file that is

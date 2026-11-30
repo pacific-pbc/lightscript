@@ -1,4 +1,4 @@
-//! `lsc fix`'s `index-field-now` rule (compiler/lsc2/parser.lsc,
+//! `lsc fix`'s `index-field-now` rule (compiler/lsc/parser.lsc,
 //! `indexFieldRoot`; fix_syntax.lsc): an assignment to an index or a field
 //! written without `now`, as `m[k] = v` or `p.x = 1`, is the parse error
 //! "expected a new line, found `=`", whose help says to start it with
@@ -125,7 +125,7 @@ fn lsc_fix_writes_now_before_an_index_or_a_field() {
 }
 
 /// A failed build's own fix (`--errors-only`) makes the edit too: the
-/// rule is in `fxBuildRules` (compiler/lsc2/fix_on_build.lsc).
+/// rule is in `fxBuildRules` (compiler/lsc/fix_on_build.lsc).
 #[test]
 fn errors_only_fix_writes_the_now() {
     let source = "fn main():\n  mut obj = Map<str, int>()\n  obj[\"a\"] = 3\n  print(obj.get(\"a\") ?: 0)\n";

@@ -1,6 +1,6 @@
 //! `lsc fix` cuts the fixed text of a program it reads through its
 //! modules (several files, an `import`, tests, a `const` and the like)
-//! back into its files by line counts (compiler/lsc2/fix_sources.lsc,
+//! back into its files by line counts (compiler/lsc/fix_sources.lsc,
 //! `fxSplitFiles`). A repair that adds or drops a line break there
 //! changes the count of the one file it is in (`fxSplitByEdit`), so no
 //! line moves into the next file and the last is kept; one whose changed

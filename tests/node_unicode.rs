@@ -1,5 +1,5 @@
 //! `String.lower`, `upper`, `nfc`, `nfd` and `graphemes`
-//! on `--target node` (`compiler/lsc2/carried/jsgen-runtime-unicode.js`). Each program runs
+//! on `--target node` (`compiler/lsc/carried/jsgen-runtime-unicode.js`). Each program runs
 //! natively, on node, and on node under `tests/golden_node.rs`'s poisoned
 //! prelude; standard output, standard error and the exit status must match
 //! byte for byte. The inputs: every scalar that native's tables

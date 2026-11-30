@@ -1,4 +1,4 @@
-//! `lsc fix`'s `struct-used-as-error` rule (compiler/lsc2/fix_struct_error.lsc):
+//! `lsc fix`'s `struct-used-as-error` rule (compiler/lsc/fix_struct_error.lsc):
 //! a plain `struct S` that the program returns in a union with its successes,
 //! builds with `return S(...)` and takes with `!`, `catch` or `is S` is written
 //! `error struct S` before the check's repairs, so `needless-bang` finds its

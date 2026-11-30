@@ -221,7 +221,7 @@ JSON: the 20261112T004456Z results file.
 
 1. **The no-op build is slower before the cache is asked.** With
    `LSC_BUILD_CACHE_LOG=1`, a no-op build hits the build cache, but logs
-   `cache load 2573 ms` first: `loadBuild` (compiler/lsc2/build_cache.lsc,
+   `cache load 2573 ms` first: `loadBuild` (compiler/lsc/build_cache.lsc,
    `cachedBuild`), which `lsc build --timings` reports as `load 2698 ms`
    of 2.83 s. The seed lsc-b7399dd3 (main at 22:45 UTC on Nov 11) logs
    2,762 ms on the same app. a bisect found why: an lsc built
@@ -849,7 +849,7 @@ capture and merge with nothing to overlap.
 | --- | --- | --- | --- | --- | --- | --- |
 | app | 2.31 | 1.09x | 1.09x | 0.69x | 0.64x | 241-276 -> 258-290 |
 | the PR tool | 2.90 | 1.06x | 1.05x | 0.84x | 0.78x | 242-244 -> 255-258 |
-| compiler/lsc2 --dev | 13.10 | 1.11x | 1.11x | 1.08x | 1.08x | 783-785 -> 820-822 |
+| compiler/lsc --dev | 13.10 | 1.11x | 1.11x | 1.08x | 1.08x | 783-785 -> 820-822 |
 
 Check jobs on small hosts (Nov 25, 2026; `checkDefaultJobs`,
 `checkJobsDefaultFloor()`). The floor of 8 above came from the Nov 8 A/B
@@ -874,12 +874,12 @@ used for the timed builds):
 
 Single-module and other programs (same binary, main 6704a853 stage 2,
 benchmark host D with 16 CPUs visible that run, `LSC_CHECK_JOBS` of 1, 3 and 6
-rotated; the Nov 8 table's compiler/lsc2 row was the one slower with jobs).
-Cold `lsc check compiler/lsc2`, 5 rounds, wall s (peak RSS GB): 1 job 18.46
+rotated; the Nov 8 table's compiler/lsc row was the one slower with jobs).
+Cold `lsc check compiler/lsc`, 5 rounds, wall s (peak RSS GB): 1 job 18.46
 (1.28), 3 jobs 18.86 (1.79), 6 jobs 18.95 (1.79), so jobs are about 2%
 slower there and use 0.5 GB more: lsc2 is one module of 13 runs, with
 nothing to overlap. Cold `lsc check` of the PR tool, 5 rounds: 13.68 (1.57),
-13.30 (1.96), 13.19 (1.96), 3.5% faster. An edit build of compiler/lsc2 (a
+13.30 (1.96), 13.19 (1.96), 3.5% faster. An edit build of compiler/lsc (a
 function added to lexer.lsc each round; rounds 2 and 3, round 1 being a
 cold start), typecheck: 11.8 and 11.4 s serial, 9.1 and 8.5 s with 3 jobs,
 7.3 and 7.1 s with 6; wall 25.1 s serial, 20.5 s with 6 jobs; peak RSS 4.12
@@ -1256,7 +1256,7 @@ where one could be:
    reuse. The check's edit builds hit the cache (`units cache hit`,
    below).
 
-S2a, lsc2's lowering cache (compiler/lsc2/lower_cache.lsc;
+S2a, lsc2's lowering cache (compiler/lsc/lower_cache.lsc;
 a design decision), keeps each
 module's lowering beside the executables, so an edit build lowers again
 only the modules whose key changed. `LSC_BUILD_CACHE_LOG=1` prints one
@@ -1276,7 +1276,7 @@ cache. A hit is built to give a fresh build's bytes, so your own builds
 may use the cache; set `LSC_BUILD_CACHE=off` to build with none.
 
 `LSC_REFUSAL_SCANS` picks how a build runs its camera, GPU and keychain
-refusal scans (compiler/lsc2/refusals.lsc, `refusalScansMode`).
+refusal scans (compiler/lsc/refusals.lsc, `refusalScansMode`).
 `fast`, or nothing, is the default: each struct's instances come from an
 index of the types by name, and the keychain scan walks the functions only
 where the check resolved a keychain call. `old` runs the scans as they were
@@ -1331,7 +1331,7 @@ Run 7, the verdict: main c22eb84d, the unit cache's merge, on CI host I under a
 16`, 12:16-12:50 UTC, 5 interleaved rounds, load 30 to 104, 51 of 60
 runs over 32. The Rust lsc, stage 1 and stage 2 came from c22eb84d, and
 a fourth compiler, stage 2 of its parent 4217bc85, from 4217bc85's own
-checkout with the same Rust lsc, since the unit cache changes only compiler/lsc2
+checkout with the same Rust lsc, since the unit cache changes only compiler/lsc
 and tests (stage 2 == stage 3, byte for byte, for both). Stage 2 passes
 T1 and fails T2 and T5.
 
@@ -1403,7 +1403,7 @@ runs that miss S3a's cache are checked as jobs and merged in run order,
 on by default from the check-jobs change; its counts and its gate run are under "check"
 above.
 
-lsc2's encode cache (compiler/lsc2/encode_cache.lsc and
+lsc2's encode cache (compiler/lsc/encode_cache.lsc and
 compiler/codegen/keep_x86.lsc; a design decision)
 keeps each x86_64 unit's encoded bytes, a function or a checked entry
 with its body, so an edit build encodes only the units whose ops
@@ -1544,7 +1544,7 @@ JSON (the results files, all Nov 6, by start time): run 3
 20261106T082521Z-gate, run 4 -084619Z, run 5 -085900Z, run 1 -095705Z,
 run 2 -101053Z, run 6 20261106T105052Z-gate, run 7 20261106T121553Z-gate
 and run 8 20261106T125135Z-gate. Run 3's records its commit as
-12a2ab0b+4ae68f76: main 12a2ab0b did not build compiler/lsc2, so
+12a2ab0b+4ae68f76: main 12a2ab0b did not build compiler/lsc, so
 it carried the fix, and its code is main 3f963a17's. Run 4's label
 names 8678a1f6, the build cache's head.
 
@@ -1684,7 +1684,7 @@ Wall time of one build, median of 3 runs:
       1. Go's compiler on go/types: 9,400 on one thread, 20,600 with
          `-c=64`.
       2. lsc2: 2,900 on its own source, 3,700 on jsonpath.
-      3. lsc at -O2: 450 on compiler/lsc2, 490 on jsonpath.
+      3. lsc at -O2: 450 on compiler/lsc, 490 on jsonpath.
 2. Run time, bench over 10 MiB of JSON lines: Go 817 ms; lsc -O2 1,116
    ms; lsc -O0 5,721 ms; lsc2 6,165 ms.
    1. lsc2's backend keeps each value in its own stack slot, with no
@@ -1696,15 +1696,15 @@ Wall time of one build, median of 3 runs:
    jsonpath. Lever 4 was measured on bench only. Each saving is the
    difference between two measured builds.
    Each "agent time" is an estimate: the time an Opus agent takes from a
-   claim to a merged pull request. compiler/lsc2's baseline is the `--opt-level`
+   claim to a merged pull request. compiler/lsc's baseline is the `--opt-level`
    branch's lsc at -O2, 135.7 s (section 1.2).
    1. lsc2's own backend in place of lsc and clang.
-      1. It saves 114.5 s on the compiler/lsc2 build (135.7 s to 21.2 s),
+      1. It saves 114.5 s on the compiler/lsc build (135.7 s to 21.2 s),
          21.9 s on jsonpath and 768 ms on hello.
       2. These savings use an lsc2 built by lsc -O2. Once lsc freezes,
-         lsc2 builds itself, and that lsc2 takes 57.5 s on compiler/lsc2
+         lsc2 builds itself, and that lsc2 takes 57.5 s on compiler/lsc
          (takeaway 2.2). Until a register allocator lands, the saving on
-         compiler/lsc2 is then 78.2 s (87.9 s against main's 145.4 s).
+         compiler/lsc is then 78.2 s (87.9 s against main's 145.4 s).
       3. jsonpath and hello with a self-built lsc2 are not measured.
       4. The cost: its code runs 4.5 to 5.5 times slower than lsc -O2's
          on jsonpath and bench (section 4.1, item 1). The program
@@ -1714,7 +1714,7 @@ Wall time of one build, median of 3 runs:
          (cmd/compile/internal/ssa/regalloc.go). Agent time: about 2
          weeks.
    2. `-O0` in place of `-O2`.
-      1. It saves 14.8 s on jsonpath, 11.8 s on compiler/lsc2 (135.7 s to
+      1. It saves 14.8 s on jsonpath, 11.8 s on compiler/lsc (135.7 s to
          123.9 s, one run each), 6.2 s on diagnostics-api, 1.2 s on bench
          and 0.39 s on hello.
       2. The cost: the code runs 4.3 to 5.1 times slower on bench and
@@ -1800,9 +1800,9 @@ Wall time of one build, median of 3 runs:
 2. lsc: a release build of the `--opt-level` branch (head eaaf3a30, on main
    ec4db5cd), for its `--opt-level` and `--timings` flags. Without the
    flags it builds what main's lsc builds. On section 1.1's programs it
-   takes the same time within 2%. On compiler/lsc2 the single runs differ
+   takes the same time within 2%. On compiler/lsc the single runs differ
    by 7% (section 1.2).
-3. lsc2: compiler/lsc2, built by that lsc with `--memory 4gb` (the
+3. lsc2: compiler/lsc, built by that lsc with `--memory 4gb` (the
    spelling then of `4_gib`), as tests/support/lsc2.rs built it then.
    Since a later change neither the tests nor the release give lsc2 a `--memory`:
    it has the growable heap.
@@ -1820,7 +1820,7 @@ Wall time of one build, median of 3 runs:
 | json | lib/json/tests | 1,476 | 43,531 | 1,176,825 | 30% |
 | jsonpath | lib/jsonpath/tests | 12,258 | 166,152 | 4,802,407 | 8.4% |
 | diag | tests/catalog/diagnostics-api | about 5,400 | 79,950 | 2,178,428 | not counted |
-| lsc2 | compiler/lsc2 | 60,773 | 1,090,676 | 51,842,112 | 1.9% |
+| lsc2 | compiler/lsc | 60,773 | 1,090,676 | 51,842,112 | 1.9% |
 
    1. bench parses 10 MiB of JSON lines (86,751 lines) twice, writes each
       object again, and writes the result.
@@ -1871,14 +1871,14 @@ cache. This doc measures both proposals.
    2. `lsc ir`, warm and with the cache off: hello 112 and 736 ms; json
       578 and 1,205 ms; jsonpath 6,982 and 7,616 ms.
 
-### 1.2 compiler/lsc2
+### 1.2 compiler/lsc
 
-1. Main's lsc builds compiler/lsc2 in 145.4 s wall and 289.8 s user, at
+1. Main's lsc builds compiler/lsc in 145.4 s wall and 289.8 s user, at
    848 MB (one run). The IR is 51.8 MB, so it links in 16 parts.
    1. The `--opt-level` branch's lsc at -O2 took 135.7 s (item 2), 7% less. Both are single
       runs, at different times on the shared host. The cause of the gap
       is not known.
-   2. This doc uses 135.7 s as the baseline for savings on compiler/lsc2.
+   2. This doc uses 135.7 s as the baseline for savings on compiler/lsc.
       The per-level runs of item 2 come from the same lsc and the same
       hour.
 2. The `--opt-level` branch, one run per level, in s:
@@ -1891,7 +1891,7 @@ cache. This doc measures both proposals.
 
    1. lsc's own typecheck and ir take 112 s at every level. On this
       program, clang is not the main cost.
-   2. `lsc check compiler/lsc2` takes 31.7 s at 167 MB; `lsc ir` takes
+   2. `lsc check compiler/lsc` takes 31.7 s at 167 MB; `lsc ir` takes
       114.7 s at 486 MB (one run each).
    3. lsc's ir phase costs about 1.35 ms per source line here, against
       0.23 ms on jsonpath. The cause is not known: perf is blocked on
@@ -2033,14 +2033,14 @@ thread.
 | bench | 1,447 to 1,459 ms | 53 MB | 152 to 169 ms |
 | json | 874 to 887 ms | 46 MB | 206 to 225 ms |
 | jsonpath | 3,301 to 3,343 ms | 108 MB | 1,901 to 1,986 ms |
-| compiler/lsc2 | 21.16 s (2 runs) | 885 to 907 MB | 15.3 s |
+| compiler/lsc | 21.16 s (2 runs) | 885 to 907 MB | 15.3 s |
 | diag | does not compile | | |
 
    1. The ranges are the medians of separate sets of 3 runs, at
       different loads.
    2. lsc's checker against lsc2's: lsc is faster on bench (49 ms) and
       json (86 ms). lsc2 is faster on jsonpath (4,188 ms against 1.9 s)
-      and on compiler/lsc2 (31.7 s against 15.3 s).
+      and on compiler/lsc (31.7 s against 15.3 s).
 2. lsc2 has no unit cache. It lowers each runtime unit that a program
    uses on every build:
    1. a program with `log` only: 11.5 ms;
@@ -2092,7 +2092,7 @@ Run, wall ms:
 3. The jsonpath tests built at -O0 with the default stack are killed
    (exit status 137). lsc2's build segfaults with the shell's default
    stack limit. The -O2 build runs with the defaults.
-2. lsc2 built by lsc at each level compiles compiler/lsc2 in 103.82 s
+2. lsc2 built by lsc at each level compiles compiler/lsc in 103.82 s
    (-O0), 22.29 s (-O1) and 21.51 s (-O2) (the `--opt-level` branch). lsc2 built by itself
    takes 57.5 s.
 
@@ -2188,7 +2188,7 @@ with `-flto=thin`, then a ThinLTO link), run by hand with 8 at once:
 3. `lsc check` on a function of plain nested `while` loops, 6, 7 and 8
    deep: 50, 173 and 665 ms. With `?: continue` and `?: break` in the
    innermost loop, 3 to 7 deep: 11, 21, 56, 170 and 608 ms.
-4. lsc2's checker (compiler/lsc2/typer.lsc, the same logic): 251 ms at 6
+4. lsc2's checker (compiler/lsc/typer.lsc, the same logic): 251 ms at 6
    plain loops and 1,605 ms at 8; 466 ms and 1,466 ms at 6 and 7 with
    `?:`.
 5. `reAdd` (lib/regex/vm.lsc, lines 58 to 197) nests loops 4 deep.
@@ -2262,7 +2262,7 @@ Go's 9,400 lines/s on one thread.
 
 1. No profile of lsc or lsc2: `perf` is blocked on build host A
    (`perf_event_paranoid` 4), and valgrind and gdb are not installed.
-   1. So the cause of lsc's 82 s ir phase on compiler/lsc2 is not known.
+   1. So the cause of lsc's 82 s ir phase on compiler/lsc is not known.
    2. The nested-loop cost was found by removing code, not by a
       profiler.
 2. Run time against Rust: no Rust port of bench or jsonpath was timed.
@@ -2271,14 +2271,14 @@ Go's 9,400 lines/s on one thread.
    [docs/runtime-speed.md](runtime-speed.md) (Nov 5 2026).
 3. No Go port of jsonpath or diag.
 4. diag with lsc2: it does not compile (section 3, item 5).
-5. compiler/lsc2 at -O2 in one clang process: not run.
+5. compiler/lsc at -O2 in one clang process: not run.
 6. Per-module cached objects: not built, only bounded (section 4.3).
 7. The runtime object: cut by hand, on bench only (section 4.2).
 8. The -O0 parts without LTO: the link fails (section 4.4, item 5).
 9. ld.lld: not installed.
 10. FastISel with the attributes removed: on lib/json/tests only.
-11. Single runs: lsc's build of compiler/lsc2, the `--opt-level` change's per-level
-    numbers, `lsc check` and `lsc ir` on compiler/lsc2, clang -O0 on
+11. Single runs: lsc's build of compiler/lsc, the `--opt-level` change's per-level
+    numbers, `lsc check` and `lsc ir` on compiler/lsc, clang -O0 on
     lsc2's module, and stage 2 to 3. lsc2's self-build: 2 runs.
 12. The nested-loop probes (section 4.6, items 3 and 4, and the must-use path dedupe change's
     numbers) used a debug build of lsc. The repository's dev profile
@@ -2288,7 +2288,7 @@ Go's 9,400 lines/s on one thread.
 14. Lines per second compares lines of different languages. A Go line
     and a LightScript line hold different amounts of code.
 15. A self-built lsc2 (stage 2) on jsonpath and hello: not measured. Only
-    its time on compiler/lsc2 is known (57.5 s).
+    its time on compiler/lsc is known (57.5 s).
 16. A complete -O2 compile of the unsplit IR file: not measured by
     anyone (section 1.3, item 4).
 17. The agent times in takeaways 3 and 4 and section 5 are estimates, not
@@ -2297,7 +2297,7 @@ Go's 9,400 lines/s on one thread.
 ## 7. How to rerun
 
 The commands, as run on build host A. `lsc` is a release build of the `--opt-level`
-branch; `lsc2` is compiler/lsc2 built by it. Paths are relative to the
+branch; `lsc2` is compiler/lsc built by it. Paths are relative to the
 repository root. Timings used hyperfine 2.0.0 with `--runs 3`, unless an
 item says otherwise; most sets also used `--warmup 1`. Read the median as
 `.results[].summary.time_wall_clock.median`.
@@ -2334,7 +2334,7 @@ fn main[args, fs, log]() -> null | IoError:
    1. `lsc build --opt-level N --timings <dir> -o <out>`
    2. With an empty unit cache: `env LSC_UNIT_CACHE=off lsc build ...`
    3. `lsc check <dir>` and `lsc ir <dir>`.
-   4. compiler/lsc2: `/usr/bin/time -v lsc build compiler/lsc2 -o
+   4. compiler/lsc: `/usr/bin/time -v lsc build compiler/lsc -o
       lsc2`. The Oct 14 runs added `--memory 4gb`, as
       tests/support/lsc2.rs did then.
    5. The jsonpath tests at -O0: add `--stack 256_mib`.
@@ -2411,7 +2411,7 @@ fn main[args, fs, log]() -> null | IoError:
       repository root.
    2. `lsc2 check <dir>`; `lsc2 --lower <file>`.
    3. Run the jsonpath tests under `prlimit --stack=67108864`.
-   4. Stage 2: `lsc2 --target x86_64-linux compiler/lsc2 -o stage2`.
+   4. Stage 2: `lsc2 --target x86_64-linux compiler/lsc -o stage2`.
       Then stage 2 builds stage 3 the same way.
    5. The four capabilities of bench, as a 5-line program:
 

@@ -3908,7 +3908,7 @@ fn runtime_files() -> Vec<(String, String)> {
 }
 
 /// The files of each runtime unit of more than one file
-/// (compiler/lsc2/units.lsc, `unitPaths`), whose `@extern`s every file of
+/// (compiler/lsc/units.lsc, `unitPaths`), whose `@extern`s every file of
 /// the unit can call; every other file is a unit of its own.
 const MULTI_FILE_UNITS: &[&[&str]] = &[
     &["streams.lsc", "signals.lsc", "processes.lsc", "sandbox.lsc", "cleanups.lsc"],
@@ -3987,10 +3987,10 @@ fn no_fatal_message_interpolates_a_program_string() {
             "dead FATAL_WRITERS row: {file}:{function}"
         );
     }
-    // lsc2's own unit's trace lines (compiler/lsc2/lower_traces.lsc,
+    // lsc2's own unit's trace lines (compiler/lsc/lower_traces.lsc,
     // `lsc2.main_trace`) call its `lsc.write_fd`: a location compiled into
     // the program, escaped, and constant text, as `writeSpent`'s.
-    let traces = std::fs::read_to_string(root().join("compiler/lsc2/lower_traces.lsc")).unwrap();
+    let traces = std::fs::read_to_string(root().join("compiler/lsc/lower_traces.lsc")).unwrap();
     assert!(traces.contains("\"@export(\\\"lsc2.main_trace\\\")\""));
 }
 
@@ -4132,7 +4132,7 @@ fn every_raw_write_in_the_runtime_is_a_scrub_writer_or_named() {
     );
     // runtime/io.lsc's `mainErrorCall` writes through the held route; every
     // hosted lsc2 program's `main` report reaches it through
-    // `lsc_main_error` (compiler/lsc2/heap.lsc, `mainErrorOps`). Read here
+    // `lsc_main_error` (compiler/lsc/heap.lsc, `mainErrorOps`). Read here
     // as well as run.
     let io = std::fs::read_to_string(root().join("runtime/io.lsc")).unwrap();
     assert!(io.contains("@extern(\"lsc.write_fd_held\")\nfn writeFd("));
@@ -4210,10 +4210,10 @@ fn every_scrub_writer_refuses_a_negative_length() {
     assert_eq!(calls - defined, 1, "cleanups.lsc: boundedWrite has a caller other than boundedPiece");
 }
 
-/// lsc2's own unit's source (compiler/lsc2/lower_io.lsc, `ownUnitSource`),
+/// lsc2's own unit's source (compiler/lsc/lower_io.lsc, `ownUnitSource`),
 /// its quoted lines unquoted.
 fn own_unit_text() -> String {
-    let source = std::fs::read_to_string(root().join("compiler/lsc2/lower_io.lsc")).unwrap();
+    let source = std::fs::read_to_string(root().join("compiler/lsc/lower_io.lsc")).unwrap();
     let at = source.find("\nfn ownUnitSource() -> str:\n").unwrap();
     let end = at + 1 + source[at + 1..].find("\nfn ").unwrap();
     let mut text = String::new();
@@ -4251,12 +4251,12 @@ fn the_switch_waits_for_every_route() {
         let text = std::fs::read_to_string(root().join(path)).unwrap();
         assert!(text.contains(call), "{what} is gone from {path}");
     }
-    // compiler/lsc2/heap.lsc's `mainErrorOps` writes `main`'s error report
+    // compiler/lsc/heap.lsc's `mainErrorOps` writes `main`'s error report
     // whole through runtime/io.lsc's `lsc_main_error` where it is linked,
     // else through `errorWrite` alone, which calls the route's write where
     // the program links one (units.lsc wants a route of every program with
     // `main`).
-    let heap = std::fs::read_to_string(root().join("compiler/lsc2/heap.lsc")).unwrap();
+    let heap = std::fs::read_to_string(root().join("compiler/lsc/heap.lsc")).unwrap();
     let at = heap.find("fn mainErrorOps(").expect("update this check when mainErrorOps moves");
     let end = heap[at..].find("\nstruct MainErrorRoute").unwrap();
     let body = &heap[at..at + end];
@@ -4264,7 +4264,7 @@ fn the_switch_waits_for_every_route() {
     assert_eq!(body.matches("errorWrite(route, calls, ").count(), 7, "{body}");
     assert!(body.contains("codegen.Call(dst: 3, callee: r.whole, args: [0, 1, 2])"), "{body}");
     assert!(heap.contains("if whole := exports.get(\"lsc_main_error\"):"));
-    let units = std::fs::read_to_string(root().join("compiler/lsc2/units.lsc")).unwrap();
+    let units = std::fs::read_to_string(root().join("compiler/lsc/units.lsc")).unwrap();
     assert!(units.contains("for symbol in mainErrorExports(bare):"));
     assert!(units.contains("route_unit = if bare: \"print\" else: \"io\""));
 }
@@ -4273,7 +4273,7 @@ fn the_switch_waits_for_every_route() {
 /// file and the call that puts it in:
 /// the held lines' releases during the run, and the scrub's reader count,
 /// without which a prompt before a read of standard input never shows;
-/// and `main`'s error report in an lsc2 program, which compiler/lsc2/
+/// and `main`'s error report in an lsc2 program, which compiler/lsc/
 /// heap.lsc's `mainErrorOps` wrote with raw system calls until unit 3c.
 /// Unit 3c put each in (`WIRED_POINTS`).
 const PENDING_POINTS: &[(&str, &str, &str)] = &[];
@@ -4301,11 +4301,11 @@ const WIRED_POINTS: &[(&str, &str, &str)] = &[
     ("the release before proc.exec", "runtime/processes.lsc", "    released = stdioReleaseForExec()\n"),
     (
         "the release at a Writer's explicit flush",
-        "compiler/lsc2/carried/stream_writer.lsc",
+        "compiler/lsc/carried/stream_writer.lsc",
         "    released = releaseHeld(self.stream)",
     ),
     ("the release on a signal's exit path", "runtime/cleanups.lsc", "stdioReleaseWithin("),
-    ("main's error report through the scrub", "compiler/lsc2/heap.lsc", "fn errorWrite("),
+    ("main's error report through the scrub", "compiler/lsc/heap.lsc", "fn errorWrite("),
 ];
 
 /// `source` built with the routes hook, the switch `on` or not, and run with
@@ -4457,7 +4457,7 @@ fn when_a_held_line_goes_out_does_not_depend_on_what_it_holds() {
 }
 
 /// `main`'s error report in an lsc2 program, written by
-/// compiler/lsc2/heap.lsc's `mainErrorOps` under stderr's print mutex
+/// compiler/lsc/heap.lsc's `mainErrorOps` under stderr's print mutex
 /// through `lsc.write_fd_held`: its message and its other fields' lines
 /// are scrubbed with the switch on, and with it off the report is the
 /// bytes it always was, a control byte escaped.
@@ -5382,11 +5382,11 @@ fn the_first_recorded_release_refusal_is_kept_against_a_competing_record() {
 
 /// The paths whose change keeps the mutation checks on in a pull's run:
 /// the runtime the native mutants patch, the node scrub
-/// (compiler/lsc2/carried/jsgen-runtime-caps.js) the node mutants patch,
+/// (compiler/lsc/carried/jsgen-runtime-caps.js) the node mutants patch,
 /// and this file with its fixtures.
 const MUTANT_GUARDS: [&str; 6] = [
     "runtime/",
-    "compiler/lsc2/carried/jsgen-runtime-caps.js",
+    "compiler/lsc/carried/jsgen-runtime-caps.js",
     "tests/secret_scan.rs",
     "tests/secret_scan/",
     "tests/secret_routes/",
@@ -5429,10 +5429,10 @@ fn the_mutants_run_on_main_and_on_a_pull_that_changes_what_they_guard() {
     assert!(mutants_wanted_for(Some("branch"), Some("tests/secret_scan.rs")), "this file");
     assert!(mutants_wanted_for(Some("branch"), Some("tests/secret_routes/print-hook.lsc")), "a fixture");
     assert!(
-        mutants_wanted_for(Some("branch"), Some("compiler/lsc2/carried/jsgen-runtime-caps.js")),
+        mutants_wanted_for(Some("branch"), Some("compiler/lsc/carried/jsgen-runtime-caps.js")),
         "the node scrub"
     );
-    assert!(!mutants_wanted_for(Some("branch"), Some("compiler/lsc2/lexer.lsc,docs/a.md")), "any other pull");
+    assert!(!mutants_wanted_for(Some("branch"), Some("compiler/lsc/lexer.lsc,docs/a.md")), "any other pull");
     assert!(!mutants_wanted_for(Some("branch"), Some("tests/secret_scanner.rs")), "a lookalike");
 }
 
@@ -7620,7 +7620,7 @@ fn a_main_error_report_with_no_route_is_a_build_error() {
 /// goes through `runtime/io.lsc`'s `lsc_main_error`, and its `log.err` and
 /// `log.errBytes` through lsc2's own unit's `lsc2.log_line` and
 /// `lsc2.log_bytes`, which run runtime/print.lsc's functions
-/// (compiler/lsc2/lower_io.lsc, `ownUnitSource`). Cross-built
+/// (compiler/lsc/lower_io.lsc, `ownUnitSource`). Cross-built
 /// here; no test host runs macOS.
 #[test]
 fn a_macos_program_links_the_routes() {
@@ -11718,7 +11718,7 @@ fn each_exit_refusal_mutant_is_caught() {
 
 // ---------------------------------------------------------------------
 // 15. Node parity: the node
-// runtime's scan, routes and releases (compiler/lsc2/carried/
+// runtime's scan, routes and releases (compiler/lsc/carried/
 // jsgen-runtime-bytes.js, "Scrub-on-write's scan", and
 // jsgen-runtime-caps.js, "Scrub-on-write's write routes"). Every node
 // write to descriptor 1 or 2 is listed by route (`NODE_PENDING`, the
@@ -11730,19 +11730,19 @@ fn each_exit_refusal_mutant_is_caught() {
 // route is caught.
 
 fn carried(file: &str) -> String {
-    std::fs::read_to_string(root().join("compiler/lsc2/carried").join(file)).unwrap()
+    std::fs::read_to_string(root().join("compiler/lsc/carried").join(file)).unwrap()
 }
 
 /// The node runtime files of a program build and of a library build,
-/// read from compiler/lsc2/js.lsc, each once.
+/// read from compiler/lsc/js.lsc, each once.
 fn node_runtime_files() -> Vec<String> {
-    let text = std::fs::read_to_string(root().join("compiler/lsc2/js.lsc")).unwrap();
+    let text = std::fs::read_to_string(root().join("compiler/lsc/js.lsc")).unwrap();
     let mut out: Vec<String> = Vec::new();
     for list in ["fn jsProgramRuntimeFiles() -> List<str>:", "fn jsLibraryRuntimeFiles() -> List<str>:"] {
         let at = text.find(list).unwrap_or_else(|| panic!("js.lsc has {list}"));
         let end = at + text[at..].find("\n  ]\n").unwrap();
         for path in string_literals(&text[at..end]) {
-            let file = path.strip_prefix("compiler/lsc2/carried/").unwrap().to_string();
+            let file = path.strip_prefix("compiler/lsc/carried/").unwrap().to_string();
             if !out.contains(&file) {
                 out.push(file);
             }
@@ -12107,7 +12107,7 @@ fn every_node_write_to_1_or_2_goes_through_the_scrub() {
         }
     }
     // A Writer's explicit flush: the node backend's call of `releaseHeld`.
-    let js_gen = std::fs::read_to_string(root().join("compiler/lsc2/js_gen.lsc")).unwrap();
+    let js_gen = std::fs::read_to_string(root().join("compiler/lsc/js_gen.lsc")).unwrap();
     assert!(js_gen.contains("now self.emit(f'const ${t} = $scrubLive ? yield ${tagged} : null;')"));
 }
 
@@ -21186,11 +21186,11 @@ fn the_signals_release_on_a_terminal_is_not_stopped_by_sigttou() {
 
 /// A Writer's flush that a stop cuts short gives `stopped()`. No program can see that value:
 /// the stop ends the task at its caller's check right after the call,
-/// whatever the call gave (compiler/lsc2/lower_streams.lsc), and
+/// whatever the call gave (compiler/lsc/lower_streams.lsc), and
 /// nothing else of the Writer differs. So this holds the arm in the text.
 #[test]
 fn a_flush_that_a_stop_cuts_short_gives_stopped() {
-    let text = std::fs::read_to_string(root().join("compiler/lsc2/carried/stream_writer.lsc")).unwrap();
+    let text = std::fs::read_to_string(root().join("compiler/lsc/carried/stream_writer.lsc")).unwrap();
     let start = text.find("  fn flush(self) -> null | IoError:\n").expect("flush");
     let end = start + text[start..].find("\n  fn put(").expect("put");
     let flush = &text[start..end];
@@ -22621,7 +22621,7 @@ fn built_with_flags(compiler: &Path, name: &str, source: &str, flags: &[&str]) -
 /// The hook of the stop-in-own-group test: the terminal hook (`secretStop`) moves the
 /// program into a process group of its own as it starts, so the fatal
 /// stop's restore and its line, which comes after the hook (lsc2's
-/// `alloc` stop, compiler/lsc2/heap.lsc, as runtime/heap.lsc's
+/// `alloc` stop, compiler/lsc/heap.lsc, as runtime/heap.lsc's
 /// `heapStop`), are a background group's.
 fn fatal_moved_to_background() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![(

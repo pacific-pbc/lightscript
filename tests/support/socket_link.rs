@@ -50,7 +50,7 @@ pub fn socket_path_in(temp: &Path, name: &str) -> PathBuf {
 /// `{`, `}`, newline, tab and carriage return as its escape, and every
 /// other character source may not hold (a control character, U+0080 to
 /// U+009F, U+2028, U+2029) as `\u{...}` in lowercase hex, as `lsc fmt`
-/// writes it (compiler/lsc2/lexer.lsc, `refusedPoint`, `refusedEscape`).
+/// writes it (compiler/lsc/lexer.lsc, `refusedPoint`, `refusedEscape`).
 /// A path from the system's temporary folder may hold any of them, so a
 /// test puts a path into a program's source through this, and keeps the
 /// path itself for its own file operations and expected output.

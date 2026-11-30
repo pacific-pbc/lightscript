@@ -1,0 +1,737 @@
+// `proc.output` (docs/m8-processes-sockets.md, "Running a program for its
+// output"), written once for both targets. lsc links this module into
+// every program that calls `proc.output` (compiler/lsc/modules.lsc,
+// `hiddenModules`), and turns each call into a
+// call of `output`, or of `outputInherited` when `inherit:` is not the
+// literal `false`, on an `OutputCall` of its operands; native and node
+// compile the same code.
+//
+// Both output streams are read concurrently. Without a positive grace,
+// the call reads standard output and a task reads standard error; with a
+// positive grace, each stream has its own reader task. Either way a child
+// that fills one pipe while this program reads the other never blocks; a
+// further task writes `input` and closes the child's standard input. One
+// deadline, `timeout_ms` from the call, bounds normal collection (a
+// positive stop grace extends cleanup before return; `collectGraced`):
+// each read, the write
+// and the last wait (`p.wait(timeout_ms:)`) wait only for what is left of
+// it, each with a deadline of its own (on node, a host timer while it
+// waits). Without a grace there is no watchdog task and no polling timer;
+// with `stop_grace_ms:` above 0 one task, `graceStop`, makes the call's
+// one stop and times its grace, another, `graceCut`, says when that
+// grace has run out, so that the collect stops whatever part still runs,
+// and standard output is read by a task too
+// (`collectGraced`). On a limit or read
+// failure, the child is stopped, waited for, and closed; a positive
+// stop_grace_ms requests TERM before escalation to KILL. Only the child
+// is killed: a grandchild that it started in the background, and that
+// holds the pipes, runs on after the call, and the call times out
+// waiting for the pipes' end. With `group: true` the child leads a process
+// group of its own, and each kill here is `killGroup`, so the grandchild
+// dies with it and the pipes end (S1-13; docs/m8-processes-sockets.md,
+// "Running a program for its output", item 5.6). With `contain: true`
+// the child and everything it starts are in a
+// cgroup of their own, which no `setsid` or nested group leaves: each kill
+// here is `killTree(force: true)`, and before the call returns, by any
+// road but a stop of its task, whatever still runs there is killed and
+// waited for (`settle`), so nothing the child started runs on after the
+// call. A stop of the task returns through no code here: the runtime
+// kills the tree then, as it kills a group (runtime/processes.lsc,
+// `stopKill`).
+//
+// The node target has no `group:` or `killGroup()` yet (S2-03), nor
+// `contain:`, `killTree` or `waitTree`, and refuses each even in a
+// function no call reaches. So lsc links this file as written
+// only into a program with a `proc.output` call whose `group:` is not the
+// literal `false`, which node refuses at that call; every other program
+// gets it with `group: call.group` read as `group: false` and `killGroup`
+// as `kill` (`modules::proc_output_source`). Likewise for `contain:`
+// (compiler/lsc/modules.lsc, `hiddenSource`): where no call contains,
+// `contain: call.contain` is read as `contain: false`, and the one
+// `killTree` (`treeKill`) and the one `waitTree` (`settle`) as `kill` and
+// `wait`, in code that then never runs. Nor has node `nice:`: where no call gives one but the
+// literal `null`, it reads `nice: call.nice` as `nice: null`. Nor has node `stop_grace_ms:`: where
+// no call gives one but the literal `0`, it reads `stop_grace_ms:
+// call.stop_grace_ms` as `stop_grace_ms: 0`, and where none groups,
+// `killGroup(force: false)` as `kill(force: false)`.
+//
+// The checker lets the functions of this module use `clock` and `task`
+// without the caller holding them (`check/capabilities.rs`): a deadline
+// and its readers are part of the operation, as a timed read's are, and
+// they reach no authority beyond the child that `proc` started. Every
+// diagnostic this module could raise would point into a user's file, so it
+// must check with no warning: tests/proc_output.rs checks that.
+
+// One call's operands: the path, then one field per label
+// (src/parser.rs, `PROC_OUTPUT_LABELS`), each label left out at its
+// default. lsc builds it from the labels in the order they are
+// written, so their values run in that order, as `proc.start`'s do and as a
+// struct literal's fields do (S1-11), whatever order the fields have here.
+pub struct OutputCall:
+  path: str
+  args: List<str>
+  env: List<str>
+  inherit: bool | List<str>
+  unset: List<str>
+  cwd: str | null
+  input: Bytes | null
+  timeout_ms: int
+  max_bytes: int
+  group: bool
+  contain: bool
+  // The child's nice value, or `null` for this
+  // program's.
+  nice: int | null
+  // The milliseconds between a stop's SIGTERM
+  // and its SIGKILL, 0 to 600000; 0 for SIGKILL at once.
+  stop_grace_ms: int
+
+pub fn output[proc](call: OutputCall) -> ProcessOutput | IoError:
+  start = clock.monoNs()
+  invalid = refused(call.timeout_ms, call.max_bytes)
+  if invalid is IoError: return invalid
+  if start == 0: return clockError()
+  cwd = call.cwd
+  if cwd is str:
+    started <= proc.start(
+      call.path
+      args: call.args
+      env: call.env
+      unset: call.unset
+      cwd: cwd
+      group: call.group
+      contain: call.contain
+      nice: call.nice
+      stop_grace_ms: call.stop_grace_ms
+    )
+    if started is IoError: return started
+    return collect(started, start, call)
+  started <= proc.start(
+    call.path
+    args: call.args
+    env: call.env
+    unset: call.unset
+    group: call.group
+    contain: call.contain
+    nice: call.nice
+    stop_grace_ms: call.stop_grace_ms
+  )
+  if started is IoError: return started
+  collect(started, start, call)
+
+// `inherit:` that is not the literal `false`: the child may get this
+// program's environment, so the caller needs `env` as well. A list is an
+// allowlist of names (S1-11), which `proc.start` refuses beside `unset:`;
+// the checker refuses a call that gives both, and an `inherit:` whose type
+// is not exactly `bool` or `List<String>` (`check/capabilities.rs`,
+// `output_inherit`), so `call.unset` is empty then. Should one ever reach
+// here, the call fails rather than drop it.
+pub fn outputInherited[proc, env](call: OutputCall) -> ProcessOutput | IoError:
+  start = clock.monoNs()
+  invalid = refused(call.timeout_ms, call.max_bytes)
+  if invalid is IoError: return invalid
+  if start == 0: return clockError()
+  inherit = call.inherit
+  cwd = call.cwd
+  if inherit is bool:
+    if cwd is str:
+      started <= proc.start(
+        call.path
+        args: call.args
+        env: call.env
+        inherit: inherit
+        unset: call.unset
+        cwd: cwd
+        group: call.group
+        contain: call.contain
+        nice: call.nice
+        stop_grace_ms: call.stop_grace_ms
+      )
+      if started is IoError: return started
+      return collect(started, start, call)
+    started <= proc.start(
+      call.path
+      args: call.args
+      env: call.env
+      inherit: inherit
+      unset: call.unset
+      group: call.group
+      contain: call.contain
+      nice: call.nice
+      stop_grace_ms: call.stop_grace_ms
+    )
+    if started is IoError: return started
+    return collect(started, start, call)
+  if call.unset.length() > 0:
+    return InvalidError(
+      message: "`unset:` cannot go with an `inherit:` list: leave the name out of the list instead"
+    )
+  if cwd is str:
+    started <= proc.start(
+      call.path
+      args: call.args
+      env: call.env
+      inherit: inherit
+      cwd: cwd
+      group: call.group
+      contain: call.contain
+      nice: call.nice
+      stop_grace_ms: call.stop_grace_ms
+    )
+    if started is IoError: return started
+    return collect(started, start, call)
+  started <= proc.start(
+    call.path
+    args: call.args
+    env: call.env
+    inherit: inherit
+    group: call.group
+    contain: call.contain
+    nice: call.nice
+    stop_grace_ms: call.stop_grace_ms
+  )
+  if started is IoError: return started
+  collect(started, start, call)
+
+// A `timeout_ms:` or `max_bytes:` below 1, which the parser refuses when
+// it is a literal: the call starts no child.
+fn refused(timeout_ms: int, max_bytes: int) -> null | IoError:
+  if timeout_ms < 1: return InvalidError(message: "timeout_ms must be at least 1")
+  if max_bytes < 1: return InvalidError(message: "max_bytes must be at least 1")
+  null
+
+// The milliseconds left of `timeout_ms` from `start`, a `clock.monoNs()`
+// reading; 0 or less once the deadline has passed. `monoNs`
+// answers 0 for a clock that could not be read (no real reading is 0, the
+// clock's first nanosecond: docs/reference.md, `lsc/time`), so either
+// reading 0 is the clock's error, never a guessed time left.
+fn remaining[clock](start: int, timeout_ms: int) -> int | IoError:
+  current = clock.monoNs()
+  if start == 0 or current == 0: return clockError()
+  elapsed = current.sub(start, saturate) / 1000000
+  timeout_ms.sub(elapsed, saturate)
+
+// A deadline whose clock could not be read, as the runtime's
+// timed waits give it (runtime/streams.lsc, `clockText`).
+fn clockError() -> IoError:
+  OtherIoError(message: clockMessage())
+
+fn clockMessage() -> str:
+  "the monotonic clock could not be read"
+
+// Whether `e` is `clockError`'s error, from here or from a timed wait.
+fn isClockError(e: IoError) -> bool:
+  if e is OtherIoError: return e.message == clockMessage()
+  false
+
+fn collect[clock, task](child: Process, start: int, call: OutputCall) -> ProcessOutput | IoError:
+  if call.stop_grace_ms > 0: return collectGraced(child, start, call)
+  timeout_ms = call.timeout_ms
+  max_bytes = call.max_bytes
+  group = call.group
+  contain = call.contain
+  feeder = task feed(child, call.input, start, timeout_ms, group, contain)
+  errors = task drain(child, child.stderr, start, timeout_ms, max_bytes, group, contain)
+  out = drain(child, child.stdout, start, timeout_ms, max_bytes, group, contain)
+  err <= errors
+  fed <= feeder
+  now child.stdout.close()
+  now child.stderr.close()
+  // A failed drain has killed the child, so its wait ends at once.
+  failure = firstFailure(out, err, fed)
+  if failure is IoError:
+    _ <= child.wait()
+    settled = settle(child, contain)
+    now child.close()
+    if settled is IoError: return settled
+    return failure
+  // Both pipes ended, but the child may still run, as one that closes them
+  // and sleeps does: the wait takes what is left of the deadline, and a
+  // child still running then is killed.
+  // The status is `remaining`'s clock error, made only where the clock
+  // failed, or else the wait's. A clock error made ahead of every wait as
+  // a placeholder boxed `OtherIoError` on calls that succeeded, so each
+  // program that ran one kept that member's descriptor and its `IoError`
+  // table, 2 blocks, for its whole run (lsc2 keeps them by design:
+  // tests/compiler_lsc2_checked_heap.rs, `KEPT_BLOCKS`; and
+  // `runtime_callback_blocks_are_freed`, which boxes no error).
+  left = remaining(start, timeout_ms)
+  let status: int | IoError = left
+  if left is int: now status <= child.wait(timeout_ms: if left > 0: left else: 0)
+  // A timed-out wait, and one whose clock could not be read, leave
+  // the child running: it is stopped and waited for.
+  if status is TimedOutError or (status is IoError and isClockError(status)):
+    stop(child, group, contain)
+    _ <= child.wait()
+  // With `contain:`, what the child left running ends with the call. A
+  // call of this module's own function takes no `<=`, as `drain` does
+  // not: the typer counts the waits of a hidden module's functions by
+  // their operations (typer_sites.lsc, `waitingFunctions`).
+  settled = settle(child, contain)
+  now child.close()
+  if settled is IoError: return settled
+  if status is IoError: return status
+  if out is IoError: return out
+  if err is IoError: return err
+  ProcessOutput(status: status, stdout: out, stderr: err)
+
+// With `contain:`, everything the child started that still runs, killed
+// (`treeKill`) and waited for, up to `settleMs()` milliseconds past the
+// call's own deadline: `null` once nothing runs in the containment, so the
+// call returns with its tree settled; an unsettled tree, such as a member
+// stuck in the kernel, is the call's error, a `TimedOutError` that says
+// so, whatever else the call met, since nothing else tells the caller.
+// Without `contain:`, nothing.
+fn settle(child: Process, contain: bool) -> null | IoError:
+  if not contain: return null
+  killed = treeKill(child)
+  if killed is IoError: return killed
+  settled <= child.waitTree(timeout_ms: settleMs())
+  if settled is TimedOutError:
+    return TimedOutError(
+      message: f'timed out: something the child started still ran ${settleMs()} ms after it was killed'
+    )
+  if settled is IoError: return settled
+  null
+
+// SIGKILL to everything in the child's containment (`contain:`).
+fn treeKill(child: Process) -> null | IoError:
+  now child.killTree(force: true)!
+  null
+
+// How long a killed tree may take to end before the call says it has not.
+// A SIGKILLed process ends in milliseconds, unless it is stuck in the
+// kernel (uninterruptible sleep).
+fn settleMs() -> int:
+  5000
+
+// The error the call returns, if any: a timeout first, since it explains
+// the others, then too much output, then any other failure. A failed write
+// of `input` counts only when it timed out, or its clock could not be
+// read: a child may exit without reading all of its input, as
+// `head` does. Each is told by its member (S1-01), not its message, but
+// for the clock's error, an `OtherIoError` told by its message.
+fn firstFailure(out: Bytes | IoError, err: Bytes | IoError, fed: null | IoError) -> null | IoError:
+  if out is TimedOutError: return out
+  if err is TimedOutError: return err
+  if fed is TimedOutError: return fed
+  // A deadline whose clock could not be read explains the rest
+  // as a timeout does, the input's included.
+  if out is IoError and isClockError(out):
+    return out
+  if err is IoError and isClockError(err): return err
+  if fed is IoError and isClockError(fed): return fed
+  if out is TooLargeError: return out
+  if err is TooLargeError: return err
+  if fed is TooLargeError: return fed
+  if out is IoError: return out
+  if err is IoError: return err
+  null
+
+// Writes `input` to the child's standard input, by the deadline, and
+// closes it, so the child reads its end. With no input, the child's
+// standard input is closed at once.
+fn feed[clock](
+  child: Process
+  input: Bytes | null
+  start: int
+  timeout_ms: int
+  group: bool
+  contain: bool
+) -> null | IoError:
+  if input is Bytes and input.length() > 0:
+    left = remaining(start, timeout_ms)
+    if left is IoError:
+      now child.stdin.close()
+      stop(child, group, contain)
+      return left
+    if left <= 0:
+      now child.stdin.close()
+      stop(child, group, contain)
+      return TimedOutError()
+    written <= child.stdin.write(input, timeout_ms: left)
+    now child.stdin.close()
+    if written is TimedOutError or (written is IoError and isClockError(written)):
+      stop(child, group, contain)
+      return written
+    return null
+  now child.stdin.close()
+  null
+
+// Every byte of `stream` until its end, by the deadline and within
+// `max_bytes`. On a failure it kills the child, so the other stream ends
+// too and the call returns at once.
+fn drain[clock](
+  child: Process
+  stream: Stream
+  start: int
+  timeout_ms: int
+  max_bytes: int
+  group: bool
+  contain: bool
+) -> Bytes | IoError:
+  mut out = Bytes.withCapacity(0)
+  while true:
+    left = remaining(start, timeout_ms)
+    if left is IoError:
+      stop(child, group, contain)
+      return left
+    if left <= 0:
+      stop(child, group, contain)
+      return TimedOutError()
+    piece <= stream.read(max: 65536, timeout_ms: left)
+    if piece is null: return out
+    if piece is IoError:
+      stop(child, group, contain)
+      return piece
+    if piece.length() > max_bytes.sub(out.length(), saturate):
+      stop(child, group, contain)
+      return TooLargeError(message: "output too large")
+    now out.append(piece)
+  out
+
+// Kills the child with SIGKILL: with `contain:` everything it started
+// (`treeKill`), else with `group:` the whole process group it leads, so a
+// grandchild that holds the pipes dies too. A tree kill that fails, as on
+// a containment whose cgroup.kill this user can no longer write, kills the
+// child, or its group, instead; `settle` then says whether the tree ended.
+fn stop(child: Process, group: bool, contain: bool):
+  if contain:
+    killed = treeKill(child)
+    if killed is null: return
+  if group: now child.killGroup(force: true) else: now child.kill(force: true)
+
+// `collect` for a call with `stop_grace_ms:`
+// above 0 (`startCall` refuses one beside `contain:`). A limit's kill (a
+// timeout, too much output, a failed read) is one stop, made once by a
+// task of its own (`graceStop`), however many of the call's parts ask for
+// it: SIGTERM to the child, or to the group it leads, then SIGKILL by the
+// same rule once the grace has passed while the child runs. The parts ask
+// over `stops` with `trySend`, which never waits, and one ask is enough.
+// Both pipes are read, and `input` written, by tasks of their own, so
+// that the end of the grace can stop whichever is still running. After
+// the stop's SIGTERM, draining continues until EOF or the grace deadline
+// (counted from that SIGTERM: `graceStop` tells each drain its time over
+// `begins`) unless a read or clock error ends it earlier; what the child
+// writes then is not returned, since a call that kills gives its error,
+// not its output. When the grace has run out (`graceCut`), every part
+// still running is stopped, so a grandchild that holds a pipe or the
+// child's standard input holds the call no longer than the grace. The
+// grace controls signal escalation; return also waits for collector
+// completion and child termination. After any stop it makes (a timeout,
+// too much output or a failed read), a graced group call waits out the
+// whole grace before returning. A
+// stop of the call's task reaches the child through the runtime
+// (runtime/processes.lsc, `stopKill`). Cancellation sends no additional
+// SIGTERM. It uses the first TERM's deadline while the clock remains
+// available; an unknown TERM timestamp or a later failed clock read
+// causes prompt escalation.
+fn collectGraced[clock, task](
+  child: Process
+  start: int
+  call: OutputCall
+) -> ProcessOutput | IoError:
+  timeout_ms = call.timeout_ms
+  max_bytes = call.max_bytes
+  grace = call.stop_grace_ms
+  stops = Channel<int>(capacity: 4)
+  begins = Channel<int>(capacity: 3)
+  ends = Channel<int>(capacity: 8)
+  faults = Channel<IoError>(capacity: 8)
+  stopper = task graceStop(child, stops, begins, call.group, grace)
+  cutter = task graceCut(begins, ends, grace)
+  feeder = task feedTold(child, call.input, start, timeout_ms, stops, faults, ends)
+  errors = task drainTold(
+    child.stderr
+    start
+    timeout_ms
+    max_bytes
+    grace
+    stops
+    begins
+    faults
+    ends
+  )
+  outs = task drainTold(
+    child.stdout
+    start
+    timeout_ms
+    max_bytes
+    grace
+    stops
+    begins
+    faults
+    ends
+  )
+  // Each part says when it ends (1 on `ends`); `graceCut` says when the
+  // grace after the stop's SIGTERM has run out (0), and then every part
+  // still running is stopped, so a grandchild that holds a pipe holds the
+  // call no longer than the grace.
+  let running = 3
+  let cut = false
+  while running > 0 and not cut:
+    said <= ends.receive()
+    if said is int and said == 1: now running = running.sub(1, saturate) else: now cut = true
+  let out: Bytes | IoError = Bytes.withCapacity(0)
+  let err: Bytes | IoError = Bytes.withCapacity(0)
+  let fed: null | IoError = null
+  if cut:
+    // A part stopped here has no result of its own: the failure that
+    // asked for the stop explains the call.
+    got_out <= outs.cancel()
+    if got_out is Bytes:
+      now out = got_out
+    elif got_out is IoError and not (got_out is CancelledError):
+      now out = got_out
+    got_err <= errors.cancel()
+    if got_err is Bytes:
+      now err = got_err
+    elif got_err is IoError and not (got_err is CancelledError):
+      now err = got_err
+    got_fed <= feeder.cancel()
+    if got_fed is IoError and not (got_fed is CancelledError): now fed = got_fed
+    now child.stdin.close()
+  else:
+    now out <= outs
+    now err <= errors
+    now fed <= feeder
+  now child.stdout.close()
+  now child.stderr.close()
+  // The failure that asked for the stop explains the call: each part
+  // sends its first failure to `faults` before it asks, so the first
+  // entry there is that cause, ahead of a deadline another part met
+  // later, during the grace. Only a
+  // call no part stopped ranks its parts' results (`firstFailure`).
+  first <= faults.tryReceive()
+  let failure: null | IoError = null
+  if first is IoError: now failure = first else: now failure = firstFailure(out, err, fed)
+  if cut and failure is null: now failure = TimedOutError()
+  if failure is IoError:
+    // Every failure stops the child before the wait below, which has no
+    // deadline: the part that failed has asked already, and one more ask
+    // changes nothing.
+    _ <= stops.trySend(1)
+    now stops.close()
+    await stopper
+    _ <= cutter.cancel()
+    _ <= child.wait()
+    now child.close()
+    return failure
+  left = remaining(start, timeout_ms)
+  let status: int | IoError = left
+  if left is int: now status <= child.wait(timeout_ms: if left > 0: left else: 0)
+  stopped = status is TimedOutError or (status is IoError and isClockError(status))
+  if stopped: _ <= stops.trySend(1)
+  now stops.close()
+  await stopper
+  _ <= cutter.cancel()
+  if stopped: _ <= child.wait()
+  now child.close()
+  if status is IoError: return status
+  if out is IoError: return out
+  if err is IoError: return err
+  ProcessOutput(status: status, stdout: out, stderr: err)
+
+// The one stop of a graced call: nothing once `stops` closes with no ask
+// in it; at the first ask, SIGTERM, then a wait of up to `grace`
+// milliseconds for the child's end, then SIGKILL if it still runs. With
+// `group:`, the group's other members may outlive its leader, and nothing
+// says when they have all ended, so the SIGKILL goes to the group once
+// the whole grace has passed, whenever the leader ended, or at once where
+// the clock can't say when that is (`graceEscalate`); the leader stays
+// a zombie while this call holds its Process, so the group's id is still
+// its own (runtime/processes.lsc, `reapLeader`). The SIGTERM's time
+// (`clock.monoNs()`, 0 where the clock failed) goes once to each drain
+// and once to `graceCut` over `begins`, so that a drain that has asked
+// reads on until the grace counted from that SIGTERM ends, however late
+// the stop came, and the collect stops what still runs then
+// (`drainGraced`, `graceCut`).
+fn graceStop[clock](
+  child: Process
+  stops: Channel<int>
+  begins: Channel<int>
+  group: bool
+  grace: int
+):
+  asked <= stops.receive()
+  if asked is null:
+    now begins.close()
+    return
+  if group: now child.killGroup(force: false) else: now child.kill(force: false)
+  begun = clock.monoNs()
+  _ <= begins.trySend(begun)
+  _ <= begins.trySend(begun)
+  _ <= begins.trySend(begun)
+  now begins.close()
+  graceEscalate(child, group, grace, begun)
+
+// The SIGKILL of a graced stop whose SIGTERM went at `begun`
+// (`clock.monoNs()`, 0 where the clock failed): a wait for the child's
+// end of only what is left of the grace counted from `begun`, so time
+// spent between the SIGTERM and this wait (the sends to `begins`, which
+// may yield) never adds to the grace, and the SIGKILL at once where none
+// is left; where `begun` is unknown or this clock read fails, the whole
+// grace counted from here. With `group:`, a leader that ended early still leaves the SIGKILL to
+// the grace's end, for the group's other members; where the clock can't
+// say when that is, at once.
+fn graceEscalate[clock](child: Process, group: bool, grace: int, begun: int):
+  current = clock.monoNs()
+  base = if begun != 0: begun else: current
+  spent = if base == 0 or current == 0: 0 else: current.sub(base, saturate) / 1000000
+  left = grace.sub(spent, saturate)
+  if left > 0:
+    ended <= child.wait(timeout_ms: left)
+    if ended is int:
+      if not group: return
+      later = clock.monoNs()
+      gone = if base == 0 or later == 0: grace else: later.sub(base, saturate) / 1000000
+      if gone < grace: await clock.sleepMs(grace.sub(gone, saturate))
+  if group: now child.killGroup(force: true) else: now child.kill(force: true)
+
+// `feed`, for a graced call: a stop is asked over `stops`, after its
+// cause has gone to `faults`, so the collect still names the cause when
+// the end of the grace stops this part before it returns.
+fn feedGraced[clock](
+  child: Process
+  input: Bytes | null
+  start: int
+  timeout_ms: int
+  stops: Channel<int>
+  faults: Channel<IoError>
+) -> null | IoError:
+  if input is Bytes and input.length() > 0:
+    left = remaining(start, timeout_ms)
+    if left is IoError:
+      now child.stdin.close()
+      _ <= faults.trySend(left)
+      _ <= stops.trySend(1)
+      return left
+    if left <= 0:
+      now child.stdin.close()
+      _ <= faults.trySend(TimedOutError())
+      _ <= stops.trySend(1)
+      return TimedOutError()
+    written <= child.stdin.write(input, timeout_ms: left)
+    now child.stdin.close()
+    if written is TimedOutError or (written is IoError and isClockError(written)):
+      _ <= faults.trySend(written)
+      _ <= stops.trySend(1)
+      return written
+    return null
+  now child.stdin.close()
+  null
+
+// `drain`, for a graced call. A timeout, size limit or first timed-read
+// clock error requests a stop and continues draining, until the grace
+// counted from the stop's SIGTERM ends (`graceStop` sends its time over
+// `begins`), or, where that time is unknown, until `grace` past the
+// call's deadline. Other first read errors end the drain. A later read
+// failure returns the saved failure; a failed remaining-time clock read
+// returns that clock error. Each first failure goes to `faults` before
+// its ask goes to `stops`, so the collect can name it when the end of the
+// grace stops this drain.
+// Past `max_bytes` it keeps nothing more, so a child that writes as it
+// ends is not blocked on a full pipe while the drain runs; then the
+// first failure is its result.
+fn drainGraced[clock](
+  stream: Stream
+  start: int
+  timeout_ms: int
+  max_bytes: int
+  grace: int
+  stops: Channel<int>
+  begins: Channel<int>
+  faults: Channel<IoError>
+) -> Bytes | IoError:
+  mut out = Bytes.withCapacity(0)
+  let failed: null | IoError = null
+  let begun = 0
+  let told = false
+  while true:
+    // The stop this drain asked for has sent its SIGTERM: its time, 0
+    // where unknown, arrives once (`graceStop`). Inline, not a helper:
+    // the two checkers disagree on whether such a helper waits.
+    if failed is IoError and not told:
+      now told = true
+      sent <= begins.receive()
+      if sent is int: now begun = sent
+    let limit = timeout_ms
+    if failed is IoError: now limit = (if begun != 0: grace else: timeout_ms.add(grace, saturate))
+    left = remaining(if failed is IoError and begun != 0: begun else: start, limit)
+    // Every cause goes to `faults` before its ask goes to `stops`, so a
+    // part the end of the grace stops before it returns has still left
+    // its cause for the collect.
+    if left is IoError:
+      if failed is null: _ <= faults.trySend(left)
+      _ <= stops.trySend(1)
+      return left
+    if left <= 0:
+      if failed is IoError: return failed
+      now failed = TimedOutError()
+      _ <= faults.trySend(TimedOutError())
+      _ <= stops.trySend(1)
+      continue
+    piece <= stream.read(max: 65536, timeout_ms: left)
+    if piece is null:
+      if failed is IoError: return failed
+      return out
+    if piece is IoError:
+      if failed is null: _ <= faults.trySend(piece)
+      _ <= stops.trySend(1)
+      if failed is IoError: return failed
+      // Save the timeout or clock error, then retry reads within the
+      // extended deadline; a later read or clock failure can end draining
+      // early.
+      if piece is TimedOutError or isClockError(piece):
+        now failed = piece
+        continue
+      return piece
+    if failed is null and piece.length() > max_bytes.sub(out.length(), saturate):
+      now failed = TooLargeError(message: "output too large")
+      _ <= faults.trySend(TooLargeError(message: "output too large"))
+      _ <= stops.trySend(1)
+    if failed is null: now out.append(piece)
+  out
+
+// `drainGraced`, then 1 on `ends`, so the collect knows this part ended.
+fn drainTold[clock](
+  stream: Stream
+  start: int
+  timeout_ms: int
+  max_bytes: int
+  grace: int
+  stops: Channel<int>
+  begins: Channel<int>
+  faults: Channel<IoError>
+  ends: Channel<int>
+) -> Bytes | IoError:
+  got = drainGraced(stream, start, timeout_ms, max_bytes, grace, stops, begins, faults)
+  _ <= ends.trySend(1)
+  got
+
+// `feedGraced`, then 1 on `ends`.
+fn feedTold[clock](
+  child: Process
+  input: Bytes | null
+  start: int
+  timeout_ms: int
+  stops: Channel<int>
+  faults: Channel<IoError>
+  ends: Channel<int>
+) -> null | IoError:
+  got = feedGraced(child, input, start, timeout_ms, stops, faults)
+  _ <= ends.trySend(1)
+  got
+
+// The end of a graced stop's grace: once `graceStop` has sent its
+// SIGTERM's time (0 where the clock failed, then the grace counts from
+// here), 0 on `ends` when the grace after it has run out, so the collect
+// stops every part still running then. Nothing when `begins` closes with
+// no stop.
+fn graceCut[clock](begins: Channel<int>, ends: Channel<int>, grace: int):
+  begun <= begins.receive()
+  if begun is null: return
+  current = clock.monoNs()
+  spent = if begun == 0 or current == 0: 0 else: current.sub(begun, saturate) / 1000000
+  if spent < grace: await clock.sleepMs(grace.sub(spent, saturate))
+  _ <= ends.trySend(0)

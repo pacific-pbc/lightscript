@@ -177,7 +177,7 @@ gets a dependency on the command line with `--dep name=dir`.
    `` `helper` in module `http` is not `pub`: another package can use only its `pub` items ``,
    and in the same package
    `` `helper` in module `util` is not `pub`: another module can use only its `pub` items ``,
-   with the help `` write `pub(package)` before it to share it with this package's modules, or `pub` to export it; `lsc fix` adds `pub(package)` `` (compiler/lsc2/fix_pub.lsc).
+   with the help `` write `pub(package)` before it to share it with this package's modules, or `pub` to export it; `lsc fix` adds `pub(package)` `` (compiler/lsc/fix_pub.lsc).
    Method-call syntax follows the same rule:
    `` `secret` for `http.Request` is not `pub`: another package can use only its `pub` items ``,
    and in the same package
@@ -193,7 +193,7 @@ gets a dependency on the command line with `--dep name=dir`.
    `pub-between-modules` rule for a new use by a sibling module, and its
    `package-only` rule (`lsc fix --rule package-only`, never a plain fix) on a `pub` item that only the modules of its package
    use and no other package in the workspace names, as the repo's
-   `lightscript.package-uses` lists (compiler/lsc2/fix_package_only.lsc;
+   `lightscript.package-uses` lists (compiler/lsc/fix_package_only.lsc;
    `LSC_PACKAGE_ONLY=off` is its kill switch).
 3. Fields are all visible wherever the struct is.
 
@@ -220,16 +220,16 @@ gets a dependency on the command line with `--dep name=dir`.
    where its imports are sorted, else after its last import, else as a new
    block after its heading comment. Every other byte stays: each line
    keeps its line break, `\r\n` or `\n`, the new lines take the file's
-   first one, and an empty file gets nothing. `lsc migrate` (and
-   `lsc fix` until 2026-11-05) removes an `as` rename that only dodged a
-   clash with a name of another file, `import profiles as
-   role_profiles`, where no name of the file it is in takes the module's
-   own name, and rewrites `role_profiles.` there, in code and in an
-   f-string's `${...}`; `lsc fix` leaves it, and the program builds.
-   Each step must keep the program the same, item by item: where adding
-   the imports does not, `lsc fix` writes nothing and says so, and where
-   taking a rename off does not, `lsc migrate` keeps that rename and says
-   so,
+   first one, and an empty file gets nothing. lsc-89a37e35's
+   `lsc migrate` (and `lsc fix` until 2026-11-05) removed an `as` rename
+   that only dodged a clash with a name of another file,
+   `import profiles as role_profiles`, where no name of the file it is in
+   takes the module's own name, and rewrites `role_profiles.` there, in
+   code and in an f-string's `${...}`; `lsc fix` leaves it, and the
+   program builds. Each step must keep the program the same, item by
+   item: where adding the imports does not, `lsc fix` writes nothing and
+   says so, and where taking a rename off does not, `lsc migrate` keeps
+   that rename and says so,
    `` lsc migrate: kept `as c2` on `import creds` in `main.lsc`: it could not show the program the same without it ``.
    Where other files import a name from different modules (Imports, item
    5.12), it writes nothing, not even the program's other missing imports,

@@ -3,7 +3,7 @@
 //! A harness is a program kept beside its lib for a person to run by hand,
 //! such as lib/jobs's benches (lib/jobs/README.md, "Testing") or
 //! lib/oslog's run against the host's log. `lsc test` passes over a
-//! `harness` folder (compiler/lsc2/tester.lsc), so nothing else builds
+//! `harness` folder (compiler/lsc/tester.lsc), so nothing else builds
 //! one: once lib/jobs's five stopped building and no run said so,
 //! until they were fixed by hand.
 //!

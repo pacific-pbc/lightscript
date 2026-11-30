@@ -26,12 +26,12 @@ fn lsc_under_test() -> PathBuf {
     PathBuf::from(lsc_test_compiler::path())
 }
 
-/// The release keys lsc carries, in compiler/lsc2/release-keys's order: each
+/// The release keys lsc carries, in compiler/lsc/release-keys's order: each
 /// one's name, public key, and fingerprint as `ssh-keygen -l` prints it.
 /// They are AWS KMS keys whose private halves never leave KMS: the
 /// release bot's, the recovery key, then the release bot's key for public
 /// releases. tests/compiler_lsc2_update.rs
-/// holds compiler/lsc2/release-keys and lsc2's copy to them.
+/// holds compiler/lsc/release-keys and lsc2's copy to them.
 pub(crate) const RELEASE_KEYS: [(&str, &str, &str); 3] = [
     (
         "lsc-release-20261111",

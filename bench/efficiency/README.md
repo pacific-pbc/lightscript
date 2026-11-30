@@ -132,7 +132,7 @@ against their ports in `ports/c`,
       The harness itself is then built with `--lsc2`, this
       tree's compiler. For
       example, to compare a runtime change against main, with lsc2 built in
-      each tree (`lsc build compiler/lsc2 -o <out>`, run from that tree), run
+      each tree (`lsc build compiler/lsc -o <out>`, run from that tree), run
       the harness with `--lsc <main's lsc2> --lsc2
       <head's lsc2> --base-tree <main checkout> --recheck on --only spawn`
       (the whole command is `lsc run <harness folder> --` followed by these flags, with `<harness folder>` as in item 1).

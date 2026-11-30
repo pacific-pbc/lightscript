@@ -1,6 +1,6 @@
 # Closure keys: what outside M's import closure can change M's link or check
 
-Read-only survey of `compiler/lsc2` (worktree `wt/jd`, Nov 28). "M" is a module. "Closure" means M, plus the modules it imports transitively, plus the hidden or library modules it reaches. "Outside" means the root, sibling modules and M's importers. File:line refs are as of this tree.
+Read-only survey of `compiler/lsc` (worktree `wt/jd`, Nov 28). "M" is a module. "Closure" means M, plus the modules it imports transitively, plus the hidden or library modules it reaches. "Outside" means the root, sibling modules and M's importers. File:line refs are as of this tree.
 
 ## 0. Three structural facts to know first
 

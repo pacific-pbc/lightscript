@@ -1,4 +1,4 @@
-//! `lsc fix`'s `capability-imports` rule (compiler/lsc2/fix_syntax.lsc,
+//! `lsc fix`'s `capability-imports` rule (compiler/lsc/fix_syntax.lsc,
 //! `fxCapabilityImports`): a top-level `import <capability>` or
 //! `import lsc/<capability>`, which never links, goes, so `lsc fix` no
 //! longer stops at the modules' link (4 of 20 `lsc fix`

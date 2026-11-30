@@ -23,7 +23,7 @@ The compiler has one name now, `lsc`, so the words it prints use it.
       error`, where it ended `or leave it unset for lsc2`. A switch
       refusal names the compiler `lsc` too: `is not a mode of lsc's check
       cache`, where it read `lsc2's`.
-   6. Nothing else moves: the `compiler/lsc2` directory, cache keys, the
+   6. Nothing else moves: the `compiler/lsc` directory, cache keys, the
       `LSC_COMPILER=lsc2` switch and release tag names stay as they are for
       now.
 2. Who it hits. A script or test that matches the old text, such as

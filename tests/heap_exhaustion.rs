@@ -559,7 +559,7 @@ fn a_budget_heap_keeps_shifting_outputs_in_size_classes() {
 /// A program that wrote through `stdio.output`, which turns
 /// the descriptor nonblocking and saves its modes (runtime/streams.lsc),
 /// then ran out of memory, puts the modes back before its SIGKILL, as
-/// `lsc.heap_stop` runs `lsc.stop_hook` (compiler/lsc2/heap.lsc,
+/// `lsc.heap_stop` runs `lsc.stop_hook` (compiler/lsc/heap.lsc,
 /// `stopHookOps`): the pipe the harness gave it as standard output is
 /// blocking again afterwards. Before, the stop left it nonblocking, so
 /// the next program to write to that pipe or terminal could get EAGAIN.

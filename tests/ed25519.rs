@@ -654,7 +654,7 @@ fn ed25519_names_are_reserved() {
 
 /// A program that uses every part of the namespace checks with no warning:
 /// the hidden module's positions are its own lines, so a warning there
-/// would point at no line of the user's (compiler/lsc2/carried/ed25519.lsc).
+/// would point at no line of the user's (compiler/lsc/carried/ed25519.lsc).
 #[test]
 fn the_hidden_module_checks_with_no_warning() {
     let source = "fn main[log]():\n  seed = Bytes.withCapacity(0)\n  made = ed25519.key(seed)\n  if made:\n    | is \

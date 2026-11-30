@@ -1,4 +1,4 @@
-//! `lsc fix`'s `empty-list-type` rule (compiler/lsc2/fix_empty_list_type.lsc):
+//! `lsc fix`'s `empty-list-type` rule (compiler/lsc/fix_empty_list_type.lsc):
 //! an unannotated `x = []`, `let x = []` or `mut x = []` is an error, "cannot
 //! infer the element type of `[]`", and where the uses after it in its block
 //! agree on the element type, the error's help names the annotation, which

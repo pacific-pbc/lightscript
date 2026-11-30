@@ -1,5 +1,5 @@
 //! A node program locks `Object.prototype`, `Function.prototype` and `Array.prototype` before any
-//! generated code runs (compiler/lsc2/carried/jsgen-runtime-freeze.js), so a poison put there later
+//! generated code runs (compiler/lsc/carried/jsgen-runtime-freeze.js), so a poison put there later
 //! cannot install. Each own key is non-configurable and no key can be added, so `Object.isFrozen`
 //! is true; an object still overrides an inherited name by assignment. A node library leaves the
 //! three alone: its host owns the realm (docs/j1-js-backend.md, "Node's own objects"). A page locks

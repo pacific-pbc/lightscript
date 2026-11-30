@@ -1,5 +1,5 @@
 //! `!` on a value that cannot fail ("nothing to bubble"): `lsc fix` drops
-//! it (compiler/lsc2/fix_repairs.lsc, `fxDropBang`, the `needless-bang`
+//! it (compiler/lsc/fix_repairs.lsc, `fxDropBang`, the `needless-bang`
 //! fix), and leaves a `T | null`'s `!`, whose `null` takes a value or a way
 //! out with `?:`, which only the program can choose (typer_errors.lsc,
 //! `nullBangHelp`).

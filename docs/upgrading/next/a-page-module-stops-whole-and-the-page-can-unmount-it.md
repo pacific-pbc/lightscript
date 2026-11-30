@@ -7,7 +7,7 @@ pr: 34129
 # A `--target dom` page module stops whole when it fails, and the page can unmount it
 
 1. What changed. A page module (an island) now stops whole
-   (compiler/lsc2/carried/jsgen-runtime-dom.js, header item 6):
+   (compiler/lsc/carried/jsgen-runtime-dom.js, header item 6):
    - each of its tasks is asked to stop;
    - each open dialog, popover or sheet closes and gives focus back;
    - every listener it set on the document, the window, its root and its

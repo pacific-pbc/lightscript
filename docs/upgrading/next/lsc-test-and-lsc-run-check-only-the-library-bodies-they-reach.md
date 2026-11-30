@@ -14,7 +14,7 @@ From stage 1 of a change, with the language team's amendment.
    sources: the root module's files (for a folder's tests, the folder's
    files with its test files) and every file named on the command line.
    In an imported library module it now checks only the bodies the build
-   reaches (compiler/lsc2/reach_check.lsc), as it already lowered only
+   reaches (compiler/lsc/reach_check.lsc), as it already lowered only
    those. A test of the CI tool that imports its core library checks
    about 840 of core's 12,000 function bodies.
 2. What they see. The same output from a faster build. One thing is not

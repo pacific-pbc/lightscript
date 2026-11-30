@@ -78,7 +78,7 @@ temp, 3 for config and 4 for the host name.
 3. With no `HOME`, the home is the account's: `getpwuid_r(geteuid())` on
    macOS, and on Linux the sixth field of the euid's `/etc/passwd` line,
    as `env.userName()` reads it. With none, home and config give the
-   permanent texts at `ioTexts` 54 and 55 (compiler/lsc2/lower_io.lsc), of kind `"notFound"`.
+   permanent texts at `ioTexts` 54 and 55 (compiler/lsc/lower_io.lsc), of kind `"notFound"`.
 4. config is an absolute `XDG_CONFIG_HOME`, else the home with
    `/.config`. Only a home of exactly `/` drops its slash, giving
    `/.config`; a one-byte home such as `~` or `a` keeps it (`~/.config`),
@@ -137,7 +137,7 @@ and `print` or `eprint` output to a closed stream is discarded. If `/dev/null`
 cannot be opened, the program writes one line to standard error, if it is
 open, and exits with status 1. A program that lsc2 builds and the tasks
 unit's scheduler runs calls the same function, runtime/io.lsc's
-`lsc_stdio_fill`, first after `lsc.start` (compiler/lsc2/heap.lsc,
+`lsc_stdio_fill`, first after `lsc.start` (compiler/lsc/heap.lsc,
 `startOps`); tests/compiler_lsc2_n9.rs's `lsc2_start_fills_closed_stdio`
 runs one with descriptors 0 and 2 closed.
 

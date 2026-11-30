@@ -348,7 +348,7 @@ fn main[fs, log]() -> null | IoError:
 /// waited or not, run on the task's worker (runtime/files.lsc,
 /// `workerCall`), as `fs.info` does. A cached `lsc run` opens each source
 /// the manifest lists to check that it can still be read
-/// (compiler/lsc2/run_manifest.lsc, `readableNow`), and `d.infoAt`s each
+/// (compiler/lsc/run_manifest.lsc, `readableNow`), and `d.infoAt`s each
 /// name of each folder it lists: a Claude hook's hit spent about 6 ms of
 /// its 12.8 handing each open and close to an I/O thread and back. The
 /// program makes, each closed: 500 rounds of 12 `fs.open`s, an

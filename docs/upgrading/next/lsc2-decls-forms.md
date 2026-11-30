@@ -27,13 +27,13 @@ library build now lets a program its list names stand aside, as its
 lsc2 gives lsc's errors of points 3, 6 and 7 of
 docs/upgrading/next/interface-downcasts.md, and of an `as` that takes
 an interface value to a union or to a struct it never holds
-(compiler/lsc2/typer.lsc, `neverInside`, `lookInside` and
+(compiler/lsc/typer.lsc, `neverInside`, `lookInside` and
 `downcastAs`). It checks a test or `as` that lsc takes as lsc does,
 narrowing to the struct inside and refusing a change of it in place
 (point 4), and builds it natively and on node as lsc does: in a program
 that looks inside an interface value (`looks_inside`), each interface
 value's table gives the marker and the address of the value inside it
-(compiler/lsc2/lower_interfaces.lsc), and the node target writes lsc's
+(compiler/lsc/lower_interfaces.lsc), and the node target writes lsc's
 `$ifaceType` tests and `$ifaceInnerOf` reads. A struct test of a type
 parameter, which a call may make an interface type, it checks against
 each call's types as lsc does (`genericDowncastChanges`), with lsc's
@@ -43,5 +43,5 @@ instance's look inside natively and on node. It
 gives the `mut` message of docs/upgrading/next/binding-messages.md as
 lsc does. It checks and builds `...` of any value, natively and on node,
 as lsc does: a source that is not a name or a field path is read once,
-by a helper that lsc2 writes as lsc writes it (compiler/lsc2/typer.lsc,
+by a helper that lsc2 writes as lsc writes it (compiler/lsc/typer.lsc,
 `spreadHelperCall`).

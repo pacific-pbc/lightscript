@@ -37,5 +37,5 @@ pr: 35945
 4. Way back. `LSC_PACKAGE_ONLY=off` for one run (the switch
    `lightscript/package-only`): the rule edits nothing and
    `pub-between-modules` writes `pub`; a change that makes `packageOnlyOn()`
-   (compiler/lsc2/fix_package_only.lsc) false does so for every run. The
+   (compiler/lsc/fix_package_only.lsc) false does so for every run. The
    marks written stay valid.

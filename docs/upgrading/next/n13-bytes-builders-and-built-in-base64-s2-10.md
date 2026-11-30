@@ -22,13 +22,14 @@ pr: lsc/stdlib-bytes-more
 2. What they see.
    1. Beside a function of yours named `base64`, `base64Url` or
       `pushUtf8` that takes a `Bytes`, a method call of the name is an
-      error, and `lsc migrate` writes the plain call (N4), a changing one
-      too: beside `fn pushUtf8(mut out: Bytes, s: String)`,
-      `now b.pushUtf8(s)` becomes `pushUtf8(mut b, s)`, which calls
-      yours, as the release did. lib/url's and lsc2's own
-      `fn pushUtf8(mut out, cp)` are called plainly and compile
-      unchanged. A struct or function of yours named `Bytes` is an error,
-      and `lsc fix` renames it `MyBytes` (docs/upgrading/next/builtin-names-reserved.md).
+      error, and lsc-89a37e35's `lsc migrate` writes the plain call (N4),
+      a changing one too: beside
+      `fn pushUtf8(mut out: Bytes, s: String)`, `now b.pushUtf8(s)`
+      becomes `pushUtf8(mut b, s)`, which calls yours, as the release
+      did. lib/url's and lsc2's own `fn pushUtf8(mut out, cp)` are called
+      plainly and compile unchanged. A struct or function of yours named
+      `Bytes` is an error, and `lsc fix` renames it `MyBytes`
+      (docs/upgrading/next/builtin-names-reserved.md).
    2. A vendored `lib/base64` copied from this release needs a compiler
       that has the built-ins; an older pin says
       ``unknown method `base64` for `Bytes` ``. Its tree hash changed, so

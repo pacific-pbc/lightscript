@@ -16,7 +16,7 @@ From the run cache's reader-lease design,
    `lsc run --dev` of it. A test file with `it` blocks keys as a test
    build (`--tests`), which `lsc run` does not make. Now
    it takes the key's flight as `lsc run` does
-   (compiler/lsc2/tester.lsc, `buildNativeTest`; cache.lsc,
+   (compiler/lsc/tester.lsc, `buildNativeTest`; cache.lsc,
    `cacheFlightFor`): the first builds, and the others wait, then run the
    program it kept, where it kept it for the waiter's own words: a
    program kept with warnings for another spelling of its path only

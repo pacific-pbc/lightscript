@@ -2593,7 +2593,7 @@ fn a_held_scrub_line_across_a_sleep_on_node() {
     let path = out_dir.join("program.lsc");
     std::fs::write(
         &path,
-        "fn main[log, clock]():\n  _ <= log.errBytes(\"held \".bytes())\n  await clock.sleepMs(300)\n  log(\"woke\")\n",
+        "fn main[log, stdio.error, clock]():\n  _ <= stdio.error.write(\"held \".bytes())\n  await clock.sleepMs(300)\n  log(\"woke\")\n",
     )
     .unwrap();
     let script = out_dir.join("program.mjs");
@@ -2655,7 +2655,7 @@ fn scrub_routes_write_under_the_poisoned_prelude_on_node() {
     let path = out_dir.join("program.lsc");
     std::fs::write(
         &path,
-        "fn main[log]():\n  log.error(\"line one\")\n  _ <= log.errBytes(\"held tail\".bytes())\n  log(\"out\")\n",
+        "fn main[log, stdio.error]():\n  log.error(\"line one\")\n  _ <= stdio.error.write(\"held tail\".bytes())\n  log(\"out\")\n",
     )
     .unwrap();
     let script = out_dir.join("program.mjs");

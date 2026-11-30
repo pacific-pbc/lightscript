@@ -1,7 +1,7 @@
 //! Which lines of a LightScript source are part of a `'''` docstring, for the tests that read
 //! `.lsc` source as lines of code and leave comments out: a docstring's lines are bare
 //! text, so a reader that skips `//` lines must skip them too.
-//! compiler/lsc2/doc.lsc's `refDocstringMask` reads the same way.
+//! compiler/lsc/doc.lsc's `refDocstringMask` reads the same way.
 #![allow(dead_code)]
 
 /// For each of `text`'s lines, whether it is part of a `'''` docstring,

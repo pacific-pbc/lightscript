@@ -12,7 +12,7 @@ From a follow-up to the change that made `lsc test` contain what it starts.
    own, as before, and now, where the system gives it a cgroup v2 it can
    write (as `proc.start`'s `contain: true` needs: Linux 5.14 and a
    delegated cgroup), in a cgroup of its own too
-   (compiler/lsc2/tester.lsc, `startTest`). At the limit, and when the
+   (compiler/lsc/tester.lsc, `startTest`). At the limit, and when the
    test ends, it kills the whole cgroup (`testKillAll`). So a process
    the test started in a group or session of its own (`group: true`,
    `session: true`, `detach: true`, `setsid`, a double fork) ends with

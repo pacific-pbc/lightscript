@@ -21,7 +21,7 @@ use std::process::{Command, Output, Stdio};
 
 /// CPU work on four tasks, so the runtime wants a second worker, then an
 /// X25519 public key, whose engine runs on an I/O thread
-/// (`lsc_system_call`, runtime/tasks.lsc; compiler/lsc2/lower_crypto.lsc).
+/// (`lsc_system_call`, runtime/tasks.lsc; compiler/lsc/lower_crypto.lsc).
 /// A file read would not do: lsc2 runs `fs` calls on the task's worker,
 /// with no I/O thread. `spun` before the key shows `main` ran its CPU
 /// work.

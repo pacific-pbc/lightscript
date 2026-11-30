@@ -677,7 +677,7 @@ fn lsc_fix_leaves_an_env_get_it_cannot_read_as_before() {
 /// tests compiles unchanged after that change and reads a value that is not
 /// UTF-8 as not a `String`, where it read it with U+FFFD: the check
 /// refuses it, and `lsc fix` writes it as `env.getRaw(name)?.textLossy()`,
-/// which reads it as before (compiler/lsc2/typer_env_gets.lsc). The
+/// which reads it as before (compiler/lsc/typer_env_gets.lsc). The
 /// shapes: a binding tested `is String`, a call tested in the condition
 /// itself, `is null`, the left of a `?:` then `is String`, a head's `:=`,
 /// `is not String`, a pass-through loop that forwards each value, as

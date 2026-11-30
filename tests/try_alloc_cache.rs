@@ -1,4 +1,4 @@
-//! `rt.tryAlloc`'s cached front (compiler/lsc2/heap.lsc, `cachedAlloc` with
+//! `rt.tryAlloc`'s cached front (compiler/lsc/heap.lsc, `cachedAlloc` with
 //! `chunk` false): a small block a program frees is the next `tryAlloc`'s
 //! of its size, from the thread's cache, with no lock and no new memory.
 //! Before it, each `tryAlloc` took the heap's lock and a block of new
@@ -103,7 +103,7 @@ fn a_freed_small_block_is_the_next_try_allocs_and_off_puts_the_lock_back() {
 
 /// Under a `--memory` budget of 16 MiB or more threads cache too, and the
 /// heap does not trim, so the program links `lsc.environment_value` for
-/// the front's switch alone (compiler/lsc2/heap.lsc, `tryCacheSwitched`):
+/// the front's switch alone (compiler/lsc/heap.lsc, `tryCacheSwitched`):
 /// `off` still puts the locked part back.
 #[test]
 fn under_a_64_mib_budget_the_front_serves_and_off_still_turns_it_off() {

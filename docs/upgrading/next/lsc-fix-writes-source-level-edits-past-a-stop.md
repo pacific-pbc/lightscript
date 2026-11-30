@@ -16,7 +16,7 @@ pr: 21049
       alone: old literals and syntax, as `'abc'` to `"abc"`, `f'{x}'` to
       `f'${x}'`, a plain `"...${x}"` to `f'...${x}'`, a keyword used as a
       name, `List<T>()`, `lo < x < hi` and the rest of `fxLegacySyntax`'s
-      rules (compiler/lsc2/fix_past_stop.lsc lists them). It writes them
+      rules (compiler/lsc/fix_past_stop.lsc lists them). It writes them
       in the sources you named (a file, or a folder's files), never in a
       module they import or a `--dep` folder, and makes none with `--dep`
       or `--saturate`. A rule that needs the program checked or linked,

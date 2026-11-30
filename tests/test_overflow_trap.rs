@@ -2,7 +2,7 @@
 //! (`test_*.lsc`, `test-*.lsc`, `*.test.lsc`), an `int` `+`, `-`
 //! or `*` the checker can't prove traps at run time instead of failing the
 //! check, outside `lsc build` and a prod `lsc run`
-//! (compiler/lsc2/test_traps.lsc). These are the design's tests: the modes,
+//! (compiler/lsc/test_traps.lsc). These are the design's tests: the modes,
 //! the stop on native and node with a cleanup run, `--no-traps`, an
 //! imported module's sum and a file not named as a test.
 

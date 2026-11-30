@@ -1,6 +1,6 @@
 //! Stdlib S2-15 (numbers-more): integer `pow`, `remEuclid`, `clamp`,
 //! `countOnes`, `leadingZeros` and `trailingZeros` at every integer width,
-//! and the seeded `Rng` (PCG64, the hidden module `compiler/lsc2/carried/rng.lsc`), on both
+//! and the seeded `Rng` (PCG64, the hidden module `compiler/lsc/carried/rng.lsc`), on both
 //! targets. Each program runs natively and on node; both must print what
 //! Rust's own integer methods, and a PCG64 written here from pcg-c, give.
 //! tests/numbers_more/numbers-more.lsc holds the named limits, the float
@@ -195,7 +195,7 @@ fn integer_methods_match_rust_at_every_width() {
     assert_eq!(printed.lines().count(), expected.lines().count());
 }
 
-/// PCG64 from pcg-c 0.94 (`pcg_setseq_128_xsl_rr_64`), as compiler/lsc2/carried/rng.lsc's
+/// PCG64 from pcg-c 0.94 (`pcg_setseq_128_xsl_rr_64`), as compiler/lsc/carried/rng.lsc's
 /// comment specifies it, to hold the module to.
 struct Pcg64 {
     state: u128,
@@ -352,7 +352,7 @@ fn the_numbers_program_prints_its_expect_lines() {
 /// the same as a lone file.
 #[test]
 fn the_rng_module_is_formatted() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/compiler/lsc2/carried/rng.lsc");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/compiler/lsc/carried/rng.lsc");
     let out = lsc(&["fmt", "--check", path]);
     assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
 }

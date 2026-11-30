@@ -133,7 +133,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// The cached programs: each file in a folder named by a 64-digit hex key,
-/// `<key>/<name>` (compiler/lsc2/run.lsc, `runEntryPath`).
+/// `<key>/<name>` (compiler/lsc/run.lsc, `runEntryPath`).
 fn entries(dir: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(run_dir(dir)).unwrap() {
@@ -266,7 +266,7 @@ fn a_corrupt_or_partial_entry_rebuilds() {
     // later its binary can still be denied for writing then, so the
     // cut half goes to a new file, with the program's mode, renamed over it.
     // The cache compares the program's size, inode and modification time
-    // as one line (compiler/lsc2/cache.lsc, `programIdentity`), so the cut
+    // as one line (compiler/lsc/cache.lsc, `programIdentity`), so the cut
     // is a miss, here with a new inode as well as a new size and time. The
     // same-inode cut is tests/compiler_lsc2_build_cache.rs's
     // (`a_damaged_entry_is_a_miss`).
@@ -296,7 +296,7 @@ fn a_corrupt_or_partial_entry_rebuilds() {
     let mut lines = kept.lines();
     let version = lines.next().unwrap();
     assert!(lines.next().is_some(), "a whole meta file has an identity line to cut: {kept:?}");
-    assert_eq!(version, "lsc2-run-cache 2", "the run wrote compiler/lsc2/run.lsc's cache version line");
+    assert_eq!(version, "lsc2-run-cache 2", "the run wrote compiler/lsc/run.lsc's cache version line");
     let cut_short = format!("{version}\n");
     std::fs::write(&meta, cut_short).unwrap();
     let output = execute(&dir, &path, &[], b"");
@@ -349,7 +349,7 @@ fn the_cache_keeps_to_its_size_limit_and_can_be_turned_off() {
     assert_eq!(text(&output.stdout), "1\n");
     assert_eq!(text(&output.stderr), "lsc run: cache off\n");
     // The runtime units' cache keeps its entries with the build cache's
-    // executables, not in `run/` (compiler/lsc2/units_cache.lsc); the Rust
+    // executables, not in `run/` (compiler/lsc/units_cache.lsc); the Rust
     // lsc's IR cache had a directory and a switch of its own
     // (src/unit_cache.rs).
     assert!(!run_dir(&off).exists());

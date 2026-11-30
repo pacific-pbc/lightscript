@@ -1667,7 +1667,7 @@ fn a_task_stopped_in_next_drops_no_event() {
 /// `a_task_stopped_in_next_drops_no_event` with the task's wait through
 /// `?.`: `e <= w?.next()` of a `Watch | null`, which lsc2 lowers as the
 /// method call `w.next()` under the `?.` node's id
-/// (compiler/lsc2/lower_typed.lsc, `lowerOptionalCall`). The check after
+/// (compiler/lsc/lower_typed.lsc, `lowerOptionalCall`). The check after
 /// its wait keeps an event it gave, as the method call's does, and gives
 /// none back twice (lower_cancel.lsc, `deliveredEvent`, which took only a
 /// method node before Nov 13 2026). The loss that fix closes falls in the
@@ -2745,7 +2745,7 @@ mod failed_starts {
     /// `releaseWatch`'s head, and the two statements whose loss the test must
     /// see: the shut that closes the descriptor and releases what the payload
     /// holds, and the store that clears the payload's drop callback, without
-    /// which lsc2's heap keeps the payload (compiler/lsc2/heap.lsc,
+    /// which lsc2's heap keeps the payload (compiler/lsc/heap.lsc,
     /// `releaseOps`), which the checked heap counts live since an earlier change.
     const RELEASE_WATCH: &str = "fn releaseWatch(buffer: Addr):\n";
     const RELEASE_WATCH_SHUT: &str = "fn releaseWatch(buffer: Addr):\n  shut(rt.data(buffer))\n";

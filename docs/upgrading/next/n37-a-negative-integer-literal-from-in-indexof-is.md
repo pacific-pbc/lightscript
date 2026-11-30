@@ -18,7 +18,7 @@ pr: lsc/naming
 
    ```
    error: a String's `indexOf` counts `from:` from the start, so a negative `from:` searches from 0: write `from: 0`
-     help: to search the last 3 bytes, write `from: s.length() - 3`; `lsc migrate` writes `from: 0` in code written before this error, which searches as that call did
+     help: to search the last 3 bytes, write `from: s.length() - 3`; lsc-89a37e35's `lsc migrate` wrote `from: 0` in code written before this error, which searches as that call did
    ```
 
 3. Who it hits. Nobody found: no program in lsc, its lib or the nine

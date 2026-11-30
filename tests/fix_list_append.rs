@@ -1,12 +1,12 @@
 //! `lsc fix`'s writers that add an item to the end of a list go through
-//! one helper (compiler/lsc2/fix_list_append.lsc, `fxAppendItem`), which
+//! one helper (compiler/lsc/fix_list_append.lsc, `fxAppendItem`), which
 //! writes no `,,` after a list that ends in a comma. Each writer whose
 //! error a program can reach, end to end, on a list that ends in a comma:
 //! the main-signature repair adding a type to an import's `{...}`, and the
 //! retired lsc/base64 rewrite adding a label to a call's arguments. The
 //! call-list (`call-capability-list`) and declaration-list
 //! (`held-capability`) writers have theirs in tests/fix_call_list.rs and
-//! tests/fix_held_tests.rs; compiler/lsc2/fix_list_append.test.lsc tests
+//! tests/fix_held_tests.rs; compiler/lsc/fix_list_append.test.lsc tests
 //! the helper on each list kind.
 
 #[path = "support/lsc_test_compiler.rs"]

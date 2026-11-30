@@ -1607,7 +1607,7 @@ fn functions_past_the_allocator_budgets_stay_in_their_slots() {
 }
 
 /// `codegen.liveIntoLabels` (compiler/codegen/allocate.lsc), which
-/// compiler/lsc2/lower_generators.lsc asks for the values live at each
+/// compiler/lsc/lower_generators.lsc asks for the values live at each
 /// `yield`'s resume, on compiler/codegen/tests' `liveIntoText` cases: each
 /// label's values in the order the labels are asked for, with a value live
 /// into one resume and dead at the next; and null for a label no `Place`

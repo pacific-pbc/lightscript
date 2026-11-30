@@ -14,7 +14,7 @@ reads which migrations your code has had from `lightscript.migrated` at
 the project's root (and `--from`), and records the new lsc there, so each
 migration is had once. This lsc makes no rewrite itself: the migrations,
 and the edits they printed as before (`-`) and after (`+`), were made by
-lsc's last Rust release, lsc-89a37e35 (compiler/lsc2/migrate.lsc). So
+lsc's last Rust release, lsc-89a37e35 (compiler/lsc/migrate.lsc). So
 where a migration is due (item 1), `lsc migrate` stops without rewriting
 a source or writing the record, names the migrations and says to run
 that release's `lsc migrate` first, then this lsc's; to find a whole
@@ -87,8 +87,8 @@ lsc migrate --list --json                # the same as data: rules.json here
    where the table has no release stamp, rules that have merged
    included), whether it is opt-in, and a summary. It is
    what `lsc migrate --list --json` prints
-   (compiler/lsc2/migrate.lsc, from the table in
-   compiler/lsc2/migrate_table.lsc, one line per rule, merged with
+   (compiler/lsc/migrate.lsc, from the table in
+   compiler/lsc/migrate_table.lsc, one line per rule, merged with
    `merge=union`; a rule is never deleted from it, only retired by adding
    its id to `migrateRetired` there), and
    tests/compiler_lsc2_migrate.rs
@@ -108,7 +108,7 @@ lsc-89a37e35, wrote a comment above each, in the project's own files.
 This lsc writes none: it lists the four note rules (`lsc migrate
 --list`) but makes none of them. If a note is still due by `--from` and
 `lightscript.migrated`, this lsc refuses, names lsc-89a37e35 and changes
-nothing (compiler/lsc2/migrate.lsc, `migrateRefusal`): run that
+nothing (compiler/lsc/migrate.lsc, `migrateRefusal`): run that
 release's `lsc migrate` first, then this lsc's. The items below describe that
 release's notes:
 

@@ -447,7 +447,7 @@ fn build(compiler: &Path, target: &str, allocator: bool, program: &str, out: &Pa
 fn build_inlined(compiler: &Path, target: &str, allocator: bool, inline: bool, program: &str, out: &Path) {
     let mut command = Command::new(compiler);
     command.current_dir(root());
-    // `--inline` comes before `--target` (compiler/lsc2/main.lsc).
+    // `--inline` comes before `--target` (compiler/lsc/main.lsc).
     if !inline {
         command.args(["--inline", "off"]);
     }
@@ -1320,7 +1320,7 @@ fn an_rsa_signature_with_a_fault_is_refused() {
 }
 
 /// Faults in P-256's ECDH (op 5), each inserted in `p256Ecdh` after
-/// `checkPoint` (compiler/lsc2/carried/crypto.lsc) has passed RFC 5903's
+/// `checkPoint` (compiler/lsc/carried/crypto.lsc) has passed RFC 5903's
 /// point through op 4: y's last byte flipped, so the point is off the
 /// curve (`ptFromAffine`); its first byte made 02 (`first`); and d * Q's
 /// Z zeroed after `ptMul`, the point at infinity (the test of Z). The

@@ -1,5 +1,5 @@
 //! A survey of Nov 21 2026: keywords and built-in method
-//! names used as names. `lsc fix`'s `keyword-names` rule (compiler/lsc2/
+//! names used as names. `lsc fix`'s `keyword-names` rule (compiler/lsc/
 //! fix_keywords.lsc) renames a keyword used as a binding's, a parameter's
 //! or a loop variable's name, with its uses in its function; and a call of
 //! a module's own function named like a built-in method takes its own

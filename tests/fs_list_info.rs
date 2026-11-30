@@ -1,5 +1,5 @@
 //! `fs.listInfo` is one call to the I/O threads (the friction log's
-//! Runtime 3): compiler/lsc2/carried/fs_listing.lsc reads the hidden `fs.listStats`, which
+//! Runtime 3): compiler/lsc/carried/fs_listing.lsc reads the hidden `fs.listStats`, which
 //! lists a directory and lstats each name in it, natively
 //! (`lsc_fs_list_stats`) and on node (`$fsOpListStats`). Its entries must
 //! be what `fs.list` and an `fs.info` of each path give, field for field,
@@ -176,7 +176,7 @@ fn list_info_is_list_and_info() {
 
 /// A `fs.listStats` reply shorter than its entries say is
 /// an error naming the directory, not one more entry read with defaults
-/// (compiler/lsc2/carried/fs_listing.lsc, `listInfo`). The test cuts node's
+/// (compiler/lsc/carried/fs_listing.lsc, `listInfo`). The test cuts node's
 /// reply in the built module, at `$fsStatsBytes`'s last line: one byte
 /// short ends inside the last entry's fourteen words, and four bytes
 /// leave less than an entry's length word.

@@ -554,7 +554,7 @@ fn lsc_fix_refuses_to_make_base64error_and_parse_error_one_type() {
 }
 
 /// The summary of the `builtin-names` rule, as docs/upgrading/rules.json
-/// and compiler/lsc2/migrate_table.lsc give it.
+/// and compiler/lsc/migrate_table.lsc give it.
 const BUILTIN_NAMES_SUMMARY: &str = "your top-level item or import that takes a built-in name is renamed with every use: `struct Watch` is `MyWatch`, `fn within` is `myWithin`; lsc/json's `Writer()` is `jsonWriter()` and lsc/path's `within` is `isWithin`";
 
 /// A program's own `ParseError` may not take the built-in name (by

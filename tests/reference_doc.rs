@@ -498,7 +498,7 @@ fn share<T: Copy>(items: &[T], shard: usize, shards: usize) -> Vec<T> {
 /// doc's whole list, with its count, is checked in every shard.
 /// Whether lsc's output warns of a capability a function holds and never
 /// uses: "and never uses it", or "them" for two or more
-/// (compiler/lsc2/typer_sites.lsc).
+/// (compiler/lsc/typer_sites.lsc).
 fn holds_unused(stderr: &str) -> bool {
     stderr.contains("and never uses it") || stderr.contains("and never uses them")
 }

@@ -1,4 +1,4 @@
-//! `lsc fix`'s `never-null` rule (compiler/lsc2/fix_never_null.lsc): a
+//! `lsc fix`'s `never-null` rule (compiler/lsc/fix_never_null.lsc): a
 //! comparison with `null` of a value whose type has no `null`, an error
 //! now, takes the value it always had, as its
 //! error's help names it, and an `if` that tested only it goes too, so a

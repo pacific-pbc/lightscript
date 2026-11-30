@@ -20,8 +20,8 @@ pr: 15192
    `signals` are unchanged.
 2. What they see. A `signals.next(timeout_ms: 0)` right after a signal
    was sent gives its name, where it could give "timed out" and leave the
-   event for the next call. A test that sends itself SIGINT and polls, which
-   let it through on a loaded CI host, now stops the run.
+   event for the next call. A test that sends itself SIGINT and polls, whose
+   poll missed it on a loaded CI host, now stops the run.
 3. Who it hits. A program that polls with `signals.next(timeout_ms: 0)`
    (or a short timeout) and counted on finding a just-sent signal only on
    a later call. None in this repository does.

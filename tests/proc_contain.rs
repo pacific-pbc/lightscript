@@ -2668,5 +2668,5 @@ fn an_own_kill_tree_beside_the_process_s_says_no_tool_rewrites_it() {
     let (passed, said) = checked("own-try-wait", &source("tryWait"));
     assert!(!passed, "{said}");
     assert!(said.contains("`Process`'s built-in method `tryWait`, not your function `tryWait`"), "{said}");
-    assert!(said.contains("`lsc migrate` writes it so"), "{said}");
+    assert!(said.contains("`lsc migrate` wrote it so"), "{said}");
 }

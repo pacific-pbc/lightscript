@@ -1,4 +1,4 @@
-//! `lsc fix`'s `single-quote-strings` rule (compiler/lsc2/fix_syntax.lsc,
+//! `lsc fix`'s `single-quote-strings` rule (compiler/lsc/fix_syntax.lsc,
 //! `fxPlainQuotes`): each plain
 //! `'...'` on one line is written `"..."`, and the program then runs, a
 //! one-character `'a'` too (and `char'a'` where it is compared with an

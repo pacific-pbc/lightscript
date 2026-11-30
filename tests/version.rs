@@ -1,6 +1,6 @@
 //! `lsc --version` prints the release version. lsc2 prints the commit its
 //! home names (`--write-home --commit`), or Cargo.toml's version when it has
-//! none (compiler/lsc2/driver.lsc, `versionLine`), so the test checks that
+//! none (compiler/lsc/driver.lsc, `versionLine`), so the test checks that
 //! shape, since cargo's environment knows neither. (The Rust lsc printed
 //! `LSC_RELEASE_VERSION` as its build set it; it went with its sources.)
 

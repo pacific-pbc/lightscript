@@ -1,6 +1,6 @@
 //! `proc.args(pid)`, `proc.cwd(pid)`
 //! and `proc.files(pid)` under the `proc.inspect` leaf
-//! (compiler/lsc2/carried/proc_read.lsc; runtime/io.lsc, `procOsInspect`).
+//! (compiler/lsc/carried/proc_read.lsc; runtime/io.lsc, `procOsInspect`).
 //!
 //! 1. A program starts a shell with odd arguments (a space, an empty one,
 //!    a tab, a newline, a quote, non-ASCII), a working folder of its own
@@ -700,11 +700,11 @@ fn a_narrowed_read_names_a_missing_overflow_file() {
 }
 
 /// The top-level items `names` (functions and structs) of the hidden
-/// module compiler/lsc2/carried/proc_read.lsc, each from its first line
+/// module compiler/lsc/carried/proc_read.lsc, each from its first line
 /// to the next line that starts in column 0, so a test program can call
 /// them as they are, with no OS read.
 fn carried_items(names: &[&str]) -> String {
-    let source = include_str!("../compiler/lsc2/carried/proc_read.lsc");
+    let source = include_str!("../compiler/lsc/carried/proc_read.lsc");
     let lines: Vec<&str> = source.lines().collect();
     let mut out = String::new();
     for name in names {

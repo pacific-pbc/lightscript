@@ -1,5 +1,5 @@
 //! lsc2-perf-json-gen (docs/runtime-speed.md): a native `for` over a direct
-//! call of a generator runs the generator in place (compiler/lsc2/
+//! call of a generator runs the generator in place (compiler/lsc/
 //! inline.lsc, `fuseGenerators`), where each item was a call of the
 //! sequence's `next` through its address that saved and loaded the
 //! generator's frame. The timed test has a binary of its own, so no other

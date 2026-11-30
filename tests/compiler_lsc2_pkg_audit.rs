@@ -402,7 +402,7 @@ fn lsc2_runs_each_script_as_recorded() {
     assert!(failed.is_empty(), "\n{}", failed.join("\n\n"));
 }
 
-/// lsc2 started as `lsc`, the front door (compiler/lsc2/front.lsc), runs
+/// lsc2 started as `lsc`, the front door (compiler/lsc/front.lsc), runs
 /// each script as recorded too, with a stand-in Rust lsc beside it and
 /// with none, as every user's lsc is after R-day: it does `audit`, `diff`
 /// and `review` itself (pkg.lsc, `pkgUnheldCommands`), never in a child

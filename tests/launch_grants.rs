@@ -224,7 +224,7 @@ fn a_grant_goes_with_a_native_program_only() {
     let dir = workspace("commands", &[("files.lsc", FILES)]);
     // `lsc ir` went with the Rust lsc (docs/upgrading/next/the-rust-lsc-is-gone.md),
     // so this file holds no case of it. lsc2's refusal for another command
-    // is in compiler/lsc2/launch_grants.test.lsc.
+    // is in compiler/lsc/launch_grants.test.lsc.
     refused(
         &dir,
         &["build", "--target", "node", "--grant", "log", "files.lsc"],
@@ -709,7 +709,7 @@ fn a_flag_that_takes_a_value_never_swallows_a_grant() {
 }
 
 /// lsc2 parses the grants once: `check`, `build` and `run`
-/// each take them out of their own words (compiler/lsc2/launch_grants.lsc,
+/// each take them out of their own words (compiler/lsc/launch_grants.lsc,
 /// `takeLaunchGrants`) and hand that list down to the root program they
 /// make, so the grants a build compiles into `main` are the ones its cache
 /// keys. No other code of lsc2 parses a grant, and no root program reads
@@ -720,7 +720,7 @@ fn a_flag_that_takes_a_value_never_swallows_a_grant() {
 /// tests/compiler_lsc2_build_cache.rs.
 #[test]
 fn lsc2_parses_the_grants_once() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc2");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc");
     let mut parses = Vec::new();
     let mut rereads = Vec::new();
     let mut takes = Vec::new();
@@ -735,7 +735,7 @@ fn lsc2_parses_the_grants_once() {
         let source = std::fs::read_to_string(&path).unwrap();
         for (index, line) in source.lines().enumerate() {
             let code = comments::before_comment(line);
-            let at = format!("compiler/lsc2/{name}:{}: {}", index + 1, line.trim());
+            let at = format!("compiler/lsc/{name}:{}: {}", index + 1, line.trim());
             if code.contains("parseLaunchGrant(") && !code.trim_start().starts_with("fn parseLaunchGrant(") {
                 parses.push(at.clone());
             }

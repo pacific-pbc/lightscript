@@ -1444,7 +1444,7 @@ fn ecdh_case(name: &str, private_key: &str, public_key: &str, result: &str) -> C
 }
 
 /// The error `crypto.p256Ecdh` gives for the public key `point`, which
-/// `pointForm` and `checkPoint` (compiler/lsc2/carried/crypto.lsc) refuse,
+/// `pointForm` and `checkPoint` (compiler/lsc/carried/crypto.lsc) refuse,
 /// in their order: its length, its first byte, a coordinate of p or
 /// more, then a point off the curve.
 fn ecdh_point_error(point: &str) -> String {
@@ -2599,7 +2599,7 @@ fn chacha20_poly1305_agrees_with_openssl_at_every_length() {
 
 /// A program that uses every part of the namespace checks with no warning:
 /// the hidden module's positions are its own lines, so a warning there
-/// would point at no line of the user's (compiler/lsc2/carried/crypto.lsc).
+/// would point at no line of the user's (compiler/lsc/carried/crypto.lsc).
 #[test]
 fn the_hidden_module_checks_with_no_warning() {
     let source = "fn main[log]():\n  k = Bytes.withCapacity(32)\n  shared = crypto.x25519(k, \
@@ -2933,7 +2933,7 @@ fn secrets() -> [(&'static str, Vec<u8>); 5] {
         // PEM of each load and the signature's buffer of each load's
         // check, zeroed.
         ("the loaded RSA private key's p", unhex("e01cc410eb48a6655d54464d0aa4bb6da0b872b774a6a9d11ffe480778f0ddb7")),
-        // Op 5's result, whose buffer is a secret one (compiler/lsc2/
+        // Op 5's result, whose buffer is a secret one (compiler/lsc/
         // lower_crypto.lsc, `Select`), so its release zeroes it.
         ("the P-256 ECDH shared secret", unhex("d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de")),
     ]
@@ -3043,7 +3043,7 @@ fn each_secret_is_held_once(compiler: &str, exe: &Path) {
 /// inside the engine, an RSA private key loaded from a PEM and a P-256 ECDH
 /// shared secret are zeroed when their last reference goes, in lsc's
 /// build (`@lsc.crypto.secret.drop`) and in lsc2's (its drops function,
-/// compiler/lsc2/lower_crypto.lsc), and no engine leaves one on its stack:
+/// compiler/lsc/lower_crypto.lsc), and no engine leaves one on its stack:
 /// read from outside the program, each is in its memory once, the copy
 /// that it still holds. That includes a secret released as the receiver
 /// of `hex()`, `text()` or `textLossy()`, one grown by a push, a `?.`
@@ -3101,7 +3101,7 @@ fn taken_secrets() -> [(&'static str, Vec<u8>); 3] {
 /// A field taken out for a change, `mut key = x.key`, `wipe(mut key)`,
 /// `now x.key = key`, is zeroed in place, in lsc's build and in lsc2's:
 /// the take moves the field's reference into `key`, so the change finds
-/// the buffer unique (src/codegen/moves.rs, item 3; compiler/lsc2/
+/// the buffer unique (src/codegen/moves.rs, item 3; compiler/lsc/
 /// lower_moves.lsc, item 3). lib/tls_client zeroes every key so, and a
 /// change that copied the buffer zeroed the copy and left the key whole,
 /// as lsc2's builds did until that was fixed. tests/l8_crypto/taken.lsc stops after

@@ -33,7 +33,7 @@ From the follow-ups of a package-tests change.
    program. `lsc migrate` checks such a package with its test files,
    where it stood aside (exit 2).
 3. Who it hits. A package with a test file whose own code does not use
-   both `args` and `log`. In this repo, compiler/lsc2's code uses both,
+   both `args` and `log`. In this repo, compiler/lsc's code uses both,
    so its tests built already.
 4. What to do. Nothing. A test that names a capability its package does
    not declare is still refused, at its `it`: name only what the test

@@ -7,7 +7,7 @@ pr: 2582
 # lsc2: a JSON codec's functions name no place in a trace or a stop line
 
 1. What changed. The functions lsc2 writes for `json.encode<T>` and
-   `json.decode<T>` (compiler/lsc2/json_codec.lsc) record no location,
+   `json.decode<T>` (compiler/lsc/json_codec.lsc) record no location,
    as the hidden built-in modules' functions record none, on native and
    on node. Their lines are lines of the codecs' generated text, not of
    the program, and lsc2 read them as the program's joined lines, so the

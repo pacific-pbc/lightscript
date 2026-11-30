@@ -6,7 +6,7 @@
 //!    (`lsc2_stage_2`), builds every program in tests/programs with `build
 //!    --dev --no-traps`, for x86_64 Linux, arm64 Linux and arm64 macOS,
 //!    the last cross-built here, so no test needs a Mac. lsc2's own check
-//!    (compiler/lsc2/no_traps.lsc) refuses none of them, but those
+//!    (compiler/lsc/no_traps.lsc) refuses none of them, but those
 //!    `KNOWN` lists, each with its issue. A program lsc2 refuses for
 //!    another reason is left out here, but only one that
 //!    tests/compiler_lsc2/unmatched lists, the programs lsc2 did not build
@@ -152,7 +152,7 @@ fn build_flags(path: &str) -> Vec<String> {
 }
 
 /// Stage 2 of lsc2, run in the repository with no stdin, as itself: a
-/// refusal stands, never handed to the Rust lsc (compiler/lsc2/front.lsc).
+/// refusal stands, never handed to the Rust lsc (compiler/lsc/front.lsc).
 /// `cache` is the build's cache directory.
 fn stage_2(cache: &Path) -> Command {
     let mut command = Command::new(lsc2_stage_2());
@@ -522,7 +522,7 @@ fn every_program_has_no_traps(target: &str, machine: Machine, format: Format) {
     let objdump = llvm_objdump();
     let directory = scratch(target);
     // One cache for every build, so most builds read the runtime's units
-    // back from it (compiler/lsc2/units_cache.lsc), whose `asm` blocks
+    // back from it (compiler/lsc/units_cache.lsc), whose `asm` blocks
     // must stay blocks there.
     let cache = directory.join("cache");
     let known: BTreeMap<&str, &str> =
@@ -751,9 +751,9 @@ fn plant_trap_refuses_another_targets_kind() {
 /// Whether `name`, a function's symbol, is a runtime unit's by number,
 /// `<unit>.<k>` (with `asm:` before it or `.entry` after it), as every
 /// unit's own functions were named before their names went with the
-/// unit's code (compiler/lsc2/units.lsc, `ownNames`). lsc2's own
+/// unit's code (compiler/lsc/units.lsc, `ownNames`). lsc2's own
 /// functions are `lsc2.<helper>`, `lsc2.<kind>.<type>` or `lsc2.<index>`
-/// (compiler/lsc2/lower.lsc, `madeNames`), and a program's closures
+/// (compiler/lsc/lower.lsc, `madeNames`), and a program's closures
 /// `fn.<n>`, as the program names them.
 fn named_by_number(name: &str) -> bool {
     let name = name.strip_prefix("asm:").unwrap_or(name);
@@ -769,7 +769,7 @@ fn named_by_number(name: &str) -> bool {
 /// A runtime unit's functions have their own names in a `--no-traps`
 /// build's symbol table, `<unit>.<name>`, so a profile of a program reads
 /// `tasks.taskCreate`, not `tasks.222`; and a build that reads the units
-/// back from the unit cache (compiler/lsc2/units_cache.lsc) writes the
+/// back from the unit cache (compiler/lsc/units_cache.lsc) writes the
 /// same bytes as one that lowered them. The second program differs from
 /// the first only by a comment, so its build is no executable-cache hit
 /// but takes the same units: its unit cache log must say it hit, and the
@@ -818,7 +818,7 @@ fn runtime_functions_have_their_own_names() {
 }
 
 /// `lsc build --symbols` keeps the symbol table in a build without
-/// `--no-traps` (compiler/lsc2/heap.lsc, `Budgets.symbols`), so a profile
+/// `--no-traps` (compiler/lsc/heap.lsc, `Budgets.symbols`), so a profile
 /// of the program names its functions: for each target, the executable's
 /// symbols name `main`, and one built without the flag names none. The
 /// flag comes once, and a build that writes no executable refuses it.
@@ -892,12 +892,12 @@ fn symbols_keeps_the_symbol_table_without_no_traps() {
 }
 
 /// An x86_64 Linux build lays heap.lsc's helpers and the runtime units'
-/// functions before the program's own in its text (compiler/lsc2/units.lsc,
+/// functions before the program's own in its text (compiler/lsc/units.lsc,
 /// `RuntimeFirst`) under `LSC_RUNTIME_FIRST=on`, so an edit to the program
 /// moves none of them, with inlining on or off (`--inline off`); by
 /// default, and under `off`, the program comes first. Each is built plain and with `--checked-heap`, whose
 /// drops check and heap stop read the code's bounds for the order
-/// (compiler/lsc2/heap.lsc, `StopPlace`), and each runs.
+/// (compiler/lsc/heap.lsc, `StopPlace`), and each runs.
 #[test]
 fn runtime_comes_first_in_x86_64_linux_text() {
     let (target, _, format) = TARGETS[0];

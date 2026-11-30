@@ -1,4 +1,4 @@
-//! `lsc2 migrate`, stage A (compiler/lsc2/
+//! `lsc2 migrate`, stage A (compiler/lsc/
 //! migrate.lsc): lsc's command, record and report, with no rule.
 //!
 //! lsc2's departures from lsc, each checked against lsc2's own
@@ -120,7 +120,7 @@ fn files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// `--list --json` prints docs/upgrading/rules.json byte for byte, which
-/// holds lsc2's table (compiler/lsc2/migrate_table.lsc) to lsc's; each run of `--list` then says on standard error that this lsc
+/// holds lsc2's table (compiler/lsc/migrate_table.lsc) to lsc's; each run of `--list` then says on standard error that this lsc
 /// makes none of the rules.
 #[test]
 fn lsc2_lists_lscs_rules_and_says_it_makes_none() {
@@ -583,7 +583,7 @@ fn lsc2_fails_a_lone_file_that_it_links_itself() {
 }
 
 /// A name that is not UTF-8, which lsc2's project walks give with U+FFFD
-/// (compiler/lsc2/modules.lsc, `projectNames` and `unclearName`): lsc walks such a folder and
+/// (compiler/lsc/modules.lsc, `projectNames` and `unclearName`): lsc walks such a folder and
 /// reads such a file by its bytes, and lsc2 would find another entry or
 /// none, then record a project with a program it skipped. It stands aside
 /// at the entry instead, with `--check` and `--json` too, exits 2 and
@@ -646,7 +646,7 @@ fn lsc2_says_what_lsc_says_of_a_record_that_is_not_utf8() {
 /// the string's escapes read as lsc reads them. A line that is not a quoted
 /// record fails here, so no check reads a line differently from another.
 fn table_records() -> (String, Vec<(String, Vec<String>)>) {
-    let text = std::fs::read_to_string(root().join("compiler/lsc2/migrate_table.lsc")).unwrap();
+    let text = std::fs::read_to_string(root().join("compiler/lsc/migrate_table.lsc")).unwrap();
     let list = text.split_once("fn migrateTable() -> List<str>:\n  [\n").expect("migrateTable's list").1;
     let list = list.split_once("\n  ]\n").expect("the list's `]`").0;
     let mut records = Vec::new();
@@ -665,7 +665,7 @@ fn table_records() -> (String, Vec<(String, Vec<String>)>) {
     (text, records)
 }
 
-/// compiler/lsc2/migrate_table.lsc, which `merge=union` merges: every line of its list is one whole rule (six
+/// compiler/lsc/migrate_table.lsc, which `merge=union` merges: every line of its list is one whole rule (six
 /// tab-separated fields, a known kind, opt-in `true` or `false`, an id and
 /// a summary), no id appears twice, and no retired id (`migrateRetired`)
 /// is back, so a line a union kept twice or brought back, or a rule
@@ -749,19 +749,19 @@ fn no_migration_or_note_is_added_before_migrate_after_can_make_it_due() {
     assert!(
         new.is_empty(),
         "the migration or note {new:?} is new: lsc2 makes no migration or note, and `migrateAfter` \
-         (compiler/lsc2/migrate.lsc) marks it done for code pinned from lsc's last Rust release on; first make \
+         (compiler/lsc/migrate.lsc) marks it done for code pinned from lsc's last Rust release on; first make \
          lsc2 make it and `migrateAfter` make it due, then add its id to FROZEN_MIGRATION_IDS in that same PR"
     );
 }
 
-/// Each rule id that compiler/lsc2 fires or looks up by name has a line
+/// Each rule id that compiler/lsc fires or looks up by name has a line
 /// in the table: an id a merge lost, or a rule PR forgot, would make `lsc
 /// fix` hold that rule as an unknown migration with no test going red.
 #[test]
 fn every_rule_the_compiler_names_is_in_the_table() {
-    let table = std::fs::read_to_string(root().join("compiler/lsc2/migrate_table.lsc")).unwrap();
+    let table = std::fs::read_to_string(root().join("compiler/lsc/migrate_table.lsc")).unwrap();
     let mut missing = Vec::new();
-    for entry in std::fs::read_dir(root().join("compiler/lsc2")).unwrap() {
+    for entry in std::fs::read_dir(root().join("compiler/lsc")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|e| e.to_str()) != Some("lsc") {
             continue;

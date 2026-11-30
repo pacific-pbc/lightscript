@@ -27,12 +27,12 @@
 //! 4. On node, part 1's program prints what it prints natively, and the
 //!    race's program sends nothing after the reap: node's runtime checks
 //!    and sends on the thread that reaps
-//!    (compiler/lsc2/carried/jsgen-runtime-proc.js, `$procSendSignal`).
+//!    (compiler/lsc/carried/jsgen-runtime-proc.js, `$procSendSignal`).
 //!    Node reaps every ended child before it runs their `exit`
 //!    callbacks, so the batch program has two children end together and
 //!    signals the second from the code after the first's wait: no task
 //!    runs until the batch is delivered (`$sliceHold`,
-//!    compiler/lsc2/carried/jsgen-runtime-tasks.js), so the send finds
+//!    compiler/lsc/carried/jsgen-runtime-tasks.js), so the send finds
 //!    the second ended, natively and on node.
 //! 5. "stop" pauses a running child and "cont" lets it go on;
 //!    each of the other names reaches a child that traps it; a reaped
@@ -678,7 +678,7 @@ const STOP_CONT_PRINTS: &str =
 /// "hup", "int", "quit", "usr1" and "usr2" reaches a child that traps it;
 /// a reaped child gets `NotFoundError` and nothing is sent. Natively, on
 /// Linux and macOS, whose numbers for SIGUSR1, SIGUSR2, SIGSTOP and
-/// SIGCONT differ (compiler/lsc2/lower_io.lsc, `childSignalNumber`).
+/// SIGCONT differ (compiler/lsc/lower_io.lsc, `childSignalNumber`).
 #[test]
 fn send_signal_stops_and_continues_a_child_and_reaches_each_trap() {
     let dir = fresh("stop-cont");

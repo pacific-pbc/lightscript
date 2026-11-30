@@ -1,4 +1,4 @@
-//! lsc2's tree cache (compiler/lsc2/tree_cache.lsc): an edit build reads
+//! lsc2's tree cache (compiler/lsc/tree_cache.lsc): an edit build reads
 //! from the build cache the parsed tree of each module whose imports the
 //! loader took from the imports memo, rather than parsing it again.
 //!

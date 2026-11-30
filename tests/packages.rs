@@ -2193,7 +2193,7 @@ fn main[log, fs]():
 
 /// A library whose interface impl needs `proc`, behind code the
 /// importer never reaches. A grant of `proc` to a dependency that declares
-/// it is a use of `proc` by the importer (compiler/lsc2/packages.lsc,
+/// it is a use of `proc` by the importer (compiler/lsc/packages.lsc,
 /// `grantedToDeclarers`), so granting it checks. Before, leaving it out of
 /// the grant failed the library's check and granting it failed the
 /// importer's unused-capability check: neither built.

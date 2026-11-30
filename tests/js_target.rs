@@ -117,7 +117,7 @@ fn a_library_with_no_export_declares_none() {
 /// A library that hashes takes `node:crypto` from
 /// `process.getBuiltinModule` where the host has it: a string, not an
 /// import, so `--target js` builds it, and the module imports no `node:`
-/// module. Outside node it runs compiler/lsc2/carried/hash.lsc's LightScript.
+/// module. Outside node it runs compiler/lsc/carried/hash.lsc's LightScript.
 #[test]
 fn a_hashing_library_builds_for_js() {
     let dir = scratch("hash");
@@ -788,6 +788,117 @@ fn an_arith_step_with_a_mode_is_a_number_when_its_range_fits_unless_switched_off
     assert!(built.status.success(), "{}", text(&built.stderr));
     let run = Command::new(&native).output().unwrap();
     assert_eq!(text(&run.stdout).trim(), expected, "native: {}", text(&run.stderr));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Whether a JS value written to a local is a plain `number`: no
+/// `$BigInt(...)`, `$Number(...)` or `bigint` literal (`1n`) in its own form.
+/// Call arguments and indexes are left out: `jsonAt(jsonSkipSpace(bytes,
+/// $BigInt(at)))` converts an argument and `$v_frames[$Number($v_depth)]` an
+/// index, not the value.
+fn plain_number_write(value: &str) -> bool {
+    let mut outside = String::new();
+    let mut skipped = 0;
+    let mut previous = ' ';
+    for c in value.chars() {
+        let call = c == '(' && (previous.is_ascii_alphanumeric() || previous == '_' || previous == '$');
+        if skipped > 0 {
+            match c {
+                '(' | '[' => skipped += 1,
+                ')' | ']' => skipped -= 1,
+                _ => {}
+            }
+            if skipped == 0 {
+                outside.push(c);
+            }
+        } else {
+            if call || c == '[' {
+                skipped = 1;
+            }
+            outside.push(c);
+        }
+        previous = c;
+    }
+    let bigint_literal = outside.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+        word.len() > 1 && word.ends_with('n') && word[..word.len() - 1].bytes().all(|b| b.is_ascii_digit())
+    });
+    !outside.contains("$BigInt(") && !outside.contains("$Number(") && !bigint_literal
+}
+
+/// lib/json/parse.lsc's `jsonTape` keeps its offsets (`at`, `key_start`,
+/// `key_end`, `top`, `top_state` and the scans' ends) as JS `number`s on
+/// node, and every write to them stays a `number`: one `if` value or a
+/// `bigint` step written to `at` would make it a `bigint` again, and node's
+/// parse would lose its gain with no failing output, only a slower nightly
+/// bench. Call arguments and indexes may convert (`$BigInt(at)` into a
+/// helper that takes an `int`); the value written may not. CI picks this
+/// suite on a change to lib/json/parse.lsc, which this comment names, and
+/// to the JS backend.
+#[test]
+fn the_json_tapes_offsets_are_numbers_on_node() {
+    for (value, plain) in [
+        ("($v_at + 1);", true),
+        ("$f_lsc_mjson_mjsonAt($f_lsc_mjson_mjsonSkipSpace($v_bytes, $BigInt($v_at)));", true),
+        ("$v_frames[$Number($v_depth)].node;", true),
+        ("($v_at + 1n);", false),
+        ("$BigInt($v_at);", false),
+        ("$Number(($v_at + 1n));", false),
+        ("(($v_c === 34) ? 1n : 2n);", false),
+    ] {
+        assert_eq!(plain_number_write(value), plain, "{value}");
+    }
+    let dir = scratch("json-tape-numbers");
+    let source = dir.join("main.lsc");
+    std::fs::write(
+        &source,
+        "import lsc/json\n\n\
+         fn main[log]() -> json.JsonError | null:\n\
+         \x20 d = json.parse(\"{\\\"a\\\": [1, 2.5, \\\"x\\\", true, null, {\\\"b\\\": false}]}\")!\n\
+         \x20 log(f'${d.nodes.length()}')\n\
+         \x20 null\n",
+    )
+    .unwrap();
+    let module = number_ints_build(&dir, &source, false, None);
+    let tape = module
+        .split("function $f_lsc_mjson_mjsonTape(")
+        .nth(1)
+        .expect("no `jsonTape` in the module; this test no longer tests it");
+    let tape = tape.split("\n}\n").next().unwrap();
+    for name in ["at", "key_start", "key_end", "top", "top_state"] {
+        let number = format!("let $v_{name} = {};", if name == "top" { "(-1)" } else { "0" });
+        assert!(tape.contains(&number), "`{name}` is not declared as `{number}`, a `number`:\n{tape}");
+    }
+    let written =
+        ["at", "key_start", "key_end", "top", "top_state", "start", "value_end", "number_end", "key_scan"];
+    // Each name must be written at least once, so a rename or a new
+    // binding form that hides one fails here instead of checking nothing.
+    let mut writes = [0; 9];
+    for line in tape.lines() {
+        let line = line.trim();
+        let Some(index) = written.iter().position(|name| {
+            ["", "let ", "const "].iter().any(|form| line.starts_with(&format!("{form}$v_{name} = ")))
+        }) else {
+            continue;
+        };
+        writes[index] += 1;
+        let value = line.split_once(" = ").unwrap().1;
+        assert!(
+            plain_number_write(value),
+            "a write to `{}` in `jsonTape` is not a plain `number`: `{line}`:\n{tape}",
+            written[index]
+        );
+    }
+    for (name, count) in written.iter().zip(writes) {
+        assert!(
+            count > 0,
+            "no write to `{name}` found in `jsonTape`; this test no longer checks it:\n{tape}"
+        );
+    }
+    if let Ok(run) = Command::new("node").arg(dir.join("main.mjs")).output() {
+        assert_eq!(text(&run.stdout).trim(), "9", "{}", text(&run.stderr));
+    } else {
+        assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

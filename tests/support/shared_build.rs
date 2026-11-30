@@ -387,11 +387,11 @@ pub fn key_text(root: &Path, program: &Program) -> String {
 }
 
 /// The text before the place where `lsc2 build --home` writes a release
-/// lsc2's code digest (compiler/lsc2/home.lsc, `codeRegion`).
+/// lsc2's code digest (compiler/lsc/home.lsc, `codeRegion`).
 const CODE_DIGEST_MARK: &[u8] = b"lsc-code-digest ";
 
 /// The text before the place where it writes the semantic digest
-/// (compiler/lsc2/home.lsc, `semRegion`): 16 bytes, two spaces after the
+/// (compiler/lsc/home.lsc, `semRegion`): 16 bytes, two spaces after the
 /// word.
 const SEM_DIGEST_MARK: &[u8] = b"lsc-sem-digest  ";
 
@@ -422,7 +422,7 @@ fn keyed_by_semantic_digest(compiler: &str) -> bool {
 /// The semantic digest that the release lsc2 `compiler` carries: the sha256 of
 /// the tokens of its sources and carried files, with the comments nothing
 /// reads and the spacing within a line left out
-/// (compiler/lsc2/sem_digest.lsc). Two seeds that differ only by a comment
+/// (compiler/lsc/sem_digest.lsc). Two seeds that differ only by a comment
 /// of lsc's own sources have the same one and build the same lsc2, so
 /// keying by it builds lsc2 once for them, where the code digest, which
 /// hashes the image, gave each its own key. Found as `code_digest` finds
@@ -438,7 +438,7 @@ fn sem_digest(compiler: &[u8]) -> Option<&[u8]> {
 /// the next release of the same code differs from the last only in the
 /// commit its home names and the sha256 of that home bound into its code.
 /// Two such seeds build the same lsc2, as lsc2's own build cache holds
-/// (compiler/lsc2/build_cache.lsc, `ownIdentity`), and the builds here,
+/// (compiler/lsc/build_cache.lsc, `ownIdentity`), and the builds here,
 /// made without `--home`, name no commit, so keying by this digest builds
 /// lsc2 once for them, not once per release on each host (on Nov 21 2026,
 /// 17 of 20 main runs on our CI rebuilt it, about 55 s each). Read as

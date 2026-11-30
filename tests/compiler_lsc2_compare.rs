@@ -15,7 +15,7 @@
 //!    runs; it has no list of programs that differ. For x86_64 code alone (the
 //!    arm64 test builds each program twice), each is built a third time
 //!    with `--reached-only`, the cut `lsc test` and `lsc run --dev` build
-//!    with (compiler/lsc2/reach.lsc): lsc2
+//!    with (compiler/lsc/reach.lsc): lsc2
 //!    builds it, and it behaves as the whole build does, so a function the
 //!    cut drops that the program needs fails here, not in a test's build.
 //! 3. A program built for arm64 Linux whose starts fail leaves no process
@@ -30,7 +30,7 @@
 //!    programs that differ.
 //! 5. Every program in tests/programs that lsc2 builds, built again with
 //!    `LSC_REUSE_VALUES=off`, which turns off lsc2's value reuse
-//!    (compiler/lsc2/lower.lsc, `reuseValuesWanted`),
+//!    (compiler/lsc/lower.lsc, `reuseValuesWanted`),
 //!    behaves as it does with reuse on, as lsc2 builds by default: the same
 //!    stdout, stderr and exit status, and lsc2 builds it either way. This
 //!    part runs in `REUSE_SHARDS` tests, on x86_64 code alone, with no list
@@ -40,7 +40,7 @@
 //!    the off build is other code.
 //! 6. Every program in tests/programs that lsc2 builds, built again with
 //!    `LSC_BORROW_FIELDS=off`, which copies each `x = p.f` local as before
-//!    (compiler/lsc2/borrow_fields.lsc), behaves as it does with field locals borrowed, as lsc2
+//!    (compiler/lsc/borrow_fields.lsc), behaves as it does with field locals borrowed, as lsc2
 //!    builds by default, and as it does with `LSC_BORROW_FIELDS=check`,
 //!    which copies and stops the program where a field changed under a
 //!    local the rule would borrow: the same stdout, stderr and exit status,
@@ -358,7 +358,7 @@ mod on_x86_64_linux {
             );
             if !built_cut.status.success() {
                 said.push(format!(
-                    "{path}: lsc2 builds it, but not with `--reached-only` (compiler/lsc2/reach.lsc):\n{}",
+                    "{path}: lsc2 builds it, but not with `--reached-only` (compiler/lsc/reach.lsc):\n{}",
                     String::from_utf8_lossy(&built_cut.stderr).trim_end()
                 ));
             } else {
@@ -484,7 +484,7 @@ mod on_x86_64_linux {
     /// by default, and with `LSC_REUSE_VALUES=off`. lsc2 builds both, and
     /// they print the same and end the same. Each build writes its own
     /// file in a scratch directory of the shard's own. This form,
-    /// `lsc2 <flags> <path> -o <file>` (compiler/lsc2/build.lsc), keeps no
+    /// `lsc2 <flags> <path> -o <file>` (compiler/lsc/build.lsc), keeps no
     /// cache (`noUnitCache`), so neither build can be served from the
     /// other's; `value_reuse_off_changes_the_build_and_its_cache_key`
     /// checks that, and that the off build is other code.
@@ -948,7 +948,7 @@ fn main[log]():
                 &format!("lsc2 {path}"),
             );
             // `--inline` comes with a build line's `--memory` and
-            // `--stack`, in any order (compiler/lsc2/main.lsc).
+            // `--stack`, in any order (compiler/lsc/main.lsc).
             let built_off = within_limit(
                 Command::new(lsc2()).args(&flags).args(["--inline", "off"]).arg(path).arg("-o").arg(&off),
                 &format!("lsc2 --inline off {path}"),

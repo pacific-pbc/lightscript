@@ -42,7 +42,7 @@ pr: 7260
    `now options.slurpFile("x", "\u{b}")` gives a `json.JsonError`.
 3. Who it hits. Callers of `jsonpath.jqRun` or `JqOptions.slurpFile` on
    input that may be bad JSON: in this repository only `lsc json`
-   (compiler/lsc2/json_tool.lsc), which wants the new behaviour.
+   (compiler/lsc/json_tool.lsc), which wants the new behaviour.
    Consumers were not searched; one that calls them this way sees the
    new status or error.
 4. What to do. Nothing in code. A caller that checked for status 2 when

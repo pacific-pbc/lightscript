@@ -252,7 +252,7 @@ fn a_symbols_build_has_unique_section_names_that_valgrind_reads() {
 
 /// A `--symbols` build names the functions lsc2 makes: heap.lsc's helpers
 /// as `lsc2.<helper>` and each made function as `lsc2.<kind>.<type>`
-/// (compiler/lsc2/lower.lsc, `madeNames`), where every one was
+/// (compiler/lsc/lower.lsc, `madeNames`), where every one was
 /// `lsc2.<index>`, so a profile of `lsc check` showed its decrement, free
 /// and drops as `lsc2.13549`, `lsc2.13552` and `lsc2.13568`. A few
 /// functions made after them (`main`'s wrapper and its kin) keep their

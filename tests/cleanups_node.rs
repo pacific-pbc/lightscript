@@ -86,7 +86,7 @@ fn poisoned(script: &Path) -> PathBuf {
 /// Text as node's runtime writes it in an error line on stderr: a newline
 /// as `\n`, a tab as `\t` and any other character below U+0020, or
 /// U+007F, as `\x` and two lowercase hex digits
-/// (compiler/lsc2/carried/jsgen-runtime-host.js, `$mainErrorText`). A
+/// (compiler/lsc/carried/jsgen-runtime-host.js, `$mainErrorText`). A
 /// path from the system's temporary folder may hold one.
 fn error_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

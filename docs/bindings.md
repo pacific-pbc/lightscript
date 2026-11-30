@@ -157,7 +157,7 @@ on a system stack, and it wipes that stack.
 6. Reached by the pure namespace `ed25519`, with no capability:
    `ed25519.key`, `ed25519.publicKey`, `ed25519.verify`, `key.publicKey()`
    and `key.sign(message)` (docs/ed25519.md, "The API"). The entries are
-   reachable only from the hidden module `compiler/lsc2/carried/ed25519.lsc`, after its
+   reachable only from the hidden module `compiler/lsc/carried/ed25519.lsc`, after its
    strict checks.
    1. On node the namespace runs `node:crypto`, not the unit. Its limit:
       node's own JS reads objects that it makes itself, so a host that

@@ -18,7 +18,7 @@ pr: lsc/frontend-ui-css-1
    and names like them suggest it.
 3. Who it hits. Beside a function of yours named `utf16Count` that takes
    a String, `s.utf16Count()` is now an error that names both, and
-   `lsc migrate` writes it as `utf16Count(s)`
+   lsc-89a37e35's `lsc migrate` writes it as `utf16Count(s)`
    (docs/upgrading/next/builtin-methods-win.md). No such function is in
    the lightscript checkout or three downstream ones.
 4. What to do. Nothing. A helper that counts UTF-16 units by hand can

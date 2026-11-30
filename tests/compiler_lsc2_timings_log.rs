@@ -1,4 +1,4 @@
-//! lsc's timings log (docs/timings-log.md; compiler/lsc2/timings_log.lsc):
+//! lsc's timings log (docs/timings-log.md; compiler/lsc/timings_log.lsc):
 //! each `fmt`, `check`, `build`, `run` and `test` appends one JSON line of
 //! counts and times. Every test points `LSC_TIMINGS_LOG` (or `HOME` and
 //! `XDG_STATE_HOME`) at a fresh directory, so no test touches the home
@@ -193,7 +193,7 @@ fn a_failed_check_records_its_exit_status_and_its_output_is_unchanged() {
 }
 
 /// `check --each` writes one record, its own, and its children hand it
-/// their measures (compiler/lsc2/check_each.lsc, `eachMeasuresSent`), so
+/// their measures (compiler/lsc/check_each.lsc, `eachMeasuresSent`), so
 /// the record holds the batch's wall time and status and the children's
 /// files, lines and `check` phase, summed. Before, the children checked with
 /// the log off and their counts, the check cutoff's among them, were lost.
@@ -309,7 +309,7 @@ fn run_and_test_are_recorded() {
 }
 
 /// `lsc test`'s record holds the phases of the builds it ran: each build
-/// child hands its measures to its parent (compiler/lsc2/run.lsc,
+/// child hands its measures to its parent (compiler/lsc/run.lsc,
 /// `lsc2Pair`'s `measures`), which sums them by phase, and writes no record
 /// of its own. Two test files make two builds, so the record is one line
 /// for the whole run, with the phases a build records.

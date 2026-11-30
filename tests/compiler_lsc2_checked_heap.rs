@@ -2,7 +2,7 @@
 //! heap for test builds that stops a program at the count operation that
 //! touches a freed block, or a block with no references, with one line on
 //! standard error and SIGKILL, rather than letting it crash far away or
-//! print another block's bytes (compiler/lsc2/checked_heap.lsc).
+//! print another block's bytes (compiler/lsc/checked_heap.lsc).
 //!
 //! 1. `--plant-heap-bug <kind>`, a switch of lsc2's own command line for
 //!    this test only, puts a bug at the start of `main`: a block released
@@ -22,7 +22,7 @@
 //!    `CORRECT`'s programs, which its doc lists: lists.lsc here, some
 //!    tests/programs fixtures (among them blocks-shared.lsc,
 //!    interface-wait-leak.lsc and the loop-unswitch ones, whose loops
-//!    compiler/lsc2/unswitch.lsc unswitches), and some programs of
+//!    compiler/lsc/unswitch.lsc unswitches), and some programs of
 //!    tests/compiler_lsc2_n9/, most of them in tests/support/scheduled.rs's
 //!    `SCHEDULED`, which share lists across tasks, drop channels that hold
 //!    them, and start services. Each says `heap: 0 blocks live`, but those
@@ -38,7 +38,7 @@
 //!    A block that a runtime unit released with its drop callback still
 //!    set stays in memory, as lsc2's stopgap heap runs no runtime unit's
 //!    callback, and it stays in the leak check's count too
-//!    (compiler/lsc2/heap.lsc, `keptBlockOps`): before, it left the count,
+//!    (compiler/lsc/heap.lsc, `keptBlockOps`): before, it left the count,
 //!    so the names lists of fs.list and fs.listInfo leaked while
 //!    the check left the lists out: fs.list's leak, thousands of bytes a
 //!    call, said `heap: 0 blocks live`, and fs.listInfo's counted only the
@@ -46,7 +46,7 @@
 //!    `RUNTIME_CALLBACKS` runs such operations in loops and checks both
 //!    the bytes they keep and the count.
 //! 3. A checked build is not the plain build: the flag reaches the build's
-//!    caches' keys (compiler/lsc2/build_cache.lsc, lower_cache.lsc,
+//!    caches' keys (compiler/lsc/build_cache.lsc, lower_cache.lsc,
 //!    units_cache.lsc), so a checked build after a plain one with the same
 //!    cache gets checked code.
 //! 4. `--no-traps` builds a checked program: its stop is SIGKILL, never a
@@ -94,11 +94,11 @@ const LISTS: &str = "tests/compiler_lsc2_checked_heap/lists.lsc";
 /// and frees-service-args.lsc, whose new arguments of service
 /// methods a pin releases once the runner is done, so a second release
 /// stops here; maps-borrowed-keys.lsc, whose sets and maps
-/// retain a key only where they store a new entry (compiler/lsc2/lower_maps.lsc,
+/// retain a key only where they store a new entry (compiler/lsc/lower_maps.lsc,
 /// `setEntry`); blocks-shared.lsc, whose shared blocks (lower_regions.lsc,
 /// `SharedBlock`) release what they hold on each call's stop path;
 /// drops-string-lists.lsc, whose lists of Strings and of
-/// `Bytes` drop through heap.lsc's `dropBlocks` (compiler/lsc2/heap.lsc,
+/// `Bytes` drop through heap.lsc's `dropBlocks` (compiler/lsc/heap.lsc,
 /// `dropBlocksOps`) with elements shared with another list or a task,
 /// literals and empty lists; interface-wait-leak.lsc, whose waiting
 /// interface calls leak
@@ -108,12 +108,12 @@ const LISTS: &str = "tests/compiler_lsc2_checked_heap/lists.lsc";
 /// handles before (probes on Nov 14 2026);
 /// frees-literal-stops.lsc, a struct literal whose later field waits in a
 /// task that is stopped there; release-outlined.lsc, whose big structs and
-/// tuples release through `release.T` (compiler/lsc2/lower_frees.lsc), and
+/// tuples release through `release.T` (compiler/lsc/lower_frees.lsc), and
 /// whose one interface table `KEPT_BLOCKS` counts; retain-outlined.lsc,
 /// whose big structs and tuples retain through `retain.T`
-/// (compiler/lsc2/lower_lists.lsc, `countRefs`), a task's atomic counts
+/// (compiler/lsc/lower_lists.lsc, `countRefs`), a task's atomic counts
 /// among them; and the loop-unswitch programs
-/// (compiler/lsc2/unswitch.lsc): loop-unswitch.lsc and
+/// (compiler/lsc/unswitch.lsc): loop-unswitch.lsc and
 /// loop-unswitch-shapes.lsc, whose kept arms release heap locals and
 /// fresh values on every way out of a copied loop; loop-unswitch-rest.lsc,
 /// whose rest lists take `regionsProgram`'s path; and loop-unswitch-linked.lsc,
@@ -179,7 +179,7 @@ const CORRECT: &[&str] = &[
 /// changes it here. interface-wait-leak's count is from a build host on Nov 14
 /// 2026. ed25519-keys' count is from runs on a 64-core CI host,
 /// Nov 14 2026. ed25519-keys makes one `Ed25519Key`, whose buffer lsc2's
-/// heap keeps for its drop callback by design (compiler/lsc2/lower_ed25519.lsc,
+/// heap keeps for its drop callback by design (compiler/lsc/lower_ed25519.lsc,
 /// `ed25519Key`), and which the leak check counts now, besides the
 /// block that `ed25519.verify(made.sign(seedOf("73")), ...)` leaves live,
 /// which it counted before (checked runs on a build host, Nov 15 2026).
@@ -221,7 +221,7 @@ const FREES: &[&str] = &[
 /// count: the descriptor
 /// of each error-family member that it boxes, with its table for each
 /// family the member joins, which lsc2 makes at the member's first box and
-/// a data cell holds from then on (compiler/lsc2/lower_families.lsc,
+/// a data cell holds from then on (compiler/lsc/lower_families.lsc,
 /// `lowerFamilyDescriptor`, where the Rust lsc had constants), and the
 /// table of each type made into an interface value, made once
 /// (lower_interfaces.lsc). In the `FREES` entries none grows with
@@ -432,7 +432,7 @@ fn each_planted_bug_stops_a_checked_build() {
     assert_eq!(own_live, Some(0), "lists.lsc's own count: {}", String::from_utf8_lossy(&own.stderr));
     assert_eq!(live, Some(1), "leak: one block more than lists.lsc's own");
     // A block released with a runtime unit's drop callback set stays in
-    // memory, so it stays in the count (compiler/lsc2/heap.lsc,
+    // memory, so it stays in the count (compiler/lsc/heap.lsc,
     // `keptBlockOps`); before, the release took it out, and fs.list's
     // outgrown names lists, 1,072 bytes a listing of 100 names, never
     // showed.
@@ -558,7 +558,7 @@ fn leak_fixtures_run_as_their_plain_builds_do() {
 /// results a parent reads in place or a binding takes, and whose new
 /// arguments the call releases, run under `--checked-heap` and under
 /// window widening as the plain build does, with no block freed early and
-/// none live at exit (compiler/lsc2/lower_optional.lsc,
+/// none live at exit (compiler/lsc/lower_optional.lsc,
 /// `lowerOptionalCapabilityCall`; lower_frees.lsc, `readsKid`;
 /// lower_lists.lsc, `freshIn`; lower_bytes.lsc, `drawsBytes`; lower_io.lsc,
 /// `givesHandle`). Each run gets an empty environment: the startup copy
@@ -689,7 +689,7 @@ fn the_flag_refuses_other_words() {
 /// no block live at exit. Before
 /// that fix the plain build kept 1,072 bytes a listing of 100 names with
 /// fs.list and 38,928 for 300 with fs.listInfo; and before the checked heap
-/// counted a kept block (compiler/lsc2/heap.lsc, `keptBlockOps`), its leak
+/// counted a kept block (compiler/lsc/heap.lsc, `keptBlockOps`), its leak
 /// check left the kept lists out: fs.list's leak said `heap: 0 blocks
 /// live`, and fs.listInfo's counted only the names' string buffers, not
 /// the lists that held them (a probe on

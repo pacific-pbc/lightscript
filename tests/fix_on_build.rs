@@ -1402,7 +1402,7 @@ fn a_program_of_modules_gets_the_quote_error_alone() {
 }
 
 /// A build whose only error is one `missing-bang` or `reassign-now`
-/// repairs now names `lsc fix` (compiler/lsc2/typer_fix_names.lsc), so the
+/// repairs now names `lsc fix` (compiler/lsc/typer_fix_names.lsc), so the
 /// build runs it, then builds again and passes (Nov 24
 /// 2026). A reassignment in a closure, which `reassign-now` refuses,
 /// names no `lsc fix` and runs no fix.
@@ -1559,7 +1559,7 @@ fn a_fix_off_failure_promises_no_edit_a_fix_run_would_not_make() {
     // parameter, an optional capability and `main`'s exit status, so these
     // stop the fix only where the fix still writes nothing: a program of two
     // files, or one whose run tries bare built-in names. The optional
-    // capability's own no longer stops it (compiler/lsc2/fix_dry.test.lsc
+    // capability's own no longer stops it (compiler/lsc/fix_dry.test.lsc
     // keeps its stop line's shape).
     let mut_main = "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  log(step(\"a\"))\n";
     let mut_step = "fn step(mut state: str) -> str:\n  state\n";
@@ -1668,7 +1668,7 @@ fn a_fix_off_dry_line_puts_the_blocking_error_on_its_own_line() {
     // (name, source, the error's place, the reason said on the line above
     // it or "" for none, a piece of the error)
     // A stand-aside that quotes its error without "error: " (capability-
-    // chain-optional#1|1) is tested as a unit in compiler/lsc2/fix_dry.
+    // chain-optional#1|1) is tested as a unit in compiler/lsc/fix_dry.
     // test.lsc: one run writes past that program's optional
     // capability.
     let cases: [(&str, &str, &str, &str, &str); 2] = [
@@ -1715,7 +1715,7 @@ fn a_fix_off_dry_line_puts_the_blocking_error_on_its_own_line() {
 /// hand. `single-quote-strings` writes it, so the dry fix
 /// would write and the promise stays, true, with no line after the
 /// errors. The same-error case itself is tested as units in
-/// compiler/lsc2/fix_dry.test.lsc (`fixDryOf`, `fixSameParts`): no fix-off
+/// compiler/lsc/fix_dry.test.lsc (`fixDryOf`, `fixSameParts`): no fix-off
 /// build reaches it that a test can name today.
 #[test]
 fn a_fix_off_quote_inside_an_interpolation_keeps_its_true_promise() {

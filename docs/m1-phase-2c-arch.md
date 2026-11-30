@@ -1778,11 +1778,11 @@ them.
 8. lsc2 stood aside at every `arch.<group>.<op>`, as it did for
    `arch.barrier`, until unit U4a (Nov 10, 2026): its checker now
    types each operation as src/check/arch.rs does
-   (compiler/lsc2/typer_operations.lsc, `archOperation`), and its
-   `[irq]` check refuses the same thirteen (compiler/lsc2/irq.lsc,
+   (compiler/lsc/typer_operations.lsc, `archOperation`), and its
+   `[irq]` check refuses the same thirteen (compiler/lsc/irq.lsc,
    `irqArchRefusal`). tests/lsc2_arch_check.rs holds both to the Rust
    lsc's messages through the `lsc` under test. Unit U4 builds them for
-   `--target aarch64-none` (compiler/lsc2/lower_arch.lsc): the pool and
+   `--target aarch64-none` (compiler/lsc/lower_arch.lsc): the pool and
    its accessors, `reserve` and the copies' check are LightScript
    functions of runtime/freestanding.lsc (`lscbare_dma_*`), with these
    semantics and messages, which take the pool's address and their panic

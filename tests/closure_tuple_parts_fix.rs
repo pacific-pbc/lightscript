@@ -1,8 +1,8 @@
-//! `lsc fix`'s `closure-tuple-parts` rule (compiler/lsc2/fix_closures.lsc): a closure that reads a parameter
+//! `lsc fix`'s `closure-tuple-parts` rule (compiler/lsc/fix_closures.lsc): a closure that reads a parameter
 //! only by parts, `p => p.0` or `(a, b) => b.1.compare(a.1)`, on one line
 //! or across its body's lines, takes them in that parameter,
 //! `((first, _)) => first`, and the program then runs. Beside it,
-//! `tuple-part-binds` and `tuple-param-parts` (compiler/lsc2/
+//! `tuple-part-binds` and `tuple-param-parts` (compiler/lsc/
 //! fix_tuple_binds.lsc): `n = result.0` is `(n, _) = result`, and a
 //! function's tuple parameter read only by parts is destructured on its
 //! body's first line.
@@ -632,7 +632,7 @@ fn lsc_fix_leaves_a_closures_parts_beside_a_sibling_that_does_not_lex() {
     assert_eq!(std::fs::read_to_string(dir.join("main.lsc")).unwrap(), before, "{said}");
 }
 
-/// `tuple-var-parts` (compiler/lsc2/fix_tuple_vars.lsc): a loop variable
+/// `tuple-var-parts` (compiler/lsc/fix_tuple_vars.lsc): a loop variable
 /// read only by parts, in a call argument, a condition and an f-string's
 /// `${...}`, is destructured in the loop's head, a name for each part
 /// up to the highest read and `_` for one not read; a variable bound with

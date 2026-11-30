@@ -3,7 +3,7 @@
 //! `net.connect(host, port, timeout_ms:)` give native's output, on node and
 //! on node under `tests/golden_node.rs`'s poisoned prelude plus its
 //! `PROC_GATES`, and so does `w.next(timeout_ms:)` since stdlib S2-02 gave
-//! node a watch (compiler/lsc2/carried/jsgen-runtime-watch.js). `fs.lock` is native's: node
+//! node a watch (compiler/lsc/carried/jsgen-runtime-watch.js). `fs.lock` is native's: node
 //! has no lock backend, and refuses it at build time. `signals.next` runs
 //! on node since Nov 5 2026 (tests/node_signals.rs), but not as a task's
 //! call, `task signals.next()`, which node refuses at build time.

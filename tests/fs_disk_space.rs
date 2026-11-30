@@ -1,5 +1,5 @@
 //! Stdlib S2: `fs.diskSpace(path)`, statfs(2) of the file
-//! system that holds `path` (compiler/lsc2/carried/fs_disk.lsc over the
+//! system that holds `path` (compiler/lsc/carried/fs_disk.lsc over the
 //! hidden `fs.diskStats`: runtime/io.lsc's `diskStatsCall` with
 //! runtime/linux.lsc's and darwin.lsc's `lsc_sys_disk_space`, and node's
 //! `$fsDiskStatsOp`).

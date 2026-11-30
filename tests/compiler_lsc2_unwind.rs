@@ -35,7 +35,7 @@
 //! The preamble's print routines (`writeAll`, `printInt`, ...) are not
 //! stopped in here: an lsc2 program prints through the runtime
 //! (runtime/print.lsc), so they never run in one (only codegen's own test
-//! programs call them). compiler/lsc2/unwind_x86.test.lsc checks their
+//! programs call them). compiler/lsc/unwind_x86.test.lsc checks their
 //! rules against the rows their emitters note.
 //!
 //! The first two and the last are where a walk of the saved rbp chain

@@ -1,5 +1,5 @@
 //! `fs.acl(path)`: the macOS ACL of what is at `path` itself as
-//! `List<FsAclEntry> | IoError` (compiler/lsc2/carried/fs_acl.lsc over the
+//! `List<FsAclEntry> | IoError` (compiler/lsc/carried/fs_acl.lsc over the
 //! hidden `fs.aclStats`: runtime/io.lsc's `aclStatsCall` with
 //! runtime/darwin.lsc's getattrlistat and fpathconf, and node's
 //! `$fsOpAclStats`). Every failure to read an ACL is an error, never an

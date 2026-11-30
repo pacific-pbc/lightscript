@@ -1,4 +1,4 @@
-//! lsc2's encode cache (compiler/lsc2/encode_cache.lsc, compiler/codegen/keep_x86.lsc): a build for
+//! lsc2's encode cache (compiler/lsc/encode_cache.lsc, compiler/codegen/keep_x86.lsc): a build for
 //! x86_64 keeps each function's encoded bytes, keyed by its ops with
 //! their numbers as slots, and an edit build encodes only the units whose
 //! key changed.

@@ -29,10 +29,10 @@ From unit 5 of the block-calls-in-expressions design.
 3. Who it hits. A search of the f-strings in this repository's tracked
    `.lsc` files found 7 such strings, all meant as literal
    placeholders or git revision syntax: `{jobs}` and `{host}` in
-   the CI host picker (3 strings), `{tree}` in compiler/lsc2/update.lsc,
+   the CI host picker (3 strings), `{tree}` in compiler/lsc/update.lsc,
    `{commit}` in a merge-queue tool, and `{disp32}` in
    compiler/x86_64/tests (2). The files that older releases compile
-   (tools/ and compiler/lsc2) moved the text into a plain string, as
+   (tools/ and compiler/lsc) moved the text into a plain string, as
    `mark = "{jobs}"` then `${mark}`, or `... + "{host} first; "`;
    compiler/x86_64/tests took `\{`. A downstream checkout has none.
 4. What to do. Run `lsc migrate` (migration `f-string-braces`): it writes

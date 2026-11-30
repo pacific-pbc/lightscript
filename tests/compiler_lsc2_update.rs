@@ -1,4 +1,4 @@
-//! `lsc2 update` and `lsc2 pin upgrade` (compiler/lsc2/update.lsc and
+//! `lsc2 update` and `lsc2 pin upgrade` (compiler/lsc/update.lsc and
 //! pin.lsc) pass the Rust lsc's own tests of `lsc update` and `lsc pin
 //! upgrade`: tests/lsc_update.rs and tests/lsc_pin_upgrade.rs, run again
 //! here with lsc2 (tests/support/lsc2.rs) as the lsc under test, against
@@ -41,19 +41,19 @@ mod update;
 #[path = "lsc_pin_upgrade.rs"]
 mod pin_upgrade;
 
-/// lsc2 carries the release keys of compiler/lsc2/release-keys, the list
+/// lsc2 carries the release keys of compiler/lsc/release-keys, the list
 /// the release bot reads at a commit: the same key lines, in the same
-/// order, in `updateReleaseKeys` (compiler/lsc2/update.lsc).
+/// order, in `updateReleaseKeys` (compiler/lsc/update.lsc).
 #[test]
 fn lsc2_carries_the_release_keys() {
-    assert_same_lines("compiler/lsc2/release-keys", "updateReleaseKeys");
+    assert_same_lines("compiler/lsc/release-keys", "updateReleaseKeys");
 }
 
-/// lsc2 refuses the keys of compiler/lsc2/revoked-keys: the same
+/// lsc2 refuses the keys of compiler/lsc/revoked-keys: the same
 /// fingerprint lines, in the same order, in `updateRevokedKeys`.
 #[test]
 fn lsc2_carries_the_revoked_keys() {
-    assert_same_lines("compiler/lsc2/revoked-keys", "updateRevokedKeys");
+    assert_same_lines("compiler/lsc/revoked-keys", "updateRevokedKeys");
 }
 
 /// The key lists have one place, so no second list can disagree with the
@@ -68,7 +68,7 @@ fn the_key_lists_have_one_place() {
 }
 
 /// Signed release manifests:
-/// compiler/lsc2/release-keys and lsc2's copy each list exactly the
+/// compiler/lsc/release-keys and lsc2's copy each list exactly the
 /// release bot's KMS key, the recovery key and the release bot's key for
 /// public releases (update::RELEASE_KEYS), in that order, and
 /// `ssh-keygen -l` gives each key the fingerprint the keys' own receipt
@@ -77,7 +77,7 @@ fn the_key_lists_have_one_place() {
 fn the_release_keys_are_the_kms_release_and_recovery_keys() {
     let want: Vec<String> =
         update::RELEASE_KEYS.iter().map(|(name, public, _)| format!("{name} {public}")).collect();
-    assert_eq!(file_lines("compiler/lsc2/release-keys"), want, "compiler/lsc2/release-keys");
+    assert_eq!(file_lines("compiler/lsc/release-keys"), want, "compiler/lsc/release-keys");
     assert_eq!(literal_lines("updateReleaseKeys"), want, "updateReleaseKeys");
     let dir = std::env::temp_dir().join(format!("lsc2-release-keys-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -98,13 +98,13 @@ fn the_release_keys_are_the_kms_release_and_recovery_keys() {
         assert_eq!(words.last(), Some(&"(ED25519)"), "{name} is not Ed25519: {printed}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
-    let revoked = file_lines("compiler/lsc2/revoked-keys");
-    assert!(revoked.is_empty(), "compiler/lsc2/revoked-keys lists a key");
+    let revoked = file_lines("compiler/lsc/revoked-keys");
+    assert!(revoked.is_empty(), "compiler/lsc/revoked-keys lists a key");
     assert!(literal_lines("updateRevokedKeys").is_empty(), "updateRevokedKeys lists a key");
 }
 
 /// The lines of `file` other than `#` lines and blank ones are those of the
-/// one string literal that compiler/lsc2/update.lsc's `function` gives.
+/// one string literal that compiler/lsc/update.lsc's `function` gives.
 fn assert_same_lines(file: &str, function: &str) {
     assert_eq!(file_lines(file), literal_lines(function), "{file} and {function} differ");
 }
@@ -117,15 +117,15 @@ fn file_lines(file: &str) -> Vec<String> {
     lines.map(str::to_string).collect()
 }
 
-/// The lines of the one string literal that compiler/lsc2/update.lsc's
+/// The lines of the one string literal that compiler/lsc/update.lsc's
 /// `function` gives, blank ones left out.
 fn literal_lines(function: &str) -> Vec<String> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let lsc2 = std::fs::read_to_string(root.join("compiler/lsc2/update.lsc")).unwrap();
+    let lsc2 = std::fs::read_to_string(root.join("compiler/lsc/update.lsc")).unwrap();
     // Its head spells the string type `str`.
     let body = find_head(&lsc2, &format!("fn {function}() -> str:\n"))
         .and_then(|(_, end)| lsc2[end..].lines().next())
-        .unwrap_or_else(|| panic!("compiler/lsc2/update.lsc has no `fn {function}() -> str:`"));
+        .unwrap_or_else(|| panic!("compiler/lsc/update.lsc has no `fn {function}() -> str:`"));
     let literal = body.trim().strip_prefix('"').and_then(|b| b.strip_suffix('"'));
     let literal = literal.unwrap_or_else(|| panic!("{function}'s body is one string literal"));
     literal.split("\\n").filter(|line| !line.is_empty()).map(str::to_string).collect()

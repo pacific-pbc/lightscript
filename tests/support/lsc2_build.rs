@@ -1,6 +1,6 @@
 //! lsc2, built once per test run and shared: test suites
 //! share lsc2 builds through this helper. When each built lsc2 on its own
-//! with `lsc build compiler/lsc2`, about 170 s and 1.2 GB, a `cargo test`
+//! with `lsc build compiler/lsc`, about 170 s and 1.2 GB, a `cargo test`
 //! run, which runs the binaries one after another, paid for seven builds,
 //! and a `cargo nextest` run, one process per test, for 47, up to 16 at
 //! once. Now the first of them builds lsc2 into `CARGO_TARGET_TMPDIR`,
@@ -74,7 +74,7 @@ fn target_tmpdir() -> std::path::PathBuf {
 
 /// The directories, relative to the repository, that lsc2 is built from:
 /// compiler/ holds lsc2 and the packages it imports, lib/ holds its sha256
-/// package (compiler/lsc2/package.lsc), and runtime/ holds the units it
+/// package (compiler/lsc/package.lsc), and runtime/ holds the units it
 /// compiles. Our CI's ahead build names the lsc2 it builds for main's new
 /// trees by them (its `lsc2AheadTestsSources`, which its test holds to
 /// this line).
@@ -82,7 +82,7 @@ const SOURCES: [&str; 3] = ["compiler", "lib", "runtime"];
 
 /// The variable that names a prebuilt `lsc` to build stage 1 with in place
 /// of the `lsc` on `PATH`: a release that can build
-/// compiler/lsc2, such as the one release-hashes/bootstrap.pin names. It
+/// compiler/lsc, such as the one release-hashes/bootstrap.pin names. It
 /// pins the compiler, as our CI does with its seed, `<root>/lsc2/seed`, on
 /// every part.
 pub const SEED: &str = "LSC_TEST_SEED";
@@ -93,7 +93,7 @@ pub const SEED: &str = "LSC_TEST_SEED";
 /// whose seeded uploads to a Mac put the pin's
 /// `aarch64-apple-darwin` lsc there, and our CI's Mac confinement step
 /// puts the same file there (its `darwinConfineSeed`), since neither sets `LSC_TEST_SEED` and the Mac's
-/// own `lsc` can predate what compiler/lsc2 needs (row 61 on a macOS CI host,
+/// own `lsc` can predate what compiler/lsc needs (row 61 on a macOS CI host,
 /// Nov 25 2026: `unexpected argument label image`).
 pub const SEED_DIR: &str = ".lsc-seed";
 
@@ -234,7 +234,7 @@ fn chosen_seed() -> &'static str {
     static ON_PATH: OnceLock<Option<String>> = OnceLock::new();
     let Some(on_path) = ON_PATH.get_or_init(lsc_on_path) else {
         panic!(
-            "set {SEED} to a prebuilt lsc that builds compiler/lsc2, such as the release \
+            "set {SEED} to a prebuilt lsc that builds compiler/lsc, such as the release \
              release-hashes/bootstrap.pin names: no directory of PATH holds an lsc"
         )
     };
@@ -248,7 +248,7 @@ fn chosen_seed() -> &'static str {
 /// tests/compiler_lsc2_n12.rs and compiler_lsc2_home.rs). Until Nov 7 it
 /// had a cap: its build ran out of a 4 GiB heap on one of our CI's four
 /// hosts at main@395a15ed (Nov 6), in `withCheckedEntries`
-/// (compiler/lsc2/stacks.lsc), and on a quieter build host it needed between 3
+/// (compiler/lsc/stacks.lsc), and on a quieter build host it needed between 3
 /// and 3.5 GiB of that heap though it peaked at 2.8 GiB resident, so it
 /// got 8 GiB; the release's arm64 builds ran out of 4 GiB too. A
 /// cap that lsc2's own build can outgrow as lsc2 grows only fails the
@@ -258,7 +258,7 @@ fn chosen_seed() -> &'static str {
 /// crosses one's end: about twice the time by the clock. Our CI's ahead build
 /// builds with the same arguments (its `lsc2AheadTestsArgs`, which its
 /// test holds to this line).
-const BUILD: [&str; 4] = ["build", "compiler/lsc2", "--stack", "1_gib"];
+const BUILD: [&str; 4] = ["build", "compiler/lsc", "--stack", "1_gib"];
 
 /// The CPU time a build may take. One took about 170 s when
 /// tests/compiler_lsc2_n6.rs and n7.rs gave their own builds 300 s, and
@@ -280,7 +280,7 @@ const BUILD_LIMIT: Duration = Duration::from_secs(2400);
 
 /// lsc2 as the seed builds it, bound to no home: it reads lsc's files,
 /// runtime/ among them, from the checkout above its executable
-/// (compiler/lsc2/home.lsc), and so type-checks every runtime unit it
+/// (compiler/lsc/home.lsc), and so type-checks every runtime unit it
 /// links in every build. Built with `stage_1_compiler` (the seed, else
 /// `PATH`'s `lsc`) once for every test binary that shares this target
 /// directory, this compiler and these sources; its key is the one `lsc2()`
@@ -316,7 +316,7 @@ pub fn lsc2_unbound() -> &'static Path {
 }
 
 /// What a bound lsc2 carries beyond `SOURCES`: the two docs files of its
-/// home (compiler/lsc2/home_file.lsc, `homeFiles`), so a change to them
+/// home (compiler/lsc/home_file.lsc, `homeFiles`), so a change to them
 /// changes the key. Our CI's ahead build names the bound lsc2 by the same
 /// list (its `lsc2AheadTestsBoundSources`, which its test holds to this
 /// line).
@@ -325,7 +325,7 @@ const BOUND_SOURCES: [&str; 5] = ["compiler", "docs/lightscript.md", "docs/refer
 /// The word that writes the home, before `-o <home>`: with no `--commit`,
 /// so the home names no commit (40 zeros, a build that is not a release),
 /// which keeps the key stable from commit to commit and `--version`
-/// printing `lsc 0.1.0` (compiler/lsc2/driver.lsc, `versionLine`), as the
+/// printing `lsc 0.1.0` (compiler/lsc/driver.lsc, `versionLine`), as the
 /// unbound lsc2 printed. Stage 1 of CI's chain passes `--commit <sha>`
 /// (CI's lsc2 suite, `lsc2StageStepsIn`).
 const WRITE_HOME: [&str; 1] = ["--write-home"];
@@ -333,14 +333,14 @@ const WRITE_HOME: [&str; 1] = ["--write-home"];
 /// The arguments with which `lsc2_unbound()` builds lsc2 again bound to the
 /// home it wrote, before `--home <home> -o <file>`: as CI's chain and
 /// the release tool build stage 2 (`build --home <home>
-/// --embedded-units required --target <t> compiler/lsc2`, `stageWords`),
+/// --embedded-units required --target <t> compiler/lsc`, `stageWords`),
 /// so it carries this checkout's runtime units checked and decodes them
 /// rather than checking them in each build, and with `BUILD`'s stack arena.
 /// Our CI's ahead build binds with the same words
 /// (its `lsc2AheadTestsBindArgs`, with our CI's own target word for
 /// `HOST_TARGET`; its test holds it to this line).
 const BIND: [&str; 8] =
-    ["build", "--embedded-units", "required", "--target", HOST_TARGET, "compiler/lsc2", "--stack", "1_gib"];
+    ["build", "--embedded-units", "required", "--target", HOST_TARGET, "compiler/lsc", "--stack", "1_gib"];
 
 /// The shell steps of a bound build, run in the checkout, as our CI's
 /// ahead build runs them (its `lsc2AheadTestsBuildScript`): `$1` writes the home `$2` with the `$4`
@@ -407,14 +407,14 @@ pub fn lsc2() -> &'static Path {
 /// The arguments of lsc2 that build lsc2 again for the host the tests run
 /// on, before `--home <home> -o <file>`: stage 2, as the release tool
 /// builds the `lsc` it ships (`build --home <home> --embedded-units
-/// required --target <t> compiler/lsc2`, `stageWords`), with no heap cap,
+/// required --target <t> compiler/lsc`, `stageWords`), with no heap cap,
 /// and `BUILD`'s stack arena, the arena that tests/compiler_lsc2_n12.rs
 /// gives its stages. Like the release, it carries lsc's files and the
 /// checked runtime units, from a home stage 1 writes (`WRITE_HOME`), as
 /// our CI's `LSC_TEST_COMPILER`, its chain's stage 2, does; that home
 /// names no commit, where the release's names its own.
 const STAGE_2: [&str; 8] =
-    ["build", "--embedded-units", "required", "--stack", "1_gib", "--target", HOST_TARGET, "compiler/lsc2"];
+    ["build", "--embedded-units", "required", "--stack", "1_gib", "--target", HOST_TARGET, "compiler/lsc"];
 
 /// lsc2's own `--target` word for the host the tests run on, as
 /// the release tool's `lsc2TargetWord` names each target it ships a
@@ -471,15 +471,15 @@ pub fn lsc2_stage_2(cpu_workers: Option<usize>) -> &'static Path {
     })
 }
 
-/// The files lsc carries that lsc2 reads from its home (compiler/lsc2/
+/// The files lsc carries that lsc2 reads from its home (compiler/lsc/
 /// home.lsc, carried.lsc): the `lsc` library, the runtime's units, the
-/// hidden modules and node runtime in compiler/lsc2/carried/, and docs/ for
+/// hidden modules and node runtime in compiler/lsc/carried/, and docs/ for
 /// `lsc doc`.
 const HOME_PARTS: [&str; 4] = ["lib", "runtime", "compiler", "docs"];
 
 /// The nearest directory above `executable` that holds
 /// runtime/strings.lsc: the home lsc2 at `executable` finds
-/// (compiler/lsc2/home.lsc, `homeDir`).
+/// (compiler/lsc/home.lsc, `homeDir`).
 fn home_of(executable: &Path) -> Option<PathBuf> {
     let real = std::fs::canonicalize(executable).ok()?;
     real.ancestors().skip(1).find(|dir| dir.join("runtime/strings.lsc").is_file()).map(Path::to_path_buf)

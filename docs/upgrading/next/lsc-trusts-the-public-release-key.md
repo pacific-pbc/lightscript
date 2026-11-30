@@ -13,7 +13,7 @@ pr: 35703
    repository (namespace `lsc-release-binary`), never a manifest, so a
    public release takes its internal release's place in the order
    (docs/update.md, "Signed manifests", item 6). It sits beside `lsc-release-20261111` and
-   the recovery key in `compiler/lsc2/release-keys` and lsc2's
+   the recovery key in `compiler/lsc/release-keys` and lsc2's
    `updateReleaseKeys`. A release signed by any of the three verifies; the
    other rules (a signature is required, the ordering rules, the revoked
    list) are unchanged.

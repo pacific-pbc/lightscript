@@ -1,4 +1,4 @@
-//! `lsc stats` (docs/timings-log.md, "lsc stats"; compiler/lsc2/stats_tool.lsc):
+//! `lsc stats` (docs/timings-log.md, "lsc stats"; compiler/lsc/stats_tool.lsc):
 //! percentiles of the timings log's wall times, from given files, the
 //! local log or the fleet's folder. Every test points `HOME` and
 //! `XDG_STATE_HOME` at a fresh directory, but

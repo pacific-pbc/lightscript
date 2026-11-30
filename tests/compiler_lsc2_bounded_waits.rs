@@ -41,7 +41,7 @@ use shared_lsc2::cpu_limit::CheckedOutput;
 const BUILDS_WITH_LSC2: bool = true;
 
 /// lsc2 builds a Watch's `next`, which gives stdlib S2-02's `WatchEvent`
-/// (compiler/lsc2/lower_io.lsc, `watchEvent`), so the two tests whose
+/// (compiler/lsc/lower_io.lsc, `watchEvent`), so the two tests whose
 /// programs call it, `watch_next_takes_a_deadline` and
 /// `timed_out_watch_signal_and_lock_waits_hold_no_descriptor`, run here
 /// too.

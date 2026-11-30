@@ -136,7 +136,7 @@ pub fn create[fs.write](input: CreateOrder) -> Order | OutOfStock:
       function for its signature and for no capability. `@sync` is
       designed there and not built: an error says so.
    5. A library's names (experimental: the form may change;
-      compiler/lsc2/declared_names.lsc).
+      compiler/lsc/declared_names.lsc).
       `@declares(kind: "<label>")` on a function marks its parameter
       `name` as a declaration of that kind, and `@reads(kinds: ["<label>",
       ...])` marks a function whose `name` reads one. Any code may mark
@@ -372,7 +372,7 @@ each shape prints back to its `type` text.
 `lsc catalog --serve <out dir> --data <package dir>` (C1a) writes
 `<out dir>/dispatch.lsc`: one LightScript module that serves the
 package's `@op` functions with `lib/catalog_server`. The package then
-imports it. compiler/lsc2/catalog_serve.lsc is the generator.
+imports it. compiler/lsc/catalog_serve.lsc is the generator.
 
 The module imports `lsc/catalog_server`, and `lsc/json` where it decodes
 or encodes JSON: the packages lsc carries, so a package needs no copy of

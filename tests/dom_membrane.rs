@@ -1,5 +1,5 @@
 //! M6 U2, the membrane: the one part of a page's runtime that
-//! touches the DOM, at the end of compiler/lsc2/carried/jsgen-runtime-dom.js.
+//! touches the DOM, at the end of compiler/lsc/carried/jsgen-runtime-dom.js.
 //!
 //! 1. In headless Chrome, under the host app's CSP and Trusted Types, served over
 //!    loopback HTTP so that images load as they do in the host app: the patch
@@ -143,7 +143,7 @@ fn page_with_driver(name: &str, read: bool, driver: &str) -> String {
 }
 
 /// `PAGE_SOURCE`'s view as a drag (`ui.drag`), which its `main` never shows,
-/// so that the page carries the drag runtime (compiler/lsc2/carried/jsgen-runtime-drag.js),
+/// so that the page carries the drag runtime (compiler/lsc/carried/jsgen-runtime-drag.js),
 /// which a build carries only for a page whose code makes a `ui.Drag`.
 const DRAG_VIEW: &str = "fn snaps() -> List<ui.Snap<int>>:
   [ui.snap(\"0px\", 1), ui.snap(\"100%\", 2)]
@@ -622,12 +622,12 @@ const SINKS: [&str; 27] = [
     "from \"node:",
 ];
 
-/// The lines of compiler/lsc2/carried/jsgen-runtime-dom.js that may name `location`, each
+/// The lines of compiler/lsc/carried/jsgen-runtime-dom.js that may name `location`, each
 /// once and before the membrane's header: F23 captures `Location`'s `assign` at load for
 /// `dom.links.load` and `dom.links.leave`, the page's only full loads.
 const LOCATION_LINES: [&str; 1] = ["const $loadPlace = globalThis.location;"];
 
-/// The sinks the page's offline part (compiler/lsc2/carried/jsgen-runtime-offline.js)
+/// The sinks the page's offline part (compiler/lsc/carried/jsgen-runtime-offline.js)
 /// may name, each for one reason: its service worker's network wait races
 /// a timer (`setTimeout`), and a sign-out tells the origin's other pages
 /// on a `BroadcastChannel` with a fixed word (`postMessage`).
@@ -635,12 +635,12 @@ const OFFLINE_SINKS_ALLOWED: [&str; 2] = ["setTimeout", "postMessage"];
 
 #[test]
 fn the_offline_part_names_no_sink_but_its_own_two() {
-    let source = include_str!("../compiler/lsc2/carried/jsgen-runtime-offline.js");
+    let source = include_str!("../compiler/lsc/carried/jsgen-runtime-offline.js");
     for sink in SINKS {
         if OFFLINE_SINKS_ALLOWED.contains(&sink) {
             continue;
         }
-        assert!(!source.contains(sink), "compiler/lsc2/carried/jsgen-runtime-offline.js holds {sink:?}");
+        assert!(!source.contains(sink), "compiler/lsc/carried/jsgen-runtime-offline.js holds {sink:?}");
     }
     // The page side reads its location as the page tail captured it.
     for line in source.lines().filter(|l| l.contains("globalThis.location")) {
@@ -655,18 +655,18 @@ fn the_offline_part_names_no_sink_but_its_own_two() {
 /// no sink and no `location`.
 #[test]
 fn the_drag_runtime_names_no_sink() {
-    let source = include_str!("../compiler/lsc2/carried/jsgen-runtime-drag.js");
+    let source = include_str!("../compiler/lsc/carried/jsgen-runtime-drag.js");
     for sink in SINKS {
-        assert!(!source.contains(sink), "compiler/lsc2/carried/jsgen-runtime-drag.js holds {sink:?}");
+        assert!(!source.contains(sink), "compiler/lsc/carried/jsgen-runtime-drag.js holds {sink:?}");
     }
-    assert!(!source.contains("location"), "compiler/lsc2/carried/jsgen-runtime-drag.js names location");
+    assert!(!source.contains("location"), "compiler/lsc/carried/jsgen-runtime-drag.js names location");
 }
 
 #[test]
 fn the_membrane_names_no_sink() {
-    let source = include_str!("../compiler/lsc2/carried/jsgen-runtime-dom.js");
+    let source = include_str!("../compiler/lsc/carried/jsgen-runtime-dom.js");
     for sink in SINKS {
-        assert!(!source.contains(sink), "compiler/lsc2/carried/jsgen-runtime-dom.js holds {sink:?}");
+        assert!(!source.contains(sink), "compiler/lsc/carried/jsgen-runtime-dom.js holds {sink:?}");
     }
     let membrane = source.find("// The membrane (M6 U2").expect("the membrane's header");
     let mut seen = [0usize; LOCATION_LINES.len()];
@@ -676,7 +676,7 @@ fn the_membrane_names_no_sink() {
             let allowed = LOCATION_LINES.iter().position(|l| line.trim() == *l);
             let Some(k) = allowed else {
                 panic!(
-                    "compiler/lsc2/carried/jsgen-runtime-dom.js names location outside F23's capture: {line:?}"
+                    "compiler/lsc/carried/jsgen-runtime-dom.js names location outside F23's capture: {line:?}"
                 );
             };
             assert!(at < membrane, "the membrane names location: {line:?}");
@@ -687,7 +687,7 @@ fn the_membrane_names_no_sink() {
     for (k, line) in LOCATION_LINES.iter().enumerate() {
         assert_eq!(
             seen[k], 1,
-            "compiler/lsc2/carried/jsgen-runtime-dom.js holds {line:?} {} times, not once",
+            "compiler/lsc/carried/jsgen-runtime-dom.js holds {line:?} {} times, not once",
             seen[k]
         );
     }
@@ -715,9 +715,9 @@ fn declared_on(line: &str) -> Option<&str> {
 }
 
 /// Each top-level name the membrane declares: from its header to the end
-/// of compiler/lsc2/carried/jsgen-runtime-dom.js.
+/// of compiler/lsc/carried/jsgen-runtime-dom.js.
 fn membrane_declarations() -> Vec<&'static str> {
-    let source = include_str!("../compiler/lsc2/carried/jsgen-runtime-dom.js");
+    let source = include_str!("../compiler/lsc/carried/jsgen-runtime-dom.js");
     let at = source.find("// The membrane (M6 U2").expect("the membrane's header");
     source[at..].lines().filter_map(declared_on).collect()
 }
@@ -799,7 +799,7 @@ fn a_page_that_can_patch_keeps_the_whole_membrane() {
 /// The membrane's size budget, gzipped. The design set
 /// 4 KB as a first budget "to measure, not promises", and the design
 /// asked U2 to measure and reset it: the membrane's source, from its header
-/// to the end of compiler/lsc2/carried/jsgen-runtime-dom.js, comments included, was 22,037
+/// to the end of compiler/lsc/carried/jsgen-runtime-dom.js, comments included, was 22,037
 /// bytes gzipped at U2 (74,653 bytes) after its reviews, where
 /// browser host v2's host.mjs is 28,991. Growth past the budget is then a
 /// decision, not a drift. U5's layers (kinds, the stack, sheets, the scroll lock, placement, Escape, presses,
@@ -830,7 +830,7 @@ fn a_page_that_can_patch_keeps_the_whole_membrane() {
 /// about 3.8 KB more: the budget is 33 KB, a decision made with that
 /// change (Nov 29 2026) because the feature needs the runtime on the page.
 /// The same day the drag moved to its own file, which only a page that
-/// makes a drag carries (compiler/lsc2/carried/jsgen-runtime-drag.js, with
+/// makes a drag carries (compiler/lsc/carried/jsgen-runtime-drag.js, with
 /// its own budget, `DRAG_BUDGET_GZIPPED`): the membrane shipped 28,311
 /// gzipped, and the budget is 29 KB, about 700 bytes of room for the
 /// islands work in flight.
@@ -840,16 +840,16 @@ const MEMBRANE_BUDGET_GZIPPED: usize = 29_000;
 /// root (`MEMBRANE_ROOTS`; `PAGE_SOURCE` with its read), so that it keeps the
 /// whole membrane, from the membrane's first declaration to the first
 /// declaration that is not the membrane's, or else the ready marker. The
-/// pass that drops the runtime nothing calls (compiler/lsc2/js_shake.lsc)
+/// pass that drops the runtime nothing calls (compiler/lsc/js_shake.lsc)
 /// writes it without its comments and blank lines, and the membrane ends
-/// a page's own runtime (compiler/lsc2/js.lsc's `jsPageRuntimeFiles`). A
+/// a page's own runtime (compiler/lsc/js.lsc's `jsPageRuntimeFiles`). A
 /// page that uses Unicode, hashes, ed25519, crypto or math has that
-/// runtime after it (compiler/lsc2/node_build.lsc), as this page has
+/// runtime after it (compiler/lsc/node_build.lsc), as this page has
 /// Unicode's for lsc/ui; no membrane declaration may follow it.
 fn shipped_membrane() -> String {
     let module = page_with_driver("shipped", true, "");
     let end = module.find("\n// --- runtime ready ---\n").expect("the ready marker") + 1;
-    let source = include_str!("../compiler/lsc2/carried/jsgen-runtime-dom.js");
+    let source = include_str!("../compiler/lsc/carried/jsgen-runtime-dom.js");
     let header = source.find("// The membrane (M6 U2").expect("the membrane's header");
     let first =
         source[header..].lines().find(|line| declared_on(line).is_some()).expect("a membrane declaration");
@@ -897,10 +897,10 @@ fn gzipped(bytes: &[u8]) -> Option<usize> {
 
 /// The drag runtime's code as a page ships it: from its first declaration
 /// to its last statement, which sets the membrane's `$gRun`
-/// (compiler/lsc2/carried/jsgen-runtime-drag.js), in `module`, or `None` where the
+/// (compiler/lsc/carried/jsgen-runtime-drag.js), in `module`, or `None` where the
 /// page carries none of it.
 fn shipped_drag(module: &str) -> Option<String> {
-    let source = include_str!("../compiler/lsc2/carried/jsgen-runtime-drag.js");
+    let source = include_str!("../compiler/lsc/carried/jsgen-runtime-drag.js");
     let first = source.lines().find(|line| declared_on(line).is_some()).expect("a drag declaration");
     assert!(
         !first.contains("//"),
@@ -913,7 +913,7 @@ fn shipped_drag(module: &str) -> Option<String> {
 }
 
 /// A page build carries the drag runtime only when the page's code makes a
-/// `ui.Drag`, by `ui.drag` or by the struct itself (compiler/lsc2/js.lsc's
+/// `ui.Drag`, by `ui.drag` or by the struct itself (compiler/lsc/js.lsc's
 /// `jsDragEntries`): a page with no drag ships none of its code, and
 /// still has the membrane's `$gRun`, null, so a patch that listens for a
 /// drag is refused (driver.js's `nodrag` page).
@@ -922,7 +922,7 @@ fn only_a_page_that_makes_a_drag_carries_the_drag_runtime() {
     // Every top-level declaration of the drag runtime: a page that makes a
     // drag keeps them all (its last statement, `$gRun = {...}`, reaches
     // each through its five entries), and a page with no drag keeps none.
-    let declared: Vec<&str> = include_str!("../compiler/lsc2/carried/jsgen-runtime-drag.js")
+    let declared: Vec<&str> = include_str!("../compiler/lsc/carried/jsgen-runtime-drag.js")
         .lines()
         .filter_map(declared_on)
         .collect();
@@ -977,7 +977,7 @@ fn the_drag_runtime_stays_within_its_budget() {
 #[test]
 fn the_membrane_stays_within_its_budget() {
     let membrane = shipped_membrane();
-    let source = include_str!("../compiler/lsc2/carried/jsgen-runtime-dom.js");
+    let source = include_str!("../compiler/lsc/carried/jsgen-runtime-dom.js");
     let commented = &source[source.find("// The membrane (M6 U2").expect("the membrane's header")..];
     let (Some(gz), Some(commented_gz)) = (gzipped(membrane.as_bytes()), gzipped(commented.as_bytes())) else {
         eprintln!("no `gzip` on PATH: the membrane's budget is not measured");

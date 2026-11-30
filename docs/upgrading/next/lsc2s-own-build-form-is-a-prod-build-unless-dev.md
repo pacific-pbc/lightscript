@@ -17,7 +17,7 @@ From review follow-ups 1 and 2 of the lsc2 build form change.
    refuses `print`. And for `--target arm64-macos`, the
    one native target lsc2 does not always schedule, a prod build never
    falls back to N5's path where lsc2's checker stands aside, since that
-   path's checker does not know prod (compiler/lsc2/compile.lsc,
+   path's checker does not know prod (compiler/lsc/compile.lsc,
    `compile`): it fails at the form the checker stands aside at, as
    `lsc build` does.
    (Where the checker types a program in full and only the typed path's

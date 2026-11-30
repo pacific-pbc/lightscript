@@ -1,6 +1,6 @@
 //! `lsc fix`'s summary for the functions it sets aside names the repairs
 //! it made in them all the same, which they keep ("but declared 1 binding
-//! `let mut` there"; compiler/lsc2/fix_repairs.lsc, `fxLeft`). It left
+//! `let mut` there"; compiler/lsc/fix_repairs.lsc, `fxLeft`). It left
 //! out six: a needless wait taken off (`needless-wait`), a missing one
 //! written (`missing-wait`), an `IoError`'s `kind` written as its error
 //! type (`io-error-members`), and a method call written as the plain call

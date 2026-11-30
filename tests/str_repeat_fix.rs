@@ -1,4 +1,4 @@
-//! `lsc fix`'s `str-repeat` rule (compiler/lsc2/fix_repeat.lsc): `s * n`
+//! `lsc fix`'s `str-repeat` rule (compiler/lsc/fix_repeat.lsc): `s * n`
 //! or `n * s` of a `str` and an `int` is `s.repeat(n)`, where both
 //! operands are names, literals, fields or calls on one line, as the
 //! error's help says (`strRepeatHelp`). Any other form keeps its error and

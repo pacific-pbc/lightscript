@@ -388,7 +388,7 @@ fn repeat_past_the_longest_string_stops_the_program() {
 /// line that fits. Before, its total had no check: the result's word holds
 /// the length in 32 bits, so a 2^31-byte result was a String past
 /// the limit (main printed its length, 2147483648), and one of 2^32 bytes
-/// or more a shifted, shortened String (compiler/lsc2/lower_strings.lsc, `joined`). At the
+/// or more a shifted, shortened String (compiler/lsc/lower_strings.lsc, `joined`). At the
 /// boundary, exactly 2^31 - 1 bytes, it still builds. Native only, as
 /// node's longest String is far shorter. The count comes from the
 /// arguments, so that no constant folds it.
@@ -427,7 +427,7 @@ fn an_interpolation_past_the_longest_string_stops_the_program() {
 /// A push past the longest List or `Bytes`, 2^31 - 1, stops the program
 /// with one line, as `reserve` past it does. Before, plain `push` had no
 /// check: the list went past the limit, and from 2^32 on `grow` read a
-/// shortened length (compiler/lsc2/lower_lists.lsc, `growInLine`). At the
+/// shortened length (compiler/lsc/lower_lists.lsc, `growInLine`). At the
 /// boundary, the push that makes 2^31 - 1, it still works. Each case is a
 /// program of its own; the counts come from the arguments, so that no
 /// constant folds them. Native only, as node's limits are its own.
@@ -472,7 +472,7 @@ fn a_push_past_the_longest_list_stops_the_program() {
 /// does: `debugText` and `print` build the form in a text whose length is a
 /// 32-bit word, and before, the grow went past the limit with no error: a
 /// form longer than the longest String and, from 2^32 bytes on, a wrapped
-/// length (compiler/lsc2/lower_show.lsc, `showBytes`). At the boundary, `["` and `"]` around
+/// length (compiler/lsc/lower_show.lsc, `showBytes`). At the boundary, `["` and `"]` around
 /// 2^31 - 5 bytes, exactly 2^31 - 1, it still builds. Native only, as
 /// node's longest String is far shorter. The counts come from the
 /// arguments, so that no constant folds them.
@@ -508,7 +508,7 @@ fn a_printed_form_past_the_longest_string_stops_the_program() {
 
 /// `now xs.reserve(n)` for room past the longest List stops the program
 /// natively, as `repeat` past it does: with SIGKILL, after one line on
-/// standard error that names the cause (compiler/lsc2/lower_lists.lsc,
+/// standard error that names the cause (compiler/lsc/lower_lists.lsc,
 /// `listReserve`). On node the call only runs `n`, and the program goes
 /// on with its list as it was. The count comes
 /// from the arguments, so that no constant folds it.
@@ -544,7 +544,7 @@ fn a_reserve_past_the_longest_list_stops_the_program() {
 /// SIGKILL, and nothing on standard output after the length of the last
 /// append that fits, and `a + b`'s line. Its inline check is held: `now s
 /// = s + "a"` makes `s` exactly 2^31 - 1 bytes long through `appendRest`'s
-/// growth (compiler/lsc2/lower_strings.lsc, `appendRestOps`), which leaves
+/// growth (compiler/lsc/lower_strings.lsc, `appendRestOps`), which leaves
 /// room past it, so the next `+` would take `appendedInPlace`'s inline fast
 /// path but for its own check, which stops with `a + b`'s line before any
 /// call of `appendRest`; the helper's own check is
@@ -583,7 +583,7 @@ fn an_append_in_place_past_the_longest_string_stops_the_program() {
 /// The other results past the longest String, `Bytes` or List stop the
 /// program with one line that names the cause, as `a + b`'s does:
 /// a chain of appends that takes its place (`now s = s + "b" + "c"`,
-/// compiler/lsc2/lower_strings.lsc, `appendedChain`), `Bytes`' `+` and its
+/// compiler/lsc/lower_strings.lsc, `appendedChain`), `Bytes`' `+` and its
 /// append in place (`now xs = xs + ys`, `appendedInPlace`),
 /// `xs.join(sep)` and `xs.concat(ys)`. Before, each stopped with SIGKILL
 /// and no line. Each case is a program of its own, which prints `start`

@@ -329,7 +329,7 @@ fn allow_naming_quiets_one_file() {
 }
 
 /// `// allow: redundant-coalesce` turns off the warning on a `?:` whose
-/// value is never null (compiler/lsc2/redundant_coalesce.lsc) for the code
+/// value is never null (compiler/lsc/redundant_coalesce.lsc) for the code
 /// in its own file, and only there, as `// allow: naming` does its lint.
 #[test]
 fn allow_redundant_coalesce_quiets_one_file() {

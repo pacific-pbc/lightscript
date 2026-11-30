@@ -28,7 +28,7 @@ _ENV = {
 _UNSANDBOXED = {"no-sandbox": "1"}
 
 # What `lsc_home` writes: the home file, and beside it `<home>.units`, the
-# runtime units that lsc checked (compiler/lsc2/embedded_units.lsc), which
+# runtime units that lsc checked (compiler/lsc/embedded_units.lsc), which
 # a build with `--home` reads from beside the home and carries. Both are
 # the action's declared outputs, so Bazel tracks and caches them together,
 # and a build that takes the home takes the units as its input too.
@@ -109,7 +109,7 @@ lsc_home = rule(
     implementation = _lsc_home_impl,
     doc = "`<compiler> --write-home -o <out>`: the home file of lsc's own files, read from the checkout, naming no commit, and `<out>.units`, the runtime units checked.",
     attrs = {
-        "srcs": attr.label_list(allow_files = True, doc = "Every file the home holds (compiler/lsc2/home_file.lsc, `homeFiles`)."),
+        "srcs": attr.label_list(allow_files = True, doc = "Every file the home holds (compiler/lsc/home_file.lsc, `homeFiles`)."),
         "compiler": attr.label(mandatory = True, executable = True, allow_single_file = True, cfg = "target"),
     },
 )

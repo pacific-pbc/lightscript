@@ -165,7 +165,7 @@ fn node_scopes_are_numeric_link_local_only_and_never_invented() {
     if !available {
         return;
     }
-    let source = include_str!("../compiler/lsc2/carried/jsgen-runtime-net.js");
+    let source = include_str!("../compiler/lsc/carried/jsgen-runtime-net.js");
     let start = source.find("function $peerAddressIp(ip) {").unwrap();
     let end = source[start..].find("\n}\n").unwrap() + start + 3;
     let mut js = String::from(

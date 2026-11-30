@@ -447,7 +447,7 @@ impl Setup {
     /// It trusts no release key: LSC_UPDATE_RELEASE_KEYS names `no_keys`,
     /// so it checks no signature and warns, as every lsc built before the
     /// first key. Since lsc carries the release keys
-    /// (compiler/lsc2/release-keys), whose private halves never leave KMS, no
+    /// (compiler/lsc/release-keys), whose private halves never leave KMS, no
     /// fake release could install otherwise. A test of signatures names its
     /// own list, and one of lsc's own keys removes the variable.
     pub fn lsc(&self) -> Command {
