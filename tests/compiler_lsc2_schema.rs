@@ -146,7 +146,7 @@ fn lsc2_schema_publishes_slash_docs_and_holds_docstrings() {
         "held-docstrings",
         &[(
             "main.lsc",
-            "/// Published.\nstruct A:\n  /// A published field.\n  x: int\n\n'''Held.'''\nstruct B:\n  '''A held field.'''\n  y: int\n\nfn main[log]():\n  _ <= log.out(A(x: 1).x + B(y: 2).y)\n",
+            "/// Published.\nstruct A:\n  /// A published field.\n  x: int\n\n'''Held.'''\nstruct B:\n  '''A held field.'''\n  y: int\n\nfn main[log]():\n  log(A(x: 1).x + B(y: 2).y)\n",
         )],
     );
     let schema = printed(lsc2(), &directory, &["schema", "--type", "A", "--type", "B", "main.lsc"]);
@@ -174,8 +174,8 @@ fn module_of(directory: &Path, args: &[&str]) -> Vec<u8> {
 fn lsc2_schema_promotes_a_dependency_request_the_root_makes_too() {
     let dep = "import lsc/json\n\npub struct Item:\n  name: str\n\npub fn named(text: str) -> str:\n  r = json.decode<Item>(text)\n  if r is Item: return r.name\n  \"\"\n";
     let dep_quiet = "pub struct Item:\n  name: str\n\npub fn named(text: str) -> str:\n  text\n";
-    let main_both = "import lsc/json\nimport dep\n\nfn main[log]():\n  _ <= log.out(dep.named(\"{}\"))\n  r = json.decode<dep.Item>(\"{}\")\n  if r is dep.Item: _ <= log.out(r.name)\n";
-    let main_dep_only = "import dep\n\nfn main[log]():\n  _ <= log.out(dep.named(\"{}\"))\n";
+    let main_both = "import lsc/json\nimport dep\n\nfn main[log]():\n  log(dep.named(\"{}\"))\n  r = json.decode<dep.Item>(\"{}\")\n  if r is dep.Item: log(r.name)\n";
+    let main_dep_only = "import dep\n\nfn main[log]():\n  log(dep.named(\"{}\"))\n";
     let args = ["schema", "--dep", "dep=vendor/dep", "main.lsc"];
     let both = workspace("promoted", &[("main.lsc", main_both), ("vendor/dep/dep.lsc", dep)]);
     let root_only = workspace("promoted-root", &[("main.lsc", main_both), ("vendor/dep/dep.lsc", dep_quiet)]);
@@ -209,8 +209,8 @@ fn lsc2_schema_promotes_a_dependency_request_the_root_makes_too() {
 #[test]
 fn lsc2_schema_takes_a_shortened_module_name_and_refuses_an_ambiguous_one() {
     let item = "pub struct Item:\n  name: str\n";
-    let one = "import api/models\n\nfn main[log]():\n  _ <= log.out(models.Item(name: \"a\").name)\n";
-    let two = "import api/models\nimport store/models as kept\n\nfn main[log]():\n  _ <= log.out(models.Item(name: \"a\").name + kept.Item(name: \"b\").name)\n";
+    let one = "import api/models\n\nfn main[log]():\n  log(models.Item(name: \"a\").name)\n";
+    let two = "import api/models\nimport store/models as kept\n\nfn main[log]():\n  log(models.Item(name: \"a\").name + kept.Item(name: \"b\").name)\n";
     let directory = workspace(
         "shortened",
         &[
@@ -240,7 +240,7 @@ fn lsc2_schema_takes_a_shortened_module_name_and_refuses_an_ambiguous_one() {
 #[test]
 fn lsc2_schema_takes_an_aliased_import_name() {
     let item = "pub struct Item:\n  name: str\n";
-    let two = "import api/models\nimport store/models as kept\n\nfn main[log]():\n  _ <= log.out(models.Item(name: \"a\").name + kept.Item(name: \"b\").name)\n";
+    let two = "import api/models\nimport store/models as kept\n\nfn main[log]():\n  log(models.Item(name: \"a\").name + kept.Item(name: \"b\").name)\n";
     let directory = workspace(
         "aliased",
         &[("two.lsc", two), ("api/models/models.lsc", item), ("store/models/models.lsc", item)],
@@ -257,8 +257,7 @@ fn lsc2_schema_takes_an_aliased_import_name() {
 #[test]
 fn lsc2_schema_refuses_an_alias_that_the_roots_files_bind_differently() {
     let item = "pub struct Item:\n  name: str\n";
-    let main =
-        |import: &str| format!("{import}\n\nfn main[log]():\n  _ <= log.out(kept.Item(name: \"a\").name)\n");
+    let main = |import: &str| format!("{import}\n\nfn main[log]():\n  log(kept.Item(name: \"a\").name)\n");
     let other = |import: &str| format!("{import}\n\npub fn other() -> str:\n  kept.Item(name: \"b\").name\n");
     let refusal = b"error: `--type kept.Item`: `kept` names 2 modules of the program\n  help: pass the type to `json.decode<T>` in the program, and run `lsc schema` without `--type`\n";
     for (name, first, second) in [
@@ -291,7 +290,7 @@ fn lsc2_schema_refuses_an_alias_that_the_roots_files_bind_differently() {
 #[test]
 fn lsc2_schema_ignores_a_selective_import_when_naming_an_alias() {
     let item = "pub struct Item:\n  name: str\n";
-    let first = "import x/foo as models\n\nfn main[log]():\n  _ <= log.out(models.Item(name: \"a\").name)\n";
+    let first = "import x/foo as models\n\nfn main[log]():\n  log(models.Item(name: \"a\").name)\n";
     let second = "import y/models.{Item}\n\npub fn other() -> str:\n  Item(name: \"b\").name\n";
     let directory = workspace(
         "selective-and-alias",
@@ -336,10 +335,8 @@ fn lsc2_schema_stands_aside_at_an_output_below_a_regular_file() {
 /// standard error), where `sources` lists it for `--target dom`.
 #[test]
 fn lsc2_schema_refuses_a_target_marked_file_and_sources_lists_it() {
-    let directory = workspace(
-        "target-marked",
-        &[("main.dom.lsc", "import lsc/json\n\nfn main[log]():\n  _ <= log.out(\"x\")\n")],
-    );
+    let directory =
+        workspace("target-marked", &[("main.dom.lsc", "import lsc/json\n\nfn main[log]():\n  log(\"x\")\n")]);
     let got = printed(lsc2(), &directory, &["schema", "main.dom.lsc"]);
     assert_eq!(
         (got.status, got.stdout.as_slice(), got.stderr.as_slice()),

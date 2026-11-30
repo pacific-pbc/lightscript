@@ -449,8 +449,8 @@ fn refusals_say_what_to_write() {
         ("print.js.lsc", "pub fn show(v: js.Value):\n  print(v)\n".into(), "2:9: error: cannot print a value of type `js.Value`".into(), PRINT_HELP),
         (
             "log.js.lsc",
-            "pub fn show[log](v: js.Value):\n  _ <= log.out(v)\n".into(),
-            "2:16: error: cannot print a value of type `js.Value`".into(),
+            "pub fn show[log](v: js.Value):\n  log(v)\n".into(),
+            "2:7: error: cannot print a value of type `js.Value`".into(),
             PRINT_HELP,
         ),
         (

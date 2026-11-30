@@ -111,11 +111,11 @@ fn main[fs, log]() -> null | IoError:
   for name in listed.split("\n"):
     if name != "":
       line <= readOne(name)
-      _ <= log.out(line)
+      log(line)
   after <= descriptors()
   if after is IoError: return after
-  _ <= log.out(f'before ${before}')
-  _ <= log.out(f'after ${after}')
+  log(f'before ${before}')
+  log(f'after ${after}')
   null
 "#;
 

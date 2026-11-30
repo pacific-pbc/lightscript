@@ -65,7 +65,7 @@ fn left_sites(output: &Output) -> Vec<String> {
 
 /// A 16-line repro from a sweep: the `catch` at 7:21 has its fallback
 /// on the next line, the `is` at 12:8 places.
-const REPRO: &str = "import lsc/json\n\nstruct A:\n  x: str\n\nfn f(a: A) -> str:\n  json.encode<A>(a) catch\n  \"\"\n\nfn g(a: A) -> str:\n  t = json.encode<A>(a)\n  if t is json.JsonError: return \"\"\n  t\n\nfn main[log]():\n  _ <= log.out(f(A(x: \"1\")) + g(A(x: \"2\")))\n";
+const REPRO: &str = "import lsc/json\n\nstruct A:\n  x: str\n\nfn f(a: A) -> str:\n  json.encode<A>(a) catch\n  \"\"\n\nfn g(a: A) -> str:\n  t = json.encode<A>(a)\n  if t is json.JsonError: return \"\"\n  t\n\nfn main[log]():\n  log(f(A(x: \"1\")) + g(A(x: \"2\")))\n";
 
 /// The release binary places both sites of the repro: nothing is left,
 /// nothing is listed, exit 0, and a second run changes nothing. No
@@ -113,7 +113,7 @@ fn the_help_promises_both_edits() {
     let said = text(&check.stderr);
     let catch = said.split("main.lsc:7:21: ").nth(1).expect(&said);
     assert!(catch.contains("`lsc fix <file>` does it"), "{said}");
-    let alone = "import lsc/json\n\nstruct A:\n  x: str\n\nfn g(a: A) -> str:\n  t = json.encode<A>(a)\n  if t is json.JsonError: return \"\"\n  t\n\nfn main[log]():\n  _ <= log.out(g(A(x: \"2\")))\n";
+    let alone = "import lsc/json\n\nstruct A:\n  x: str\n\nfn g(a: A) -> str:\n  t = json.encode<A>(a)\n  if t is json.JsonError: return \"\"\n  t\n\nfn main[log]():\n  log(g(A(x: \"2\")))\n";
     let dir = workspace("promise-is", &[("main.lsc", alone)]);
     let check = lsc(&dir, &["check", "--no-fix", "main.lsc"]);
     let said = text(&check.stderr);
@@ -143,7 +143,7 @@ fn errors_only_repairs_the_catch_and_leaves_the_dead_test_as_an_error() {
 /// checks and runs.
 #[test]
 fn a_catch_inside_an_if_keeps_its_else() {
-    let source = "import lsc/json\n\nstruct A:\n  x: str\n\nfn render(a: A, as_json: bool) -> str:\n  if as_json: json.encode<A>(a) catch a.x else: a.x\n\nfn main[log]():\n  _ <= log.out(render(A(x: \"1\"), true) + render(A(x: \"2\"), false))\n";
+    let source = "import lsc/json\n\nstruct A:\n  x: str\n\nfn render(a: A, as_json: bool) -> str:\n  if as_json: json.encode<A>(a) catch a.x else: a.x\n\nfn main[log]():\n  log(render(A(x: \"1\"), true) + render(A(x: \"2\"), false))\n";
     let dir = workspace("catch-else", &[("main.lsc", source)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fixed.stderr) + &text(&fixed.stdout);
@@ -163,7 +163,7 @@ fn a_catch_inside_an_if_keeps_its_else() {
 /// already give it, and a second run changes nothing.
 #[test]
 fn a_one_line_dead_test_with_an_else_as_a_tail_adds_no_error() {
-    let source = "import lsc/json\n\nstruct A:\n  x: str\n\nfn tail(a: A) -> str:\n  t = json.encode<A>(a)\n  if t is json.JsonError: \"[]\" else: t\n\nfn tail_str(a: A) -> str:\n  t = json.encode<A>(a)\n  if t is str: t else: \"[]\"\n\nfn main[log]():\n  _ <= log.out(tail(A(x: \"1\")) + tail_str(A(x: \"2\")))\n";
+    let source = "import lsc/json\n\nstruct A:\n  x: str\n\nfn tail(a: A) -> str:\n  t = json.encode<A>(a)\n  if t is json.JsonError: \"[]\" else: t\n\nfn tail_str(a: A) -> str:\n  t = json.encode<A>(a)\n  if t is str: t else: \"[]\"\n\nfn main[log]():\n  log(tail(A(x: \"1\")) + tail_str(A(x: \"2\")))\n";
     let dir = workspace("tail-else", &[("main.lsc", source)]);
     let errors = |output: &Output| text(&output.stderr).lines().filter(|l| l.contains(": error: ")).count();
     let before = errors(&lsc(&dir, &["check", "--no-fix", "main.lsc"]));

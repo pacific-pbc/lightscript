@@ -235,10 +235,10 @@ fn carried_text(file: &[u8], path: &str) -> (usize, usize) {
 /// The programs a carried lsc2 builds from outside any checkout: one
 /// imports the `lsc` library, one uses the hidden `ed25519` module.
 const PROGRAMS: [(&str, &str); 2] = [
-    ("sha1.lsc", "import lsc/sha1\n\nfn main[log]():\n  _ <= log.out(sha1.sha1Text(\"abc\"))\n"),
+    ("sha1.lsc", "import lsc/sha1\n\nfn main[log]():\n  log(sha1.sha1Text(\"abc\"))\n"),
     (
         "keys.lsc",
-        "fn main[log]() -> null | Ed25519Error:\n  k = ed25519.key(Bytes(size: 32))!\n  _ <= log.out(k.publicKey().hex())\n  null\n",
+        "fn main[log]() -> null | Ed25519Error:\n  k = ed25519.key(Bytes(size: 32))!\n  log(k.publicKey().hex())\n  null\n",
     ),
 ];
 
@@ -456,11 +456,11 @@ fn a_damaged_region_is_an_error_that_names_the_file() {
     // `args.executable()` calls, which lsc2 looks for before it plans any
     // unit.
     let programs = [
-        ("upper.lsc", "fn main[log]():\n  _ <= log.out(\"hi\".upper())\n", "runtime/strings.lsc", None),
+        ("upper.lsc", "fn main[log]():\n  log(\"hi\".upper())\n", "runtime/strings.lsc", None),
         ("sha1.lsc", PROGRAMS[0].1, "lib/sha1/sha1.lsc", None),
         (
             "own.lsc",
-            "fn main[args, log]():\n  _ <= log.out(args.executable() ?: \"none\")\n",
+            "fn main[args, log]():\n  log(args.executable() ?: \"none\")\n",
             "runtime/io.lsc",
             Some("@export(\"lsc_args_executable\")"),
         ),
@@ -502,7 +502,7 @@ fn a_damaged_region_is_an_error_that_names_the_file() {
 }
 
 /// The program each working folder runs and builds (`working_folder`).
-const HELLO: &str = "fn main[log]():\n  _ <= log.out(\"hello\")\n";
+const HELLO: &str = "fn main[log]():\n  log(\"hello\")\n";
 
 /// The caches' settings a developer's shell may hold, unset for
 /// `cache_said`, which says what the cache did with its defaults; and the
@@ -953,10 +953,10 @@ const SUB_MAIN: &str = "import shapes
 import util
 
 fn main[log]():
-  _ <= log.out(util.greeting())
+  log(util.greeting())
   p = shapes.Point(x: 1)
-  _ <= log.out(shapes.describe(p))
-  _ <= log.out(util.twice(3))
+  log(shapes.describe(p))
+  log(util.twice(3))
 ";
 
 const SUB_UTIL: &str = "pub fn greeting() -> str:
@@ -1085,7 +1085,7 @@ fn stages_that_carry_the_home_reach_a_fixed_point() {
 #[test]
 fn build_home_refusals_and_a_program_that_carries_one() {
     let directory = scratch("refusals");
-    std::fs::write(directory.join("hello.lsc"), "fn main[log]():\n  _ <= log.out(\"hi\")\n").unwrap();
+    std::fs::write(directory.join("hello.lsc"), "fn main[log]():\n  log(\"hi\")\n").unwrap();
     std::fs::write(directory.join("not-a-home"), "hello\n").unwrap();
     let cases: [(&[&str], &str); 6] = [
         (&["build", "--home", "missing", "hello.lsc"], "cannot read missing: "),
@@ -1210,7 +1210,7 @@ fn build_home_refusals_and_a_program_that_carries_one() {
 /// A program that holds lsc2's `boundRegion` text (home.lsc) and prints
 /// it: zeros where it is not bound, else the sha256 `--home` bound it to.
 const MARKER_PROGRAM: &str = concat!(
-    "fn main[log]():\n  _ <= log.out(\"lsc-home-digest ",
+    "fn main[log]():\n  log(\"lsc-home-digest ",
     "0000000000000000000000000000000000000000000000000000000000000000",
     "\")\n"
 );
@@ -1450,8 +1450,8 @@ fn a_macos_program_carries_the_home_in_a_signed_segment() {
 /// A program that imports one file of the `lsc` library the stage carries,
 /// and one with six imports, about a dozen carried files with what they
 /// import (`a_carried_stage_reads_its_own_file_once`).
-const ONE_CARRIED: &str = "import lsc/sha1\n\nfn main[log]():\n  _ <= log.out(sha1.sha1Text(\"abc\"))\n";
-const MANY_CARRIED: &str = "import lsc/sha1\nimport lsc/sha256\nimport lsc/utf8\nimport lsc/path\nimport lsc/csv\nimport lsc/bigint\n\nfn main[log]():\n  _ <= log.out(sha1.sha1Text(\"abc\"))\n";
+const ONE_CARRIED: &str = "import lsc/sha1\n\nfn main[log]():\n  log(sha1.sha1Text(\"abc\"))\n";
+const MANY_CARRIED: &str = "import lsc/sha1\nimport lsc/sha256\nimport lsc/utf8\nimport lsc/path\nimport lsc/csv\nimport lsc/bigint\n\nfn main[log]():\n  log(sha1.sha1Text(\"abc\"))\n";
 
 #[repr(C)]
 #[derive(Default)]
@@ -1675,7 +1675,7 @@ fn flipped(bytes: &[u8], at: usize) -> Vec<u8> {
 #[test]
 fn embedded_units_required_refuses_what_it_cannot_carry() {
     let directory = scratch("units-required");
-    std::fs::write(directory.join("hello.lsc"), "fn main[log]():\n  _ <= log.out(\"hi\")\n").unwrap();
+    std::fs::write(directory.join("hello.lsc"), "fn main[log]():\n  log(\"hi\")\n").unwrap();
     std::fs::write(directory.join("marker.lsc"), MARKER_PROGRAM).unwrap();
     let no_home = run_in(lsc2(), &directory, &["build", "--embedded-units", "required", "hello.lsc"]);
     assert_eq!(no_home.status.code(), Some(1), "{}", shown("required with no --home", &no_home));

@@ -147,7 +147,7 @@ fn tuples_keep_commas_when_they_span_lines() {
 /// pairs the moved name with the old one, one to one (fmt_write.lsc,
 /// `Pairing.sameName`). It refused a Bazel CI file (bazel/ci.lsc) as a changed
 /// tree when a type-argument list above such a closure was joined
-/// (a language-lead request).
+/// (a maintainers' request).
 #[test]
 fn write_keeps_a_moved_closure_tuple_parameter() {
     let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fmt-moved-tuple").join("one");
@@ -213,8 +213,8 @@ fn fmt_and_fix_rewrite_programs_whose_located_calls_move() {
         ),
         (
             "helper",
-            "fn here() -> str:\n  callerLocation()\n\n\n\nfn main[log]():\n  _ <= log.out(\n    here())\n",
-            "fn here() -> str:\n  callerLocation()\n\nfn main[log]():\n  _ <= log.out(here())\n",
+            "fn here() -> str:\n  callerLocation()\n\n\n\nfn main[log]():\n  log(\n    here())\n",
+            "fn here() -> str:\n  callerLocation()\n\nfn main[log]():\n  log(here())\n",
         ),
     ];
     for (name, source, formatted) in cases {

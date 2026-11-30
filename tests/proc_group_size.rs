@@ -377,12 +377,12 @@ fn main[proc, clock, log]() -> null | IoError:
   alone = alone_started!
   _ <= alone.wait()
   alone_size <= alone.groupSize()
-  _ <= log.out("alone: " + shown(alone_size))
+  log("alone: " + shown(alone_size))
   session_started <= proc.start("/bin/sh", args: ["-c", "exit 0"], session: true)
   session = session_started!
   _ <= session.wait()
   session_size <= session.groupSize()
-  _ <= log.out("session: " + shown(session_size))
+  log("session: " + shown(session_size))
   left_started <= proc.start(
     "/bin/sh"
     args: ["-c", "sleep 30 </dev/null >/dev/null 2>&1 &"]
@@ -392,7 +392,7 @@ fn main[proc, clock, log]() -> null | IoError:
   left = left_started!
   _ <= left.wait()
   left_size <= left.groupSize()
-  _ <= log.out("left: " + shown(left_size))
+  log("left: " + shown(left_size))
   now left.killGroup(force: true)
   let after = "never 0"
   let tries = 0
@@ -402,22 +402,22 @@ fn main[proc, clock, log]() -> null | IoError:
     if after == "0" or size is IoError: break
     await clock.sleepMs(10)
     now tries = tries + 1
-  _ <= log.out("killed: " + after)
+  log("killed: " + after)
   running_started <= proc.start("/bin/sleep", args: ["30"], group: true)
   running = running_started!
   running_size <= running.groupSize()
-  _ <= log.out("running: " + shown(running_size))
+  log("running: " + shown(running_size))
   now running.killGroup(force: true)
   _ <= running.wait()
   plain_started <= proc.start("/bin/sh", args: ["-c", "exit 0"])
   plain = plain_started!
   plain_size <= plain.groupSize()
   _ <= plain.wait()
-  _ <= log.out("plain: " + shown(plain_size))
+  log("plain: " + shown(plain_size))
   detached_started <= proc.start("/bin/sh", args: ["-c", "exit 0"], detach: true)
   detached = detached_started!
   detached_size <= detached.groupSize()
-  _ <= log.out("detached: " + shown(detached_size))
+  log("detached: " + shown(detached_size))
   null
 "#
 }
@@ -605,9 +605,9 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
   )
   p = started!
   ready <= appears(dir + "/ready")
-  _ <= log.out(f'ready: ${ready}')
+  log(f'ready: ${ready}')
   size <= p.groupSize()
-  _ <= log.out("threads: " + shown(size))
+  log("threads: " + shown(size))
   now p.killGroup(force: true)
   let after = "never 0"
   let tries = 0
@@ -617,7 +617,7 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
     if after == "0" or left is IoError: break
     await clock.sleepMs(10)
     now tries = tries + 1
-  _ <= log.out("killed: " + after)
+  log("killed: " + after)
   null
 "#;
 
@@ -710,7 +710,7 @@ fn main[args, proc, clock, log]() -> null | IoError:
   dir = words.get(0) ?: ""
   started <= proc.start(dir + "/hop.sh", args: [], env: ["PATH=/usr/bin:/bin"], group: true)
   p = started!
-  _ <= log.out(f'group: ${p.pid}')
+  log(f'group: ${p.pid}')
   _ <= p.wait()
   // A 0 followed by a count above 0 is a false 0; zeros at the end mean
   // the chain stopped.
@@ -741,8 +741,8 @@ fn main[args, proc, clock, log]() -> null | IoError:
     now tries = tries + 1
   let said = f'hops: ${zeros} false zeros, ${trailing} at the end'
   if refused != "": now said = "hops: " + refused
-  _ <= log.out(said)
-  _ <= log.out("killed: " + after)
+  log(said)
+  log("killed: " + after)
   null
 "#;
 
@@ -777,7 +777,7 @@ fn main[args, proc, clock, log]() -> null | IoError:
   p = started!
   _ <= p.wait()
   seen <= p.groupSize()
-  _ <= log.out("seen: " + shown(seen))
+  log("seen: " + shown(seen))
   budget = words.get(1) ?: ""
   hide_started <= proc.start(
     "/bin/sh"
@@ -787,7 +787,7 @@ fn main[args, proc, clock, log]() -> null | IoError:
   hide = hide_started!
   _ <= hide.wait()
   hidden <= p.groupSize()
-  _ <= log.out("hidden: " + shown(hidden))
+  log("hidden: " + shown(hidden))
   now p.killGroup(force: true)
   show_started <= proc.start("/bin/rm", args: [dir + "/gone"])
   show = show_started!
@@ -800,7 +800,7 @@ fn main[args, proc, clock, log]() -> null | IoError:
     if after == "0" or left is IoError: break
     await clock.sleepMs(10)
     now tries = tries + 1
-  _ <= log.out("killed: " + after)
+  log("killed: " + after)
   null
 "#;
 
@@ -1155,7 +1155,7 @@ fn main[proc, log]() -> null | IoError:
   p = started!
   _ <= p.wait()
   size <= p.groupSize()
-  _ <= log.out(shown(size))
+  log(shown(size))
   null
 "#
 }

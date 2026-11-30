@@ -333,7 +333,7 @@ fn a_cut_or_replaced_entry_is_a_miss() {
 
 /// A program that prints its own `/proc/self/comm`: the name the kernel
 /// gave it at its exec, from its executable's file.
-const COMM: &str = "fn main[fs.read, log]() -> null | IoError:\n  comm <= fs.readTextStrict(\"/proc/self/comm\")\n  _ <= log.out(comm!.trim())\n  null\n";
+const COMM: &str = "fn main[fs.read, log]() -> null | IoError:\n  comm <= fs.readTextStrict(\"/proc/self/comm\")\n  log(comm!.trim())\n  null\n";
 
 /// `lsc2 run <words>` from the folder `cwd`, with `home` as the cache home
 /// and `input` on standard input.
@@ -365,7 +365,7 @@ fn a_hit_from_another_folder_moves_the_kept_warnings() {
     // A warning on the root file (`read_value`) and one on a module.
     std::fs::write(
         at.join("main.lsc"),
-        "import m\n\nfn read_value() -> int: 7\n\nfn main[log]():\n  _ <= log.out(m.there())\n  _ <= log.out(read_value())\n",
+        "import m\n\nfn read_value() -> int: 7\n\nfn main[log]():\n  log(m.there())\n  log(read_value())\n",
     )
     .unwrap();
     std::fs::write(
@@ -471,7 +471,7 @@ fn a_kept_program_runs_under_its_own_name() {
 /// A program that prints its own `/proc/self/comm`, then its own
 /// `/proc/self/cmdline`, whose first word is the process's argv[0]: the
 /// name `ps` and `top` show, then the words `ps -o args` shows.
-const COMM_AND_ARGS: &str = "fn main[fs.read, log]() -> null | IoError:\n  comm <= fs.readTextStrict(\"/proc/self/comm\")\n  _ <= log.out(comm!.trim())\n  words <= fs.readTextStrict(\"/proc/self/cmdline\")\n  _ <= log.out(words!)\n  null\n";
+const COMM_AND_ARGS: &str = "fn main[fs.read, log]() -> null | IoError:\n  comm <= fs.readTextStrict(\"/proc/self/comm\")\n  log(comm!.trim())\n  words <= fs.readTextStrict(\"/proc/self/cmdline\")\n  log(words!)\n  null\n";
 
 /// Whether this run is on CI: `CI` or our CI's `LSC_CI_HOME` is set.
 fn on_ci() -> bool {
@@ -733,7 +733,7 @@ fn a_node_probe_that_a_signal_ends_is_a_failed_probe() {
     std::fs::write(bin.join("node"), "#!/bin/sh\nkill -SEGV $$\n").unwrap();
     std::fs::set_permissions(bin.join("node"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = dir.join("hello.lsc");
-    std::fs::write(&path, "fn main[log]():\n  _ <= log.out(\"hello\")\n").unwrap();
+    std::fs::write(&path, "fn main[log]():\n  log(\"hello\")\n").unwrap();
     let searched = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let ran =
         run(lsc2(), &["--target", "node", path.to_str().unwrap()], &home, &stdin, &[("PATH", &searched)]);
@@ -1113,7 +1113,7 @@ fn work_dir(dir: &Path) -> PathBuf {
 /// small functions keep lsc2's build child busy for a while.
 fn edited_program(files: &str, said: &str, out: &Path) -> String {
     let mut text = format!(
-        "fn main[proc, log, {files}]() -> null | IoError:\n  _ <= log.out(\"{said}\")\n  child <= proc.start(\"/bin/sh\", args: [\"-c\", \"echo x > {}\"])\n  code <= child!.wait()\n  _ <= log.out(code!)\n  null\n",
+        "fn main[proc, log, {files}]() -> null | IoError:\n  log(\"{said}\")\n  child <= proc.start(\"/bin/sh\", args: [\"-c\", \"echo x > {}\"])\n  code <= child!.wait()\n  log(code!)\n  null\n",
         out.display()
     );
     for n in 0..3000 {
@@ -1220,7 +1220,7 @@ fn owned_run(source: &Path, home: &Path, dir: &Path) -> Owned {
 fn a_passing_run_starts_one_compiler_child() {
     let dir = scratch("one-child");
     let source = dir.join("one_child.lsc");
-    std::fs::write(&source, padded("fn main[log]():\n  _ <= log.out(\"one\")\n")).unwrap();
+    std::fs::write(&source, padded("fn main[log]():\n  log(\"one\")\n")).unwrap();
     let mut run = owned_run(&source, &dir.join("cache"), &dir);
     let start = Instant::now();
     let build = run.child(start + Duration::from_secs(60)).expect("lsc2 never ran its build child");
@@ -1274,7 +1274,7 @@ fn a_failed_build_runs_the_check_whose_error_wins() {
 fn a_signal_to_lsc2_stops_its_build_and_starts_no_check() {
     let dir = scratch("build-signal");
     let source = dir.join("build_signal.lsc");
-    std::fs::write(&source, padded("fn main[log, fs]():\n  _ <= log.out(\"ran\")\n")).unwrap();
+    std::fs::write(&source, padded("fn main[log, fs]():\n  log(\"ran\")\n")).unwrap();
     let home = dir.join("cache");
     let mut run = owned_run(&source, &home, &dir);
     let start = Instant::now();
@@ -1325,7 +1325,7 @@ fn child_input_written(lsc2: &str, child: &str) -> bool {
 fn a_signal_after_the_build_ended_still_stops_the_run() {
     let dir = scratch("signal-after-build");
     let source = dir.join("signal_after_build.lsc");
-    std::fs::write(&source, padded("fn main[log]():\n  _ <= log.out(\"ran\")\n")).unwrap();
+    std::fs::write(&source, padded("fn main[log]():\n  log(\"ran\")\n")).unwrap();
     let home = dir.join("cache");
     let mut run = owned_run(&source, &home, &dir);
     let start = Instant::now();
@@ -1368,7 +1368,7 @@ fn a_signal_after_the_build_ended_still_stops_the_run() {
 /// variable in an ordinary run, changes nothing and the program runs.
 #[test]
 fn a_build_that_cannot_start_leaves_the_check_first() {
-    let passing = "fn main[log]():\n  _ <= log.out(\"ran\")\n";
+    let passing = "fn main[log]():\n  log(\"ran\")\n";
     for (name, head, under_test, said) in [
         ("fails", "fn main():\n  print(\"hi\")\n", true, "`print` is for dev builds"),
         ("passes", passing, true, "cannot start lsc: refused for a test"),
@@ -1410,7 +1410,7 @@ fn an_owned_run_takes_its_program_with_it() {
     let dir = scratch("owned-program");
     let source = dir.join("forever.lsc");
     let forever =
-        "fn main[log, clock]():\n  _ <= log.out(\"started\")\n  while true:\n    await clock.sleepMs(1000)\n";
+        "fn main[log, clock]():\n  log(\"started\")\n  while true:\n    await clock.sleepMs(1000)\n";
     std::fs::write(&source, forever).unwrap();
     let run = owned_run(&source, &dir.join("cache"), &dir);
     let start = Instant::now();
@@ -1442,7 +1442,7 @@ fn an_owned_run_ends_what_lsc2_left_in_its_group() {
     let source = dir.join("left.lsc");
     let pid_file = dir.join("sleeper.pid");
     let program = format!(
-        "fn main[proc, log]() -> null | IoError:\n  child <= proc.start(\"/bin/sh\", args: [\"-c\", \"sleep 600 & echo $! > {}\"])\n  code <= child!.wait()\n  _ <= log.out(code!)\n  null\n",
+        "fn main[proc, log]() -> null | IoError:\n  child <= proc.start(\"/bin/sh\", args: [\"-c\", \"sleep 600 & echo $! > {}\"])\n  code <= child!.wait()\n  log(code!)\n  null\n",
         pid_file.display()
     );
     std::fs::write(&source, program).unwrap();
@@ -1609,7 +1609,7 @@ fn a_cache_hit_under_the_os_sandbox_runs_with_the_sources_grants() {
 #[test]
 fn main_grants_lists_main_and_never_writes_over_a_source() {
     let dir = scratch("main-grants");
-    let source = "fn main[log, fs.read]():\n  _ <= log.out(\"a\")\n";
+    let source = "fn main[log, fs.read]():\n  log(\"a\")\n";
     std::fs::write(dir.join("a.lsc"), source).unwrap();
     let build = |words: &[&str]| {
         let mut command = Command::new(lsc2());
@@ -1697,9 +1697,9 @@ fn check_of(words: &[&str], home: &Path, extra: &[(&str, &str)], unset: &[&str])
 #[test]
 fn warnings_to_writes_the_checks_warnings_and_refuses_what_it_cannot_take() {
     let dir = scratch("warnings-to");
-    let source = "fn main[log, fs]():\n  _ <= log.out(\"a\")\n";
+    let source = "fn main[log, fs]():\n  log(\"a\")\n";
     std::fs::write(dir.join("a.lsc"), source).unwrap();
-    std::fs::write(dir.join("bad.lsc"), "fn main[log, fs]():\n  _ <= log.out(1 + \"a\")\n").unwrap();
+    std::fs::write(dir.join("bad.lsc"), "fn main[log, fs]():\n  log(1 + \"a\")\n").unwrap();
     let home = dir.join("cache");
     let build = |words: &[&str]| {
         let mut command = Command::new(lsc2());
@@ -1755,7 +1755,7 @@ fn warnings_to_writes_the_checks_warnings_and_refuses_what_it_cannot_take() {
 fn a_node_target_with_a_gap_runs_the_check_after_the_build() {
     let dir = scratch("node-gap-check");
     let source = dir.join("gapped.lsc");
-    let program = "// targets: native, node\nfn pick(a: bool, b: bool, c: int) -> bool:\n  s = a and b and [c, 0.5] == [4, 0.5]\n  return s\n\nfn main[log]():\n  _ <= log.out(pick(true, true, 4))\n";
+    let program = "// targets: native, node\nfn pick(a: bool, b: bool, c: int) -> bool:\n  s = a and b and [c, 0.5] == [4, 0.5]\n  return s\n\nfn main[log]():\n  log(pick(true, true, 4))\n";
     std::fs::write(&source, program).unwrap();
     let home = dir.join("cache");
     let path = source.to_str().unwrap();
@@ -1808,7 +1808,7 @@ fn a_linked_programs_warning_names_its_types_as_the_check_does() {
     let main = tree.join("main.lsc");
     std::fs::write(
         &main,
-        "import shapes\n\nfn main[log]():\n  r = shapes.make() ?: shapes.Room(n: 2)\n  _ <= log.out(r.n)\n",
+        "import shapes\n\nfn main[log]():\n  r = shapes.make() ?: shapes.Room(n: 2)\n  log(r.n)\n",
     )
     .unwrap();
     let path = main.to_str().unwrap();
@@ -1843,8 +1843,7 @@ fn a_folder_programs_type_error_starts_no_check_after_the_build() {
     )
     .unwrap();
     let main = tree.join("main.lsc");
-    std::fs::write(&main, "import shapes\n\nfn main[log]():\n  _ <= log.out(shapes.make().n + \"a\")\n")
-        .unwrap();
+    std::fs::write(&main, "import shapes\n\nfn main[log]():\n  log(shapes.make().n + \"a\")\n").unwrap();
     let path = main.to_str().unwrap();
     let checked = check_of(&[path], &dir.join("check-cache"), &[], &[]);
     assert_eq!(checked.status.code(), Some(1), "{}", shown(&checked));
@@ -2154,7 +2153,7 @@ fn the_limit_leaves_room_on_a_loaded_smt_host() {
 /// tools/x.lsc` and `lsc run /home/.../tools/x.lsc` were two entries of
 /// different bytes, and every checkout run by its absolute path was one
 /// more (a build host, Nov 14 2026).
-const TRACED_MAIN: &str = "import m\n\nfn main[log]():\n  r = m.fails()\n  if r is m.Bad:\n    for place in r.trace(): _ <= log.out(place)\n";
+const TRACED_MAIN: &str = "import m\n\nfn main[log]():\n  r = m.fails()\n  if r is m.Bad:\n    for place in r.trace(): log(place)\n";
 const TRACED_MODULE: &str = "pub error struct Bad:\n  n: int\n\npub fn fails() -> int | Bad:\n  Bad(n: 1)\n";
 
 fn traced_program(at: &Path) {
@@ -2198,7 +2197,7 @@ fn a_kept_entrys_warnings_print_with_the_runs_own_paths() {
     let stdin = input(&dir);
     let home = dir.join("cache");
     std::fs::create_dir_all(dir.join("w")).unwrap();
-    let source = "fn read_value() -> int: 7\n\nfn main[log](): _ <= log.out(read_value())\n";
+    let source = "fn read_value() -> int: 7\n\nfn main[log](): log(read_value())\n";
     std::fs::write(dir.join("w/warn.lsc"), source).unwrap();
     let abs = dir.join("w/warn.lsc");
     let abs = abs.to_str().unwrap();
@@ -2262,7 +2261,7 @@ fn several_sources_by_either_path_share_one_entry() {
     let stdin = input(&dir);
     let home = dir.join("cache");
     std::fs::create_dir_all(dir.join("c")).unwrap();
-    std::fs::write(dir.join("c/main.lsc"), "fn main[log]():\n  _ <= log.out(helper())\n").unwrap();
+    std::fs::write(dir.join("c/main.lsc"), "fn main[log]():\n  log(helper())\n").unwrap();
     std::fs::write(dir.join("c/helper.lsc"), "fn helper() -> str:\n  \"helped\"\n").unwrap();
     let (main_abs, helper_abs) = (dir.join("c/main.lsc"), dir.join("c/helper.lsc"));
     let runs: [(PathBuf, [String; 2], &str); 3] = [
@@ -2296,7 +2295,7 @@ fn a_trace_through_a_linked_folder_names_files_that_exist() {
     std::os::unix::fs::symlink(&deep, dir.join("w").join("link")).unwrap();
     std::fs::write(
         deep.join("main.lsc"),
-        "import util\n\nfn main[log]():\n  r = util.fails()\n  if r is util.Bad:\n    for place in r.trace(): _ <= log.out(place)\n",
+        "import util\n\nfn main[log]():\n  r = util.fails()\n  if r is util.Bad:\n    for place in r.trace(): log(place)\n",
     )
     .unwrap();
     std::fs::write(dir.join("w/lib/util.lsc"), TRACED_MODULE).unwrap();
@@ -2492,7 +2491,7 @@ fn a_build_by_either_path_writes_the_same_bytes() {
     traced_program(&at);
     std::fs::write(
         at.join("main.lsc"),
-        format!("import lsc/json\n{TRACED_MAIN}  _ <= log.out(json.encode<List<int>>([1]))\n"),
+        format!("import lsc/json\n{TRACED_MAIN}  log(json.encode<List<int>>([1]))\n"),
     )
     .unwrap();
     let build = |source: &str, output: &Path| {
@@ -2525,7 +2524,7 @@ fn a_program_that_names_caller_location_keeps_an_entry_per_spelling() {
     std::fs::create_dir_all(at.join("m")).unwrap();
     std::fs::write(
         at.join("main.lsc"),
-        "import m\n\nfn here() -> str:\n  callerLocation()\n\nfn main[log]():\n  _ <= log.out(here())\n  _ <= log.out(m.there())\n",
+        "import m\n\nfn here() -> str:\n  callerLocation()\n\nfn main[log]():\n  log(here())\n  log(m.there())\n",
     )
     .unwrap();
     std::fs::write(at.join("m/m.lsc"), "pub fn there() -> str:\n  callerLocation()\n").unwrap();
@@ -2578,7 +2577,7 @@ fn a_comment_naming_caller_location_keeps_the_key_path_free() {
     std::fs::create_dir_all(at.join("m")).unwrap();
     std::fs::write(
         at.join("main.lsc"),
-        "import m\n\n// Not callerLocation: it prints no place of its own.\nfn main[log]():\n  _ <= log.out(m.there())\n",
+        "import m\n\n// Not callerLocation: it prints no place of its own.\nfn main[log]():\n  log(m.there())\n",
     )
     .unwrap();
     let comments = "# callerLocation in a hash comment\n###\ncallerLocation in a block\n###\n  // callerLocation, the old spelling\npub fn there() -> str:\n  \"there\" // callerLocation after code\n";
@@ -2851,8 +2850,7 @@ fn a_line_moved_to_the_next_file_misses_the_run_cache() {
     let home = dir.join("cache");
     let work = dir.join("program");
     std::fs::create_dir_all(work.join("spot")).unwrap();
-    std::fs::write(work.join("main.lsc"), "import spot\n\nfn main[log]():\n  _ <= log.out(spot.there())\n")
-        .unwrap();
+    std::fs::write(work.join("main.lsc"), "import spot\n\nfn main[log]():\n  log(spot.there())\n").unwrap();
     let place = "pub fn place() -> str:\n  callerLocation()\n\n";
     let moved = "pub fn there() -> str: place()\n";
     let other = "pub fn other() -> str:\n  \"b\"\n";
@@ -2888,7 +2886,7 @@ fn a_run_lowers_only_what_it_reaches_unless_reached_only_is_off() {
     let source = dir.join("gap.lsc");
     std::fs::write(
         &source,
-        "fn unreached() -> float64:\n  0.to(int128, wrap).to(float64)\n\nfn main[log]():\n  _ <= log.out(\"ok\")\n",
+        "fn unreached() -> float64:\n  0.to(int128, wrap).to(float64)\n\nfn main[log]():\n  log(\"ok\")\n",
     )
     .unwrap();
     let path = source.to_str().unwrap();
@@ -2933,7 +2931,7 @@ fn a_verified_dev_run_builds_and_says_it_verified() {
     )
     .unwrap();
     let source = dir.join("main.lsc");
-    std::fs::write(&source, "import lib\n\nfn main[log]():\n  _ <= log.out(lib.used())\n").unwrap();
+    std::fs::write(&source, "import lib\n\nfn main[log]():\n  log(lib.used())\n").unwrap();
     let path = source.to_str().unwrap();
     let warm = run(lsc2(), &["--dev", path], &home, &stdin, &[]);
     assert!(warm.status.success(), "the warm run: {}", shown(&warm));
@@ -2988,7 +2986,7 @@ fn a_cut_run_that_narrows_only_in_unreached_code_runs() {
             "  dir = args.list().get(0) ?: \"\"\n",
             "  r <= save(dir + \"/a.txt\", \"a\")\n",
             "  r!\n",
-            "  _ <= log.out(\"ok\")\n",
+            "  log(\"ok\")\n",
             "  null\n",
         ),
     )
@@ -3045,7 +3043,7 @@ fn a_confined_run_with_a_read_only_cache_home_builds_once_in_var_tmp_lsc_uid() {
     };
     let before = names();
     let source = dir.join("ro.lsc");
-    std::fs::write(&source, "fn main[log]():\n  _ <= log.out(\"ran\")\n").unwrap();
+    std::fs::write(&source, "fn main[log]():\n  log(\"ran\")\n").unwrap();
     let ran = run(
         compiler,
         &["--os-sandbox", source.to_str().unwrap()],
@@ -3095,7 +3093,7 @@ fn a_program_or_grants_changed_after_the_build_never_run() {
         }
         let dir = scratch(&format!("tamper-{point}-{under_test}"));
         let source = dir.join("tamper.lsc");
-        std::fs::write(&source, "fn main[log]():\n  _ <= log.out(\"ran\")\n").unwrap();
+        std::fs::write(&source, "fn main[log]():\n  log(\"ran\")\n").unwrap();
         let home = dir.join("cache");
         let stdin = input(&dir);
         let mut command = Command::new(lsc2());
@@ -3152,7 +3150,7 @@ fn a_run_cache_that_takes_no_new_folder_builds_once_and_keeps_nothing() {
         let home = dir.join("cache");
         let flag: &[&str] = if confined { &["--os-sandbox"] } else { &[] };
         let source = dir.join("missed.lsc");
-        std::fs::write(&source, "fn main[log]():\n  _ <= log.out(\"missed\")\n").unwrap();
+        std::fs::write(&source, "fn main[log]():\n  log(\"missed\")\n").unwrap();
         let test_file = dir.join("x.test.lsc");
         std::fs::write(
             &test_file,
@@ -3222,7 +3220,7 @@ fn a_fixed_folder_that_cannot_be_made_builds_once_in_tmpdir() {
     let tmp = dir.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
     let source = dir.join("unmade.lsc");
-    std::fs::write(&source, "fn main[log]():\n  _ <= log.out(\"ran\")\n").unwrap();
+    std::fs::write(&source, "fn main[log]():\n  log(\"ran\")\n").unwrap();
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
     std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o555)).unwrap();
     let root = closed.join("lsc-root");
@@ -3270,7 +3268,7 @@ fn confined_runs_at_once_share_the_fixed_folder_they_make() {
     let mut sources = Vec::new();
     for n in 0..4 {
         let source = dir.join(format!("race{n}.lsc"));
-        std::fs::write(&source, format!("fn main[log]():\n  _ <= log.out(\"ran {n}\")\n")).unwrap();
+        std::fs::write(&source, format!("fn main[log]():\n  log(\"ran {n}\")\n")).unwrap();
         sources.push(source);
     }
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -3325,7 +3323,7 @@ fn a_program_written_after_the_last_check_never_runs_under_the_memfd_start() {
     let home = dir.join("cache");
     let stdin = input(&dir);
     let other_source = dir.join("other.lsc");
-    std::fs::write(&other_source, "fn main[log]():\n  _ <= log.out(\"swapped\")\n").unwrap();
+    std::fs::write(&other_source, "fn main[log]():\n  log(\"swapped\")\n").unwrap();
     let other = dir.join("other");
     let mut build = Command::new(lsc2());
     build.arg(&other_source).arg("-o").arg(&other);
@@ -3333,7 +3331,7 @@ fn a_program_written_after_the_last_check_never_runs_under_the_memfd_start() {
     let built = cpu_limit::run(&mut build, LIMIT).unwrap();
     assert!(built.status.success(), "{}", shown(&built));
     let source = dir.join("original.lsc");
-    std::fs::write(&source, "fn main[log]():\n  _ <= log.out(\"original\")\n").unwrap();
+    std::fs::write(&source, "fn main[log]():\n  log(\"original\")\n").unwrap();
     for (switch, want) in [("on", "original\n"), ("off", "swapped\n")] {
         let mut command = Command::new(lsc2());
         command.arg("run").arg("--os-sandbox").arg(&source).stdin(std::fs::File::open(&stdin).unwrap());
@@ -3370,7 +3368,7 @@ fn an_image_start_that_fails_otherwise_refuses_and_never_starts_by_path() {
     let home = dir.join("cache");
     let stdin = input(&dir);
     let source = dir.join("refused.lsc");
-    std::fs::write(&source, "fn main[log]():\n  _ <= log.out(\"ran\")\n").unwrap();
+    std::fs::write(&source, "fn main[log]():\n  log(\"ran\")\n").unwrap();
     let mut command = Command::new(lsc2());
     command.arg("run").arg("--os-sandbox").arg(&source).stdin(std::fs::File::open(&stdin).unwrap());
     environment(&mut command, &home);
@@ -3416,7 +3414,7 @@ fn a_fixed_folder_that_is_a_link_or_of_another_mode_is_still_refused() {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let source = dir.join("refused.lsc");
-        std::fs::write(&source, "fn main[log]():\n  _ <= log.out(\"ran\")\n").unwrap();
+        std::fs::write(&source, "fn main[log]():\n  log(\"ran\")\n").unwrap();
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
         let ran = run(
             compiler,

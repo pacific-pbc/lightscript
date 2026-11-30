@@ -6,7 +6,7 @@ pr: 1717
 
 # `storage` is a capability, and a page gets `log`, `clock`, `random`, `net` and `storage` (M6 U4)
 
-From docs/j1-js-backend.md, "The app loop" (☑️).
+From docs/j1-js-backend.md, "The app loop".
 
 1. What changed. `storage` is a new root capability, a page's prefix of
    `localStorage` (`storage.get`, `storage.set`, `storage.remove`,

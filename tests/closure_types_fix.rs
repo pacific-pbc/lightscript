@@ -48,7 +48,7 @@ const BEFORE: &str = "fn main[log]():
   has = (d: Map<str, int>, k: str) => d.has(k)
   words = [\"ccc\", \"a\", \"bb\"]
   sorted = words.sortedBy((w: str) -> int: w.length())
-  _ <= log.out(ys.length().text() + has(m, \"a\").text() + (sorted.get(0) ?: \"\"))
+  log(ys.length().text() + has(m, \"a\").text() + (sorted.get(0) ?: \"\"))
 ";
 
 const AFTER: &str = "fn main[log]():
@@ -58,7 +58,7 @@ const AFTER: &str = "fn main[log]():
   has = (d, k) => d.has(k)
   words = [\"ccc\", \"a\", \"bb\"]
   sorted = words.sortedBy((w) => w.length())
-  _ <= log.out(ys.length().text() + has(m, \"a\").text() + (sorted.get(0) ?: \"\"))
+  log(ys.length().text() + has(m, \"a\").text() + (sorted.get(0) ?: \"\"))
 ";
 
 /// One typed parameter, two with a generic type whose `,` is the type's,
@@ -86,7 +86,7 @@ fn lsc_fix_takes_the_types_out_of_a_closures_parameters() {
 /// fix` writes nothing.
 #[test]
 fn lsc_fix_leaves_a_colon_that_is_no_closures() {
-    let source = "fn main[log]():\n  x = (a: 1)\n  _ <= log.out(\"x\")\n";
+    let source = "fn main[log]():\n  x = (a: 1)\n  log(\"x\")\n";
     let dir = workspace("not-closure", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(!fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
@@ -100,8 +100,7 @@ fn lsc_fix_leaves_a_colon_that_is_no_closures() {
 /// user's error comes back at its own place, and nothing is written.
 #[test]
 fn lsc_fix_leaves_a_function_types_named_parameters() {
-    let source =
-        "fn apply(f: (k: int) => int, v: int) -> int:\n  f(v)\n\nfn main[log]():\n  _ <= log.out(\"x\")\n";
+    let source = "fn apply(f: (k: int) => int, v: int) -> int:\n  f(v)\n\nfn main[log]():\n  log(\"x\")\n";
     let dir = workspace("fn-type", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(!fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
@@ -121,14 +120,14 @@ fn lsc_fix_leaves_a_function_types_named_parameters() {
 /// error it cannot rewrite.
 #[test]
 fn lsc_fix_passes_a_closure_whose_body_fails_and_shows_the_bodys_error() {
-    let source = "fn main[log]():\n  xs = [1]\n  ys = xs.map((k: int) => )\n  _ <= log.out(\"x\")\n";
+    let source = "fn main[log]():\n  xs = [1]\n  ys = xs.map((k: int) => )\n  log(\"x\")\n";
     let dir = workspace("broken-body", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(!fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
     assert!(!text(&fix.stderr).contains("expected `)`, found `:`"), "{}", text(&fix.stderr));
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn main[log]():\n  xs = [1]\n  ys = xs.map((k) => )\n  _ <= log.out(\"x\")\n"
+        "fn main[log]():\n  xs = [1]\n  ys = xs.map((k) => )\n  log(\"x\")\n"
     );
 }
 
@@ -144,7 +143,7 @@ fn lsc_fix_leaves_a_return_type_before_a_comma_and_a_default_value() {
         ("comma-range", "  g((w: str) -> int in 0..<3, x: 1)"),
         ("default-range", "  f = (a: int in 0..<3, b: int = 1) => a"),
     ] {
-        let source = format!("fn main[log]():\n{line}\n  _ <= log.out(\"x\")\n");
+        let source = format!("fn main[log]():\n{line}\n  log(\"x\")\n");
         let dir = workspace(name, &source);
         let check = lsc(&dir, &["check", "main.lsc"]);
         assert!(
@@ -164,7 +163,8 @@ fn lsc_fix_leaves_a_return_type_before_a_comma_and_a_default_value() {
 /// body opens, measured in the rewritten text, so both are written.
 #[test]
 fn lsc_fix_writes_a_typed_closure_inside_another() {
-    let source = "fn main[log]():\n  g = (c: int) => c\n  h = (a: int, b: int) => g((c: int) => c)\n  _ <= log.out(\"x\")\n";
+    let source =
+        "fn main[log]():\n  g = (c: int) => c\n  h = (a: int, b: int) => g((c: int) => c)\n  log(\"x\")\n";
     let dir = workspace("nested", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
@@ -177,8 +177,7 @@ fn lsc_fix_writes_a_typed_closure_inside_another() {
 /// inner closure's refusal comes after it, and both are written.
 #[test]
 fn lsc_fix_writes_a_typed_return_whose_body_holds_a_typed_closure() {
-    let source =
-        "fn main[log]():\n  h = (a: int) -> Map<str, int>: f((c: int) => c)\n  _ <= log.out(\"x\")\n";
+    let source = "fn main[log]():\n  h = (a: int) -> Map<str, int>: f((c: int) => c)\n  log(\"x\")\n";
     let dir = workspace("typed-return-nested", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();

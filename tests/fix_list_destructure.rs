@@ -322,7 +322,7 @@ fn lsc_fix_leaves_what_it_cannot_write() {
 
 /// A failed build's own fix runs the rule where the help promises it (the
 /// reads after a length test above): `lsc run` rewrites the line and the
-/// program runs (the language lead, after a replay: 3 auto-arm rows
+/// program runs (the maintainers, after a replay: 3 auto-arm rows
 /// stood aside with no promise).
 #[test]
 fn a_builds_own_fix_writes_the_promised_reads() {

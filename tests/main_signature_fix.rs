@@ -80,8 +80,8 @@ fn lsc_fix_writes_mains_declaration_as_its_help_names() {
             // Another top-level function's declaration (case 4); its caller,
             // `main`, already passes the error up.
             "other-function",
-            "fn number(t: str) -> int:\n  int.parse(t)!\n\nfn main[log]() -> null | ParseError:\n  _ <= log.out(number(\"3\")!)\n",
-            "fn number(t: str) -> int | ParseError:\n  int.parse(t)!\n\nfn main[log]() -> null | ParseError:\n  _ <= log.out(number(\"3\")!)\n",
+            "fn number(t: str) -> int:\n  int.parse(t)!\n\nfn main[log]() -> null | ParseError:\n  log(number(\"3\")!)\n",
+            "fn number(t: str) -> int | ParseError:\n  int.parse(t)!\n\nfn main[log]() -> null | ParseError:\n  log(number(\"3\")!)\n",
             Some(0),
             "3\n",
         ),
@@ -215,13 +215,13 @@ fn lsc_fix_leaves_other_declarations() {
         (
             // A method's declaration (case 4 is top-level functions only).
             "method",
-            "struct P:\n  s: str\n\n  fn num(self) -> int:\n    int.parse(self.s)!\n\nfn main[log]():\n  p = P(s: \"3\")\n  _ <= log.out(p.num())\n",
+            "struct P:\n  s: str\n\n  fn num(self) -> int:\n    int.parse(self.s)!\n\nfn main[log]():\n  p = P(s: \"3\")\n  log(p.num())\n",
         ),
         (
             // A generic function's, whose header `topLevelHeader` and the
             // rule both leave.
             "generic",
-            "fn first<T>(xs: List<T>, t: str) -> int:\n  _ = xs.length()\n  int.parse(t)!\n\nfn main[log]():\n  _ <= log.out(first([1], \"3\"))\n",
+            "fn first<T>(xs: List<T>, t: str) -> int:\n  _ = xs.length()\n  int.parse(t)!\n\nfn main[log]():\n  log(first([1], \"3\"))\n",
         ),
     ] {
         let dir = workspace(name, source);

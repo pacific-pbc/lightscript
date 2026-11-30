@@ -21,8 +21,8 @@ with the release that ships lsc2, the self-hosted compiler, as `lsc`.
    which capped the Rust lsc's clang links and timed its wait for a
    slot, have nothing to cap or wait for: set to anything, they are
    ignored, with one warning line (item 2), and the run is otherwise as
-   without them. lsc2 refused `LSC_CLANG_JOBS` too until the lead's
-   ☑️ call of Nov 12, so that one
+   without them. lsc2 refused `LSC_CLANG_JOBS` too until the maintainers'
+   call of Nov 12, so that one
    environment serves both compilers while a consumer's pin moves from
    the Rust lsc to lsc2. Nothing replaces them: lsc2 shares no slots
    between processes, so nothing waits for one. Within one `lsc`

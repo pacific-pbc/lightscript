@@ -1,12 +1,12 @@
 # The WebAssembly VM (lsc/wasm): W2's unit plan
 
-Nov 13 2026. This builds W2 of the fast-start WebAssembly plan ☑️: a
+Nov 13 2026. This builds W2 of the fast-start WebAssembly plan: a
 WebAssembly VM written in LightScript, with a reader, a validator and an
 interpreter with fuel, measured by the core spec tests. W1 builds the
 back end; W3 adds the runtime's imports and W4 `lsc run --vm`. The
-calls marked ☑️ here are this work's, open to reversal.
+calls made here are this work's, open to reversal.
 
-## Where it lives ☑️
+## Where it lives
 
 `lib/wasm`, the package `lsc/wasm`. It has no capability: it reads
 `Bytes` and runs code, and every effect a module has goes through its
@@ -18,7 +18,7 @@ node and in a browser `validate` and `instantiate` refuse (item 7 under
 `lib/wasm/tests`, a program that `lsc test` and CI run like every
 other lib package's. The spec tests are vendored in `tests/wasm/spec/`.
 
-## The API ☑️
+## The API
 
 ```lsc-fragment
 import lsc/wasm
@@ -162,7 +162,7 @@ r = wasm.invoke(mut store, main.address, [], 1_000_000)  // args as slots, then 
 
 Units 2 and 3 can run beside 1 and 4 once 1's `Module` types land.
 
-## Scope: what the VM reads ☑️
+## Scope: what the VM reads
 
 WebAssembly 2.0 without SIMD: the MVP, sign extension, non-trapping
 float-to-int, multi-value, bulk memory and reference types. W1's

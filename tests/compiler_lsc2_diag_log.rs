@@ -592,7 +592,7 @@ fn redact_case(program: &Path, setup: &dyn Fn(&Path)) -> String {
 }
 
 /// An override that is not UTF-8: lsc2, which reads the value with U+FFFD,
-/// logs nothing and makes no directory (☑️), rather than write to a name
+/// logs nothing and makes no directory, rather than write to a name
 /// with U+FFFD in it.
 #[test]
 fn a_path_that_is_no_utf8_logs_nothing_in_lsc2() {
@@ -610,7 +610,7 @@ fn a_path_that_is_no_utf8_logs_nothing_in_lsc2() {
 }
 
 /// `diagnostics summary` at a log path that is not UTF-8: lsc2, whose path
-/// has U+FFFD there, stands aside (☑️) rather than count another file's.
+/// has U+FFFD there, stands aside rather than count another file's.
 #[test]
 fn a_summary_at_a_path_that_is_no_utf8_stands_aside_in_lsc2() {
     use std::os::unix::ffi::OsStrExt;

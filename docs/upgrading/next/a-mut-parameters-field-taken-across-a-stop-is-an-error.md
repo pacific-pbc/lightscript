@@ -41,5 +41,5 @@ pr: 3502
 4. What to do. Change the field through itself, as in
    `now x.f.push(n)` or `item <= now x.f.next()`, which keeps it in place
    if the task stops; or move the wait before the take or after the
-   store-back. ☑️ No `lsc fix`: which rewrite keeps a program's meaning
+   store-back. No `lsc fix`: which rewrite keeps a program's meaning
    depends on what the lines between do.

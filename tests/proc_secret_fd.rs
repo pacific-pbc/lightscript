@@ -450,7 +450,7 @@ fn the_checker_pairs_the_labels_bounds_the_descriptor_and_node_refuses_it() {
     };
     let exec = |labels: &str| {
         format!(
-            "fn main[proc, stdio, log]():\n  failed <= proc.exec(\"/bin/true\", args: []{labels})\n  _ <= log.out(failed.message)\n"
+            "fn main[proc, stdio, log]():\n  failed <= proc.exec(\"/bin/true\", args: []{labels})\n  log(failed.message)\n"
         )
     };
     let refusals: [(&str, &str); 7] = [

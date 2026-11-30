@@ -60,10 +60,10 @@ fn ids[args, fs](label: str, path: str) -> str:
 fn main[args, fs, stdio, log]() -> null | IoError:
   path = args.list().get(0) ?: "none"
   first <= ids[args, fs]("before", path)
-  _ <= log.out(first)
+  log(first)
   for line in stdio.input.reader().lines():
     again <= ids[args, fs](line!, path)
-    _ <= log.out(again)
+    log(again)
     return null
   null
 "#;

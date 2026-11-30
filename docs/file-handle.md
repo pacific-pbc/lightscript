@@ -1,7 +1,7 @@
 # The file handle
 
 Source: the LightScript SQLite design, "LightScript today" item 2, and the OS layer it needs. The shape was
-agreed on Oct 11 2026 by the SQLite team, the runtime team and the project lead.
+agreed on Oct 11 2026 by the SQLite team, the runtime team and the maintainers.
 M11's `fs` reads and writes whole files. SQLite's pager also needs a file it
 keeps open: reads and writes at an offset, `fsync`, `ftruncate`, the size,
 and byte-range locks.

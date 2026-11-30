@@ -32,15 +32,15 @@ fn main[args, fs, log]():
   if (args.list().get(1) ?: \"\") == \"bytes\":
     b <= fs.readBytes(path)
     if b is IoError:
-      _ <= log.out(\"bytes failed: \" + b.message)
+      log(\"bytes failed: \" + b.message)
       return
-    _ <= log.out(\"bytes \" + b.length().text())
+    log(\"bytes \" + b.length().text())
     return
   t <= fs.readTextStrict(path)
   if t is IoError:
-    _ <= log.out(\"text failed: \" + t.message)
+    log(\"text failed: \" + t.message)
     return
-  _ <= log.out(\"text [\" + t + \"]\")
+  log(\"text [\" + t + \"]\")
 ";
 
 /// Writes `written` to its first argument with `fs.writeText`.
@@ -48,7 +48,7 @@ const WRITER: &str = "\
 fn main[args, fs, log]():
   path = args.list().get(0) ?: \"/dev/stdout\"
   w <= fs.writeText(path, \"written\")
-  if w is IoError: _ <= log.err(\"write failed: \" + w.message)
+  if w is IoError: log.error(\"write failed: \" + w.message)
 ";
 
 /// This process's own folder. nextest runs each test in a process of its

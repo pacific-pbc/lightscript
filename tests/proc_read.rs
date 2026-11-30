@@ -192,39 +192,39 @@ fn main[proc, log, clock]() -> int in 0..255:
   me = proc.selfPid()
   all <= proc.list()
   if all is IoError:
-    _ <= log.out(\"list=\" + shown(all))
+    log(\"list=\" + shown(all))
     return 1
   let mine = \"none\"
   let seen_init = false
   for p in all:
     if p.pid == me: now mine = f'${p.parent} ${p.state} ${p.name}'
     if p.pid == 1: now seen_init = true
-  _ <= log.out(\"self=\" + mine)
-  _ <= log.out(f'count=${all.length()}')
-  _ <= log.out(f'init=${seen_init}')
+  log(\"self=\" + mine)
+  log(f'count=${all.length()}')
+  log(f'init=${seen_init}')
   child <= proc.start(\"/bin/sleep\", args: [\"30\"])
   if child is IoError: return 2
   await clock.sleepMs(300)
   one <= proc.info(child.pid)
   if one is IoError:
-    _ <= log.out(\"info=\" + shown(one))
+    log(\"info=\" + shown(one))
   else:
     age = clock.nowMs().mul(1000000, saturate).sub(one.startNs, saturate)
-    _ <= log.out(f'info=${one.parent == me} ${one.state} ${one.name}')
-    _ <= log.out(f'young=${age >= -2000000000 and age < 10000000000}')
-    _ <= log.out(f'cpu=${one.cpuNs is int} rss=${one.residentBytes is int} uid=${one.uid}')
+    log(f'info=${one.parent == me} ${one.state} ${one.name}')
+    log(f'young=${age >= -2000000000 and age < 10000000000}')
+    log(f'cpu=${one.cpuNs is int} rss=${one.residentBytes is int} uid=${one.uid}')
   kids <= proc.children(me)
   if kids is IoError:
-    _ <= log.out(\"children=\" + shown(kids))
+    log(\"children=\" + shown(kids))
   else:
     let found = false
     for k in kids:
       if k.pid == child.pid: now found = true
-    _ <= log.out(f'children=${found} ${kids.length()}')
+    log(f'children=${found} ${kids.length()}')
   gone <= proc.info(2147483000)
-  _ <= log.out(\"missing=\" + (if gone is IoError: shown(gone) else: \"found\"))
+  log(\"missing=\" + (if gone is IoError: shown(gone) else: \"found\"))
   zero <= proc.info(0)
-  _ <= log.out(\"zero=\" + (if zero is IoError: shown(zero) else: f'found ${zero.pid}'))
+  log(\"zero=\" + (if zero is IoError: shown(zero) else: f'found ${zero.pid}'))
   let checked = 0
   let moved = 0
   for p in all:
@@ -235,7 +235,7 @@ fn main[proc, log, clock]() -> int in 0..255:
       if again.startNs != p.startNs or again.pid != p.pid: now moved = moved.add(1, saturate)
     elif again is not NotFoundError:
       now moved = moved.add(1, saturate)
-  _ <= log.out(f'stable=${moved} ${checked > 2}')
+  log(f'stable=${moved} ${checked > 2}')
   now child.kill(force: true)
   _ <= child.wait()
   0
@@ -297,26 +297,26 @@ fn look[proc.read, log](name: str, me: int) -> null | IoError:
     if p.pid == me: now mine = true
     if p.pid == 1: now init = true
     if p.user != name: now others = others.add(1, saturate)
-  _ <= log.out(f'self=${mine}')
-  _ <= log.out(f'init=${init}')
-  _ <= log.out(f'others=${others}')
+  log(f'self=${mine}')
+  log(f'init=${init}')
+  log(f'others=${others}')
   one <= proc.info(1)
-  _ <= log.out(\"info1=\" + (if one is IoError: shown(one) else: \"found\"))
+  log(\"info1=\" + (if one is IoError: shown(one) else: \"found\"))
   own <= proc.info(me)
-  _ <= log.out(\"own=\" + (if own is IoError: shown(own) else: \"found\"))
+  log(\"own=\" + (if own is IoError: shown(own) else: \"found\"))
   null
 
 fn starter[proc, log]() -> null | IoError:
   all <= proc.list()
-  _ <= log.out(\"only=\" + (if all is IoError: shown(all) else: \"listed\"))
+  log(\"only=\" + (if all is IoError: shown(all) else: \"listed\"))
   null
 
 fn main[proc, env, log]() -> int in 0..255:
   name = env.userName() ?: \"\"
-  _ <= log.out(\"user=\" + name)
+  log(\"user=\" + name)
   r <= look[proc.read.user(name), log](name, proc.selfPid())
   if r is IoError:
-    _ <= log.out(\"look=\" + shown(r))
+    log(\"look=\" + shown(r))
   s <= starter[proc.only(\"/bin/true\"), log]()
   if s is IoError: return 1
   0
@@ -375,11 +375,11 @@ fn kids[proc.read](me: int) -> str:
 
 fn look[proc.read, log](me: int) -> null | IoError:
   all <= proc.list()
-  _ <= log.out(\"listed=\" + (if all is IoError: shown(all) else: f'${all.length()}'))
+  log(\"listed=\" + (if all is IoError: shown(all) else: f'${all.length()}'))
   own <= proc.info(me)
-  _ <= log.out(\"own=\" + (if own is IoError: shown(own) else: \"found\"))
+  log(\"own=\" + (if own is IoError: shown(own) else: \"found\"))
   narrowed <= kids(me)
-  _ <= log.out(\"children=\" + narrowed)
+  log(\"children=\" + narrowed)
   null
 
 fn main[proc, log, args]():
@@ -387,11 +387,11 @@ fn main[proc, log, args]():
   me = proc.selfPid()
   started <= proc.start(\"/bin/sleep\", args: [\"30\"])
   if started is IoError:
-    _ <= log.out(\"start: \" + started.message)
+    log(\"start: \" + started.message)
     return
   child = started
   whole <= kids[proc.read](me)
-  _ <= log.out(\"whole=\" + whole)
+  log(\"whole=\" + whole)
   _ <= look[proc.read.user(name), log](me)
   now child.kill(force: true)
   _ <= child.wait()
@@ -536,11 +536,11 @@ const UNKNOWN: &str = "fn shown(e: IoError) -> str:
 
 fn look[proc.read, log](me: int) -> null | IoError:
   all <= proc.list()
-  _ <= log.out(\"list=\" + (if all is IoError: shown(all) else: f'${all.length()}'))
+  log(\"list=\" + (if all is IoError: shown(all) else: f'${all.length()}'))
   one <= proc.info(me)
-  _ <= log.out(\"info=\" + (if one is IoError: shown(one) else: \"found\"))
+  log(\"info=\" + (if one is IoError: shown(one) else: \"found\"))
   kids <= proc.children(me)
-  _ <= log.out(\"children=\" + (if kids is IoError: shown(kids) else: f'${kids.length()}'))
+  log(\"children=\" + (if kids is IoError: shown(kids) else: f'${kids.length()}'))
   null
 
 fn main[proc, log]():
@@ -579,19 +579,19 @@ fn viaTask[proc.read, task]() -> int:
 
 fn main[proc, env, log, task]():
   name = env.userName() ?: \"\"
-  _ <= log.out(\"user=\" + name)
+  log(\"user=\" + name)
   mine <= count[proc.read.user(name)]()
-  _ <= log.out(f'mine=${mine > 0}')
+  log(f'mine=${mine > 0}')
   same <= inner[proc.read.user(name)](name)
-  _ <= log.out(f'same=${same == mine}')
+  log(f'same=${same == mine}')
   both <= inner[proc.read.user(name)](\"lsc-no-such-user\")
-  _ <= log.out(f'both=${both}')
+  log(f'both=${both}')
   outer <= inner[proc.read.user(\"lsc-no-such-user\")](name)
-  _ <= log.out(f'outer=${outer}')
+  log(f'outer=${outer}')
   tasked <= viaTask[proc.read.user(name), task]()
-  _ <= log.out(f'tasked=${tasked > 0}')
+  log(f'tasked=${tasked > 0}')
   nobody <= viaTask[proc.read.user(\"lsc-no-such-user\"), task]()
-  _ <= log.out(f'nobody=${nobody}')
+  log(f'nobody=${nobody}')
 ";
 
 #[test]
@@ -660,7 +660,7 @@ fn node_refuses_the_process_table() {
         let source = format!(
             "fn main[proc, log]():
   r <= {call}
-  if r is IoError: _ <= log.out(r.message)
+  if r is IoError: log(r.message)
 "
         );
         std::fs::write(dir.join("main.lsc"), &source).unwrap();
@@ -680,7 +680,7 @@ fn node_refuses_the_process_table() {
 
 fn main[proc, fs, log]():
   text <= read(\"/dev/null\")
-  _ <= log.out(f'read=${text.length()}')
+  log(f'read=${text.length()}')
 ";
     std::fs::write(dir.join("main.lsc"), source).unwrap();
     let js = dir.join("main.mjs");
@@ -706,10 +706,10 @@ fn main[proc, fs, log]():
 /// this user always sees.
 const GRANTED: &str = "fn main[proc.read, log, args]() -> int in 0..255:
   all <= proc.list()
-  _ <= log.out(\"count=\" + (if all is IoError: \"error: \" + all.message else: f'${all.length()}'))
+  log(\"count=\" + (if all is IoError: \"error: \" + all.message else: f'${all.length()}'))
   pid = int.parse(args.list().get(0) ?: \"\") catch 1
   one <= proc.info(pid)
-  _ <= log.out(\"one=\" + (if one is SandboxError: \"sandbox\" elif one is IoError: one.message else: \"found\"))
+  log(\"one=\" + (if one is SandboxError: \"sandbox\" elif one is IoError: one.message else: \"found\"))
   0
 ";
 
@@ -744,9 +744,9 @@ fn a_launch_grant_narrows_mains_proc_read() {
 /// Part 5's program: whether `proc.list()` reads the table.
 const SANDBOXED: &str = "fn main[proc.read, log]():
   all <= proc.list()
-  if all is PermissionError: _ <= log.out(\"list=refused\")
-  elif all is IoError: _ <= log.out(\"list=error: \" + all.message)
-  else: _ <= log.out(\"list=read\")
+  if all is PermissionError: log(\"list=refused\")
+  elif all is IoError: log(\"list=error: \" + all.message)
+  else: log(\"list=read\")
 ";
 
 /// Part 5: under `lsc run --os-sandbox`, `proc.read` has no
@@ -798,23 +798,23 @@ fn main[proc, fs, net, log, args]():
   dir = args.list().get(0) ?: \"\"
   outside = args.list().get(1) ?: \"\"
   block <= peek[fs.read.under(dir), net](outside):
-    _ <= log.out(\"ran=true\")
-  _ <= log.out(\"block=\" + block)
+    log(\"ran=true\")
+  log(\"block=\" + block)
   blockWith <= peek[proc.read, fs.read.under(dir)](outside):
     pass
-  _ <= log.out(\"blockWith=\" + blockWith)
+  log(\"blockWith=\" + blockWith)
   absent <= count[fs.read.under(dir)](outside)
-  _ <= log.out(\"absent=\" + absent)
+  log(\"absent=\" + absent)
   present <= count[proc.read, fs.read.under(dir)](outside)
-  _ <= log.out(\"present=\" + present)
+  log(\"present=\" + present)
   narrowed <= count[proc.read.user(\"lsc-no-such-user\"), fs.read.under(dir)](outside)
-  _ <= log.out(\"narrowed=\" + narrowed)
+  log(\"narrowed=\" + narrowed)
   inside <= count[fs.read.under(dir)](dir + \"/inner.txt\")
-  _ <= log.out(\"inside=\" + inside)
+  log(\"inside=\" + inside)
   forwarded <= relay[proc.read, fs.read](dir, outside)
-  _ <= log.out(\"forwarded=\" + forwarded)
+  log(\"forwarded=\" + forwarded)
   forwardedAbsent <= relay[fs.read](dir, outside)
-  _ <= log.out(\"forwardedAbsent=\" + forwardedAbsent)
+  log(\"forwardedAbsent=\" + forwardedAbsent)
 ";
 
 /// Part 6: an optional `proc.read?` takes its own place among the values a
@@ -874,9 +874,9 @@ fn main[proc, fs, log, args]():
   dir = args.list().get(0) ?: \"\"
   outside = args.list().get(1) ?: \"\"
   whole <= viaBound[proc.read, fs.read.under(dir)](Table(), outside)
-  _ <= log.out(\"whole=\" + whole)
+  log(\"whole=\" + whole)
   nobody <= viaBound[proc.read.user(\"lsc-no-such-user\"), fs.read.under(dir)](Table(), dir + \"/inner.txt\")
-  _ <= log.out(\"nobody=\" + nobody)
+  log(\"nobody=\" + nobody)
 ";
 
 /// Part 7: a call through a generic bound passes `proc.read` and a
@@ -914,9 +914,9 @@ fn main[proc, log, args]():
   tid = int.parse(args.list().get(0) ?: \"\") catch 0
   leader = int.parse(args.list().get(1) ?: \"\") catch 0
   t <= proc.info(tid)
-  _ <= log.out(\"thread=\" + (if t is IoError: shown(t) else: f'found ${t.pid}'))
+  log(\"thread=\" + (if t is IoError: shown(t) else: f'found ${t.pid}'))
   l <= proc.info(leader)
-  _ <= log.out(\"leader=\" + (if l is IoError: shown(l) else: f'found ${l.pid}'))
+  log(\"leader=\" + (if l is IoError: shown(l) else: f'found ${l.pid}'))
 ";
 
 /// Part 7, again: on Linux /proc/<tid> opens for a thread that leads no
@@ -969,7 +969,7 @@ fn a_proc_read_call_counts_as_one_that_may_wait() {
 
 fn main[proc, log]():
   if got <= count():
-    _ <= log.out(\"listed\")
+    log(\"listed\")
 ",
         "waits and binds `got` only when the body reads `got`",
     );

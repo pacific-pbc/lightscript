@@ -132,9 +132,9 @@ fn caps_lists_camera() {
 fn the_macos_camera_flag_is_for_arm64_macos_alone() {
     let dir = scratch("c1-camera-flag");
     let path = dir.join("plain.lsc");
-    std::fs::write(&path, "fn main[log]():\n  _ <= log.out(\"plain\")\n").unwrap();
+    std::fs::write(&path, "fn main[log]():\n  log(\"plain\")\n").unwrap();
     let echo = dir.join("echo.lsc");
-    std::fs::write(&echo, "fn main[args, log]():\n  for a in args.list():\n    _ <= log.out(a)\n").unwrap();
+    std::fs::write(&echo, "fn main[args, log]():\n  for a in args.list():\n    log(a)\n").unwrap();
     let exe = dir.join("plain");
     let node = dir.join("plain.mjs");
     let flag = "--unstable-macos-camera";

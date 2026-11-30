@@ -6,7 +6,7 @@ pr: 15811
 
 # A function or closure that returns a task no longer waits for it as it returns, so `xs.map(x => task f(x))` starts every task at once
 
-From the CI speed lead's Nov 21 report: CI's 48 load reads, each
+From the maintainers' Nov 21 report: CI's 48 load reads, each
 `task candidateRead(...)` in a `map`, ran one after another, about 45 s.
 
 1. What changed. Every function that holds `task`, and every closure,

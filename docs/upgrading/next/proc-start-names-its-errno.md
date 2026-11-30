@@ -40,4 +40,4 @@ kind is unchanged.
 
 Not loud: ☑️ the message is text a program reads at run time, which no
 compile error can see, and the kind a program should match on is unchanged
-(the language team lead's ask, Nov 24).
+(the maintainers' ask, Nov 24).

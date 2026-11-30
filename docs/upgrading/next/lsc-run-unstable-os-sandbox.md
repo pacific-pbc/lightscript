@@ -9,7 +9,7 @@ pr: 2291
 1. What changed. `lsc run --unstable-os-sandbox prog.lsc` starts the
    native program under OS rules for the capabilities its `main` lists,
    the first slice of section 3 of
-   the capability-grants design (☑️ Oct 1).
+   the capability-grants design (Oct 1).
    On Linux, lsc applies a Landlock ruleset and a seccomp filter in the
    child before `exec`, and every program the child starts inherits them
    (runtime/sandbox.lsc's module comment lists the rules, and what they
@@ -50,7 +50,7 @@ pr: 2291
       launcher's open descriptors above stderr close at `exec`.
    A refused call is an `IoError` the program sees, EACCES, EPERM or
    EXDEV as the case may be, never a kill. On macOS lsc warns and runs
-   the program with the language's checks alone (☑️). On a
+   the program with the language's checks alone. On a
    Linux kernel without Landlock (before 5.13) or without seccomp, lsc
    warns, and the other of the two still applies.
 2. What they see. Nothing changes without the flag. With it, a program

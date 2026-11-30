@@ -292,7 +292,7 @@ fn main[{caps}]() -> null | IoError:
   (l, port) = got!
   let server = l
   now server.close()
-  _ <= log.out(f'listening ${{port.number > 0}}')
+  log(f'listening ${{port.number > 0}}')
   null
 "
     )
@@ -345,7 +345,7 @@ fn a_carried_packages_optional_capability_is_what_its_caller_passes() {
 
 fn main[{caps}]():
   r <= svc.start(svc.forUser(\"/nonexistent\", 1000), \"lsc.carried.test\", 1000)
-  if r is OtherIoError: _ <= log.out(r.message) else: _ <= log.out(\"other\")
+  if r is OtherIoError: log(r.message) else: log(\"other\")
 "
         )
     };
@@ -1233,7 +1233,7 @@ const LOAD_MAIN: &str = "import cache
 
 fn main[log, fs]():
   a <= cache.load(\"/\")
-  _ <= log.out(a)
+  log(a)
 ";
 
 fn cache_app(manifest: &str, main: &str) -> Vec<(String, String)> {
@@ -1296,7 +1296,7 @@ fn a_required_function_is_called_inside_a_check() {
 fn main[log, fs?]():
   if fs != null:
     a <= cache.direct(\"/\")
-    _ <= log.out(a)
+    log(a)
 ";
     let files = cache_app(&optional_manifest("log, fs?", Some("fs?")), main);
     let (out, _) = runs("optional-required-in-check", &files);
@@ -1309,7 +1309,7 @@ fn a_withheld_required_function_cannot_be_called() {
 
 fn main[log, fs]():
   a <= cache.direct(\"/\")
-  _ <= log.out(a)
+  log(a)
 ";
     let files = cache_app(&optional_manifest("log, fs", None), main);
     refuses(
@@ -1322,7 +1322,7 @@ fn main[log, fs]():
 
 fn main[log, fs]():
   a <= cache.make().keep()
-  _ <= log.out(a)
+  log(a)
 ";
     let files = cache_app(&optional_manifest("log, fs", None), main);
     refuses(
@@ -1336,7 +1336,7 @@ fn main[log, fs]():
 fn a_grant_never_exceeds_the_importers_declaration() {
     let files = cache_app(
         &optional_manifest("log", Some("fs?")),
-        "import cache\n\nfn main[log]():\n  _ <= log.out(cache.twice(2))\n",
+        "import cache\n\nfn main[log]():\n  log(cache.twice(2))\n",
     );
     refuses(
         "optional-grant-undeclared",
@@ -1347,7 +1347,7 @@ fn a_grant_never_exceeds_the_importers_declaration() {
 
 fn main[log, fs?]():
   a <= cache.load(\"/\")
-  _ <= log.out(a)
+  log(a)
 ";
     let files = cache_app(&optional_manifest("log, fs?", Some("fs")), main);
     refuses(
@@ -1395,7 +1395,7 @@ fn main[log, fs]():
   m <= cache.maybe(\"/\")
   c <= cache.closed()
   o <= cache.viaOwn()
-  _ <= log.out(f'${x} ${y} ${z} ${g} ${e} ${m} ${c} ${o}')
+  log(f'${x} ${y} ${z} ${g} ${e} ${m} ${c} ${o}')
 ";
     let (out, _) = runs("optional-interfaces", &cache_app(&optional_manifest("log, fs", None), main));
     assert_eq!(out, ["absent"; 8].join(" ") + "\n");
@@ -1410,7 +1410,7 @@ interface Keeper:
 fn main[log, fs]():
   k = cache.make() as Keeper
   r <= k.keep()
-  _ <= log.out(r)
+  log(r)
 ";
     refuses(
         "optional-interface-required",
@@ -1428,7 +1428,7 @@ fn viaKeeper<T fits Keeper>[fs](s: T) -> str:
 
 fn main[log, fs]():
   r <= viaKeeper(cache.make())
-  _ <= log.out(r)
+  log(r)
 ";
     refuses(
         "optional-bound-required",
@@ -1456,7 +1456,7 @@ import relay
 
 fn main[log, fs]():
   x <= relay.run(cache.make() as relay.Saver)
-  _ <= log.out(x)
+  log(x)
 ";
     let mut files = cache_app(manifest, main);
     files.push((
@@ -1493,8 +1493,8 @@ import util
 
 fn main[log, fs]():
   a <= cache.load(\"/\")
-  _ <= log.out(a)
-  _ <= log.out(util.go())
+  log(a)
+  log(util.go())
 ";
         let mut files = cache_app(&manifest, main);
         files.push((
@@ -1536,7 +1536,7 @@ struct Here:
 
 fn main[log, fs]():
   r <= wrap.hand(Here(n: 1) as wrap.Sink)
-  _ <= log.out(r)
+  log(r)
 ";
     for (name, grant, want) in [
         ("optional-forward-withheld", "", "absent\n"),
@@ -1575,9 +1575,9 @@ import util
 
 fn main[log, fs]():
   a <= cache.load(\"/\")
-  _ <= log.out(a)
+  log(a)
   u <= util.go()
-  _ <= log.out(u)
+  log(u)
 ";
     let util_manifest = |grant: &str| {
         format!(
@@ -1616,7 +1616,7 @@ fn lsc_fix_checks_with_the_withheld_set() {
 
 fn main[log, fs]():
   a <= cache.direct(\"/\")
-  _ <= log.out(a)
+  log(a)
 ";
     let files = cache_app(&optional_manifest("log, fs", None), main);
     let dir = workspace("optional-fix", &as_refs(&files));
@@ -1628,7 +1628,7 @@ fn main[log, fs]():
 
 #[test]
 fn optional_manifest_errors() {
-    let main = "import cache\n\nfn main[log]():\n  _ <= log.out(cache.twice(2))\n";
+    let main = "import cache\n\nfn main[log]():\n  log(cache.twice(2))\n";
     for (name, caps, message) in [
         ("optional-twice", "[fs?, fs]", "capability `fs` is listed twice"),
         (
@@ -1750,7 +1750,7 @@ fn main[log, fs]():
   y <= viaBound(b)
   z <= b.save()
   w <= mid.peek()
-  _ <= log.out(f'${x} ${y} ${z} ${w}')
+  log(f'${x} ${y} ${z} ${w}')
 ";
     for (name, declared) in [("optional-chain", "[fs?]"), ("optional-chain-required", "[fs]")] {
         let mut files = cache_app(manifest, main);
@@ -1877,9 +1877,9 @@ import util
 
 fn main[log, fs]():
   a <= cache.load(\"/\")
-  _ <= log.out(a)
+  log(a)
   u <= util.go()
-  _ <= log.out(u)
+  log(u)
 ";
     let mut files = cache_app(&manifest("", "pacific/app"), main);
     files.push((
@@ -1924,7 +1924,7 @@ fn a_required_capability_is_withheld_when_any_grant_conveys_nothing() {
 ";
     let mid_manifest = "Package(\n  name: \"pacific/mid\"\n  version: \"0.1.0\"\n  capabilities: [fs?]\n  deps: [Dep(name: \"cache\", path: \"../cache\", grant: [fs?])]\n)\n";
     let mid = "import cache\n\npub fn peek[fs?]() -> str:\n  if fs != null: return cache.twice(1).text()\n  \"mid-absent\"\n";
-    let main = "import cache\nimport mid\n\nfn main[log, fs]():\n  a <= cache.direct(\"/\")\n  _ <= log.out(a)\n  w <= mid.peek()\n  _ <= log.out(w)\n";
+    let main = "import cache\nimport mid\n\nfn main[log, fs]():\n  a <= cache.direct(\"/\")\n  log(a)\n  w <= mid.peek()\n  log(w)\n";
     let mut files = cache_app(manifest, main);
     files.retain(|(p, _)| p != "cache/package.lsc");
     files.push(("cache/package.lsc".into(), CACHE_MANIFEST.replace("[fs?]", "[fs]")));
@@ -1964,7 +1964,7 @@ fn withholding_reaches_its_fixed_point() {
     let c =
         "import b\n\npub fn here[fs?]() -> str:\n  if fs != null: return b.here().await\n  \"c-absent\"\n";
     let reader = "pub fn peek[fs.read?]() -> str:\n  if fs.read != null: return \"present\"\n  \"absent\"\n";
-    let main = "import b\nimport reader\n\nfn main[log, fs]():\n  x = b.make()\n  s <= x.save()\n  r <= reader.peek()\n  _ <= log.out(f'${s} ${r}')\n";
+    let main = "import b\nimport reader\n\nfn main[log, fs]():\n  x = b.make()\n  s <= x.save()\n  r <= reader.peek()\n  log(f'${s} ${r}')\n";
     let mut files = cache_app(manifest, main);
     files.push((
         "b/package.lsc".into(),
@@ -2071,7 +2071,7 @@ fn a_narrower_withheld_kind_does_not_name_the_wider_one() {
             ("app/package.lsc", manifest("app", "log, fs", &app_deps)),
             (
                 "app/main.lsc",
-                "import pp\nimport qq\n\nfn main[log, fs]():\n  a <= pp.peek()\n  b <= qq.one()\n  _ <= log.out(a + b)\n".into(),
+                "import pp\nimport qq\n\nfn main[log, fs]():\n  a <= pp.peek()\n  b <= qq.one()\n  log(a + b)\n".into(),
             ),
             ("pp/package.lsc", manifest("pp", "fs.read?", &dep("dd", ""))),
             (
@@ -2140,7 +2140,7 @@ fn a_page_build_warns_as_a_lone_build_does() {
 #[test]
 fn a_task_in_a_withheld_package_sees_none() {
     let worker = "pub fn check[fs?]() -> str:\n  if fs != null: return \"present\"\n  \"absent\"\n\npub fn run[fs?, task]() -> str:\n  got <= [1].map(i => task check())\n  got.get(0) ?: \"none\"\n";
-    let main = "import worker\n\nfn main[log, fs, task]():\n  r <= worker.run()\n  _ <= log.out(r)\n";
+    let main = "import worker\n\nfn main[log, fs, task]():\n  r <= worker.run()\n  log(r)\n";
     for (name, grant, want) in
         [("optional-task-withheld", "task", "absent\n"), ("optional-task-granted", "task, fs?", "present\n")]
     {
@@ -2176,7 +2176,7 @@ fn lsc_fix_weighs_a_bare_name_under_the_withheld_set() {
 fn main[log, fs]():
   w = Watch(n: 1)
   a <= cache.direct(\"/\")
-  _ <= log.out(a + w.n.text())
+  log(a + w.n.text())
 ";
     let mut files = cache_app(&optional_manifest("log, fs", None), main);
     files.push(("app/types.lsc".into(), "struct MyWatch:\n  n: int\n".into()));
@@ -2201,7 +2201,7 @@ fn main[log, fs]():
 fn a_grant_to_a_dependency_that_declares_it_is_a_use() {
     let capl_manifest =
         "Package(\n  name: \"repro/capl\"\n  version: \"0.1.0\"\n  capabilities: [proc?, log?]\n)\n";
-    let capl = "pub interface Runner:\n  fn run[proc](self) -> int\n\npub struct Shell impl Runner:\n  prog: str\n\n  fn run[proc](self) -> int:\n    out <= proc.output(self.prog, args: [], timeout_ms: 1000)\n    if out is IoError: return 1\n    0\n\npub fn hello[log]():\n  _ <= log.out(\"hello\")\n";
+    let capl = "pub interface Runner:\n  fn run[proc](self) -> int\n\npub struct Shell impl Runner:\n  prog: str\n\n  fn run[proc](self) -> int:\n    out <= proc.output(self.prog, args: [], timeout_ms: 1000)\n    if out is IoError: return 1\n    0\n\npub fn hello[log]():\n  log(\"hello\")\n";
     let main = "import capl\n\nfn main[log]() -> int in 0..255:\n  await capl.hello()\n  0\n";
     let manifest = |caps: &str, grant: &str| {
         format!(
@@ -2251,7 +2251,7 @@ fn a_grant_to_a_dependency_that_declares_it_is_a_use() {
     // nothing its code can use: not a use, so capapp's `proc` is still
     // unused.
     let logl_manifest = "Package(\n  name: \"repro/logl\"\n  version: \"0.1.0\"\n  capabilities: [log?]\n)\n";
-    let logl = "pub fn hello[log]():\n  _ <= log.out(\"hello\")\n";
+    let logl = "pub fn hello[log]():\n  log(\"hello\")\n";
     let over_main = "import logl\n\nfn main[log]() -> int in 0..255:\n  await logl.hello()\n  0\n";
     let over_manifest = "Package(\n  name: \"repro/capapp\"\n  version: \"0.1.0\"\n  capabilities: [log, proc]\n  deps: [Dep(name: \"logl\", path: \"../logl\", grant: [log, proc])]\n)\n";
     let over = [
@@ -2279,7 +2279,7 @@ fn a_grant_to_a_dependency_that_declares_it_is_a_use() {
 fn a_hold_kept_only_for_a_grant_to_a_declaring_dependency_is_unused() {
     let capl_manifest =
         "Package(\n  name: \"repro/capl\"\n  version: \"0.1.0\"\n  capabilities: [proc?, log?]\n)\n";
-    let capl = "pub interface Runner:\n  fn run[proc](self) -> int\n\npub struct Shell impl Runner:\n  prog: str\n\n  fn run[proc](self) -> int:\n    out <= proc.output(self.prog, args: [], timeout_ms: 1000)\n    if out is IoError: return 1\n    0\n\npub fn hello[log]():\n  _ <= log.out(\"hello\")\n";
+    let capl = "pub interface Runner:\n  fn run[proc](self) -> int\n\npub struct Shell impl Runner:\n  prog: str\n\n  fn run[proc](self) -> int:\n    out <= proc.output(self.prog, args: [], timeout_ms: 1000)\n    if out is IoError: return 1\n    0\n\npub fn hello[log]():\n  log(\"hello\")\n";
     let main = "import capl\n\nfn main[log]() -> int in 0..255:\n  await capl.hello()\n  0\n\nfn spare[proc]() -> int:\n  1\n";
     let manifest = "Package(\n  name: \"repro/capapp\"\n  version: \"0.1.0\"\n  capabilities: [log, proc]\n  deps: [Dep(name: \"capl\", path: \"../capl\", grant: [log, proc])]\n)\n";
     let files = [
@@ -2318,7 +2318,7 @@ fn a_hold_kept_only_for_a_grant_to_a_declaring_dependency_is_unused() {
 #[test]
 fn a_hold_for_a_grant_to_a_dependency_that_does_not_declare_it_stays() {
     let logl_manifest = "Package(\n  name: \"repro/logl\"\n  version: \"0.1.0\"\n  capabilities: [log?]\n)\n";
-    let logl = "pub fn hello[log]():\n  _ <= log.out(\"hello\")\n";
+    let logl = "pub fn hello[log]():\n  log(\"hello\")\n";
     let main = "import logl\n\nfn main[log]() -> int in 0..255:\n  await logl.hello()\n  0\n\nfn spare[proc]() -> int:\n  1\n";
     let manifest = "Package(\n  name: \"repro/capapp\"\n  version: \"0.1.0\"\n  capabilities: [log, proc]\n  deps: [Dep(name: \"logl\", path: \"../logl\", grant: [log, proc])]\n)\n";
     let files = [
@@ -2350,7 +2350,7 @@ fn a_hold_for_a_grant_to_a_dependency_that_does_not_declare_it_stays() {
     // `fs` granted to a dependency that declares `fs.read?`.
     let fsl_manifest =
         "Package(\n  name: \"repro/fsl\"\n  version: \"0.1.0\"\n  capabilities: [fs.read?, log?]\n)\n";
-    let fsl = "pub fn hello[log]():\n  _ <= log.out(\"hello\")\n\npub fn size[fs.read](path: str) -> int:\n  text <= fs.readTextStrict(path)\n  if text is IoError: return 0\n  text.length()\n";
+    let fsl = "pub fn hello[log]():\n  log(\"hello\")\n\npub fn size[fs.read](path: str) -> int:\n  text <= fs.readTextStrict(path)\n  if text is IoError: return 0\n  text.length()\n";
     let fs_main = "import fsl\n\nfn main[log]() -> int in 0..255:\n  await fsl.hello()\n  0\n\nfn spare[fs]() -> int:\n  1\n";
     let fs_manifest = "Package(\n  name: \"repro/capapp\"\n  version: \"0.1.0\"\n  capabilities: [log, fs]\n  deps: [Dep(name: \"fsl\", path: \"../fsl\", grant: [log, fs])]\n)\n";
     let fs_files = [
@@ -2397,7 +2397,7 @@ fn forwarding_files(app_grant: &str, push_body: &str, https: Option<&str>) -> Ve
         ),
         (
             "app/main.lsc".into(),
-            format!("import push\n\nfn main[{app_caps}]():\n  said <= push.ping()\n  _ <= log.out(said)\n"),
+            format!("import push\n\nfn main[{app_caps}]():\n  said <= push.ping()\n  log(said)\n"),
         ),
         (
             "push/package.lsc".into(),
@@ -2455,8 +2455,7 @@ pub fn ping[net?, task?]() -> str:
         }
         if path == "app/main.lsc" {
             *text =
-                "import push\n\nfn main[log, net, task]():\n  said <= push.direct()\n  _ <= log.out(said)\n"
-                    .into();
+                "import push\n\nfn main[log, net, task]():\n  said <= push.direct()\n  log(said)\n".into();
         }
     }
     refuses("forward-direct-outer", &calls_direct, "`pacific/push` does not hold it");
@@ -2497,12 +2496,12 @@ fn an_undeclared_optional_capability_reads_null_in_the_root_package() {
     for (name, main, want) in [
         (
             "undeclared-optional-called",
-            "import helpers\n\nfn main[log]():\n  _ <= log.out(helpers.probe())\n",
+            "import helpers\n\nfn main[log]():\n  log(helpers.probe())\n",
             "absent\n",
         ),
         (
             "undeclared-optional-uncalled",
-            "import helpers\n\nfn main[log]():\n  _ <= log.out(helpers.other())\n",
+            "import helpers\n\nfn main[log]():\n  log(helpers.other())\n",
             "other\n",
         ),
     ] {
@@ -2534,7 +2533,7 @@ fn an_undeclared_optional_capability_is_withheld_from_a_dependency() {
         ),
         (
             "app/main.lsc".into(),
-            "import cache\n\nfn main[log, env]():\n  _ <= log.out(cache.probe())\n".into(),
+            "import cache\n\nfn main[log, env]():\n  log(cache.probe())\n".into(),
         ),
         (
             "cache/package.lsc".into(),
@@ -2553,7 +2552,7 @@ fn an_undeclared_required_capability_is_still_an_error() {
         "undeclared-required",
         &[
             ("app/package.lsc", LOG_ONLY),
-            ("app/main.lsc", "import helpers\n\nfn main[log]():\n  _ <= log.out(\"x\")\n"),
+            ("app/main.lsc", "import helpers\n\nfn main[log]():\n  log(\"x\")\n"),
             ("app/helpers/helpers.lsc", "pub fn need[env]() -> str: \"need\"\n"),
         ],
     );
@@ -2575,7 +2574,7 @@ fn an_optional_use_a_declared_kind_overlaps_is_still_an_error() {
         "undeclared-optional-partial-kind",
         &[
             ("app/package.lsc", manifest),
-            ("app/main.lsc", "import helpers\n\nfn main[log, fs.read]():\n  _ <= log.out(helpers.probe())\n"),
+            ("app/main.lsc", "import helpers\n\nfn main[log, fs.read]():\n  log(helpers.probe())\n"),
             ("app/helpers/helpers.lsc", helpers),
         ],
     );
@@ -2597,7 +2596,7 @@ fn a_grant_to_a_package_that_does_not_declare_it_warns() {
         ),
         (
             "app/main.lsc".into(),
-            "import cache\n\nfn main[log, env]():\n  _ <= log.out(cache.probe())\n".into(),
+            "import cache\n\nfn main[log, env]():\n  log(cache.probe())\n".into(),
         ),
         (
             "cache/package.lsc".into(),
@@ -2633,7 +2632,7 @@ fn a_library_and_lsc_fix_accept_an_undeclared_optional_use() {
     lock_dir(&dir, "store");
     let checked = lsc(&dir, &["check", "--lib", "store"]);
     assert!(checked.status.success(), "lsc check --lib: {}", stderr(&checked));
-    let main = "import helpers\n\nfn main[log]():\n  _ <= log.out(helpers.probe())\n";
+    let main = "import helpers\n\nfn main[log]():\n  log(helpers.probe())\n";
     let dir = workspace(
         "undeclared-optional-fix",
         &[

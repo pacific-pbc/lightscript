@@ -61,8 +61,8 @@ limited to the years 1970 to 2099 that reported errors as `IoError`, and ran
    name for a parse error), with `at` a byte offset into the text. Before
    S1-01 gave `ParseError` its fields the package had its own
    `TimeError(at, message)`; the November 2026 stdlib merge switched it,
-   before any release carried `TimeError`. The lead's ruling keeps it so
-   (docs/reference.md, "Built-in errors").
+   before any release carried `TimeError`. The maintainers' ruling keeps
+   it so (docs/reference.md, "Built-in errors").
 
 ## Parsing
 

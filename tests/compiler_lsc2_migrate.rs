@@ -27,7 +27,7 @@ const RECORD: &str = "lightscript.migrated";
 const LIST_NOTE: &str =
     "lsc migrate: this lsc makes none of these rules: lsc's last Rust release, lsc-89a37e35, makes them\n";
 
-const MAIN: &str = "fn main[log]():\n  _ <= log.out(\"hi\")\n";
+const MAIN: &str = "fn main[log]():\n  log(\"hi\")\n";
 
 const PACKAGE: &str = "Package(\n  name: \"me/lib\"\n  version: \"0.1.0\"\n)\n";
 
@@ -247,7 +247,8 @@ fn recorded_project(name: &str, files: &[(&str, &str)]) -> PathBuf {
 /// nothing.
 #[test]
 fn lsc2_fails_a_set_whose_functions_lsc_would_rename() {
-    let snake = "fn add_one(n: int in 0..10) -> int in 1..11:\n  n + 1\n\nfn main[log]():\n  _ <= log.out(add_one(1))\n";
+    let snake =
+        "fn add_one(n: int in 0..10) -> int in 1..11:\n  n + 1\n\nfn main[log]():\n  log(add_one(1))\n";
     let directory = recorded_project("snake-case", &[("main.lsc", snake)]);
     let reason = "lsc migrate renames snake_case functions, and this lsc does not yet: rename it as the warning says, or run `lsc migrate` with lsc's last Rust release, lsc-89a37e35";
     for (args, tail) in [
@@ -344,7 +345,7 @@ fn lsc2_checks_a_folders_test_files() {
     let program = recorded_project(
         "program-tests",
         &[
-            ("tool/main.lsc", "fn main[log]():\n  _ <= log.out(greeting())\n"),
+            ("tool/main.lsc", "fn main[log]():\n  log(greeting())\n"),
             ("tool/greeting.lsc", LIBRARY),
             ("tool/greeting.test.lsc", TOOL_TEST),
             ("tool/deps.lsc", "[Dep(name: \"util\", path: \"../util\")]\n"),
@@ -375,7 +376,7 @@ fn lsc2_checks_a_folders_test_files() {
     let broken = recorded_project(
         "test-files-broken",
         &[
-            ("tool/main.lsc", "fn main[log]():\n  _ <= log.out(greeting())\n"),
+            ("tool/main.lsc", "fn main[log]():\n  log(greeting())\n"),
             ("tool/greeting.lsc", LIBRARY),
             ("tool/greeting.test.lsc", BROKEN_TEST),
         ],
@@ -397,7 +398,7 @@ fn lsc2_fails_a_set_whose_test_files_import_an_old_header() {
     let header = recorded_project(
         "test-import-header",
         &[
-            ("tool/main.lsc", "fn main[log]():\n  _ <= log.out(greeting())\n"),
+            ("tool/main.lsc", "fn main[log]():\n  log(greeting())\n"),
             ("tool/greeting.lsc", LIBRARY),
             ("tool/greeting.test.lsc", TOOL_TEST),
             ("tool/deps.lsc", "[Dep(name: \"util\", path: \"../util\")]\n"),
@@ -455,7 +456,7 @@ fn lsc2_checks_test_files_of_a_library_and_of_several_sources() {
     let several = recorded_project(
         "several-sources-tests",
         &[
-            ("tool/main.lsc", "fn main[log]():\n  _ <= log.out(greeting() + extra())\n"),
+            ("tool/main.lsc", "fn main[log]():\n  log(greeting() + extra())\n"),
             ("tool/greeting.lsc", LIBRARY),
             ("tool/greeting.test.lsc", MIXED_TEST),
             ("more/extra.lsc", "pub fn extra() -> str:\n  \"!\"\n"),
@@ -486,7 +487,7 @@ fn lsc2_checks_a_set_of_a_folder_and_a_package_with_test_files() {
     let mixed = recorded_project(
         "mixed-package-tests",
         &[
-            ("tool/main.lsc", "fn main[log]():\n  _ <= log.out(greeting() + extra())\n"),
+            ("tool/main.lsc", "fn main[log]():\n  log(greeting() + extra())\n"),
             ("tool/extra.lsc", "pub fn extra() -> str:\n  \"!\"\n"),
             ("tool/extra.test.lsc", MIXED_TEST),
             ("lib/package.lsc", PACKAGE),
@@ -511,7 +512,7 @@ fn lsc2_checks_a_set_of_a_folder_and_a_package_with_test_files() {
 /// nothing.
 #[test]
 fn lsc2_records_nothing_where_a_set_does_not_check() {
-    let broken = "fn main[log]():\n  _ <= log.out(1 + \"a\")\n";
+    let broken = "fn main[log]():\n  log(1 + \"a\")\n";
     let directory = recorded_project("broken", &[("main.lsc", broken)]);
     let got = run_unchanged(&directory, &["migrate"]);
     assert_eq!(got.status, Some(1), "{got:?}");
@@ -529,7 +530,7 @@ fn lsc2_records_nothing_where_a_set_does_not_check() {
 /// warning, and records the project.
 #[test]
 fn lsc2_passes_a_program_of_modules_with_a_snake_case_function() {
-    let main = "import util\n\nfn add_one(n: int in 0..10) -> int in 1..11:\n  n + 1\n\nfn main[log]():\n  _ <= log.out(util.twice(add_one(1)))\n";
+    let main = "import util\n\nfn add_one(n: int in 0..10) -> int in 1..11:\n  n + 1\n\nfn main[log]():\n  log(util.twice(add_one(1)))\n";
     let util = "pub fn twice(n: int in 0..20) -> int in 0..40:\n  n * 2\n";
     let directory = scratch("modules-snake-lsc2");
     project(&directory, &[("main.lsc", main.into()), ("util/util.lsc", util.into())]);
@@ -545,7 +546,7 @@ fn lsc2_passes_a_program_of_modules_with_a_snake_case_function() {
 /// and records nothing.
 #[test]
 fn lsc2_fails_a_script_whose_header_lsc_would_respell() {
-    let script = "#!/usr/bin/env -S lsc run --memory 64mb\nfn main[log]():\n  _ <= log.out(\"hi\")\n";
+    let script = "#!/usr/bin/env -S lsc run --memory 64mb\nfn main[log]():\n  log(\"hi\")\n";
     let directory = recorded_project("old-header", &[("tool.lsc", script)]);
     let reason = "tool.lsc: its `#!` line spells a size `64mb`, which lsc migrate respells `64_mib` and this lsc does not yet: write `64_mib`, or run `lsc migrate` with lsc's last Rust release, lsc-89a37e35";
     for args in [&["migrate"][..], &["migrate", "--check"], &["migrate", "tool.lsc"]] {
@@ -572,8 +573,7 @@ fn lsc2_fails_a_script_whose_header_lsc_would_respell() {
 /// function, so lsc2 fails it as it fails any lone file.
 #[test]
 fn lsc2_fails_a_lone_file_that_it_links_itself() {
-    let snake =
-        "fn where_am_i() -> str:\n  callerLocation()\n\nfn main[log]():\n  _ <= log.out(where_am_i())\n";
+    let snake = "fn where_am_i() -> str:\n  callerLocation()\n\nfn main[log]():\n  log(where_am_i())\n";
     let directory = recorded_project("lone-linked", &[("main.lsc", snake)]);
     for args in [&["migrate"][..], &["migrate", "--check"]] {
         let got = run_unchanged(&directory, args);
@@ -797,7 +797,11 @@ fn pinned_project(name: &str, commit: &str) -> PathBuf {
     project(
         &directory,
         &[
-            ("main.lsc", "fn greet(who: str) -> str:\n  \"hi \" + who\n\nfn main[log]():\n  _ <= log.out(greet(\"a\"))\n".into()),
+            (
+                "main.lsc",
+                "fn greet(who: str) -> str:\n  \"hi \" + who\n\nfn main[log]():\n  log(greet(\"a\"))\n"
+                    .into(),
+            ),
             ("lightscript.pin", format!("commit = \"{commit}\"\nlsc_sha256 = \"commit-only\"\n")),
         ],
     );
@@ -935,17 +939,17 @@ fn did_not_migrate(got: &Printed, sources: &str) -> String {
 #[test]
 fn lsc2_check_names_the_fix_rule_for_an_error_it_repairs() {
     let head = "import lsc/json\n\nstruct R:\n  x: int\n\n";
-    let bang = format!("{head}fn main[log]():\n  r = R(x: 1)\n  x = json.encode<R>(r)!\n  _ <= log.out(x)\n");
+    let bang = format!("{head}fn main[log]():\n  r = R(x: 1)\n  x = json.encode<R>(r)!\n  log(x)\n");
     let dead = format!(
-        "{head}fn main[log]():\n  r = R(x: 1)\n  e = json.encode<R>(r)\n  if e is json.JsonError:\n    return\n  _ <= log.out(e)\n"
+        "{head}fn main[log]():\n  r = R(x: 1)\n  e = json.encode<R>(r)\n  if e is json.JsonError:\n    return\n  log(e)\n"
     );
     let compound = format!(
-        "{head}fn main[log]():\n  r = R(x: 1)\n  e = json.encode<R>(r)\n  if e is json.JsonError or e == \"\":\n    return\n  _ <= log.out(e)\n"
+        "{head}fn main[log]():\n  r = R(x: 1)\n  e = json.encode<R>(r)\n  if e is json.JsonError or e == \"\":\n    return\n  log(e)\n"
     );
     let with_else = format!(
-        "{head}fn main[log]():\n  r = R(x: 1)\n  e = json.encode<R>(r)\n  if e is json.JsonError:\n    return\n  else:\n    _ <= log.out(e)\n"
+        "{head}fn main[log]():\n  r = R(x: 1)\n  e = json.encode<R>(r)\n  if e is json.JsonError:\n    return\n  else:\n    log(e)\n"
     );
-    let other = "fn main[log]():\n  x: int = \"a\"\n  _ <= log.out(x)\n";
+    let other = "fn main[log]():\n  x: int = \"a\"\n  log(x)\n";
     let directory = scratch("fix-hint");
     project(
         &directory,

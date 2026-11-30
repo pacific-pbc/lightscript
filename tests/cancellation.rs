@@ -435,7 +435,7 @@ fn a_branch_that_ends_with_pass_checks() {
     let src = dir.join("main.lsc");
     std::fs::write(
         &src,
-        "fn fails[clock]() -> int | IoError:\n  await clock.sleepMs(1)\n  OtherIoError(message: \"boom\")\n\nfn pick[clock, task](flag: bool) -> int | IoError:\n  tasks.all:\n    if flag:\n      task fails()!\n      pass\n    else:\n      task fails()\n  0\n\nfn main[clock, task, log]():\n  r <= pick(true)\n  if r is IoError: _ <= log.out(r.message)\n",
+        "fn fails[clock]() -> int | IoError:\n  await clock.sleepMs(1)\n  OtherIoError(message: \"boom\")\n\nfn pick[clock, task](flag: bool) -> int | IoError:\n  tasks.all:\n    if flag:\n      task fails()!\n      pass\n    else:\n      task fails()\n  0\n\nfn main[clock, task, log]():\n  r <= pick(true)\n  if r is IoError: log(r.message)\n",
     )
     .unwrap();
     let out = lsc(&["run", src.to_str().unwrap()]);
@@ -451,7 +451,7 @@ fn a_function_named_within_keeps_its_calls() {
     let src = dir.join("main.lsc");
     std::fs::write(
         &src,
-        "fn within(ms: int in 0..100) -> int:\n  ms + 1\n\nfn main[log]():\n  _ <= log.out(f'${within(41)}')\n",
+        "fn within(ms: int in 0..100) -> int:\n  ms + 1\n\nfn main[log]():\n  log(f'${within(41)}')\n",
     )
     .unwrap();
     let out = lsc(&["run", src.to_str().unwrap()]);
@@ -462,7 +462,7 @@ fn a_function_named_within_keeps_its_calls() {
     );
     let out = lsc(&["fix", src.to_str().unwrap()]);
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(std::fs::read_to_string(&src).unwrap().contains("log.out(f'${myWithin(41)}')"));
+    assert!(std::fs::read_to_string(&src).unwrap().contains("log(f'${myWithin(41)}')"));
     let out = lsc(&["run", src.to_str().unwrap()]);
     assert_eq!(text(&out.stdout), "42\n", "{}", text(&out.stderr));
 }

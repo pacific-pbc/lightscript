@@ -670,7 +670,7 @@ mod on_x86_64_linux {
 
     /// Part 6's probe: `f`'s `x = s.names` borrows (nothing in its scope
     /// writes `names`), and the program prints the same either way.
-    const BORROW_PROBE: &str = "struct S:\n  names: List<str>\n  count: int\n\nfn f(mut s: S) -> int:\n  x = s.names\n  now s.count = x.length()\n  x.length().add(s.count, saturate)\n\nfn main[log]():\n  mut s = S(names: [\"a\", \"b\", \"c\"], count: 0)\n  _ <= log.out(f(mut s))\n  _ <= log.out(s.count)\n";
+    const BORROW_PROBE: &str = "struct S:\n  names: List<str>\n  count: int\n\nfn f(mut s: S) -> int:\n  x = s.names\n  now s.count = x.length()\n  x.length().add(s.count, saturate)\n\nfn main[log]():\n  mut s = S(names: [\"a\", \"b\", \"c\"], count: 0)\n  log(f(mut s))\n  log(s.count)\n";
 
     /// Part 6's positive control (as part 5's): in
     /// part 6's form of lsc2 (no cache), the probe builds to the same bytes
@@ -732,7 +732,7 @@ mod on_x86_64_linux {
     /// Part 6's element probe: `f`'s `e = s.items.get(i) ?: return 0`
     /// borrows (nothing in its scope writes `items`), and the program prints
     /// the same either way.
-    const ELEMENT_PROBE: &str = "struct E:\n  name: str\n  tags: List<str>\n\nstruct S:\n  items: List<E>\n\nfn f(s: S, i: int) -> int:\n  e = s.items.get(i) ?: return 0\n  e.tags.length().add(e.name.length(), saturate)\n\nfn main[log]():\n  s = S(items: [E(name: \"ab\", tags: [\"x\", \"y\"])])\n  _ <= log.out(f(s, 0))\n  _ <= log.out(f(s, 3))\n";
+    const ELEMENT_PROBE: &str = "struct E:\n  name: str\n  tags: List<str>\n\nstruct S:\n  items: List<E>\n\nfn f(s: S, i: int) -> int:\n  e = s.items.get(i) ?: return 0\n  e.tags.length().add(e.name.length(), saturate)\n\nfn main[log]():\n  s = S(items: [E(name: \"ab\", tags: [\"x\", \"y\"])])\n  log(f(s, 0))\n  log(f(s, 3))\n";
 
     /// Part 6's positive control for `LSC_BORROW_ELEMENTS`, as
     /// `borrow_fields_change_the_build` is for `LSC_BORROW_FIELDS`: the
@@ -812,8 +812,8 @@ fn pick(xs: List<int>, k: int in 0..1000, n: int) -> int:
 
 fn main[log]():
   xs = [5, 7, 11]
-  _ <= log.out(pick(xs, 1, 3))
-  _ <= log.out(pick(xs, 2, 3))
+  log(pick(xs, 1, 3))
+  log(pick(xs, 2, 3))
 ";
 
     /// Whether `output`'s stderr holds the line `line`.

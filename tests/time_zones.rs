@@ -329,13 +329,13 @@ fn zone_misuses_name_lsc_doc_time() {
     let doc = "the language reference on this error: `lsc doc time`";
     let cases: [(&str, &str, Option<&str>); 6] = [
         (
-            "import lsc/time\n\nfn main[log]():\n  c = time.Civil(ms: 0, zone: \"UTC\", offset_seconds: 0, abbreviation: \"UTC\", dst: false)\n  _ <= log.out(c.format(\"%H:%M %Z\"))\n",
+            "import lsc/time\n\nfn main[log]():\n  c = time.Civil(ms: 0, zone: \"UTC\", offset_seconds: 0, abbreviation: \"UTC\", dst: false)\n  log(c.format(\"%H:%M %Z\"))\n",
             "help: a pattern such as `%Y-%m-%d` goes to `strftime`: write `v.strftime(\"%Y-%m-%d\")`",
             Some(doc),
         ),
         (
-            "import lsc/time\n\nfn main[log]():\n  _ <= log.out(time.loadZone(\"UTC\").name)\n",
-            "main.lsc:4:20: error: module `lsc/time` has no item `loadZone`: check the name, or import another module",
+            "import lsc/time\n\nfn main[log]():\n  log(time.loadZone(\"UTC\").name)\n",
+            "main.lsc:4:11: error: module `lsc/time` has no item `loadZone`: check the name, or import another module",
             Some(doc),
         ),
         (
@@ -344,8 +344,8 @@ fn zone_misuses_name_lsc_doc_time() {
             Some(doc),
         ),
         (
-            "import lsc/time\n\nfn main[log]() -> null | ParseError:\n  c = time.civil(0, time.zone(\"UTC\")!)\n  _ <= log.out(c.offset().text())\n  null\n",
-            "main.lsc:5:17: error: unknown method `offset` for `lsc/time.Civil`",
+            "import lsc/time\n\nfn main[log]() -> null | ParseError:\n  c = time.civil(0, time.zone(\"UTC\")!)\n  log(c.offset().text())\n  null\n",
+            "main.lsc:5:8: error: unknown method `offset` for `lsc/time.Civil`",
             Some(doc),
         ),
         (

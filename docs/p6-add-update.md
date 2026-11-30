@@ -1,7 +1,7 @@
 # P6: `lsc pkg add`, `lsc pkg update`, and the release's publish time
 
 P6 builds on the design "LightScript: packages, the lock file and the registry".
-The build calls, each ☑️ with an independent review, are in
+The build calls, each with an independent review, are in
 that design's sections on `lsc pkg add`, `lsc pkg update` and the release's publish time.
 P6 builds on the log of [P3a](p3-log.md), the yanks and blocks of
 [P3b](p3b-owners.md), the URL client of [P3c](p3c-serving.md) and the

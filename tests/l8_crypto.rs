@@ -2603,20 +2603,20 @@ fn chacha20_poly1305_agrees_with_openssl_at_every_length() {
 #[test]
 fn the_hidden_module_checks_with_no_warning() {
     let source = "fn main[log]():\n  k = Bytes.withCapacity(32)\n  shared = crypto.x25519(k, \
-                  k)\n  if shared is crypto.CryptoError: _ <= log.out(shared.message)\n  public = \
+                  k)\n  if shared is crypto.CryptoError: log(shared.message)\n  public = \
                   crypto.x25519PublicKey(k)\n  sealed = crypto.chacha20Poly1305Seal(k, k, k, k)\n  opened = \
-                  crypto.chacha20Poly1305Open(k, k, k, k)\n  _ <= log.out((public is crypto.CryptoError).text())\n  \
-                  _ <= log.out((sealed is crypto.CryptoError).text())\n  _ <= log.out((opened is \
-                  crypto.CryptoError).text())\n  gcm = crypto.aes128GcmSeal(k, k, k, k)\n  _ <= log.out((gcm is \
-                  crypto.CryptoError).text())\n  plain = crypto.aes128GcmOpen(k, k, k, k)\n  _ <= log.out((plain is \
-                  crypto.CryptoError).text())\n  signed = crypto.p256SignDer(k, k)\n  _ <= log.out((signed is \
-                  crypto.CryptoError).text())\n  _ <= log.out(crypto.p256VerifyDer(k, k, k).text())\n  key = \
-                  crypto.p256PrivateKeyFromJwk(\"{}\")\n  _ <= log.out((key is crypto.CryptoError).text())\n  \
-                  cbc = crypto.aes256CbcEncrypt(k, k, k)\n  _ <= log.out((cbc is crypto.CryptoError).text())\n  \
-                  back = crypto.aes128CbcDecrypt(k, k, k)\n  _ <= log.out((back is crypto.CryptoError).text())\n  \
-                  made = crypto.fernetEncrypt(\"k\", k, 0, k)\n  _ <= log.out((made is \
+                  crypto.chacha20Poly1305Open(k, k, k, k)\n  log((public is crypto.CryptoError).text())\n  \
+                  log((sealed is crypto.CryptoError).text())\n  log((opened is \
+                  crypto.CryptoError).text())\n  gcm = crypto.aes128GcmSeal(k, k, k, k)\n  log((gcm is \
+                  crypto.CryptoError).text())\n  plain = crypto.aes128GcmOpen(k, k, k, k)\n  log((plain is \
+                  crypto.CryptoError).text())\n  signed = crypto.p256SignDer(k, k)\n  log((signed is \
+                  crypto.CryptoError).text())\n  log(crypto.p256VerifyDer(k, k, k).text())\n  key = \
+                  crypto.p256PrivateKeyFromJwk(\"{}\")\n  log((key is crypto.CryptoError).text())\n  \
+                  cbc = crypto.aes256CbcEncrypt(k, k, k)\n  log((cbc is crypto.CryptoError).text())\n  \
+                  back = crypto.aes128CbcDecrypt(k, k, k)\n  log((back is crypto.CryptoError).text())\n  \
+                  made = crypto.fernetEncrypt(\"k\", k, 0, k)\n  log((made is \
                   crypto.CryptoError).text())\n  fresh = crypto.fernetDecryptWithin(\"k\", \"t\", 60, \
-                  0)\n  _ <= log.out((fresh is crypto.CryptoError).text())\n";
+                  0)\n  log((fresh is crypto.CryptoError).text())\n";
     let file = scratch("warnings").join("main.lsc");
     std::fs::write(&file, source).unwrap();
     let out = Command::new(lsc_test_compiler::path()).args(["check"]).arg(&file).output().unwrap();
@@ -2644,22 +2644,22 @@ fn refused(name: &str, source: &str) -> String {
 fn the_checker_refuses_the_engines_and_unknown_members() {
     for (i, (source, wanted)) in [
         (
-            "fn main[log]():\n  k = Bytes.withCapacity(32)\n  _ <= log.out(crypto.engineX25519(k, k) is null)\n",
+            "fn main[log]():\n  k = Bytes.withCapacity(32)\n  log(crypto.engineX25519(k, k) is null)\n",
             "`crypto.engineX25519` is not defined: `crypto` has `x25519`",
         ),
         // The engine behind `crypto.p256Ecdh` (op 5), which takes a
         // private key and an unchecked point, and its verifier, as a user
         // would call them.
         (
-            "fn main[log]():\n  k = Bytes.withCapacity(32)\n  _ <= log.out(crypto.engineP256(5, k, k) is null)\n",
+            "fn main[log]():\n  k = Bytes.withCapacity(32)\n  log(crypto.engineP256(5, k, k) is null)\n",
             "`crypto.engineP256` is not defined",
         ),
         (
-            "fn main[log]():\n  k = Bytes.withCapacity(32)\n  _ <= log.out(crypto.engineP256Verify(k, k, k).text())\n",
+            "fn main[log]():\n  k = Bytes.withCapacity(32)\n  log(crypto.engineP256Verify(k, k, k).text())\n",
             "`crypto.engineP256Verify` is not defined",
         ),
         (
-            "fn main[log]():\n  k = Bytes.withCapacity(32)\n  _ <= log.out(crypto.sha256(k).hex())\n",
+            "fn main[log]():\n  k = Bytes.withCapacity(32)\n  log(crypto.sha256(k).hex())\n",
             "`crypto.sha256` is not defined: `crypto` has `x25519`",
         ),
     ]
@@ -2678,8 +2678,7 @@ fn the_checker_refuses_the_engines_and_unknown_members() {
 #[ignore = "lsc2 gap"]
 fn an_aes_method_on_bytes_points_at_the_namespace() {
     for method in ["aes", "aesGcm", "encrypt"] {
-        let source =
-            format!("fn main[log]():\n  b = Bytes.withCapacity(16)\n  _ <= log.out(b.{method}().hex())\n");
+        let source = format!("fn main[log]():\n  b = Bytes.withCapacity(16)\n  log(b.{method}().hex())\n");
         let error = refused(&format!("aes-{method}"), &source);
         assert!(error.contains("crypto.aes128GcmSeal"), "{method}: {error}");
     }
@@ -2854,8 +2853,8 @@ fn sealed(n: int) -> str:
   out
 
 fn main[log]():
-  _ <= log.out(sealed(2147483632))
-  _ <= log.out(sealed(2147483631))
+  log(sealed(2147483632))
+  log(sealed(2147483631))
 "#;
     let want = "crypto.chacha20Poly1305Seal: the plaintext is longer than 2^31 - 17 bytes, so the sealed result would not fit a Bytes
 crypto.aes128GcmSeal: the plaintext is longer than 2^31 - 17 bytes, so the sealed result would not fit a Bytes

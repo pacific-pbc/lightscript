@@ -44,7 +44,9 @@ against their ports in `ports/c`,
 
 1. It needs clang 19 or later (for lsc on x86-64), cargo and go on
    `PATH`. From the repository root, after `cargo build --release`, run the
-   harness with these flags; its own README has the command.
+   harness with these flags (`lsc run <harness folder> -- [flags]`, where
+   `<harness folder>` is bench/efficiency/compare in the private
+   repository that now holds the harness, outside the public copy).
 2. The flags:
    1. `--runs <n>`: rounds, 11 by default. Each round runs every variant
       of a program once, in an order that rotates each round.
@@ -133,7 +135,7 @@ against their ports in `ports/c`,
       each tree (`lsc build compiler/lsc2 -o <out>`, run from that tree), run
       the harness with `--lsc <main's lsc2> --lsc2
       <head's lsc2> --base-tree <main checkout> --recheck on --only spawn`
-      (its README has the whole command).
+      (the whole command is `lsc run <harness folder> --` followed by these flags, with `<harness folder>` as in item 1).
       Without the flag, both columns read this tree's `runtime/`, and a
       runtime change shows on neither side, or on both. The build phase
       writes the base tree and its commit to the tools file, and the

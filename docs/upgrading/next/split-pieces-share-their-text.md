@@ -66,5 +66,5 @@ is alone in its block costs nothing.
 
 Not loud: ☑️ the texts a program sees are the same, only how much memory
 a kept piece holds changes, which no compile error can see
-(the project lead's decision, Nov 13, accepts this trade, Go's,
+(the maintainers' decision, Nov 13, accepts this trade, Go's,
 with `compact()` and this entry).

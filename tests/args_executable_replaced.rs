@@ -40,9 +40,9 @@ fn fresh(name: &str) -> PathBuf {
 /// says its path again.
 const WAITER: &str = r#"
 fn main[args, stdio, log]() -> null | IoError:
-  _ <= log.out(f'before ${args.executable() ?: "none"}')
+  log(f'before ${args.executable() ?: "none"}')
   for line in stdio.input.reader().lines():
-    _ <= log.out(f'after ${line!} ${args.executable() ?: "none"}')
+    log(f'after ${line!} ${args.executable() ?: "none"}')
     return null
   null
 "#;

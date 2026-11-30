@@ -11,9 +11,8 @@ mod lsc_test_compiler;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// A prod program: `log.out`, then `log.outBytes`, then `log.out` again.
-const LOGS: &str =
-    "fn main[log]():\n  _ <= log.out(\"one\")\n  _ <= log.outBytes(\"two \".bytes())\n  _ <= log.out(3)\n";
+/// A prod program: `log`, then `log.outBytes`, then `log` again.
+const LOGS: &str = "fn main[log]():\n  log(\"one\")\n  _ <= log.outBytes(\"two \".bytes())\n  log(3)\n";
 
 fn workspace(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dev-prod").join(name);
@@ -79,13 +78,13 @@ fn a_prod_build_refuses_a_print_in_a_dependency() {
 fn the_log_help_in_a_module_names_the_declaration() {
     let dir = workspace("module-help");
     std::fs::create_dir_all(dir.join("app/util")).unwrap();
-    std::fs::write(dir.join("app/util/util.lsc"), "pub fn show(x: int):\n  _ <= log.out(x)\n").unwrap();
+    std::fs::write(dir.join("app/util/util.lsc"), "pub fn show(x: int):\n  log(x)\n").unwrap();
     std::fs::write(dir.join("app/main.lsc"), "import util\n\nfn main[log]():\n  util.show(1)\n").unwrap();
     let output = lsc(&dir, &["check", "app"]);
     assert!(!output.status.success());
     assert!(
         errors(&output).contains(
-            "error: `log.out` needs `log`; `util.show` does not hold it\n  \
+            "error: `log.info` needs `log`; `util.show` does not hold it\n  \
              help: list it in the declaration, as in `fn show[log](...)`; each caller of `show` then needs `log` too\n"
         ),
         "{}",
@@ -111,12 +110,12 @@ fn log_out_writes_standard_output_in_a_prod_build() {
         assert!(output.status.success(), "{args:?}: {}", text(&output.stderr));
         assert_eq!(text(&output.stdout), "one\ntwo 3\n", "{args:?}");
     }
-    std::fs::write(dir.join("bare.lsc"), "fn main():\n  _ <= log.out(\"x\")\n").unwrap();
+    std::fs::write(dir.join("bare.lsc"), "fn main():\n  log(\"x\")\n").unwrap();
     let refused = lsc(&dir, &["check", "bare.lsc"]);
     assert_eq!(
         text(&refused.stderr),
         "`lsc fix bare.lsc` repairs this error\n\
-         bare.lsc:2:11: error: `log.out` needs `log`; `main` does not hold it\n  \
+         bare.lsc:2:3: error: `log.info` needs `log`; `main` does not hold it\n  \
          help: list it in `main`'s declaration: `fn main[log]():`\n  \
          help: `lsc fix <file>` makes this edit\n\
          the language reference on this error: `lsc doc capabilities`; all topics: `lsc doc`\n"
@@ -126,13 +125,13 @@ fn log_out_writes_standard_output_in_a_prod_build() {
     // own cache line ("lsc run: cache miss") may come first.
     let ran = lsc(&dir, &["run", "bare.lsc"]);
     assert!(
-        text(&ran.stderr).contains("`lsc fix bare.lsc` repairs this error\nbare.lsc:2:11: error: "),
+        text(&ran.stderr).contains("`lsc fix bare.lsc` repairs this error\nbare.lsc:2:3: error: "),
         "{}",
         text(&ran.stderr)
     );
 }
 
-/// For a number, a bool or a String, `log.out(x)` writes what `print(x)`
+/// For a number, a bool or a String, `log(x)` writes what `print(x)`
 /// writes, so `lsc fix --prod` keeps what the program prints. L3.2: it is
 /// no longer `print`'s code, since it gives the write's error.
 #[test]
@@ -144,7 +143,7 @@ fn log_out_writes_what_print_writes() {
         )
     };
     std::fs::write(dir.join("print.lsc"), body("print")).unwrap();
-    std::fs::write(dir.join("log.lsc"), body("_ <= log.out")).unwrap();
+    std::fs::write(dir.join("log.lsc"), body("log")).unwrap();
     let printed = lsc(&dir, &["run", "--dev", "print.lsc"]);
     let logged = lsc(&dir, &["run", "log.lsc"]);
     assert!(printed.status.success() && logged.status.success(), "{}", text(&logged.stderr));

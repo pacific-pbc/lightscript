@@ -231,7 +231,7 @@ fn rootOf[args]() -> str:
 
 /// A failure the runtime gives no kind says its error number, words first,
 /// as `ioMessageKinds` spells it, and so takes that row's kind
-/// (the language lead's ruling, Nov 24): a folder renamed
+/// (the maintainers' ruling, Nov 24): a folder renamed
 /// into itself is EINVAL, "I/O failed: invalid argument (EINVAL)", kind
 /// `invalid`, on native and node alike (compiler/lsc2/io_errno_rows.test.lsc).
 #[test]
@@ -545,7 +545,7 @@ fn chmod_sets_the_mode_and_refuses_a_link() {
 /// when the name is a link: one swapped in after fs.chmod's check, or for
 /// a new directory from fs.makeDir or fs.makeTempDir. That must never
 /// fall back to fchmodat by name, which follows the link, even outside
-/// fs.under (a lead's read of the code). strace gives every
+/// fs.under (a maintainer's read of the code). strace gives every
 /// fchmodat2 call EOPNOTSUPP and logs fchmodat2 and fchmodat: each mode
 /// setter reports an error, no mode changes, and no fchmodat runs. None of
 /// the names is a link, so the error is EOPNOTSUPP's, not "is a symbolic

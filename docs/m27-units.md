@@ -4,7 +4,7 @@ Status, Nov 5 2026: built for integers in lsc and lsc2, on native and
 node. Units on floats come in a follow-up. The design is
 the units design, as it was gaveled, and the build's own choices are
 the units build design
-(☑️ tentative).
+(tentative).
 
 A count of bytes and a count of milliseconds are both `int`, so nothing
 stops a program from adding them, or from passing megabytes where

@@ -138,17 +138,17 @@ const SCRIPT: &str = "import lsc/url
 fn main[log]():
   u = url.parse(\"https://user@Example.COM:8443/a/../b c?q=1&q=2#top\")
   if u is ParseError:
-    _ <= log.out(u.message)
+    log(u.message)
     return
-  _ <= log.out(u.text())
-  _ <= log.out(u.host ?: \"\")
-  _ <= log.out((u.portOrDefault()?.number ?: 0).text())
+  log(u.text())
+  log(u.host ?: \"\")
+  log((u.portOrDefault()?.number ?: 0).text())
   for v in url.allValues(u.queryPairs(), \"q\"):
-    _ <= log.out(v)
-  _ <= log.out(url.encodeComponent(\"a b&c/d\"))
-  _ <= log.out(url.encodeForm([(\"name\", \"Ada Lovelace\"), (\"x\", \"1+1=2\")]))
+    log(v)
+  log(url.encodeComponent(\"a b&c/d\"))
+  log(url.encodeForm([(\"name\", \"Ada Lovelace\"), (\"x\", \"1+1=2\")]))
   bad = url.parse(\"example.com/x\")
-  if bad is ParseError: _ <= log.out(bad.at.text() + \": \" + bad.message)
+  if bad is ParseError: log(bad.at.text() + \": \" + bad.message)
 ";
 
 /// A prod script imports the embedded package by its name, with no

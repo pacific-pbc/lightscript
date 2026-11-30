@@ -58,26 +58,26 @@ fn main[fs.read, args, log]() -> null | IoError:
   for dir in args.list():
     entries <= fs.listInfo(dir)
     if entries is IoError:
-      _ <= log.out(dir + ": " + kindOf(entries) + ": " + entries.message)
+      log(dir + ": " + kindOf(entries) + ": " + entries.message)
       continue
     names <= fs.list(dir)
     if names is IoError: return names
     let differ = 0
     if entries.length() != names.length():
-      _ <= log.out(dir + ": " + entries.length().text() + " entries, " + names.length().text() + " names")
+      log(dir + ": " + entries.length().text() + " entries, " + names.length().text() + " names")
       now differ = differ + 1
     let i = 0
     for e in entries:
       if e.name != (names.get(i) ?: ""):
-        _ <= log.out(dir + ": entry " + i.text() + " is " + e.name)
+        log(dir + ": entry " + i.text() + " is " + e.name)
         now differ = differ + 1
       info <= fs.info(e.path)
       if info is IoError: return info
       if shown(e.info) != shown(info):
-        _ <= log.out(e.name + ": listInfo " + shown(e.info) + ", info " + shown(info))
+        log(e.name + ": listInfo " + shown(e.info) + ", info " + shown(info))
         now differ = differ + 1
       now i = i + 1
-    _ <= log.out(dir + ": " + entries.length().text() + " entries, " + differ.text() + " differ")
+    log(dir + ": " + entries.length().text() + " entries, " + differ.text() + " differ")
   null
 "#,
     kind_of!()

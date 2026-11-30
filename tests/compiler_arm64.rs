@@ -727,7 +727,7 @@ fn probe[log](page: int in 4096..65536):
   now data.push(1)
   file = elf.executableFor(machine, text, data, 0)
   if file is elf.ElfError:
-    _ <= log.out(f'${page}: ${file.message}')
+    log(f'${page}: ${file.message}')
     return
   layout = elf.layoutFor(machine, text.length(), data.length())
   // The first program header's p_align, at 64 + 48.
@@ -735,7 +735,7 @@ fn probe[log](page: int in 4096..65536):
   for at in [119, 118, 117, 116, 115, 114, 113, 112]:
     byte = file.get(at) ?: uint8(0)
     now align = align.mul(256, saturate).add(int(byte), saturate)
-  _ <= log.out(f'${page}: data at ${layout.data_offset}, p_align ${align}')
+  log(f'${page}: data at ${layout.data_offset}, p_align ${align}')
 
 fn main[log]():
   await probe(4096)

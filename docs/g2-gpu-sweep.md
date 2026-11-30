@@ -63,7 +63,7 @@ G3 adds `r <= buffer.upload(xs)`, which replaces an existing buffer's contents (
 
 ## G4: the decoder's bytes on the GPU
 
-G4 adds `GpuBuffer<uint8>`, held on the host as `Bytes` ([docs/g1-gpu.md](g1-gpu.md); the project lead, Oct 2 2026). The example now makes two changes:
+G4 adds `GpuBuffer<uint8>`, held on the host as `Bytes` ([docs/g1-gpu.md](g1-gpu.md); the maintainers, Oct 2 2026). The example now makes two changes:
 1. It uploads the eight views' RGB bytes as they come from `ffmpeg`, joined with `Bytes.append`. The kernels read three bytes per sample.
 2. It writes the colors into a `GpuBuffer<uint8>`, so `download` gives the output `Bytes` directly.
 
@@ -121,7 +121,7 @@ A live call delivers one frame every 33 ms, and the GPU sits idle between frames
 
 ## At camera rate, with BGRA views
 
-Since a later change, the example reads its views as BGRA, 4 bytes per pixel, as a camera capability would deliver them (the project lead). The same camera-rate run, 101 frames one every 33 ms with the warm-up left out (Oct 3 2026; load average 1.8 to 3.1):
+Since a later change, the example reads its views as BGRA, 4 bytes per pixel, as a camera capability would deliver them (the maintainers). The same camera-rate run, 101 frames one every 33 ms with the warm-up left out (Oct 3 2026; load average 1.8 to 3.1):
 
 | Measure | p50 | p95 | p99 | min to max |
 |---|---|---|---|---|

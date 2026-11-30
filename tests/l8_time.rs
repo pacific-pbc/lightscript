@@ -225,8 +225,8 @@ fn format_and_parse_match_javascript_date() {
     let source = format!(
         "import time\n\n\
          fn main[log]() -> null | ParseError:\n  \
-         for ms in [{ms_list}]:\n    _ <= log.out(time.formatMs(ms))\n  \
-         for text in [{text_list}]:\n    _ <= log.out(time.parseMs(text)!)\n  \
+         for ms in [{ms_list}]:\n    log(time.formatMs(ms))\n  \
+         for text in [{text_list}]:\n    log(time.parseMs(text)!)\n  \
          null\n"
     );
     let manifest = "Package(\n  name: \"lsc/time_differential\"\n  version: \"0.1.0\"\n  \
@@ -263,13 +263,13 @@ fn format_and_parse_match_javascript_date() {
 const SCRIPT: &str = "import lsc/time
 
 fn main[log]() -> null | ParseError:
-  _ <= log.out(time.formatMs(1762095845123))
+  log(time.formatMs(1762095845123))
   t = time.parse(\"2025-11-02T10:04:05.5-05:00\")!
-  _ <= log.out(t.ms)
-  _ <= log.out(time.Timestamp(...t, offset_minutes: 60).format(0))
-  _ <= log.out(time.formatNs(time.parseNs(\"2025-11-02T15:04:05.123456789Z\")!))
+  log(t.ms)
+  log(time.Timestamp(...t, offset_minutes: 60).format(0))
+  log(time.formatNs(time.parseNs(\"2025-11-02T15:04:05.123456789Z\")!))
   bad = time.parseMs(\"2025-02-29T00:00:00Z\")
-  if bad is ParseError: _ <= log.out(bad.at.text() + \": \" + bad.message)
+  if bad is ParseError: log(bad.at.text() + \": \" + bad.message)
   null
 ";
 
@@ -303,7 +303,7 @@ fn a_refused_timestamp_returned_from_main_names_the_fault() {
     std::fs::write(
         directory.join("main.lsc"),
         "import lsc/time\n\nfn main[log]() -> null | ParseError:\n  \
-         _ <= log.out(time.parseMs(\"2025-11-02T15:04:05\")!)\n  null\n",
+         log(time.parseMs(\"2025-11-02T15:04:05\")!)\n  null\n",
     )
     .unwrap();
     let want = "ParseError: expected `Z` or an offset such as `+01:00` or `-08:00`: RFC 3339 has no time without one\n  at: 19\n";
@@ -338,8 +338,8 @@ fn a_missing_item_of_lsc_time_lists_the_package_items() {
                  the language reference on this error: `lsc doc time`; all topics: `lsc doc`\n";
     let cases = [
         (
-            "import lsc/time\n\nfn main[clock, log]():\n  _ <= log.out(time.now())\n",
-            "main.lsc:4:20: error: module `lsc/time` has no item `now`: check the name, or import another module\n",
+            "import lsc/time\n\nfn main[clock, log]():\n  log(time.now())\n",
+            "main.lsc:4:11: error: module `lsc/time` has no item `now`: check the name, or import another module\n",
         ),
         (
             "import lsc/time\n\nfn f(r: int | time.ParseError) -> int: 0\n\nfn main(): pass\n",

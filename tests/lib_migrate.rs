@@ -150,11 +150,11 @@ fn steps() -> List<migrate.Step>:
 
 fn main[log]() -> null | migrate.MigrateError:
   mut record = migrate.Memory(marks: [])
-  _ <= log.out(migrate.run(mut record, steps(), "2026-11-05T10:00:00Z")!.text())
-  _ <= log.out(migrate.run(mut record, steps(), "2026-11-05T11:00:00Z")!.text())
+  log(migrate.run(mut record, steps(), "2026-11-05T10:00:00Z")!.text())
+  log(migrate.run(mut record, steps(), "2026-11-05T11:00:00Z")!.text())
   renamed = [migrate.Step(id: "0001-note", summary: "notes table", body: "CREATE TABLE notes(body TEXT)")]
   third = migrate.run(mut record, renamed, "2026-11-05T12:00:00Z")!
-  _ <= log.out(third.text())
+  log(third.text())
   null
 "#;
 

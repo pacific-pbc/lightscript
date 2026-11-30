@@ -333,8 +333,8 @@ fn shapes(name: &str) -> PathBuf {
 fn main[log]():
   xs = shapes.corners(3)
   if xs.length() == 0:
-    _ <= log.out(\"none\")
-  _ <= log.out(shapes.empty(xs))
+    log(\"none\")
+  log(shapes.empty(xs))
 ",
     )
     .unwrap();
@@ -432,7 +432,7 @@ fn list_and_exit_changed() {
 fn refusals() {
     let dir = scratch("refusals");
     // A program that does not check.
-    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  _ <= log.out(1 + \"a\")\n").unwrap();
+    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  log(1 + \"a\")\n").unwrap();
     let unchecked = rewrite(&dir, &["--check", "length-zero-to-is-empty", "main.lsc"]);
     assert_eq!(unchecked.status, Some(1));
     assert!(
@@ -578,7 +578,7 @@ fn refusals() {
   let out: List<int> = []
   for n in [1, 2]:
     now out = out.concat([k])
-  _ <= log.out(out.get(0) ?: 0)
+  log(out.get(0) ?: 0)
 ",
     )
     .unwrap();
@@ -608,7 +608,7 @@ fn refusals() {
   for n in [1, 2]:
     // Each.
     now out = out.concat([n])
-  _ <= log.out(out.length())
+  log(out.length())
 ",
     )
     .unwrap();

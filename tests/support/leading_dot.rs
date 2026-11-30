@@ -36,47 +36,47 @@ pub fn coded() -> Vec<(&'static str, String, &'static str)> {
         ),
         (
             "item-value-call",
-            "struct N:\n  v: int\n\n  fn take(self, x: int) -> int:\n    self.v.add(x, saturate)\n\nfn apply(body: () -> int) -> int:\n  x = .take(body())\n  1\n\nfn main[log]():\n  y = apply(): 2\n  _ <= log.out(y)\n".to_string(),
+            "struct N:\n  v: int\n\n  fn take(self, x: int) -> int:\n    self.v.add(x, saturate)\n\nfn apply(body: () -> int) -> int:\n  x = .take(body())\n  1\n\nfn main[log]():\n  y = apply(): 2\n  log(y)\n".to_string(),
             "a `.` item is a statement of its block, never a value",
         ),
         (
             "no-such-case",
-            "type Dependent = .destroy | .nullify\n\nfn main[log]():\n  d: Dependent = .destory\n  _ <= log.out(d.text())\n".to_string(),
+            "type Dependent = .destroy | .nullify\n\nfn main[log]():\n  d: Dependent = .destory\n  log(d.text())\n".to_string(),
             "`Dependent` has no case `.destory`",
         ),
         (
             "type-has-no-cases",
-            "type Effect = .read | .write\n\nfn main[log]():\n  x: int = .read\n  _ <= log.out(x)\n".to_string(),
+            "type Effect = .read | .write\n\nfn main[log]():\n  x: int = .read\n  log(x)\n".to_string(),
             "`.read` names a case, but `int` has no cases",
         ),
         (
             "no-type-with-cases",
-            "type Effect = .read | .write\n\nfn main[log]():\n  e = .read\n  _ <= log.out(e.text())\n".to_string(),
+            "type Effect = .read | .write\n\nfn main[log]():\n  e = .read\n  log(e.text())\n".to_string(),
             "`.read` names a case, but no type with cases is expected here",
         ),
         (
             "either-case",
-            "type Effect = .read | .write\n\ntype Access = .read | .admin\n\ntype Either = Effect | Access\n\nfn main[log]():\n  a: Either = .read\n  _ <= log.out(a == Effect.read)\n".to_string(),
+            "type Effect = .read | .write\n\ntype Access = .read | .admin\n\ntype Either = Effect | Access\n\nfn main[log]():\n  a: Either = .read\n  log(a == Effect.read)\n".to_string(),
             "`.read` is a case of `Access` and `Effect`, so it could be either",
         ),
         (
             "case-or-accessor",
-            "type Effect = .read | .write\n\nfn first<T>(a: T, b: T) -> T:\n  a\n\nfn main[log]():\n  e: Effect = .write\n  _ <= log.out(first(.read, e).text())\n".to_string(),
+            "type Effect = .read | .write\n\nfn first<T>(a: T, b: T) -> T:\n  a\n\nfn main[log]():\n  e: Effect = .write\n  log(first(.read, e).text())\n".to_string(),
             "`.read` could be a case or an accessor here, and nothing says which",
         ),
         (
             "accessor-arity",
-            "struct User:\n  age: int\n\nfn main[log]():\n  users = [User(age: 3), User(age: 1)]\n  _ <= log.out(users.sortedWith(.age).length())\n".to_string(),
+            "struct User:\n  age: int\n\nfn main[log]():\n  users = [User(age: 3), User(age: 1)]\n  log(users.sortedWith(.age).length())\n".to_string(),
             "`.age` is an accessor, a closure of one argument, but a closure of 2 is expected here",
         ),
         (
             "continued-case",
-            "type Effect = .read | .write\n\nfn main[log]():\n  xs: List<Effect> = [\n    .read\n    .write\n  ]\n  _ <= log.out(xs.length())\n".to_string(),
+            "type Effect = .read | .write\n\nfn main[log]():\n  xs: List<Effect> = [\n    .read\n    .write\n  ]\n  log(xs.length())\n".to_string(),
             "`.write` reads a field of `.read`: a case has no fields",
         ),
         (
             "case-field",
-            "type Effect = .read | .write\n\nfn main[log]():\n  xs: List<Effect> = [\n    Effect.read\n    .write\n  ]\n  _ <= log.out(xs.length())\n".to_string(),
+            "type Effect = .read | .write\n\nfn main[log]():\n  xs: List<Effect> = [\n    Effect.read\n    .write\n  ]\n  log(xs.length())\n".to_string(),
             "`.write` reads a field of the case before it: a case has no fields",
         ),
         (
@@ -107,12 +107,12 @@ pub fn uncoded() -> Vec<(&'static str, String, &'static str)> {
         ),
         (
             "qualified-case",
-            "type Effect = .read | .write\n\nfn main[log]():\n  _ <= log.out(Effect.reed.text())\n".to_string(),
+            "type Effect = .read | .write\n\nfn main[log]():\n  log(Effect.reed.text())\n".to_string(),
             "`Effect` has no case `.reed`",
         ),
         (
             "indented-paren",
-            "fn pair(n: int) -> (int, int):\n  x = n\n    (x, n)\n\nfn main[log]():\n  (a, b) = pair(1)\n  _ <= log.out(a.add(b, saturate))\n".to_string(),
+            "fn pair(n: int) -> (int, int):\n  x = n\n    (x, n)\n\nfn main[log]():\n  (a, b) = pair(1)\n  log(a.add(b, saturate))\n".to_string(),
             "unexpected indent",
         ),
     ]

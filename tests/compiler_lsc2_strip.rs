@@ -29,7 +29,7 @@ fn main[log, task]():
   let total = 0
   for s in squares:
     now total = total.add(s, saturate)
-  _ <= log.out(total)
+  log(total)
 ";
 
 /// A fresh directory for this test binary's files.

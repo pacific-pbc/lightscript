@@ -90,5 +90,5 @@ not UTF-8 no longer matches by its U+FFFD.
 Not loud: ☑️ a `== null` comparison takes the new member as it took the
 old ones, and gives what it gave, so no compile error needs to reach it;
 a name's bytes are not in the program's text (Nov 12, for an audit
-finding; the `is` tests became an error of their own after the project
-lead's Nov 13 call that a dropped value is a silent change).
+finding; the `is` tests became an error of their own after the
+maintainers' Nov 13 call that a dropped value is a silent change).

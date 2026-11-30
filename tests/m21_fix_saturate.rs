@@ -111,7 +111,7 @@ const MODES: &str = "help: name what happens on overflow: `";
 const RUNS_MODES: &str = "help: name what happens on overflow: `runs.add(1, wrap)`, `runs.add(1, saturate)`, or `runs.add(1, checked)`";
 
 /// The Overflow doc's own example: a count with no limit.
-const FOREVER: &str = "fn main[log]():\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  _ <= log.out(runs)\n";
+const FOREVER: &str = "fn main[log]():\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  log(runs)\n";
 
 #[test]
 fn a_plain_counter_gets_saturate_and_a_note_under_its_edit() {
@@ -162,7 +162,7 @@ fn a_plain_counter_gets_saturate_and_a_note_under_its_edit() {
 fn every_step_the_check_refuses_is_written_in_one_run() {
     // A typed `let`, an `int64`, a negative start, a step already written
     // with `saturate`, a step with no spaces, and one in a one-line `if`.
-    let main = "fn main[log]():\n  let seen = 0\n  let rounds: int = -5\n  let skipped: int64 = 0\n  let going = true\n  while going:\n    now seen = seen+1\n    now rounds = rounds.add(1, saturate)\n    now rounds = rounds + 1\n    if seen % 2 == 0: now skipped = skipped + 1\n    now going = seen < 4\n  _ <= log.out(seen)\n  _ <= log.out(rounds)\n  _ <= log.out(skipped)\n";
+    let main = "fn main[log]():\n  let seen = 0\n  let rounds: int = -5\n  let skipped: int64 = 0\n  let going = true\n  while going:\n    now seen = seen+1\n    now rounds = rounds.add(1, saturate)\n    now rounds = rounds + 1\n    if seen % 2 == 0: now skipped = skipped + 1\n    now going = seen < 4\n  log(seen)\n  log(rounds)\n  log(skipped)\n";
     let dir = workspace("steps", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
@@ -318,19 +318,19 @@ fn field() -> int:
   b.n
 
 fn main[log]():
-  _ <= log.out(decrement())
-  _ <= log.out(byTwo())
-  _ <= log.out(variable(1))
-  _ <= log.out(startFromInput())
-  _ <= log.out(stepFromInput())
-  _ <= log.out(reset())
-  _ <= log.out(narrow())
-  _ <= log.out(wide())
-  _ <= log.out(farStart())
-  _ <= log.out(siblingLet(true))
-  _ <= log.out(loopVariable())
-  _ <= log.out(closureParameter())
-  _ <= log.out(field())
+  log(decrement())
+  log(byTwo())
+  log(variable(1))
+  log(startFromInput())
+  log(stepFromInput())
+  log(reset())
+  log(narrow())
+  log(wide())
+  log(farStart())
+  log(siblingLet(true))
+  log(loopVariable())
+  log(closureParameter())
+  log(field())
 ";
 
 #[test]
@@ -403,7 +403,7 @@ fn a_program_that_compiles_is_not_changed() {
     // Counters the checker proves: in a `for` loop, the step of
     // `while i < 10:`, one under a guard; and one already written with
     // `saturate`.
-    let main = "fn main[log]():\n  let n = 0\n  for x in [1, 2, 3]:\n    now n = n + 1\n  let i = 0\n  while i < 10:\n    now i = i + 1\n  let m = 5\n  if m < 1000: now m = m + 1\n  let s = 0\n  let going = true\n  while going:\n    now s = s.add(1, saturate)\n    now going = s < 3\n  _ <= log.out(n)\n  _ <= log.out(i)\n  _ <= log.out(m)\n  _ <= log.out(s)\n";
+    let main = "fn main[log]():\n  let n = 0\n  for x in [1, 2, 3]:\n    now n = n + 1\n  let i = 0\n  while i < 10:\n    now i = i + 1\n  let m = 5\n  if m < 1000: now m = m + 1\n  let s = 0\n  let going = true\n  while going:\n    now s = s.add(1, saturate)\n    now going = s < 3\n  log(n)\n  log(i)\n  log(m)\n  log(s)\n";
     let dir = workspace("compiles", &[("main.lsc", main)]);
     let check = lsc(&dir, &["check", "main.lsc"]);
     assert!(check.status.success(), "{}", text(&check.stderr));
@@ -417,7 +417,7 @@ fn a_program_that_compiles_is_not_changed() {
 fn a_counter_in_a_function_with_another_error_is_written_and_counted() {
     // The check reaches the step before the other error: an error that
     // is not a proof stops the check of its function.
-    let main = "fn broken() -> int:\n  let n = 0\n  while true:\n    now n = n + 1\n    if n > 2: break\n  x: int = \"text\"\n  n\n\nfn main[log]():\n  _ <= log.out(broken())\n";
+    let main = "fn broken() -> int:\n  let n = 0\n  while true:\n    now n = n + 1\n    if n > 2: break\n  x: int = \"text\"\n  n\n\nfn main[log]():\n  log(broken())\n";
     let dir = workspace("set-aside", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert_eq!(fixed.status.code(), Some(1), "{}", text(&fixed.stderr));
@@ -436,7 +436,7 @@ fn each_file_of_a_package_gets_its_own_edits_and_notes() {
     // The fix joins a package's files into one program: each note goes
     // back to its file and its line there.
     let counts = "pub fn forever() -> int:\n  let ticks = 0\n  while true:\n    now ticks = ticks + 1\n    if ticks > 2: break\n  ticks\n";
-    let main = "import counts\n\nfn main[log]():\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  _ <= log.out(runs)\n  _ <= log.out(counts.forever())\n";
+    let main = "import counts\n\nfn main[log]():\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  log(runs)\n  log(counts.forever())\n";
     let dir = workspace("package", &[("main.lsc", main), ("counts/value.lsc", counts)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     let err = text(&fixed.stderr);
@@ -465,7 +465,7 @@ fn a_counter_the_loop_bounds_is_not_changed() {
     // The loop-counter proofs (1C, which landed first):
     // a `while` loop bounded by a length bounds the counters its body
     // raises, so the check proves `n + 1` and `lsc fix` writes nothing.
-    let main = "fn big(xs: List<int>) -> int:\n  let i = 0\n  let n = 0\n  while i < xs.length():\n    if xs[i] > 1: now n = n + 1\n    now i = i + 1\n  n\n\nfn main[log]():\n  _ <= log.out(big([1, 2, 3]))\n";
+    let main = "fn big(xs: List<int>) -> int:\n  let i = 0\n  let n = 0\n  while i < xs.length():\n    if xs[i] > 1: now n = n + 1\n    now i = i + 1\n  n\n\nfn main[log]():\n  log(big([1, 2, 3]))\n";
     let dir = workspace("bounded", &[("main.lsc", main)]);
     let check = lsc(&dir, &["check", "main.lsc"]);
     assert!(check.status.success(), "{}", text(&check.stderr));

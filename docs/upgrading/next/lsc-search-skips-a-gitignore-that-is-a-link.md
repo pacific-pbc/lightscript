@@ -39,5 +39,5 @@ can gain or lose listed and searched files; copy those rules into a
 regular file to preserve them.
 
 Not loud: ☑️ whether a `.gitignore` is a link is a fact of the tree at
-run time, which no compile error can see (the project lead's spec for
+run time, which no compile error can see (the maintainers' spec for
 that report, Nov 15).

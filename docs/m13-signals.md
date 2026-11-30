@@ -7,7 +7,7 @@ More generally, the design rule is that only SIGKILL should end a program
 abruptly; a program that holds this capability decides what a hangup or
 an interrupt means.
 
-Tentatively decided by the project lead, Sep 26 2026; it can be overruled
+Tentatively decided by the maintainers, Sep 26 2026; it can be overruled
 (sent to a Mac as a decision).
 
 ## The capability
@@ -90,7 +90,7 @@ Tentatively decided by the project lead, Sep 26 2026; it can be overruled
          sigtimedwait. There a `next` that doesn't wait finds a signal
          only once that thread has run, as before; a program that must
          see one sent just before asks with a short wait, such as
-         `signals.next(timeout_ms: 10)` (☑️ a reading of xnu's
+         `signals.next(timeout_ms: 10)` (a reading of xnu's
          bsd/kern/kern_sig.c, untested on a Mac).
 5. A program whose `main` does not hold `signals` keeps the actions it
    started with, the operating system's defaults unless its parent

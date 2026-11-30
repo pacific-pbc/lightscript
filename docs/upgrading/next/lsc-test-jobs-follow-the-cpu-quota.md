@@ -48,4 +48,4 @@ tests/compiler_lsc2_test.rs,
 Not loud: ☑️ `--jobs`'s default is a command-line default of `lsc test`,
 not anything a program's source says, so no compile error can catch it;
 the tests run as before, only how many at a time changes, and `--jobs`
-sets the old count back (the lsc2 lead's worker, Nov 12).
+sets the old count back (the maintainers, Nov 12).

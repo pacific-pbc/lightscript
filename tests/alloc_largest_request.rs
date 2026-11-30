@@ -43,17 +43,17 @@ const WITH_OPEN: &str = "  if capacity != 0:\n    if true:\n";
 const TRY: &str = "fn main[log]():
   for n in [-1, -8, -55, -56, -9223372036854775808]:
     warm = Bytes.tryWithCapacity(8)
-    _ <= log.out(n.text() + \" \" + (if warm is null: \"warm-null\" else: \"warm\"))
+    log(n.text() + \" \" + (if warm is null: \"warm-null\" else: \"warm\"))
     got = Bytes.tryWithCapacity(n)
-    _ <= log.out(n.text() + \" \" + (if got is null: \"null\" else: \"served\"))
+    log(n.text() + \" \" + (if got is null: \"null\" else: \"served\"))
 ";
 
 /// One infallible request near 2^64: it must stop the program, never
 /// print `served`.
 const WITH: &str = "fn main[log]():
-  _ <= log.out(\"started\")
+  log(\"started\")
   got = Bytes.withCapacity(-8)
-  _ <= log.out(\"served \" + got.length().text())
+  log(\"served \" + got.length().text())
 ";
 
 fn text(bytes: &[u8]) -> String {

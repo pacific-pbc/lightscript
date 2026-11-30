@@ -131,20 +131,20 @@ fn main[net, args, log]():
   to = port(given.get(1) ?: "")
   count = int.parse(given.get(2) ?: "0")
   if to is null or count is ParseError:
-    _ <= log.out("usage: host port count [allowed [allowed-host]]")
+    log("usage: host port count [allowed [allowed-host]]")
     return
   let data = "x".repeat(count).bytes()
   if count == 0: now data = "lsc.test:1|c".bytes()
   allowed_host = given.get(4) ?: host
   sent <= sendWithin[net](host, to, data, allowed_host, port(given.get(3) ?: ""))
   if sent is SandboxError:
-    _ <= log.out("sandbox")
+    log("sandbox")
   elif sent is InvalidError:
-    _ <= log.out("invalid: " + sent.message)
+    log("invalid: " + sent.message)
   elif sent is IoError:
-    _ <= log.out(sent.message)
+    log(sent.message)
   else:
-    _ <= log.out("sent")
+    log("sent")
 "#;
 
 fn send(dir: &Path) -> PathBuf {
@@ -270,7 +270,7 @@ fn port_zero_is_refused() {
 
     std::fs::write(
         dir.join("zero.lsc"),
-        "fn main[net, log]():\n  sent <= net.sendUdp(\"127.0.0.1\", Port(0), \"a:1|c\".bytes())\n  if sent is IoError: _ <= log.out(sent.message)\n",
+        "fn main[net, log]():\n  sent <= net.sendUdp(\"127.0.0.1\", Port(0), \"a:1|c\".bytes())\n  if sent is IoError: log(sent.message)\n",
     )
     .unwrap();
     let out = lsc(&dir, &["check", "zero.lsc"]);
@@ -294,7 +294,7 @@ fn an_empty_payload_sends_an_empty_datagram() {
 #[test]
 fn it_needs_net_and_no_page_has_it() {
     let dir = fresh("checker");
-    let call = "  sent <= net.sendUdp(\"127.0.0.1\", Port(8125), \"a:1|c\".bytes())\n  if sent is IoError: _ <= log.out(sent.message)\n";
+    let call = "  sent <= net.sendUdp(\"127.0.0.1\", Port(8125), \"a:1|c\".bytes())\n  if sent is IoError: log(sent.message)\n";
     std::fs::write(dir.join("main.lsc"), format!("fn main[log]():\n{call}")).unwrap();
     let out = lsc(&dir, &["check", "main.lsc"]);
     assert!(!out.status.success(), "the check passed");
@@ -347,7 +347,7 @@ fn a_payload_past_one_datagram_fails_and_sends_nothing() {
 fn a_literal_payload_past_one_datagram_does_not_compile() {
     let dir = fresh("literal");
     let source = format!(
-        "fn main[net, log]():\n  sent <= net.sendUdp(\"127.0.0.1\", Port(8125), \"{}\".bytes())\n  if sent is IoError: _ <= log.out(sent.message)\n",
+        "fn main[net, log]():\n  sent <= net.sendUdp(\"127.0.0.1\", Port(8125), \"{}\".bytes())\n  if sent is IoError: log(sent.message)\n",
         "x".repeat(65508)
     );
     std::fs::write(dir.join("main.lsc"), source).unwrap();
@@ -361,7 +361,7 @@ fn a_literal_payload_past_one_datagram_does_not_compile() {
 
     // One byte less compiles.
     let source = format!(
-        "fn main[net, log]():\n  sent <= net.sendUdp(\"127.0.0.1\", Port(8125), \"{}\".bytes())\n  if sent is IoError: _ <= log.out(sent.message)\n",
+        "fn main[net, log]():\n  sent <= net.sendUdp(\"127.0.0.1\", Port(8125), \"{}\".bytes())\n  if sent is IoError: log(sent.message)\n",
         "x".repeat(65507)
     );
     std::fs::write(dir.join("main.lsc"), source).unwrap();

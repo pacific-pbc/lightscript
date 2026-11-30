@@ -43,7 +43,7 @@ fn fresh(name: &str) -> PathBuf {
 
 /// A program that calls `print`, and one that does not.
 const PRINTS: &str = "fn main():\n  print(\"hi\")\n";
-const QUIET: &str = "fn main[log]():\n  _ <= log.out(\"hi\")\n";
+const QUIET: &str = "fn main[log]():\n  log(\"hi\")\n";
 
 /// The own form and `lsc build` agree, without `--dev` and with it: both
 /// refuse `print` the same way without it and write nothing; both build
@@ -118,7 +118,7 @@ fn the_own_form_is_a_prod_build_unless_dev_as_lsc_build_is() {
 /// (compiler/lsc2/typer_receivers.lsc, `placeReceiver`; the source is
 /// tests/compiler_lsc2_n9.rs's `FAMILY_NARROWED_GROW`): a changing method
 /// on a field of a binding narrowed from a union holding an error family.
-const STANDS_ASIDE: &str = "error interface Failure:\n  message: str\n\nerror struct Missing impl Failure:\n  message: str\n\nstruct In:\n  mut name: str\n\n  fn grow(mut self):\n    now self.name = self.name + \"+\"\n\nstruct H2:\n  mut inner: In\n  label: str\n\nfn makeH2(ok: bool) -> H2 | Failure:\n  if ok: return H2(inner: In(name: \"w1\" + \"w2\"), label: \"h\")\n  Missing(message: \"no\")\n\nfn main[log]():\n  x = makeH2(true)\n  if x is Failure: return\n  now x.inner.grow()\n  _ <= log.out(x.inner.name)\n";
+const STANDS_ASIDE: &str = "error interface Failure:\n  message: str\n\nerror struct Missing impl Failure:\n  message: str\n\nstruct In:\n  mut name: str\n\n  fn grow(mut self):\n    now self.name = self.name + \"+\"\n\nstruct H2:\n  mut inner: In\n  label: str\n\nfn makeH2(ok: bool) -> H2 | Failure:\n  if ok: return H2(inner: In(name: \"w1\" + \"w2\"), label: \"h\")\n  Missing(message: \"no\")\n\nfn main[log]():\n  x = makeH2(true)\n  if x is Failure: return\n  now x.inner.grow()\n  log(x.inner.name)\n";
 
 /// N5's path goes on, where the checker stands aside, only in a dev build
 /// that is not scheduled (compiler/lsc2/compile.lsc, `compile`): N5's

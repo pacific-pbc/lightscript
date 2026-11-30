@@ -47,14 +47,14 @@ fn binding(js: &str) -> String {
 fn a_range_loop_name_is_a_number_on_node() {
     let js = node_build(
         "indices",
-        "fn sum(xs: List<int>) -> int:\n  let total = 0\n  for i in xs.indices():\n    now total = total.add(xs[i], saturate)\n  total\n\nfn main[log]():\n  _ <= log.out(sum([1, 2, 3]).text())\n",
+        "fn sum(xs: List<int>) -> int:\n  let total = 0\n  for i in xs.indices():\n    now total = total.add(xs[i], saturate)\n  total\n\nfn main[log]():\n  log(sum([1, 2, 3]).text())\n",
     );
     let line = binding(&js);
     assert!(line.starts_with("let $v_i = $t") && !line.contains("BigInt"), "the loop name: {line:?}");
     assert!(js.contains("$v_xs[$v_i]"), "`xs[i]` reads the number as it is");
     let js = node_build(
         "until",
-        "fn count(n: int in 0..1000) -> int:\n  let total = 0\n  for i in 0.until(n):\n    now total = total.add(i, saturate)\n  total\n\nfn main[log]():\n  _ <= log.out(count(5).text())\n",
+        "fn count(n: int in 0..1000) -> int:\n  let total = 0\n  for i in 0.until(n):\n    now total = total.add(i, saturate)\n  total\n\nfn main[log]():\n  log(count(5).text())\n",
     );
     let line = binding(&js);
     assert!(line.starts_with("let $v_i = $t") && !line.contains("BigInt"), "the loop name: {line:?}");
@@ -64,7 +64,7 @@ fn a_range_loop_name_is_a_number_on_node() {
 fn a_range_loop_name_a_closure_reads_keeps_its_type() {
     let js = node_build(
         "closure",
-        "fn main[log]():\n  mut fs: List<int> = []\n  for i in 0.until(3):\n    f = => i\n    now fs.push(f())\n  _ <= log.out(fs.length().text())\n",
+        "fn main[log]():\n  mut fs: List<int> = []\n  for i in 0.until(3):\n    f = => i\n    now fs.push(f())\n  log(fs.length().text())\n",
     );
     let line = binding(&js);
     assert!(line.contains("$BigInt("), "a closure reads `i` by its type: {line:?}");

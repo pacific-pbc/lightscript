@@ -83,9 +83,9 @@ fn bound<T: Host>[task](h: T) -> str:
 
 fn main[log, task]():
   h = Local(base: \"a\") as Host
-  _ <= log.out(page(h, \"/b\"))
-  _ <= log.out(store(h))
-  _ <= log.out(bound(Local(base: \"c\")))
+  log(page(h, \"/b\"))
+  log(store(h))
+  log(bound(Local(base: \"c\")))
 ";
 
 #[test]

@@ -36,7 +36,7 @@ fn text(bytes: &[u8]) -> String {
 /// Prints each of `proc.sandboxWarnings`' lines for grants with `fs`, so
 /// with `fs.write`: none where the kernel has Landlock and seccomp and its
 /// Landlock lets a file move into another folder (ABI 2, Linux 5.19).
-const SANDBOX_PROBE: &str = "fn main[proc, log]() -> null | IoError:\n  grants = proc.grantsOf([\"fs\"], best_effort: true)!\n  for warning in proc.sandboxWarnings(grants):\n    _ <= log.out(warning)\n  null\n";
+const SANDBOX_PROBE: &str = "fn main[proc, log]() -> null | IoError:\n  grants = proc.grantsOf([\"fs\"], best_effort: true)!\n  for warning in proc.sandboxWarnings(grants):\n    log(warning)\n  null\n";
 
 /// `SANDBOX_PROBE`'s lines on this kernel, built with the lsc under test
 /// and run once per process.
@@ -126,7 +126,7 @@ const LAUNCHER: &str = "fn main[proc, args, env, stdio, log]() -> int in 0..255 
   mut grants = proc.grantsOf(names, best_effort: best)!
   now grants.keep_out_starter = starter
   for warning in proc.sandboxWarnings(grants):
-    _ <= log.err(\"warning: \" + warning)
+    log.error(\"warning: \" + warning)
   program = words.get(1) ?: \"\"
   rest = words.slice(2, words.length()) ?: []
   started <= proc.start(program, args: rest, inherit: true, terminal: true, confine: grants)
@@ -216,27 +216,27 @@ fn bash_command(script: &str, dir: &Path, env: &[(&str, &str)]) -> Option<Comman
     Some(command)
 }
 
-const WRITE: &str = "fn main[fs, log]() -> null | IoError:\n  await fs.writeText(\"out.txt\", \"x\")!\n  _ <= log.out(\"wrote\")\n  null\n";
+const WRITE: &str = "fn main[fs, log]() -> null | IoError:\n  await fs.writeText(\"out.txt\", \"x\")!\n  log(\"wrote\")\n  null\n";
 
-const CONNECT: &str = "fn main[net, log]() -> null | IoError:\n  stream <= net.connect(\"127.0.0.1\", Port(9))\n  stream!\n  _ <= log.out(\"connected\")\n  null\n";
+const CONNECT: &str = "fn main[net, log]() -> null | IoError:\n  stream <= net.connect(\"127.0.0.1\", Port(9))\n  stream!\n  log(\"connected\")\n  null\n";
 
-const START: &str = "fn main[proc, log]() -> null | IoError:\n  child <= proc.start(\"/bin/echo\", args: [\"started\"])\n  code <= child!.wait()\n  _ <= log.out(code!)\n  null\n";
+const START: &str = "fn main[proc, log]() -> null | IoError:\n  child <= proc.start(\"/bin/echo\", args: [\"started\"])\n  code <= child!.wait()\n  log(code!)\n  null\n";
 
-const LISTEN_UNIX: &str = "fn main[listen, log]() -> null | IoError:\n  server <= listen.unix(\"s.sock\")\n  server!\n  _ <= log.out(\"listening\")\n  null\n";
+const LISTEN_UNIX: &str = "fn main[listen, log]() -> null | IoError:\n  server <= listen.unix(\"s.sock\")\n  server!\n  log(\"listening\")\n  null\n";
 
-const READ_STDIN: &str = "fn main[fs.read, log]() -> null | IoError:\n  text <= fs.readTextStrict(\"/proc/self/fd/0\")\n  _ <= log.out(text!.trim())\n  null\n";
+const READ_STDIN: &str = "fn main[fs.read, log]() -> null | IoError:\n  text <= fs.readTextStrict(\"/proc/self/fd/0\")\n  log(text!.trim())\n  null\n";
 
 /// Prints the text of the file its first argument names.
-const READ_ARG: &str = "fn main[fs.read, args, log]() -> null | IoError:\n  path = args.list().get(0) ?: \"\"\n  text <= fs.readTextStrict(path)\n  _ <= log.out(text!.trim())\n  null\n";
+const READ_ARG: &str = "fn main[fs.read, args, log]() -> null | IoError:\n  path = args.list().get(0) ?: \"\"\n  text <= fs.readTextStrict(path)\n  log(text!.trim())\n  null\n";
 
 /// Appends a line, "more", to the file its first argument names.
 const APPEND_ARG: &str = "fn main[fs.write, args]() -> null | IoError:\n  path = args.list().get(0) ?: \"\"\n  await fs.appendText(path, \"more\\n\")!\n  null\n";
 
-const MOVE: &str = "fn main[fs, log]() -> null | IoError:\n  await fs.writeText(\"a/x\", \"x\")!\n  await fs.rename(\"a/x\", \"b/x\")!\n  _ <= log.out(\"moved\")\n  null\n";
+const MOVE: &str = "fn main[fs, log]() -> null | IoError:\n  await fs.writeText(\"a/x\", \"x\")!\n  await fs.rename(\"a/x\", \"b/x\")!\n  log(\"moved\")\n  null\n";
 
 /// Starts the program its first argument names, with `proc` and `fs.read`
 /// but no `fs.write`, and prints whether it exists and its exit code.
-const PARENT: &str = "fn main[proc, fs.read, log, args]() -> null | IoError:\n  path = args.list().get(0) ?: \"missing\"\n  found <= fs.exists(path)\n  _ <= log.out(found!)\n  child <= proc.start(path, args: [])\n  code <= child!.wait()\n  _ <= log.out(code!)\n  null\n";
+const PARENT: &str = "fn main[proc, fs.read, log, args]() -> null | IoError:\n  path = args.list().get(0) ?: \"missing\"\n  found <= fs.exists(path)\n  log(found!)\n  child <= proc.start(path, args: [])\n  code <= child!.wait()\n  log(code!)\n  null\n";
 
 /// A program does all it did before under the rules for its own `main`:
 /// threads, a file read, the account's name from /etc/passwd, the CPU count
@@ -249,7 +249,7 @@ fn a_program_runs_as_before_under_the_rules_for_its_own_grants() {
     }
     for launch in LAUNCHES {
         let dir = workspace_for("own-grants", launch);
-        let hello = build(&dir, "hello", "fn main[log]():\n  _ <= log.out(\"hello\")\n");
+        let hello = build(&dir, "hello", "fn main[log]():\n  log(\"hello\")\n");
         let out = run_confined(launch, &hello, &[], &dir, &["log"]);
         assert!(out.status.success(), "{launch:?}: {}", text(&out.stderr));
         assert_eq!(text(&out.stdout), "hello\n", "{launch:?}");
@@ -258,7 +258,7 @@ fn a_program_runs_as_before_under_the_rules_for_its_own_grants() {
         let busy = build(
             &dir,
             "busy",
-            "fn main[fs.read, log, env, task]() -> null | IoError:\n  t = task env.cpuCount()\n  n <= t\n  text <= fs.readTextStrict(\"in.txt\")\n  _ <= log.out(text!.trim())\n  _ <= log.out(env.userName() != null)\n  _ <= log.out(n > 0)\n  null\n",
+            "fn main[fs.read, log, env, task]() -> null | IoError:\n  t = task env.cpuCount()\n  n <= t\n  text <= fs.readTextStrict(\"in.txt\")\n  log(text!.trim())\n  log(env.userName() != null)\n  log(n > 0)\n  null\n",
         );
         let free = Command::new(&busy).current_dir(&dir).output().unwrap();
         assert!(free.status.success(), "{}", text(&free.stderr));
@@ -373,22 +373,22 @@ const WIDEST: &str = "fn main[fs.write, proc, net, env, env.host, args, log]() -
   await fs.writeText(\"out.txt\", \"written\")!
   child <= proc.start(\"/bin/echo\", args: [\"started\"])
   code <= child!.wait()
-  _ <= log.out(f'start ${code!}')
-  _ <= log.out(f'user ${env.userName() ?: \"none\"}')
+  log(f'start ${code!}')
+  log(f'user ${env.userName() ?: \"none\"}')
   m <= env.memory()
   l <= env.load()
   b <= env.bootMs()
   c <= env.limits()
-  if m is IoError: _ <= log.out(f'memory ${m.message}')
-  if c is IoError: _ <= log.out(f'limits ${c.message}')
-  _ <= log.out(f'host ${m is HostMemory} ${l is LoadAverages} ${b is int} ${c is HostLimits}')
+  if m is IoError: log(f'memory ${m.message}')
+  if c is IoError: log(f'limits ${c.message}')
+  log(f'host ${m is HostMemory} ${l is LoadAverages} ${b is int} ${c is HostLimits}')
   n = int.parse(args.list().get(0) ?: \"\")
   if n is int and n >= 1 and n <= 65535:
     s <= net.connect(\"localhost\", Port(n))
     if s is IoError:
-      _ <= log.out(f'connect ${s.message}')
+      log(f'connect ${s.message}')
     else:
-      _ <= log.out(\"connect ok\")
+      log(\"connect ok\")
   null
 ";
 
@@ -666,7 +666,7 @@ fn lsc_run_with_the_flag_holds_the_program_and_its_children_to_main() {
 
 /// Lists `fs.read` as optional, prints whether it holds it, then starts the program its first
 /// argument names with the rest, and prints the child's exit code.
-const OPTIONAL_PARENT: &str = "fn main[proc, log, args, fs.read?]() -> null | IoError:\n  if fs.read != null:\n    _ <= log.out(\"present\")\n  else:\n    _ <= log.out(\"absent\")\n  words = args.list()\n  child <= proc.start(words.get(0) ?: \"missing\", args: words.slice(1, words.length()) ?: [])\n  code <= child!.wait()\n  _ <= log.out(code!)\n  null\n";
+const OPTIONAL_PARENT: &str = "fn main[proc, log, args, fs.read?]() -> null | IoError:\n  if fs.read != null:\n    log(\"present\")\n  else:\n    log(\"absent\")\n  words = args.list()\n  child <= proc.start(words.get(0) ?: \"missing\", args: words.slice(1, words.length()) ?: [])\n  code <= child!.wait()\n  log(code!)\n  null\n";
 
 /// An optional capability of `main` that no `--grant` gives is absent, and gets no OS rule either.
 /// `lsc run --os-sandbox` of a `main[proc, log, args, fs.read?]` granted only `proc`, `log` and
@@ -732,21 +732,21 @@ fn lsc_run_with_the_flag_gives_a_left_out_optional_capability_no_os_rule() {
 const PROBE: &str = "fn removal[fs.write, log](path: str) -> null:
   removed <= fs.remove(path)
   if removed is PermissionError:
-    _ <= log.out(\"refused\")
+    log(\"refused\")
   elif removed is IoError:
-    _ <= log.out(\"other: \" + removed.message)
+    log(\"other: \" + removed.message)
   else:
-    _ <= log.out(\"removed\")
+    log(\"removed\")
   null
 
 fn attempt[fs.write, log](path: str) -> null:
   wrote <= fs.writeText(path, \"planted\")
   if wrote is PermissionError:
-    _ <= log.out(\"refused\")
+    log(\"refused\")
   elif wrote is IoError:
-    _ <= log.out(\"other: \" + wrote.message)
+    log(\"other: \" + wrote.message)
   else:
-    _ <= log.out(\"wrote\")
+    log(\"wrote\")
   null
 
 fn main[fs, args, log]() -> null | IoError:
@@ -764,26 +764,26 @@ fn main[fs, args, log]() -> null | IoError:
           await attempt(folder + \"/\" + name + \"/main-grants\")
           now tried = tried.add(1, saturate)
       if tried == 0:
-        _ <= log.out(\"none\")
+        log(\"none\")
     elif word.startsWith(\"remove:\"):
       await removal(word.slice(7, word.length()) ?: \"\")
     elif word.startsWith(\"mkdirs:\"):
       made <= fs.makeDirs(word.slice(7, word.length()) ?: \"\")
       if made is PermissionError:
-        _ <= log.out(\"refused\")
+        log(\"refused\")
       elif made is IoError:
-        _ <= log.out(\"other: \" + made.message)
+        log(\"other: \" + made.message)
       else:
-        _ <= log.out(\"made\")
+        log(\"made\")
     elif word.startsWith(\"move:\"):
       pair = (word.slice(5, word.length()) ?: \"\").split(\">\")
       moved <= fs.rename(pair.get(0) ?: \"\", pair.get(1) ?: \"\")
       if moved is PermissionError:
-        _ <= log.out(\"refused\")
+        log(\"refused\")
       elif moved is IoError:
-        _ <= log.out(\"other: \" + moved.message)
+        log(\"other: \" + moved.message)
       else:
-        _ <= log.out(\"moved\")
+        log(\"moved\")
     else:
       await attempt(word)
   null
@@ -1600,7 +1600,7 @@ fn a_confined_program_cannot_write_in_var_tmp_lsc_uid() {
 #[test]
 fn the_flag_is_for_a_native_run_only() {
     let dir = workspace("flag-errors");
-    std::fs::write(dir.join("a.lsc"), "fn main[log]():\n  _ <= log.out(\"a\")\n").unwrap();
+    std::fs::write(dir.join("a.lsc"), "fn main[log]():\n  log(\"a\")\n").unwrap();
     for (args, said) in [
         (&["build", "--os-sandbox", "a.lsc"][..], "`--os-sandbox` works only with `run`, not `build`"),
         (
@@ -1625,11 +1625,11 @@ const WRITE_EACH: &str = "fn main[fs, args, log]() -> null:
   for path in args.list():
     wrote <= fs.writeText(path, \"x\")
     if wrote is PermissionError:
-      _ <= log.out(\"refused\")
+      log(\"refused\")
     elif wrote is IoError:
-      _ <= log.out(\"other: \" + wrote.message)
+      log(\"other: \" + wrote.message)
     else:
-      _ <= log.out(\"wrote\")
+      log(\"wrote\")
   null
 ";
 
@@ -1639,11 +1639,11 @@ const READ_EACH: &str = "fn main[fs.read, args, log]() -> null:
   for path in args.list():
     text <= fs.readTextStrict(path)
     if text is PermissionError:
-      _ <= log.out(\"refused\")
+      log(\"refused\")
     elif text is IoError:
-      _ <= log.out(\"other: \" + text.message)
+      log(\"other: \" + text.message)
     else:
-      _ <= log.out(text.trim())
+      log(text.trim())
   null
 ";
 
@@ -1907,9 +1907,9 @@ fn grants_of_takes_a_path_for_fs() {
         "fn show[proc, log](names: List<str>) -> null:
   made = proc.grantsOf(names, best_effort: false)
   if made is IoError:
-    _ <= log.out(made.message)
+    log(made.message)
     return null
-  _ <= log.out(f'${made.fs_read} ${made.fs_write} [${made.fs_read_under.join(\",\")}] [${made.fs_write_under.join(\",\")}]')
+  log(f'${made.fs_read} ${made.fs_write} [${made.fs_read_under.join(\",\")}] [${made.fs_write_under.join(\",\")}]')
   null
 
 fn main[proc, log]():
@@ -1938,7 +1938,7 @@ const SPAWN: &str = "fn main[proc, fs, args, log]() -> null | IoError:
   words = args.list()
   child <= proc.start(words.get(0) ?: \"missing\", args: words.slice(1, words.length()) ?: [])
   code <= child!.wait()
-  _ <= log.out(code!)
+  log(code!)
   null
 ";
 
@@ -2734,10 +2734,10 @@ fn an_env_entry_the_cut_would_drop_fails_the_start() {
   entry = args.list().get(0) ?: \"\"
   p <= proc.start(\"/bin/sh\", args: [\"-c\", \"echo $LSC_CPU_WORKERS\"], env: [entry], terminal: true, confine: grants)
   if p is IoError:
-    _ <= log.out(p.message)
+    log(p.message)
     return null
   code <= p.wait()
-  _ <= log.out(code!)
+  log(code!)
   null
 ";
     let starter = build(&dir, "starter", source);

@@ -96,11 +96,8 @@ fn program(directory: &Path, checkout: bool) {
     if checkout {
         std::fs::create_dir_all(directory.join(".git")).unwrap();
     }
-    std::fs::write(
-        directory.join("main.lsc"),
-        "import util\n\nfn main[log]():\n  _ <= log.out(util.greeting())\n",
-    )
-    .unwrap();
+    std::fs::write(directory.join("main.lsc"), "import util\n\nfn main[log]():\n  log(util.greeting())\n")
+        .unwrap();
     std::fs::create_dir_all(directory.join("util")).unwrap();
     std::fs::write(directory.join("util/util.lsc"), util("hello")).unwrap();
 }
@@ -990,7 +987,7 @@ fn a_stand_aside_in_a_served_build_is_the_users_error() {
     // A folder whose source is not UTF-8, which `build` stands aside at
     // (tests/compiler_lsc2_front.rs, `write_asides`).
     std::fs::create_dir_all(directory.join("bad")).unwrap();
-    std::fs::write(directory.join("bad/main.lsc"), b"fn main[log]():\n  _ <= log.out(\"\xff\")\n").unwrap();
+    std::fs::write(directory.join("bad/main.lsc"), b"fn main[log]():\n  log(\"\xff\")\n").unwrap();
     let built = lsc(&directory, &home, "on", &["build", "bad", "-o", "out"]);
     let err = text(&built.stderr);
     assert_eq!(built.status.code(), Some(1), "{err}");
@@ -1473,11 +1470,11 @@ fn held_child_ends_with_its_parent(name: &str, source: &str, env: &[(&str, &str)
 /// A program with a plain `'...'`, the error quoteNext checks the next
 /// one behind, and that `lsc fix` repairs (so its dry run runs too).
 #[cfg(target_os = "linux")]
-const PLAIN_QUOTE: &str = "fn main[log]():\n  _ <= log.out('hi')\n";
+const PLAIN_QUOTE: &str = "fn main[log]():\n  log('hi')\n";
 
 /// A program whose one error `lsc fix` repairs: `log` not listed.
 #[cfg(target_os = "linux")]
-const UNLISTED_LOG: &str = "fn main():\n  _ <= log.out(\"hi\")\n";
+const UNLISTED_LOG: &str = "fn main():\n  log(\"hi\")\n";
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -1677,7 +1674,7 @@ fn lsc_fix_writes_only_where_it_wins_the_write_gate() {
         (
             "program",
             &[
-                ("main.lsc", "import words\n\nfn main():\n  _ <= log.out(words.word())\n"),
+                ("main.lsc", "import words\n\nfn main():\n  log(words.word())\n"),
                 ("words/words.lsc", "pub fn word() -> str: \"hi\"\n"),
             ],
             &["fix", "--errors-only", "main.lsc"],
@@ -1689,7 +1686,7 @@ fn lsc_fix_writes_only_where_it_wins_the_write_gate() {
             "partial",
             &[(
                 "main.lsc",
-                "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  _ <= log.out(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n",
+                "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  log(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n",
             )],
             &["fix", "main.lsc"],
             "main.lsc:6:13: error: a `mut` parameter must be a struct",
@@ -1700,7 +1697,7 @@ fn lsc_fix_writes_only_where_it_wins_the_write_gate() {
             "partial-linked",
             &[(
                 "main.lsc",
-                "fn main[log, fs]():\n  mut i = 0\n  now i = i + 1\n  _ <= fs.exists(\"x\")\n  _ <= log.out(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n",
+                "fn main[log, fs]():\n  mut i = 0\n  now i = i + 1\n  _ <= fs.exists(\"x\")\n  log(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n",
             )],
             &["fix", "main.lsc"],
             "main.lsc:7:13: error: a `mut` parameter must be a struct",
@@ -1709,7 +1706,7 @@ fn lsc_fix_writes_only_where_it_wins_the_write_gate() {
         // (`'abc'`) stops at old syntax it cannot rewrite (`fxLegacySyntax`).
         (
             "legacy-partial",
-            &[("main.lsc", "fn main[log]():\n  _ <= log.out('abc')\n  f = (x) => { x }\n")],
+            &[("main.lsc", "fn main[log]():\n  log('abc')\n  f = (x) => { x }\n")],
             &["fix", "main.lsc"],
             ": error: ",
         ),
@@ -1730,10 +1727,7 @@ fn lsc_fix_writes_only_where_it_wins_the_write_gate() {
         // `fxPastStop`: old syntax rewritten past a stand-aside.
         (
             "past-stop",
-            &[(
-                "main.lsc",
-                "import lsc/json\n\nfn main[log]():\n  _ <= log.out('abc')\n  _ <= log.out(json.foo(1))\n",
-            )],
+            &[("main.lsc", "import lsc/json\n\nfn main[log]():\n  log('abc')\n  log(json.foo(1))\n")],
             &["fix", "main.lsc"],
             // The stand-aside reads `lsc does not support a name ...` or
             // `stands aside: a name ...` by release; this part is in both.

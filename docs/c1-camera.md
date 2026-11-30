@@ -1,6 +1,6 @@
 # C1: the `camera` capability
 
-The design is the project lead's ruling, as the language owner (Oct 3
+The design is the maintainers' ruling, as the language owner (Oct 3
 2026). Code that holds `camera` lists the cameras,
 opens one as a `Camera` handle, and reads frames from it.
 
@@ -53,7 +53,7 @@ from.
 3. The frame type is `CameraFrame`, not `Frame` as the design ruling
    wrote. `Frame` clashed with a camera app's own `Frame` type
    and with the `frames` benchmark task
-   (the project lead, Oct 3 2026).
+   (the maintainers, Oct 3 2026).
 
 ## The capability
 
@@ -113,7 +113,7 @@ the handle, waits for nothing and gives nothing.
 
 ## Handle semantics
 
-This section is the contract that C1 set and C2 builds (the project lead,
+This section is the contract that C1 set and C2 builds (the maintainers,
 Oct 3 2026). "The camera calls (C2b)" says how.
 
 1. Copying a `Camera` copies the handle: the copies name the same open
@@ -130,7 +130,7 @@ Oct 3 2026). "The camera calls (C2b)" says how.
 
 1. `lsc check` accepts a correct program that uses `camera` on every
    target.
-2. A program uses `camera`, by G1a's rule (the project lead, Oct 3 2026),
+2. A program uses `camera`, by G1a's rule (the maintainers, Oct 3 2026),
    when a function lists it, when it calls `camera.list`, `camera.open`,
    `next` or `close`, when it narrows `camera`, or when a value, parameter,
    result or struct field holds a `Camera` handle
@@ -178,7 +178,7 @@ Oct 3 2026). "The camera calls (C2b)" says how.
 
 ## The camera runtime (C2a)
 
-The rulings of the reviewer and the project lead for C2a (Oct 3
+The rulings of the reviewer and the maintainers for C2a (Oct 3
 2026). The runtime was `src/runtime-camera.m`, behind the plain C header
 `src/runtime-camera.h`. C2a built the runtime and its synthetic tests; C2b
 added the calls ("The camera calls (C2b)"), and replaced C2a's per-camera
@@ -400,7 +400,7 @@ links no camera module or framework. Of item 11's tests, only E5 (item
 
 C2b compiled the camera calls natively on macOS, in
 `src/codegen/camera_host.rs`, modeled on `src/codegen/gpu_host.rs`. It
-follows the C2b plan and the rulings of the project lead and
+follows the C2b plan and the rulings of the maintainers and
 the reviewer on it (Oct 3 2026). Each call filled a packet of
 `src/runtime-camera.h` and ran the `lsc_camera_*` function on a system
 stack. The no-C work deleted both code generation files with the runtime,
@@ -431,7 +431,7 @@ the design for the camera milestone.
       deadline)` with no deadline, as `gpu.run` parks. When it wakes, it
       calls `lsc_camera_next` again.
    2. `next` has no timeout: it waits until a frame, an error or close
-      (the project lead, C2b ruling 1). Another task can close the camera
+      (the maintainers, C2b ruling 1). Another task can close the camera
       to end the wait.
    3. Each camera's sink has one atomic ready word. `lsc_camera_ready`
       reads it with acquire ordering. It takes no lock and never blocks,
@@ -444,7 +444,7 @@ the design for the camera milestone.
       thread checks the task at once, not at its next 10 ms tick.
    5. All three notification paths, a session runtime error, an
       interruption and a disconnection, go through `fail`
-      (the project lead, C2b ruling 2). A session that did not start goes
+      (the maintainers, C2b ruling 2). A session that did not start goes
       through it too.
    6. `lsc_camera_next` clears the word under the sink's lock while it takes
       the frame, so a frame that arrives during the copy sets it again. It

@@ -349,20 +349,20 @@ fn main[log]():
     (first, last, step) = span
     let n = first
     while n <= last:
-      _ <= log.out(dayLine(n))
+      log(dayLine(n))
       now n = n.add(step, saturate)
   let x = {SEED}
   let i = 0
   while i < {DRAWS}:
     now x = x.mul(6364136223846793005, wrap).add(1442695040888963407, wrap)
     r = x.bitAnd(0x7fffffffffffffff).max(0)
-    _ <= log.out(dayLine(r % 200_000_000_001 - 100_000_000_000))
+    log(dayLine(r % 200_000_000_001 - 100_000_000_000))
     d = time.fromEpochDay(r % 20_000_001 - 10_000_000)
     months = r / 65_536 % 200_001 - 100_000
-    _ <= log.out(d.text() + " + " + months.text() + " = " + d.addMonths(months).text())
+    log(d.text() + " + " + months.text() + " = " + d.addMonths(months).text())
     ms = r % 17_280_000_000_000_001 - 8_640_000_000_000_000
     t = time.Timestamp(ms: ms, extra_ns: r / 256 % 1_000_000, offset_minutes: r / 4_294_967_296 % 2879 - 1439)
-    _ <= log.out(t.strftime("{PATTERN}"))
+    log(t.strftime("{PATTERN}"))
     now i = i + 1
 "#
     )
@@ -391,43 +391,43 @@ fn misuses_name_what_to_write() {
     let cases = [
         // A strftime pattern given to `format`, which takes the digits.
         (
-            "import lsc/time\n\nfn main[log]():\n  _ <= log.out(time.fromMs(0).format(\"%Y-%m-%d\"))\n",
-            "main.lsc:4:38: error: expected `int`, found `str`",
+            "import lsc/time\n\nfn main[log]():\n  log(time.fromMs(0).format(\"%Y-%m-%d\"))\n",
+            "main.lsc:4:29: error: expected `int`, found `str`",
             None,
         ),
         // A method `Date` lacks: the topic lists its methods.
         (
-            "import lsc/time\n\nfn main[log]():\n  d = time.Date(year: 2026, month: 11, day: 4)\n  _ <= log.out(d.format(\"%Y\"))\n",
-            "main.lsc:5:17: error: unknown method `format` for `lsc/time.Date`",
+            "import lsc/time\n\nfn main[log]():\n  d = time.Date(year: 2026, month: 11, day: 4)\n  log(d.format(\"%Y\"))\n",
+            "main.lsc:5:8: error: unknown method `format` for `lsc/time.Date`",
             Some(topic),
         ),
         (
-            "import lsc/time\n\nfn main[log]():\n  _ <= log.out(time.fromMs(0).weekday())\n",
-            "main.lsc:4:30: error: unknown method `weekday` for `lsc/time.Timestamp`",
+            "import lsc/time\n\nfn main[log]():\n  log(time.fromMs(0).weekday())\n",
+            "main.lsc:4:21: error: unknown method `weekday` for `lsc/time.Timestamp`",
             Some(topic),
         ),
         // An item the package lacks: its items, and the topic.
         (
-            "import lsc/time\n\nfn main[log]():\n  _ <= log.out(time.today().text())\n",
-            "main.lsc:4:20: error: module `lsc/time` has no item `today`: check the name, or import another module",
+            "import lsc/time\n\nfn main[log]():\n  log(time.today().text())\n",
+            "main.lsc:4:11: error: module `lsc/time` has no item `today`: check the name, or import another module",
             Some(topic),
         ),
         // A month out of range, at compile time.
         (
-            "import lsc/time\n\nfn main[log]():\n  _ <= log.out(time.Date(year: 2026, month: 13, day: 1).text())\n",
-            "main.lsc:4:45: error: cannot prove that the value fits in `int in 1..12`: it is in 13..13; no value it can take fits: change the value or the type (lsc doc integers)",
+            "import lsc/time\n\nfn main[log]():\n  log(time.Date(year: 2026, month: 13, day: 1).text())\n",
+            "main.lsc:4:36: error: cannot prove that the value fits in `int in 1..12`: it is in 13..13; no value it can take fits: change the value or the type (lsc doc integers)",
             None,
         ),
         // An hour and an offset swapped.
         (
-            "import lsc/time\n\nfn main[log]():\n  d = time.Date(year: 2026, month: 11, day: 4)\n  _ <= log.out(d.at(-300, 9, 0, 0).format(0))\n",
-            "main.lsc:5:21: error: cannot prove that the value fits in `int in 0..23`: it is in -300..-300; no value it can take fits: change the value or the type (lsc doc integers)",
+            "import lsc/time\n\nfn main[log]():\n  d = time.Date(year: 2026, month: 11, day: 4)\n  log(d.at(-300, 9, 0, 0).format(0))\n",
+            "main.lsc:5:12: error: cannot prove that the value fits in `int in 0..23`: it is in -300..-300; no value it can take fits: change the value or the type (lsc doc integers)",
             None,
         ),
         // `clock.monoMS`: the operations `clock` has.
         (
-            "fn main[clock, log]():\n  _ <= log.out(clock.monoMS())\n",
-            "main.lsc:2:21: error: unknown capability operation `clock.monoMS`",
+            "fn main[clock, log]():\n  log(clock.monoMS())\n",
+            "main.lsc:2:12: error: unknown capability operation `clock.monoMS`",
             None,
         ),
     ];

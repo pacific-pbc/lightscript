@@ -23,10 +23,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 /// A program that prints one line, so a run that started it says so.
-const A: &str = "fn main[log]():\n  _ <= log.out(\"a ran\")\n";
+const A: &str = "fn main[log]():\n  log(\"a ran\")\n";
 
 /// Another program, whose run's miss prunes the cache.
-const B: &str = "fn main[log]():\n  _ <= log.out(\"b ran\")\n";
+const B: &str = "fn main[log]():\n  log(\"b ran\")\n";
 
 /// The first warning of a padded entry (`pad_warnings`).
 const MARKER: &str = "LEASE-MARKER";
@@ -347,7 +347,7 @@ const SELF_RUNNING: &str = "fn main[env, fs.read, proc, log]() -> int in 0..255:
       status <= rerun.wait()
       if status is IoError: return 9
       if status != 42: return 10
-      _ <= log.out(f'ran from ${me}')
+      log(f'ran from ${me}')
       return 0
   2
 ";
@@ -371,8 +371,8 @@ const SELF_RUNNING: &str = "fn main[env, fs.read, proc, log]() -> int in 0..255:
 fn a_program_that_prunes_the_cache_and_runs_its_own_path_again_keeps_its_entry() {
     let dir = workspace("self-prune");
     std::fs::write(dir.join("selfrun.lsc"), SELF_RUNNING).unwrap();
-    std::fs::write(dir.join("c.lsc"), "fn main[log]():\n  _ <= log.out(\"c ran\")\n").unwrap();
-    std::fs::write(dir.join("d.lsc"), "fn main[log]():\n  _ <= log.out(\"d ran\")\n").unwrap();
+    std::fs::write(dir.join("c.lsc"), "fn main[log]():\n  log(\"c ran\")\n").unwrap();
+    std::fs::write(dir.join("d.lsc"), "fn main[log]():\n  log(\"d ran\")\n").unwrap();
     // Each source, and the folder that holds them, an hour old, so the
     // manifest's racy rule trusts them on a fast host (run_manifest.lsc,
     // `manifestRacyNs`), as tests/compiler_lsc2_run_manifest.rs ages its own.
@@ -525,7 +525,7 @@ const LOSING_TEST: &str = r#"fn main[env, fs.read, fs.write, log]() -> int in 0.
           _ <= fs.appendText(lost, "lost\n")
         if mode == "lose once" or mode == "lose":
           _ <= fs.remove(program)
-          _ <= log.err(f'sh: 1: exec: ${program}: not found')
+          log.error(f'sh: 1: exec: ${program}: not found')
           return 127
     return 0
   2

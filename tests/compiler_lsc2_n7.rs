@@ -588,7 +588,7 @@ fn lsc2_never_writes_over_a_source_held_or_by_path() {
     // A run with the same pid finds no tree from an earlier one.
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(directory.join("geo")).unwrap();
-    let main = "import geo\n\nfn main[log]():\n  _ <= log.out(f'${geo.fa()}')\n";
+    let main = "import geo\n\nfn main[log]():\n  log(f'${geo.fa()}')\n";
     let fa = "pub fn fa() -> int:\n  1\n";
     std::fs::write(directory.join("main.lsc"), main).unwrap();
     std::fs::write(directory.join("geo/a.lsc"), fa).unwrap();
@@ -894,14 +894,14 @@ fn many_fallbacks(n: usize) -> Vec<(&'static str, String)> {
         (
             "constructor",
             format!(
-                "{one}struct Big:\n{strings}{main}  big = Big({})\n  <= h\n  _ <= log.out(big.a0)\n",
+                "{one}struct Big:\n{strings}{main}  big = Big({})\n  <= h\n  log(big.a0)\n",
                 made.join(", ")
             ),
         ),
         (
             "arguments",
             format!(
-                "{one}fn join({}) -> str: a0\n{main}  _ <= log.out(join({}))\n  <= h\n",
+                "{one}fn join({}) -> str: a0\n{main}  log(join({}))\n  <= h\n",
                 params.join(", "),
                 fallbacks.join(", ")
             ),
@@ -909,7 +909,7 @@ fn many_fallbacks(n: usize) -> Vec<(&'static str, String)> {
         (
             "grouped-wait",
             format!(
-                "{one}fn work(text: str) -> str: text\n{main}  [{}] <= [{}]\n  <= h\n  _ <= log.out(a0)\n",
+                "{one}fn work(text: str) -> str: text\n{main}  [{}] <= [{}]\n  <= h\n  log(a0)\n",
                 names.join(", "),
                 works.join(", ")
             ),
@@ -919,7 +919,7 @@ fn many_fallbacks(n: usize) -> Vec<(&'static str, String)> {
             format!(
                 "{one}struct Flags:\n{flags}fn flags[task](values: Map<str, str>) -> Flags:\n  \
                  h = task one()\n  made = Flags({})\n  <= h\n  made\n{main}  \
-                 if flags(values).await.a0: _ <= log.out(\"yes\")\n  <= h\n",
+                 if flags(values).await.a0: log(\"yes\")\n  <= h\n",
                 set.join(", ")
             ),
         ),
@@ -928,7 +928,7 @@ fn many_fallbacks(n: usize) -> Vec<(&'static str, String)> {
             format!(
                 "{one}fn pick[task](flag: bool, values: Map<str, str>) -> int:\n  h = task one()\n  \
                  picked = if flag:\n{cases}    | else: -1\n  <= h\n  picked\n{main}  \
-                 _ <= log.out(pick(true, values).await.text())\n  <= h\n"
+                 log(pick(true, values).await.text())\n  <= h\n"
             ),
         ),
     ]
@@ -1341,7 +1341,7 @@ fn lsc2_links_proc_output() {
     .unwrap();
     std::fs::write(
         project.join("main.lsc"),
-        "import run\n\nfn main[proc, log]():\n  _ <= log.out(run.status().await)\n",
+        "import run\n\nfn main[proc, log]():\n  log(run.status().await)\n",
     )
     .unwrap();
     std::fs::write(
@@ -1392,7 +1392,7 @@ fn lsc2_links_proc_output_for_node_as_lsc_does() {
     let grouped = directory.join("grouped.lsc");
     std::fs::write(
         &grouped,
-        "fn main[proc, log]():\n  out <= proc.output(\"/bin/true\", args: [], timeout_ms: 1000, group: true)\n  if out is ProcessOutput: _ <= log.out(out.status)\n",
+        "fn main[proc, log]():\n  out <= proc.output(\"/bin/true\", args: [], timeout_ms: 1000, group: true)\n  if out is ProcessOutput: log(out.status)\n",
     )
     .unwrap();
     let source = grouped.to_str().unwrap();
@@ -1516,7 +1516,7 @@ fn lsc2_checks_a_stream_reader_against_the_module_lsc_carries() {
         std::fs::create_dir_all(project.join("compiler/lsc2/carried")).unwrap();
         std::fs::write(
             project.join("main.lsc"),
-            "fn first(r: Reader) -> str:\n  line <= r.readLine()\n  if line is str: return line\n  \"\"\n\nfn main[stdio, log]():\n  _ <= log.out(first(stdio.input.reader()).await)\n",
+            "fn first(r: Reader) -> str:\n  line <= r.readLine()\n  if line is str: return line\n  \"\"\n\nfn main[stdio, log]():\n  log(first(stdio.input.reader()).await)\n",
         )
         .unwrap();
         if case == "carried" {
@@ -1631,7 +1631,7 @@ fn lsc2_builds_from_any_directory_in_its_home() {
     let homed = lsc2_in_a_made_home(TEST);
     let project = lsc2_copies(TEST).join("project");
     std::fs::create_dir_all(&project).unwrap();
-    let main = "import lsc/sha1\n\nfn main[log]():\n  _ <= log.out(sha1.sha1Hex(\"abc\".bytes()))\n";
+    let main = "import lsc/sha1\n\nfn main[log]():\n  log(sha1.sha1Hex(\"abc\".bytes()))\n";
     std::fs::write(project.join("main.lsc"), main).unwrap();
     let built = within_limit(
         Command::new(&homed).current_dir(&project).args(["main.lsc", "-o", "main"]),
@@ -2122,10 +2122,7 @@ fn lsc2_reads_packages_as_lsc_does() {
             name: "library",
             files: &[
                 ("app/package.lsc", "Package(name: \"demo/app\", version: \"0.1.0\", capabilities: [log])\n"),
-                (
-                    "app/main.lsc",
-                    "import lsc/sha1\n\nfn main[log]():\n  _ <= log.out(sha1.sha1Hex(\"hi\".bytes()))\n",
-                ),
+                ("app/main.lsc", "import lsc/sha1\n\nfn main[log]():\n  log(sha1.sha1Hex(\"hi\".bytes()))\n"),
             ],
             links: &[],
             lock: false,
@@ -2177,7 +2174,7 @@ fn lsc2_reads_packages_as_lsc_does() {
             name: "undeclared",
             files: &[
                 ("app/package.lsc", "Package(name: \"demo/app\", version: \"0.1.0\")\n"),
-                ("app/main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n"),
+                ("app/main.lsc", "fn main[log]():\n  log(\"hi\")\n"),
             ],
             links: &[],
             lock: false,
@@ -2206,7 +2203,7 @@ fn lsc2_reads_packages_as_lsc_does() {
                     "util/package.lsc",
                     "Package(name: \"demo/util\", version: \"0.1.0\", capabilities: [log])\n",
                 ),
-                ("util/util.lsc", "pub fn say[log]():\n  _ <= log.out(\"hi\")\n"),
+                ("util/util.lsc", "pub fn say[log]():\n  log(\"hi\")\n"),
             ],
             links: &[],
             lock: false,
@@ -2226,7 +2223,7 @@ fn lsc2_reads_packages_as_lsc_does() {
                     "util/package.lsc",
                     "Package(name: \"demo/util\", version: \"0.1.0\", capabilities: [log])\n",
                 ),
-                ("util/util.lsc", "pub fn say[log]():\n  _ <= log.out(\"hi\")\n"),
+                ("util/util.lsc", "pub fn say[log]():\n  log(\"hi\")\n"),
             ],
             links: &[],
             lock: true,

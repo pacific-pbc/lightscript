@@ -94,7 +94,7 @@ fn a_package_with_a_pub_service_tests_on_node_as_natively() {
 fn a_node_run_of_a_program_with_a_pub_fn_is_still_refused() {
     let dir = workspace(
         "main-pub-fn",
-        &[("app.lsc", "pub fn helper() -> int:\n  1\n\nfn main[log]():\n  _ <= log.out(\"x\")\n")],
+        &[("app.lsc", "pub fn helper() -> int:\n  1\n\nfn main[log]():\n  log(\"x\")\n")],
     );
     let run = lsc(&dir, &["run", "--target", "node", "app.lsc"]);
     assert!(!run.status.success(), "{}", shown(&run));

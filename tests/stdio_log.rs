@@ -231,17 +231,17 @@ fn show(r: null | IoError) -> str:
 fn main[stdio, log]():
   e = stdio.error
   r <= e.write("through the Stream\n".bytes())
-  _ <= log.out("write: " + show(r))
-  _ <= log.out(e.isTerminal())
-  _ <= log.err("through log.err")
+  log("write: " + show(r))
+  log(e.isTerminal())
+  log.error("through log.err")
   w = stdio.error.writer()
   _ <= w.writeLine("through a Writer")
   f <= w.flush()
-  _ <= log.out("flush: " + show(f))
+  log("flush: " + show(f))
   now e.close()
-  _ <= log.err("lost: standard error is closed")
+  log.error("lost: standard error is closed")
   again <= stdio.error.write("lost too\n".bytes())
-  _ <= log.out("after close: " + show(again))
+  log("after close: " + show(again))
 "#,
         kind_of!()
     );
@@ -265,22 +265,22 @@ fn a_writer_holds_bytes_until_they_do_not_fit_or_it_is_flushed() {
 fn main[stdio, log]() -> null | IoError:
   w = stdio.output.writer(buffer_bytes: 16)
   await w.writeLine("one")!
-  _ <= log.out("direct 1")
+  log("direct 1")
   await w.writeLine("two")!
   await w.writeLine("three-ish")!
-  _ <= log.out("direct 2")
+  log("direct 2")
   await w.writeLine("a line longer than sixteen bytes")!
-  _ <= log.out("direct 3")
+  log("direct 3")
   await w.writeText("tail")!
   await w.write(" bytes".bytes())!
   r <= w.flush()
   r!
-  _ <= log.out("")
+  log("")
   await w.writeLine("at exit")!
-  _ <= log.out("direct 4")
+  log("direct 4")
   z = stdio.output.writer(buffer_bytes: 0)
   await z.writeText("size 0 ")!
-  _ <= log.out("writes at once")
+  log("writes at once")
   null
 "#;
     expect(
@@ -315,7 +315,7 @@ fn main[stdio, log]() -> null | Oops:
   _ <= empty.writeLine("")
   e <= empty.flush()
   _ <= held.writeLine("held on stderr")
-  _ <= log.out("direct")
+  log("direct")
   Oops(message: "failed")
 "#;
     expect(
@@ -357,7 +357,7 @@ fn main[clock, task, stdio, log]() -> null | IoError:
   await clock.sleepMs(10)
   r <= inner.cancel()
   x <= wt
-  _ <= log.out(f'not reached: ${x}')
+  log(f'not reached: ${x}')
   null
 "#;
     let lines: String = (0..1000).map(|i| format!("line {i}\n")).collect();
@@ -383,7 +383,7 @@ fn main[stdio, log]() -> null | IoError:
   await copy.writeLine("from the copy")!
   r <= w.flush()
   r!
-  _ <= log.out("flushed")
+  log("flushed")
   null
 "#;
     expect("handle", source, &[], "line 0\nline 1\nfrom the copy\nflushed\n", "", 0);
@@ -407,10 +407,10 @@ fn main[stdio, log]():
   second <= w.writeText("over eight bytes")
   third <= w.flush()
   fourth <= w.writeLine("x")
-  _ <= log.out(show(first))
-  _ <= log.out(second is IoError)
-  _ <= log.out(show(third) == show(second))
-  _ <= log.out(show(fourth) == show(second))
+  log(show(first))
+  log(second is IoError)
+  log(show(third) == show(second))
+  log(show(fourth) == show(second))
 "#,
         kind_of!()
     );
@@ -530,9 +530,9 @@ fn serve[log](l: Listener) -> null | IoError:
   c <= l.accept()
   conn = c!
   data <= conn.read(max: 4096, timeout_ms: 300)
-  if data is IoError: _ <= log.out("server: " + kindOf(data))
-  if data is null: _ <= log.out("server: end")
-  if data is Bytes: _ <= log.out("server: " + data.length().text() + " bytes")
+  if data is IoError: log("server: " + kindOf(data))
+  if data is null: log("server: end")
+  if data is Bytes: log("server: " + data.length().text() + " bytes")
   now conn.close()
   null
 
@@ -542,7 +542,7 @@ fn main[listen, net, log, task]() -> null | IoError:
   [a, b] <= [task serve(server), task client("PATH")]
   a!
   b!
-  _ <= log.out("main done")
+  log("main done")
   null
 "#,
         kind_of!()
@@ -580,7 +580,7 @@ fn main[stdio, log]() -> null | IoError:
   while i < 20000:
     await emit(i.text())!
     now i = i + 1
-  _ <= log.err("loop done")
+  log.error("loop done")
   null
 "#;
     let want: String = (0..20000).map(|i| format!("{i}\n")).collect();
@@ -626,9 +626,9 @@ fn main[stdio, log, clock]() -> null | IoError:
   small <= fill(4096)!
   big <= fill(16777216)!
   if big > small.mul(4, saturate).add(250000000, saturate):
-    _ <= log.err(f'slow: 16 MiB took ${big / 1000000} ms, 4 KiB ${small / 1000000} ms')
+    log.error(f'slow: 16 MiB took ${big / 1000000} ms, 4 KiB ${small / 1000000} ms')
   else:
-    _ <= log.err("ok")
+    log.error("ok")
   null
 "#;
     let b = build("sizes", source);
@@ -672,9 +672,9 @@ fn main[stdio, log, clock]() -> null | IoError:
   few <= rounds(500)!
   many <= rounds(8000)!
   if many > few.mul(3, saturate).add(20000, saturate):
-    _ <= log.err(f'slow: ${many} ns a listing with 8000 Writers, ${few} ns with 500')
+    log.error(f'slow: ${many} ns a listing with 8000 Writers, ${few} ns with 500')
   else:
-    _ <= log.err("ok")
+    log.error("ok")
   null
 "#;
     let b = build("listing", source);
@@ -738,12 +738,12 @@ fn main[stdio, log]():
   while true:
     line <= stdio.prompt("? ")
     if line is End:
-      _ <= log.out("End")
+      log("End")
       return
     if line is IoError:
-      _ <= log.out("IoError " + kindOf(line) + ": " + line.message)
+      log("IoError " + kindOf(line) + ": " + line.message)
     else:
-      _ <= log.out(if line.length() > 40: f'${line.length()} bytes' else: f'[${line}]')
+      log(if line.length() > 40: f'${line.length()} bytes' else: f'[${line}]')
 "#,
         kind_of!()
     );
@@ -777,10 +777,10 @@ fn a_prompt_leaves_the_rest_of_standard_input() {
     let source = r#"
 fn main[stdio, log]() -> null | IoError:
   first <= stdio.prompt("")
-  if first is str: _ <= log.out("first: " + first)
+  if first is str: log("first: " + first)
   r = stdio.input.reader()
   rest <= r.readText()
-  _ <= log.out("rest: " + rest!)
+  log("rest: " + rest!)
   null
 "#;
     expect("rest", source, &[(0, b"one\ntwo\nthree\n")], "first: one\nrest: two\nthree\n\n", "", 0);
@@ -801,8 +801,8 @@ fn main[log]() -> null | logger.LogError:
   await quiet.info("not written")
   await quiet.warn("slow request")
   await l.jsonLines().error("disk \"full\"\n")
-  _ <= log.out(quiet.enabled("info"))
-  _ <= log.out(l.line("info", "a=b")!)
+  log(quiet.enabled("info"))
+  log(l.line("info", "a=b")!)
   null
 "#;
     expect(

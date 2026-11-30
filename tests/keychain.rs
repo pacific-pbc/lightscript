@@ -334,7 +334,7 @@ mod macos_build {
     const CALLS: [(&str, &str, &[&str]); 5] = [
         (
             "get",
-            "fn main[keychain, log]() -> null | IoError:\n  r <= keychain.get(\"lsc-build-test\", \"a\")\n  if r is Bytes: _ <= log.out(r.length())\n  if r is IoError: return r\n  null\n",
+            "fn main[keychain, log]() -> null | IoError:\n  r <= keychain.get(\"lsc-build-test\", \"a\")\n  if r is Bytes: log(r.length())\n  if r is IoError: return r\n  null\n",
             &["_SecItemCopyMatching", "_CFDataGetBytePtr", "_CFDataGetLength"],
         ),
         (
@@ -344,17 +344,17 @@ mod macos_build {
         ),
         (
             "set-bytes",
-            "fn main[keychain, log]() -> null | IoError:\n  r <= keychain.set(\"lsc-build-test\", \"a\", \"b\".bytes())\n  r!\n  _ <= log.out(\"set\")\n  null\n",
+            "fn main[keychain, log]() -> null | IoError:\n  r <= keychain.set(\"lsc-build-test\", \"a\", \"b\".bytes())\n  r!\n  log(\"set\")\n  null\n",
             &["_SecItemAdd", "_SecItemUpdate"],
         ),
         (
             "remove",
-            "fn main[keychain, log]() -> null | IoError:\n  gone <= keychain.remove(\"lsc-build-test\", \"a\")\n  _ <= log.out(gone!)\n  null\n",
+            "fn main[keychain, log]() -> null | IoError:\n  gone <= keychain.remove(\"lsc-build-test\", \"a\")\n  log(gone!)\n  null\n",
             &["_SecItemDelete"],
         ),
         (
             "tasks",
-            "fn load[keychain](account: str) -> Bytes | null | IoError:\n  secret <= keychain.get(\"lsc-build-test\", account)\n  secret\n\nfn store[keychain](account: str, secret: Bytes) -> null | IoError:\n  r <= keychain.set(\"lsc-build-test\", account, secret)\n  r\n\nfn forget[keychain](account: str) -> bool | IoError:\n  gone <= keychain.remove(\"lsc-build-test\", account)\n  gone\n\nfn main[keychain, task, log]() -> null | IoError:\n  a = task load(\"a\")\n  b = task store(\"b\", \"c\".bytes())\n  c = task forget(\"d\")\n  x <= a\n  y <= b\n  z <= c\n  if x is Bytes: _ <= log.out(x.length())\n  y!\n  _ <= log.out(z!)\n  null\n",
+            "fn load[keychain](account: str) -> Bytes | null | IoError:\n  secret <= keychain.get(\"lsc-build-test\", account)\n  secret\n\nfn store[keychain](account: str, secret: Bytes) -> null | IoError:\n  r <= keychain.set(\"lsc-build-test\", account, secret)\n  r\n\nfn forget[keychain](account: str) -> bool | IoError:\n  gone <= keychain.remove(\"lsc-build-test\", account)\n  gone\n\nfn main[keychain, task, log]() -> null | IoError:\n  a = task load(\"a\")\n  b = task store(\"b\", \"c\".bytes())\n  c = task forget(\"d\")\n  x <= a\n  y <= b\n  z <= c\n  if x is Bytes: log(x.length())\n  y!\n  log(z!)\n  null\n",
             &["_SecItemCopyMatching", "_SecItemAdd", "_SecItemDelete"],
         ),
     ];
@@ -415,8 +415,8 @@ mod macos_build {
     fn a_program_with_no_keychain_call_imports_nothing() {
         let dir = fresh("macos-plain");
         for (name, source) in [
-            ("plain", "fn main[log]():\n  _ <= log.out(\"plain\")\n"),
-            ("names", "fn later[keychain]():\n  pass\n\nfn main[log]():\n  _ <= log.out(\"names\")\n"),
+            ("plain", "fn main[log]():\n  log(\"plain\")\n"),
+            ("names", "fn later[keychain]():\n  pass\n\nfn main[log]():\n  log(\"names\")\n"),
         ] {
             let b = binds(&built(&dir, name, source));
             assert_eq!(b.dylibs, [LIB_SYSTEM], "{name}");
@@ -483,7 +483,7 @@ mod thread {
 
 fn main[keychain, task, log, args]() -> null:
   if (args.list().get(0) ?: "") == "idle":
-    _ <= log.out("idle")
+    log("idle")
     return null
   a = task refuse("a", 100)
   b = task refuse("b", 100)
@@ -491,14 +491,14 @@ fn main[keychain, task, log, args]() -> null:
   d = task refuse("d", 1000000)
   e = task refuse("e", 1000000)
   x <= a
-  _ <= log.out(x)
+  log(x)
   y <= b
-  _ <= log.out(y)
+  log(y)
   z <= c
-  _ <= log.out(z)
+  log(z)
   _ <= d.cancel()
   _ <= e.cancel()
-  _ <= log.out("stopped")
+  log("stopped")
   null
 "#;
 
@@ -579,7 +579,7 @@ mod live {
 
     /// Whether this run may use the login keychain, and this host lets a
     /// program use it without a dialog. Where it does not, the live tests
-    /// say so and pass. ☑️ They use it only when asked, with
+    /// say so and pass. They use it only when asked, with
     /// `LSC_KEYCHAIN_LIVE=1`: the login keychain is a person's own, and the
     /// capability cannot name another keychain file. The
     /// tests outside `live` run on every Mac and touch no keychain.
@@ -736,7 +736,7 @@ mod live {
       now errors = errors.add(1, wrap)
       if first == "": now first = b.message
     now i = i.add(1, wrap)
-  _ <= log.out(f'rotate errors ${errors} ${first}')
+  log(f'rotate errors ${errors} ${first}')
   null
 
 fn read[keychain, log](place: str, rounds: int in 0..100000) -> null:
@@ -749,7 +749,7 @@ fn read[keychain, log](place: str, rounds: int in 0..100000) -> null:
       now errors = errors.add(1, wrap)
       if first == "": now first = g.message
     now i = i.add(1, wrap)
-  _ <= log.out(f'read errors ${errors} ${first}')
+  log(f'read errors ${errors} ${first}')
   null
 
 fn beat[fs.read, log](rounds: int in 0..100000) -> null:
@@ -759,7 +759,7 @@ fn beat[fs.read, log](rounds: int in 0..100000) -> null:
     t <= fs.readTextStrict("/etc/hosts")
     if t is str: now read = read.add(1, wrap)
     now i = i.add(1, wrap)
-  _ <= log.out(f'files read ${read}')
+  log(f'files read ${read}')
   null
 
 fn main[keychain, fs.read, task, log, args]() -> null | IoError:
@@ -774,7 +774,7 @@ fn main[keychain, fs.read, task, log, args]() -> null | IoError:
     task read(place, 400)
     task beat(2000)
   gone <= keychain.remove(place, "one")
-  _ <= log.out(f'removed ${gone!}')
+  log(f'removed ${gone!}')
   null
 "#;
         let dir = fresh("rotation");
@@ -884,28 +884,28 @@ fn main[keychain, fs.read, clock, task, log, args]() -> null | IoError:
   hb = task beat(clock.monoMs().add(1500, saturate))
   t0 = clock.monoMs()
   w <= within(ms: 200, look(stalled, "x"))
-  _ <= log.out(f'stalled get: ${show(w)} ${clock.monoMs() - t0}')
+  log(f'stalled get: ${show(w)} ${clock.monoMs() - t0}')
   h = task look(place, "y")
   await clock.sleepMs(50)
   t1 = clock.monoMs()
   c <= h.cancel()
-  _ <= log.out(f'cancel of a queued get: ${if c is CancelledError: "Cancelled" else: "ended"} ${clock.monoMs() - t1}')
+  log(f'cancel of a queued get: ${if c is CancelledError: "Cancelled" else: "ended"} ${clock.monoMs() - t1}')
   t2 = clock.monoMs()
   s <= within(ms: 200, put(place, "y", "new"))
-  _ <= log.out(f'queued set: ${if s is TimedOutError: "TimedOut" else: "ended"} ${clock.monoMs() - t2}')
+  log(f'queued set: ${if s is TimedOutError: "TimedOut" else: "ended"} ${clock.monoMs() - t2}')
   n <= hb
-  _ <= log.out(f'files read: ${if n > 20: "yes" else: "no"}')
+  log(f'files read: ${if n > 20: "yes" else: "no"}')
   t3 = clock.monoMs()
   g <= keychain.get(place, "y")
-  _ <= log.out(f'after the stall: ${show(g)} ${clock.monoMs() - t3}')
+  log(f'after the stall: ${show(g)} ${clock.monoMs() - t3}')
   t4 = clock.monoMs()
   p <= within(ms: 200, put(stalled, "a", "landed"))
-  _ <= log.out(f'running set: ${if p is TimedOutError: "TimedOut" else: "ended"} ${clock.monoMs() - t4}')
+  log(f'running set: ${if p is TimedOutError: "TimedOut" else: "ended"} ${clock.monoMs() - t4}')
   a <= keychain.get(stalled, "a")
-  _ <= log.out(f'its item: ${show(a)}')
+  log(f'its item: ${show(a)}')
   await keychain.remove(stalled, "a")!
   gone <= keychain.remove(place, "y")
-  _ <= log.out(f'removed ${gone!}')
+  log(f'removed ${gone!}')
   null
 "#,
             kind_of!()
@@ -987,17 +987,17 @@ fn main[keychain, log, args]() -> null | IoError:
     return null
   await keychain.set(place, "alice", "alice-token")!
   a <= keychain.get(place, "alice\u{0}mallory")
-  _ <= log.out(show(a))
+  log(show(a))
   w <= keychain.set(place, "alice\u{0}mallory", "mallory-token")
-  _ <= log.out(if w is IoError: kindOf(w) + ": " + w.message else: "null")
+  log(if w is IoError: kindOf(w) + ": " + w.message else: "null")
   d <= keychain.remove(place, "alice\u{0}mallory")
-  _ <= log.out(if d is IoError: kindOf(d) + ": " + d.message else: f'${d}')
+  log(if d is IoError: kindOf(d) + ": " + d.message else: f'${d}')
   s <= keychain.get(place + "\u{0}other", "alice")
-  _ <= log.out(show(s))
+  log(show(s))
   b <= keychain.get(place, "alice")
-  _ <= log.out(show(b))
+  log(show(b))
   gone <= keychain.remove(place, "alice")
-  _ <= log.out(f'${gone!}')
+  log(f'${gone!}')
   null
 "#,
             kind_of!()

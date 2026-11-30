@@ -47,14 +47,14 @@ const BEFORE: &str = "fn main[log]():
   a = 'one'
   b = \"two, 'kept'\"
   c = 'it\\'s \"quoted\"'
-  _ <= log.out(a + b + c)
+  log(a + b + c)
 ";
 
 const AFTER: &str = "fn main[log]():
   a = \"one\"
   b = \"two, 'kept'\"
   c = \"it's \\\"quoted\\\"\"
-  _ <= log.out(a + b + c)
+  log(a + b + c)
 ";
 
 /// Two plain `'...'` strings, one with an escaped `'` and a `"` inside: the
@@ -82,13 +82,13 @@ fn lsc_fix_writes_plain_single_quoted_strings_as_double_quoted() {
 /// program runs.
 #[test]
 fn lsc_fix_writes_a_one_character_single_quote_by_its_type() {
-    let source = "fn main[log]():\n  d = 'abc'\n  c = 'a'\n  let n = 0\n  for b in \"ab\".bytes():\n    if b == 'b': now n = n.add(1, saturate)\n  _ <= log.out(c + d + n.text())\n";
+    let source = "fn main[log]():\n  d = 'abc'\n  c = 'a'\n  let n = 0\n  for b in \"ab\".bytes():\n    if b == 'b': now n = n.add(1, saturate)\n  log(c + d + n.text())\n";
     let dir = workspace("char", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn main[log]():\n  d = \"abc\"\n  c = \"a\"\n  let n = 0\n  for b in \"ab\".bytes():\n    if b == char'b': now n = n.add(1, saturate)\n  _ <= log.out(c + d + n.text())\n"
+        "fn main[log]():\n  d = \"abc\"\n  c = \"a\"\n  let n = 0\n  for b in \"ab\".bytes():\n    if b == char'b': now n = n.add(1, saturate)\n  log(c + d + n.text())\n"
     );
     assert_eq!(ran(&dir), "aabc1\n");
 }
@@ -99,17 +99,17 @@ fn lsc_fix_writes_a_one_character_single_quote_by_its_type() {
 /// keeps the text instead. A plain quote without `${` gets no note.
 #[test]
 fn lsc_fix_notes_a_single_quote_that_now_interpolates() {
-    let source = "fn main[log]():\n  name = 'Ana'\n  _ <= log.out('Hello ${name}')\n";
+    let source = "fn main[log]():\n  name = 'Ana'\n  log('Hello ${name}')\n";
     let dir = workspace("interpolates", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
     assert!(fix.status.success(), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn main[log]():\n  name = \"Ana\"\n  _ <= log.out(f'Hello ${name}')\n"
+        "fn main[log]():\n  name = \"Ana\"\n  log(f'Hello ${name}')\n"
     );
     assert!(
-        said.contains("main.lsc:3: note: a plain `'...'` that holds `${` interpolates now; line 3 reads `_ <= log.out(f'Hello ${name}')`: write `\\${` where the text was meant as written"),
+        said.contains("main.lsc:3: note: a plain `'...'` that holds `${` interpolates now; line 3 reads `log(f'Hello ${name}')`: write `\\${` where the text was meant as written"),
         "{said}"
     );
     assert!(!said.contains("main.lsc:2: note"), "{said}");
@@ -121,14 +121,14 @@ fn lsc_fix_notes_a_single_quote_that_now_interpolates() {
 /// line 4 as `"abc"` and the old string as `f'...'`, and the program runs.
 #[test]
 fn lsc_fix_writes_single_quotes_after_another_error_comes_first() {
-    let source = "fn main[log]():\n  n = 2\n  a = \"n is ${n}\"\n  b = 'abc'\n  _ <= log.out(a + b)\n";
+    let source = "fn main[log]():\n  n = 2\n  a = \"n is ${n}\"\n  b = 'abc'\n  log(a + b)\n";
     let dir = workspace("after-old", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
     assert!(fix.status.success(), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn main[log]():\n  n = 2\n  a = f'n is ${n}'\n  b = \"abc\"\n  _ <= log.out(a + b)\n"
+        "fn main[log]():\n  n = 2\n  a = f'n is ${n}'\n  b = \"abc\"\n  log(a + b)\n"
     );
     assert_eq!(ran(&dir), "n is 2abc\n");
 }

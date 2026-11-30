@@ -75,9 +75,9 @@ fn main[log]():
     now total = total.add(shape(Circle(r: i), i), saturate)
     now total = total.add(pair(("padding for the pair " + i.text(), i), i), saturate)
     now total = total.add(bytes(("padding for the bytes " + i.text()).bytes(), i), saturate)
-    if n.name != "n" + i.text() or n.tags.length() != 2: _ <= log.out("subject changed at " + i.text())
+    if n.name != "n" + i.text() or n.tags.length() != 2: log("subject changed at " + i.text())
     now i = i.add(1, saturate)
-  _ <= log.out(total)
+  log(total)
 "#;
 
 /// The right build runs in under a second on a build host; a spin runs until killed.

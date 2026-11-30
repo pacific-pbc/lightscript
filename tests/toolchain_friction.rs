@@ -51,9 +51,9 @@ fn read(dir: &Path, path: &str) -> String {
 /// The module `messages`: `Message` in one file, used in another.
 const MODEL: &str = "pub struct Message:\n  title: str\n  unread: bool\n";
 const VIEW: &str = "pub fn label(m: Message) -> str:\n  if m.unread: \"* \" + m.title else: m.title\n";
-const MAIN: &str = "import messages\n\nfn main[log]():\n  _ <= log.out(messages.label(messages.Message(title: \"hi\", unread: true)))\n";
+const MAIN: &str = "import messages\n\nfn main[log]():\n  log(messages.label(messages.Message(title: \"hi\", unread: true)))\n";
 /// A test of the module from inside it: `messages` is a dependency here.
-const INNER_TEST: &str = "import messages\n\nfn main[log]():\n  m = messages.Message(title: \"a\", unread: false)\n  _ <= log.out(messages.label(m) + \" ok\")\n";
+const INNER_TEST: &str = "import messages\n\nfn main[log]():\n  m = messages.Message(title: \"a\", unread: false)\n  log(messages.label(m) + \" ok\")\n";
 /// The folder's dependencies, as `--dep messages=app/messages` gives them.
 const FOLDER_DEPS: &str =
     "// The module these tests import.\n[\n  Dep(name: \"messages\", path: \"..\")\n]\n";
@@ -69,7 +69,7 @@ fn program(name: &str) -> PathBuf {
             ("app/messages/tests/test_label.lsc", INNER_TEST),
             // Beside the module, `messages` is the folder: `--dep messages=...`
             // would clash with it.
-            ("app/test_messages.lsc", MAIN.replace("log.out(", "log.out(\"main: \" + ").as_str()),
+            ("app/test_messages.lsc", MAIN.replace("log(", "log(\"main: \" + ").as_str()),
         ],
     )
 }
@@ -250,12 +250,9 @@ fn allow_naming_quiets_one_file() {
             ),
             (
                 "app/main.lsc",
-                "fn main[log]():\n  w = Wire(messageId: 1)\n  myCount = w.messageId\n  _ <= log.out(myCount)\n",
+                "fn main[log]():\n  w = Wire(messageId: 1)\n  myCount = w.messageId\n  log(myCount)\n",
             ),
-            (
-                "loose.lsc",
-                "// allow: naming, nameing\nfn main[log]():\n  myCount = 3\n  _ <= log.out(myCount)\n",
-            ),
+            ("loose.lsc", "// allow: naming, nameing\nfn main[log]():\n  myCount = 3\n  log(myCount)\n"),
         ],
     );
     let check = lsc(&dir, &["check", "app"]);
@@ -276,18 +273,15 @@ fn allow_naming_quiets_one_file() {
     // A CRLF file's line counts as well.
     std::fs::write(
         dir.join("crlf.lsc"),
-        "// allow: naming\r\nfn main[log]():\r\n  myCount = 3\r\n  _ <= log.out(myCount)\r\n",
+        "// allow: naming\r\nfn main[log]():\r\n  myCount = 3\r\n  log(myCount)\r\n",
     )
     .unwrap();
     let check = lsc(&dir, &["check", "crlf.lsc"]);
     assert!(check.status.success(), "{}", stderr(&check));
     assert_eq!(stderr(&check), "");
     // `# allow:` is the same line in the `#` spelling.
-    std::fs::write(
-        dir.join("hash.lsc"),
-        "# allow: naming\nfn main[log]():\n  myCount = 3\n  _ <= log.out(myCount)\n",
-    )
-    .unwrap();
+    std::fs::write(dir.join("hash.lsc"), "# allow: naming\nfn main[log]():\n  myCount = 3\n  log(myCount)\n")
+        .unwrap();
     let check = lsc(&dir, &["check", "hash.lsc"]);
     assert!(check.status.success(), "{}", stderr(&check));
     assert_eq!(stderr(&check), "");
@@ -295,7 +289,7 @@ fn allow_naming_quiets_one_file() {
     // line as `// allow:` turns nothing off, and says so.
     std::fs::write(
         dir.join("near.lsc"),
-        "//allow: naming\nfn main[log]():\n  // allow: naming\n  myCount = 3\n  // allow the caller: a prose comment\n  _ <= log.out(myCount)\n",
+        "//allow: naming\nfn main[log]():\n  // allow: naming\n  myCount = 3\n  // allow the caller: a prose comment\n  log(myCount)\n",
     )
     .unwrap();
     let check = lsc(&dir, &["check", "near.lsc"]);
@@ -312,7 +306,7 @@ fn allow_naming_quiets_one_file() {
     // line either.
     std::fs::write(
         dir.join("strings.lsc"),
-        "fn main[log]():\n  myCount = 3\n  text = \"\n// allow: naming\n    // allow: naming\n\"\n  _ <= log.out(text + myCount.text()) // allow: naming\n",
+        "fn main[log]():\n  myCount = 3\n  text = \"\n// allow: naming\n    // allow: naming\n\"\n  log(text + myCount.text()) // allow: naming\n",
     )
     .unwrap();
     let check = lsc(&dir, &["check", "strings.lsc"]);
@@ -320,7 +314,7 @@ fn allow_naming_quiets_one_file() {
     assert_eq!(
         stderr(&check),
         format!(
-            "strings.lsc:7:39: {near}\nstrings.lsc:2:3: warning: variable names are snake_case: write `my_count`\n"
+            "strings.lsc:7:30: {near}\nstrings.lsc:2:3: warning: variable names are snake_case: write `my_count`\n"
         )
     );
     // Without the line, the warnings are back.
@@ -343,14 +337,14 @@ fn allow_redundant_coalesce_quiets_one_file() {
         "allow-coalesce",
         &[
             ("app/kept.lsc", "// allow: redundant-coalesce\nfn kept(x: str) -> str:\n  x ?: \"none\"\n"),
-            ("app/main.lsc", "fn main[log]():\n  s = \"a\"\n  _ <= log.out(kept(s) + (s ?: \"b\"))\n"),
+            ("app/main.lsc", "fn main[log]():\n  s = \"a\"\n  log(kept(s) + (s ?: \"b\"))\n"),
         ],
     );
     let check = lsc(&dir, &["check", "app"]);
     assert!(check.status.success(), "{}", stderr(&check));
     assert_eq!(
         stderr(&check),
-        "app/main.lsc:3:29: warning: `?:` never uses its fallback here: the value before it is `str`, which is never null; remove `?:` and its fallback\n"
+        "app/main.lsc:3:20: warning: `?:` never uses its fallback here: the value before it is `str`, which is never null; remove `?:` and its fallback\n"
     );
 }
 
@@ -500,7 +494,7 @@ fn a_test_named_with_its_dependency_files_reads_its_own_deps_lsc() {
             ("app/messages/view/tests/deps.lsc", "[\n  Dep(name: \"messages\", path: \"../..\")\n]\n"),
             (
                 "app/messages/view/tests/test_render.lsc",
-                "import messages\nimport messages/view\n\nfn main[log, args]():\n  m = messages.Message(title: \"a\", unread: true)\n  _ <= log.out(view.row(m.title, m.unread).title)\n  _ <= log.out(args.script() ?: \"none\")\n",
+                "import messages\nimport messages/view\n\nfn main[log, args]():\n  m = messages.Message(title: \"a\", unread: true)\n  log(view.row(m.title, m.unread).title)\n  log(args.script() ?: \"none\")\n",
             ),
         ],
     );
@@ -528,7 +522,7 @@ fn a_test_named_with_its_dependency_files_reads_its_own_deps_lsc() {
     std::fs::write(dir.join("app/messages/view/tests/util/u.lsc"), "pub fn n() -> int: 3\n").unwrap();
     std::fs::write(
         dir.join("app/messages/view/tests/test_util.lsc"),
-        "import messages/view\nimport util\n\nfn main[log]():\n  _ <= log.out(util.n())\n",
+        "import messages/view\nimport util\n\nfn main[log]():\n  log(util.n())\n",
     )
     .unwrap();
     let flagged = lsc(
@@ -553,7 +547,7 @@ fn a_test_named_with_its_dependency_files_reads_its_own_deps_lsc() {
 fn an_error_in_a_test_named_with_its_dependency_files_is_its_own() {
     let deps = "[\n  Dep(name: \"messages\", path: \"../..\")\n]\n";
     let render = "import messages\n\npub fn row(m: messages.Message) -> str:\n  \"* \" + m.title\n";
-    let test = "import messages\nimport messages/view\n\nfn main[log]():\n  _ <= log.out(view.row(messages.Message(title: \"a\", unread: true)))\n";
+    let test = "import messages\nimport messages/view\n\nfn main[log]():\n  log(view.row(messages.Message(title: \"a\", unread: true)))\n";
     let dir = workspace(
         "errors-with-dependency-files",
         &[
@@ -642,12 +636,12 @@ fn deps_lsc_is_a_list_wherever_it_is_named() {
         &[
             ("m/m.lsc", "pub fn n() -> int: 1\n"),
             ("t/deps.lsc", "[\n  Dep(name: \"m\", path: \"../m\")\n]\n"),
-            ("t/test_a.lsc", "import m\n\nfn main[log]():\n  _ <= log.out(m.n())\n"),
+            ("t/test_a.lsc", "import m\n\nfn main[log]():\n  log(m.n())\n"),
             ("cal/cal.lsc", "pub fn day() -> int: 3\n"),
             ("lib1/l.lsc", "import cal\n\npub fn n() -> int: cal.day()\n"),
             ("lib1/deps.lsc", "[\n  Dep(name: \"cal\", path: \"../cal\")\n]\n"),
             ("app/deps.lsc", "[\n  Dep(name: \"lib1\", path: \"../lib1\")\n]\n"),
-            ("app/main.lsc", "import lib1\n\nfn main[log]():\n  _ <= log.out(lib1.n())\n"),
+            ("app/main.lsc", "import lib1\n\nfn main[log]():\n  log(lib1.n())\n"),
         ],
     );
     for args in [
@@ -713,10 +707,10 @@ fn a_deps_lsc_lsc_does_not_read_is_an_error() {
     let dir = workspace(
         "unread-deps",
         &[
-            ("main.lsc", "fn main[log]():\n  _ <= log.out(helper())\n"),
+            ("main.lsc", "fn main[log]():\n  log(helper())\n"),
             ("other/helper.lsc", "fn helper() -> int: 1\n"),
             ("other/deps.lsc", "[]\n"),
-            ("app/main.lsc", "import util\n\nfn main[log]():\n  _ <= log.out(util.n())\n"),
+            ("app/main.lsc", "import util\n\nfn main[log]():\n  log(util.n())\n"),
             ("app/util/u.lsc", "pub fn n() -> int: 2\n"),
             // Source from before the name was taken.
             ("app/util/deps.lsc", "pub fn helper() -> int: 1\n"),

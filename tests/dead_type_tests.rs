@@ -49,31 +49,31 @@ fn check(file: &Path, target: &[&str]) -> Output {
 const REFUSED: &[(&str, &str, &str, &str)] = &[
     (
         "never-true",
-        "fn main[log]():\n  n: int | null = 3\n  if n is str: _ <= log.out(\"text\")\n  _ <= log.out(n ?: 0)\n",
+        "fn main[log]():\n  n: int | null = 3\n  if n is str: log(\"text\")\n  log(n ?: 0)\n",
         "error: this test is never true: `str` is not a member of `int | null`; delete the test",
         "help: `n` is never a `str`, so what the test guards never runs: delete it too, or test for a member of `int | null`",
     ),
     (
         "always-true",
-        "fn main[log]():\n  n: int | null = 3\n  if n is not str: _ <= log.out(n ?: 0)\n",
+        "fn main[log]():\n  n: int | null = 3\n  if n is not str: log(n ?: 0)\n",
         "error: this test is always true: `str` is not a member of `int | null`; delete the test",
         "help: `n` is never a `str`, so what the test guards always runs: keep it, without the test",
     ),
     (
         "error-member",
-        "fn read() -> int | IoError: 3\n\nfn main[log]():\n  r = read()\n  if r is ParseError: _ <= log.out(r.at)\n",
+        "fn read() -> int | IoError: 3\n\nfn main[log]():\n  r = read()\n  if r is ParseError: log(r.at)\n",
         "error: this test is never true: `ParseError` is not a member of `IoError | int`; delete the test",
         "help: `r` is never a `ParseError`",
     ),
     (
         "call-subject",
-        "fn read() -> int | null: 3\n\nfn main[log]():\n  _ <= log.out(read() is bool)\n",
+        "fn read() -> int | null: 3\n\nfn main[log]():\n  log(read() is bool)\n",
         "error: this test is never true: `bool` is not a member of `int | null`; delete the test",
         "help: the value is never a `bool`",
     ),
     (
         "interface-target",
-        "fn main[log]():\n  _ <= log.out(1.0 is Key)\n",
+        "fn main[log]():\n  log(1.0 is Key)\n",
         "error: this test is never true: `Key` is not a member of `float64`; delete the test",
         "help: the value is never a `Key`",
     ),
@@ -124,17 +124,17 @@ fn main[log]():
   if x is B: return
   let i = 0
   while i < 5:
-    if x is B: _ <= log.out(\"b\")
+    if x is B: log(\"b\")
     y = x
-    if y is B: _ <= log.out(\"y\")
+    if y is B: log(\"y\")
     now x = pick(i)
     now i = i + 1
-  _ <= log.out(isInt(3))
-  _ <= log.out(isInt(\"three\"))
+  log(isInt(3))
+  log(isInt(\"three\"))
   n: int | null = 3
-  if n is int: _ <= log.out(n)
-  if n is null: _ <= log.out(\"none\")
-  _ <= log.out(42 is Text)
+  if n is int: log(n)
+  if n is null: log(\"none\")
+  log(42 is Text)
 ";
     let file = write("members", source);
     let expected = "b\ny\ntrue\nfalse\n3\ntrue\n";
@@ -165,7 +165,7 @@ fn main[log]():
   let i = 0
   while i < 3:
     y = x
-    if y is str: _ <= log.out(\"str\")
+    if y is str: log(\"str\")
     now x = pick(i + 1)
     z: bool = \"not a bool\"
     now i = i + 1
@@ -184,7 +184,7 @@ fn main[log]():
   let i = 0
   while i < 3:
     for k in [1, 2]:
-      if x is bool: _ <= log.out(\"never\")
+      if x is bool: log(\"never\")
     now x = pick(i + 1)
     z: bool = \"not a bool\"
     now i = i + 1

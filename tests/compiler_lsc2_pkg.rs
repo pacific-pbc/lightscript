@@ -223,7 +223,7 @@ fn absolute_path_dependencies_and_a_long_line_of_escapes_lock_in_time() {
     );
     // 490 kB on one line, with 110,000 escapes.
     let escaped = r#"{\n  \"clients\": [\"a\", \"b\"],\n  \"n\": 1\n},"#.repeat(10_000);
-    let source = format!("fn main[log]():\n  text = \"{escaped}\"\n  _ <= log.out(text.length().text())\n");
+    let source = format!("fn main[log]():\n  text = \"{escaped}\"\n  log(text.length().text())\n");
     let dir = scratch.join("lsc2");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

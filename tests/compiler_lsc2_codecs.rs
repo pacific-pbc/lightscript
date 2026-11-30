@@ -453,7 +453,7 @@ fn an_lsc_json_item_named_as_a_codec_is_refused() {
     std::fs::write(
         app.join("main.lsc"),
         "import json\n\nstruct Point:\n  x: int\n\nfn main[log]():\n  text = json.encode<Point>(Point(x: 1))\n  \
-         if text is str: _ <= log.out(text)\n",
+         if text is str: log(text)\n",
     )
     .unwrap();
     // `pkg lock` checks the program too, so a clash stops it there; else

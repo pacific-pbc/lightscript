@@ -69,13 +69,13 @@ const NODE_PROGRAM: &str = r#"fn main[fs, log]() -> null | IoError:
   for path in [dir, dir + "/missing", ""]:
     r <= fs.acl(path)
     if r is UnsupportedError:
-      _ <= log.out(f'unsupported ${r.message}')
+      log(f'unsupported ${r.message}')
     elif r is NotFoundError:
-      _ <= log.out(f'notFound ${r.message}')
+      log(f'notFound ${r.message}')
     elif r is IoError:
-      _ <= log.out(f'other ${r.message}')
+      log(f'other ${r.message}')
     else:
-      _ <= log.out(f'ok ${r.length()}')
+      log(f'ok ${r.length()}')
   await fs.removeDir(dir)!
   null
 "#;
@@ -118,18 +118,18 @@ const FIXTURE_PROGRAM: &str = r#"fn main[fs, log]() -> null | IoError:
   r <= fs.acl(dir)
   await fs.removeDir(dir)!
   if r is InvalidDataError:
-    _ <= log.out(f'invalidData ${r.message}')
+    log(f'invalidData ${r.message}')
   elif r is UnsupportedError:
-    _ <= log.out(f'unsupported ${r.message}')
+    log(f'unsupported ${r.message}')
   elif r is IoError:
-    _ <= log.out(f'other ${r.message}')
+    log(f'other ${r.message}')
   elif r.length() == 0:
-    _ <= log.out("ok 0")
+    log("ok 0")
   else:
     mut parts: List<str> = []
     for e in r:
       now parts.push(f'${e.guid} ${e.kind} ${e.rights.join(",")} [${e.flags.join(",")}]')
-    _ <= log.out(f'ok ${r.length()}: ${parts.join("; ")}')
+    log(f'ok ${r.length()}: ${parts.join("; ")}')
   null
 "#;
 
@@ -275,7 +275,8 @@ fn the_hidden_call_is_the_modules_alone() {
 #[test]
 fn fs_acl_entry_is_a_built_in_name() {
     let root = scratch("name");
-    let main = "struct FsAclEntry:\n  who: str\n\nfn main[log]():\n  e = FsAclEntry(who: \"me\")\n  _ <= log.out(e.who)\n";
+    let main =
+        "struct FsAclEntry:\n  who: str\n\nfn main[log]():\n  e = FsAclEntry(who: \"me\")\n  log(e.who)\n";
     std::fs::write(root.join("main.lsc"), main).unwrap();
     let out = invoke(&root, &["check", "main.lsc"]);
     let stderr = text(&out.stderr);

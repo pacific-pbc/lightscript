@@ -640,7 +640,7 @@ node: for listen.unix, add --allow-fs-read=<real path of each socket's directory
     let blocked = d.join("blocked.lsc");
     std::fs::write(
         &blocked,
-        "fn main[signals, task, log]():\n  h = task signals.next()\n  sig <= h\n  _ <= log.out(sig ?: \"stopped\")\n",
+        "fn main[signals, task, log]():\n  h = task signals.next()\n  sig <= h\n  log(sig ?: \"stopped\")\n",
     )
     .unwrap();
     let out = lsc(&["caps", "--target", "node", blocked.to_str().unwrap()]);
@@ -750,10 +750,10 @@ fn a_stream_write_to_a_closed_pipe_is_an_io_error() {
     r <= stdio.output.write(line)
     if r:
       | is IoError:
-        _ <= log.err(\"write failed: \" + r.message)
+        log.error(\"write failed: \" + r.message)
         return
       | else: now i = i
-  _ <= log.err(\"all written\")
+  log.error(\"all written\")
 ",
     );
     let (err, status) = same_into_head(&b);
@@ -777,7 +777,7 @@ fn print_to_a_closed_pipe_loses_the_line() {
   while i < 50000:
     now i = i + 1
     print(\"0123456789 0123456789 0123456789 0123456789\")
-  _ <= log.err(\"all printed\")
+  log.error(\"all printed\")
 ",
     );
     let (err, status) = same_into_head(&b);
@@ -801,8 +801,8 @@ fn print_after_closing_stdout_is_lost() {
   print(\"after close\")
   w <= stdio.output.write(\"written\\n\".bytes())
   if w:
-    | is IoError: _ <= log.err(\"write: \" + w.message)
-    | else: _ <= log.err(\"write ok\")
+    | is IoError: log.error(\"write: \" + w.message)
+    | else: log.error(\"write ok\")
   await clock.sleepMs(1500)
   print(\"done\")
 ",
@@ -1024,18 +1024,18 @@ fn main[stdio, clock, log]():
   start = clock.nowMs()
   full <= stdio.output.write(chunk, timeout_ms: 300)
   waited = clock.nowMs().sub(start, saturate)
-  _ <= log.err(\"full: \" + shown(full))
+  log.error(\"full: \" + shown(full))
   if waited >= 250 and waited < 10000:
-    _ <= log.err(\"full: waited in bounds\")
+    log.error(\"full: waited in bounds\")
   else:
-    _ <= log.err(\"full: waited \" + waited.text())
+    log.error(\"full: waited \" + waited.text())
   zero <= stdio.output.write(small, timeout_ms: 0)
-  _ <= log.err(\"zero: \" + shown(zero))
+  log.error(\"zero: \" + shown(zero))
   negative <= stdio.output.write(small, timeout_ms: -5)
-  _ <= log.err(\"negative: \" + shown(negative))
-  _ <= log.err(\"ready\")
+  log.error(\"negative: \" + shown(negative))
+  log.error(\"ready\")
   last <= stdio.output.write(\"end\\n\".bytes(), timeout_ms: 10000)
-  _ <= log.err(\"last: \" + shown(last))
+  log.error(\"last: \" + shown(last))
 ",
     );
     let native = run_unread_stdout(Command::new(&b.native));
@@ -1071,7 +1071,7 @@ const OPTIONAL_MAIN: &str = "fn probe[fs.read?, proc?, net?, listen?, mem?, env?
   if listen != null: now seen.push(\"listen\")
   if mem != null: now seen.push(\"mem\")
   if env != null: now seen.push(\"env\")
-  _ <= log.out(label + \": \" + (if seen.length() == 0: \"none\" else: seen.join(\",\")))
+  log(label + \": \" + (if seen.length() == 0: \"none\" else: seen.join(\",\")))
 
 fn room[mem?]() -> str:
   got = mem?.request(0)
@@ -1089,10 +1089,10 @@ fn main[fs?, proc?, net?, listen?, mem?, env?, log]() -> null | IoError | TreeEr
     await fs.writeText(dir + \"/a.txt\", \"a\")!
     got <= fs.readTextStrict(dir + \"/a.txt\")
     text = got!
-    _ <= log.out(\"read: \" + text)
+    log(\"read: \" + text)
     await fs.removeTree(dir)!
-  _ <= log.out(\"room: \" + room())
-  _ <= log.out(\"room, none passed: \" + room[]())
+  log(\"room: \" + room())
+  log(\"room, none passed: \" + room[]())
   null
 ";
 
@@ -1117,64 +1117,64 @@ const OPTIONAL_DENIED: &str = "fn readIt[fs.read?, log](path: str) -> null | IoE
   if fs.read != null:
     got <= fs.readTextStrict(path)
     text = got!
-    _ <= log.out(\"read: \" + text)
+    log(\"read: \" + text)
   else:
-    _ <= log.out(\"read: absent\")
+    log(\"read: absent\")
   null
 
 fn writeIt[fs.write?, log](path: str) -> null | IoError:
   if fs.write != null:
     await fs.writeText(path, \"x\")!
-    _ <= log.out(\"wrote\")
+    log(\"wrote\")
   else:
-    _ <= log.out(\"write: absent\")
+    log(\"write: absent\")
   null
 
 fn copyIt[fs.read, fs.write?, log](from: str, to: str) -> null | IoError:
   if fs.write != null:
     await fs.copyFile(from, to)!
-    _ <= log.out(\"copied\")
+    log(\"copied\")
   else:
-    _ <= log.out(\"copy: absent\")
+    log(\"copy: absent\")
   null
 
 fn startIt[proc?, log](marker: str) -> null | IoError:
   if proc != null:
     started <= proc.start(\"/bin/sh\", args: [\"-c\", \"touch \" + marker])
     if started is IoError: return started
-    _ <= log.out(\"started\")
+    log(\"started\")
   else:
-    _ <= log.out(\"start: absent\")
+    log(\"start: absent\")
   null
 
 fn connectIt[net?, log]() -> null | IoError:
   if net != null:
     s <= net.connect(\"127.0.0.1\", Port(9))
     if s is IoError: return s
-    _ <= log.out(\"connected\")
+    log(\"connected\")
   else:
-    _ <= log.out(\"connect: absent\")
+    log(\"connect: absent\")
   null
 
 fn listenIt[listen?, log]() -> null | IoError:
   if listen != null:
     l <= listen.tcp(Port(41234))
     if l is IoError: return l
-    _ <= log.out(\"listening\")
+    log(\"listening\")
   else:
-    _ <= log.out(\"listen: absent\")
+    log(\"listen: absent\")
   null
 
 fn memIt[mem?, log]():
   if mem != null:
     big = mem.request(4096)
-    _ <= log.out(\"request 4096: \" + (if big is Budget: \"granted\" else: \"refused\"))
+    log(\"request 4096: \" + (if big is Budget: \"granted\" else: \"refused\"))
     zero = mem.request(0)
-    _ <= log.out(\"request 0: \" + (if zero is Budget: \"granted\" else: \"refused\"))
-    _ <= log.out(\"budget: \" + mem.budget().text())
-    _ <= log.out(\"taken: \" + mem.taken().text())
+    log(\"request 0: \" + (if zero is Budget: \"granted\" else: \"refused\"))
+    log(\"budget: \" + mem.budget().text())
+    log(\"taken: \" + mem.taken().text())
   else:
-    _ <= log.out(\"mem: absent\")
+    log(\"mem: absent\")
 
 fn main[fs, proc, net, listen, args, log]() -> null | IoError:
   which = args.list().get(0) ?: \"\"
@@ -1326,11 +1326,11 @@ fn viaBound<T fits Store>[fs.write?, log?](s: T) -> str:
 
 fn main[fs, log]():
   a <= viaBound(Both(name: \"b\"))
-  _ <= log.out(\"all: \" + a)
+  log(\"all: \" + a)
   b <= viaBound[fs.write](Both(name: \"b\"))
-  _ <= log.out(\"fs only: \" + b)
+  log(\"fs only: \" + b)
   c <= viaBound[](Both(name: \"b\"))
-  _ <= log.out(\"none: \" + c)
+  log(\"none: \" + c)
 ",
     )
     .unwrap();
@@ -1396,8 +1396,8 @@ fn viaBlock<T fits Source>[log](r: T, body: (str) -> unit):
   body(r.read())
 
 fn main[log]():
-  _ <= log.out(\"instance, reduced: \" + via(Reduced(name: \"a\")))
-  _ <= log.out(\"instance, reordered: \" + via(Reordered(name: \"b\")))
+  log(\"instance, reduced: \" + via(Reduced(name: \"a\")))
+  log(\"instance, reordered: \" + via(Reordered(name: \"b\")))
   viaBlock(Reduced(name: \"c\")): text => print(\"block, reduced: \" + text)
   viaBlock(Reordered(name: \"d\")): text => print(\"block, reordered: \" + text)
 ",

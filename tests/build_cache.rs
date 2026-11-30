@@ -57,7 +57,7 @@ fn run(program: &Path) -> String {
     text(&output.stdout)
 }
 
-const HELLO: &str = "fn main[log]():\n  _ <= log.out(\"hello\")\n";
+const HELLO: &str = "fn main[log]():\n  log(\"hello\")\n";
 
 /// Toolchain 9 and Runtime 2: the second `lsc build` of an unchanged program
 /// compiles nothing. It copies the program that the first one kept, the same
@@ -216,7 +216,7 @@ fn a_build_after_a_run_of_the_same_sources_is_a_cache_hit() {
     assert!(std::fs::read(dir.join("one")).unwrap() == std::fs::read(dir.join("again/one")).unwrap());
 
     // Such a build prints the warnings a build of its own prints.
-    const WARNS: &str = "fn main[log]():\n  myCount = 3\n  _ <= log.out(myCount)\n";
+    const WARNS: &str = "fn main[log]():\n  myCount = 3\n  log(myCount)\n";
     let cold_dir = workspace("run-then-build-cold");
     std::fs::write(cold_dir.join("warns.lsc"), WARNS).unwrap();
     let cold = lsc(&cold_dir, &["build", "warns.lsc", "-o", "warns"]);
@@ -311,7 +311,7 @@ fn a_failed_write_names_its_step() {
     assert_eq!(std::fs::read_to_string(dir.join("taken").join("kept")).unwrap(), "keep");
 }
 
-const BYE: &str = "fn main[log]():\n  _ <= log.out(\"bye\")\n";
+const BYE: &str = "fn main[log]():\n  log(\"bye\")\n";
 
 /// `lsc build -o out` in `dir` of its `main.lsc`, with the build cache's
 /// log on (its `output swapped` line says the program was swapped in),
@@ -864,7 +864,7 @@ fn sources_prints_each_file_a_build_reads_with_its_sha256() {
     for (path, text) in [
         (
             "app/main.lsc",
-            "import util\nimport extra/more\n\nfn main[log]():\n  _ <= log.out(util.one() + more.two())\n",
+            "import util\nimport extra/more\n\nfn main[log]():\n  log(util.one() + more.two())\n",
         ),
         ("app/util/a.lsc", "pub fn one() -> str: \"1\"\n"),
         ("app/util/b.lsc", "fn unused() -> str: \"0\"\n"),
@@ -922,7 +922,7 @@ fn sources_prints_each_file_a_build_reads_with_its_sha256() {
 #[test]
 fn sources_lists_a_dom_and_a_js_build() {
     let dir = workspace("sources-targets");
-    let main = "import util\n\nfn main[log]():\n  _ <= log.out(util.one() + util.three())\n";
+    let main = "import util\n\nfn main[log]():\n  log(util.one() + util.three())\n";
     for (path, text) in [
         ("page.dom.lsc", main),
         ("tool.js.lsc", main),
@@ -976,7 +976,7 @@ fn sources_lists_a_dom_and_a_js_build() {
 fn sources_lists_what_a_tests_and_a_lib_check_read() {
     let dir = workspace("sources-tests-lib");
     for (path, text) in [
-        ("app/main.lsc", "import util\n\nfn main[log]():\n  _ <= log.out(util.one())\n"),
+        ("app/main.lsc", "import util\n\nfn main[log]():\n  log(util.one())\n"),
         (
             "app/app.test.lsc",
             "import helper\nimport lsc/testing.{expectEqual}\n\ndescribe \"app\":\n  it \"adds\":\n    expectEqual(helper.two(), \"2\")!\n",
@@ -1050,6 +1050,6 @@ const JSONPATH: &str = r#"import lsc/jsonpath
 fn main[log]() -> int in 0..255:
   r = jsonpath.jqRun("{\"a\": 7}", ".a / 2", jsonpath.jqOptions())
   if r is jsonpath.QueryError: return 3
-  _ <= log.out(r.text)
+  log(r.text)
   0
 "#;

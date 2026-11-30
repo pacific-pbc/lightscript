@@ -410,10 +410,10 @@ build of lib/ot that loads and runs in a browser.
 
 **Decisions.**
 
-1. ☑️ Capture at load, not a lazy lookup of `process.stdout` at the first
+1. Capture at load, not a lazy lookup of `process.stdout` at the first
    `print`. A lazy lookup would let code that runs after import replace
    the stream, which the poisoned prelude forbids.
-2. ☑️ No injectable sink, for now. Until a later change a library export
+2. No injectable sink, for now. Until a later change a library export
    could not reach `print`, since it cannot take `log` (J2 slice C1,
    decision 10). Now `print` needs no capability, so an export can print
    to the host's `process.stdout`, or to `console.log` in a browser. A
@@ -1418,8 +1418,8 @@ library are still to come.
     text: it can go only to the page's declared read, post, image and
     link paths, its storage prefix, its console, and, on a click, an
     outbound link to a host the page names. That was ruled enough for an
-    app written by the page's own team (item 7.5, ☑️), with `*` refused
-    until link scanning landed. Since then (item 7.6, ☑️), `*` admits
+    app written by the page's own team (item 7.5), with `*` refused
+    until link scanning landed. Since then (item 7.6), `*` admits
     another host only for a URL that a reply from one of the
     page's `data-lsc-outbound-from` paths held whole; else the link has
     no `href`, and a `broken` record names the host. An `autocomplete`
@@ -2160,12 +2160,12 @@ task, below.
 
 **Decisions.**
 
-1. ☑️ An opaque handle, not a JS view with methods. Method calls from JS
+1. An opaque handle, not a JS view with methods. Method calls from JS
    would need a checked wrapper per method, for its arguments and its
    result. That app's two uses pass a value back to an export, so no method
    call is needed now. A view with methods can come later, on top of the
    same handle.
-2. ☑️ A fresh handle per return, not one handle per value through a
+2. A fresh handle per return, not one handle per value through a
    `WeakMap` (both reviewers agreed).
    1. A `WeakMap` would key on the `{ v, t }` object, whose identity is a
       code generation detail: each `mut self` call rebinds its local to a
@@ -2176,11 +2176,11 @@ task, below.
       crossing would add that cost for an `===` that lsc does not define.
    3. JS value objects already work this way: `Temporal.PlainDate.from`
       called twice gives two objects, compared with `equals`.
-3. ☑️ A private-field stamp, not a `WeakSet` brand: the same mechanism as
+3. A private-field stamp, not a `WeakSet` brand: the same mechanism as
    `$StructStamp` and `$IfaceStamp`. The stamp goes on before the freeze.
    Node adds a private field to a frozen object today, but the TC39
    proposal "Nonextensible Applies to Private" would make that throw.
-4. ☑️ The last name segment in the `.d.ts`, not a qualified name: a file
+4. The last name segment in the `.d.ts`, not a qualified name: a file
    move would rename a qualified TypeScript type. A clash fails the build,
    so a new dependency never renames a public type without notice.
 
@@ -2456,15 +2456,15 @@ pub interface StatementVerifier:
 
 **Decisions.**
 
-1. ☑️ Read each field and method once, at the export's entry, not at each
+1. Read each field and method once, at the export's entry, not at each
    call. lsc code then calls one fixed function per method, and a host
    that swaps `o.greet` during a call changes nothing. Both design reads
    on the PR agreed.
-2. ☑️ An interface that cannot take a JS object still builds, with a
+2. An interface that cannot take a JS object still builds, with a
    handle-only parameter, and the `TypeError` and the JSDoc name the
    reason. The code reviewer ruled this way. The reviewer
    preferred an opt-in, which needs a new annotation on interfaces, a
-   language change; it can come later if the project lead wants it.
+   language change; it can come later if the maintainers want it.
 
 **The test** (`tests/node_interface_objects.rs`).
 
@@ -2655,7 +2655,7 @@ in `src/jsgen-runtime-library.js`; `js_entry` in `src/jsgen/objects.rs`).
 
 **Decision.**
 
-1. ☑️ The call rejects with the thrown value itself, not with a new
+1. The call rejects with the thrown value itself, not with a new
    `Error` that names the export and keeps the value as its `cause`.
    1. A plain export throws the value as it is ("throw passes through"),
       and a throwing getter in a waiting export's argument checks rejects
@@ -2805,10 +2805,10 @@ and `write_caps` in `src/jsgen/capabilities.rs` and `src/jsgen.rs`).
 
 **Decisions.**
 
-1. ☑️ A capability object made by the library, not the host's own
+1. A capability object made by the library, not the host's own
    implementations and not ambient authority: least
    authority, per call, with no authority the host lacks.
-2. ☑️ A library's `getRandomValues` that throws (node's does under a host
+2. A library's `getRandomValues` that throws (node's does under a host
    that patched `Array.prototype[Symbol.iterator]`, as the poisoned
    prelude does) fails only the call whose task drew the bytes, as a JS
    method's throw does; a plain export throws it. A console that throws
@@ -2817,7 +2817,7 @@ and `write_caps` in `src/jsgen/capabilities.rs` and `src/jsgen.rs`).
    types each `T | IoError` and gives a program's failure as its
    `IoError`; a library's still fails the call as here, until the
    library build has an `IoError` of its own (a follow-up).
-3. ☑️ `log` goes to the console, not `process.stdout`, on node too,
+3. `log` goes to the console, not `process.stdout`, on node too,
    so a write never ends the host. The
    console is text, so bytes show as a `Uint8Array`. A host sink, such as
    a grant of `log: { out, err }`, can come later without a break: `log:
@@ -2915,8 +2915,8 @@ any `async` method, could not meet a requirement.
    of one, not an object". A requirement with no value takes `undefined`
    or `null`.
 
-**Decisions.** The design's answers are ☑️ (tentative, Nov 5); each
-holds until it is confirmed (✅) or reversed.
+**Decisions.** The design's answers are tentative (Nov 5); each
+holds until it is confirmed or reversed.
 
 **Limits.**
 
@@ -3123,7 +3123,7 @@ compiler/lsc2/js.lsc (`jsUnionProblem`, `jsUnionInterface`,
 
 ## Foreign values: `js.Value` and JS function fields
 
-Unit R2, lsc2 only. ☑️ calls are marked.
+Unit R2, lsc2 only.
 
 **Scope.** A JS host hands a LightScript library values it has no type
 for: DOM nodes, events, the host's own objects, and the host's callbacks.
@@ -3161,7 +3161,7 @@ them.
    test (an interface member takes a handle only), and anything left is
    the `js.Value`. A struct this program sent out that comes back as a
    `js.Value` is still that struct: a union with it reads it as one.
-5. ☑️ The `.d.mts` type is `NonNullable<unknown>`, TypeScript's `{}`, not
+5. The `.d.mts` type is `NonNullable<unknown>`, TypeScript's `{}`, not
    `unknown`: the boundary refuses `null` and `undefined`, so the type
    says so.
 6. A field of an interface may be a function type, `on_change: (bool) ->
@@ -3183,7 +3183,7 @@ them.
    to handle.
 8. A JS function fits `js.Value`, so it passes on unchanged: an export
    that returns `p.on_change` returns the host's own function.
-9. ☑️ R2 names no UI framework's type. A framework's node type, such
+9. R2 names no UI framework's type. A framework's node type, such
    as a LightScript renderer's, can be `pub type Node = js.Value` in its
    own module, as the test's `view` module is, or a type of its own.
 
@@ -3840,25 +3840,25 @@ clean "not yet on the node target" error.
 
 **Decisions.**
 
-1. ☑️ `ChildProcess.prototype.spawn`, not `child_process.spawn`: the
+1. `ChildProcess.prototype.spawn`, not `child_process.spawn`: the
    public function copies its options through code that reads
    `Array[Symbol.species]` and `process.env`, and it builds `envPairs` from
    an object, which loses duplicate names and their order.
-2. ☑️ A failed start is "I/O failed" with no node error text, as native.
+2. A failed start is "I/O failed" with no node error text, as native.
    Node's `error` event gets a listener, so it never ends the program.
-3. ☑️ No option other than native's: no `cwd`, `uid`, `gid`, `shell`,
+3. No option other than native's: no `cwd`, `uid`, `gid`, `shell`,
    `timeout` or `signal`. The child runs in this process's working
    directory, as natively.
-4. ☑️ `kill` goes through the captured `ChildProcess.prototype.kill` with a
+4. `kill` goes through the captured `ChildProcess.prototype.kill` with a
    signal number, never a name, and only while the child is not reaped. A
    reaped child's pid may belong to another process by then.
-5. ☑️ `lsc caps --target node` adds `--allow-child-process`. Node's flag is
+5. `lsc caps --target node` adds `--allow-child-process`. Node's flag is
    all or nothing, so `proc.only` exists only in the membrane. A child is
    not under node's permission model: a child such as `/bin/sh` can read,
    write and connect anywhere, so the flag voids the model for the whole
    program. `lsc caps` prints a line that says so; `proc.only` is the real
    limit.
-6. ☑️ The poisoned run of a `proc` program uses gates, not `NET_UNPOISON`.
+6. The poisoned run of a `proc` program uses gates, not `NET_UNPOISON`.
    Node's own `ChildProcess` and stream code needs `Function.prototype.call`,
    the array iterator, `push`, `pop`, `shift`, `unshift`, `splice`, the
    array index setters, the typed-array `length` getter,
@@ -4140,13 +4140,13 @@ The built-in `IoError(message: m)` literal now builds too. `proc` and
 
 **Decisions.**
 
-1. ☑️ `node:net` and `node:dns`, not undici: native's API is TCP and Unix
+1. `node:net` and `node:dns`, not undici: native's API is TCP and Unix
    sockets, with no HTTP. `process.binding('tcp_wrap')` is refused under
    `--permission`.
-2. ☑️ Host matching is exact, as native. No normalization happens before
+2. Host matching is exact, as native. No normalization happens before
    the check, so no spelling of a host can match a grant it does not equal.
-3. ☑️ The rebinding refusal (design item 3) exists on node only.
-4. ☑️ Under the full poisoned prelude, node's own `net` code fails: the
+3. The rebinding refusal (design item 3) exists on node only.
+4. Under the full poisoned prelude, node's own `net` code fails: the
    `Socket` constructor calls `Function.prototype.call`; `nextTick` writes
    `Array.prototype[0..3]` and `Object.prototype[0]` and calls `push`,
    `pop`, `shift`, `unshift` and `splice`; `listen` iterates an array; a
@@ -4156,7 +4156,7 @@ The built-in `IoError(message: m)` literal now builds too. `proc` and
    as section 5.2 item 5.1 allows for node's own code. The runtime also
    loads `node:dns` and `node:cluster` at load, since their lazy loads
    read `process.env`.
-5. ☑️ `lsc caps --target node` adds `--allow-net`. Node's flag is all or
+5. `lsc caps --target node` adds `--allow-net`. Node's flag is all or
    nothing, so `net.only` and the rebinding check live in the membrane
    only. The flag was added in node 25.0.0, so a second line says that
    node 22.18 to 24 rejects it, and that the permission model there does
@@ -4443,13 +4443,13 @@ clean "not yet on the node target" error.
 
 **Decisions.**
 
-1. ☑️ Capabilities are hidden parameters, as on native, not dynamic scope.
+1. Capabilities are hidden parameters, as on native, not dynamic scope.
    Per-call narrowings, closures and tasks then keep the value they were
    given.
-2. ☑️ Confinement is the verified `chdir` walk (design item 4), on macOS
+2. Confinement is the verified `chdir` walk (design item 4), on macOS
    and Linux alike. It is the only route on macOS that acts on a checked
    directory rather than on a path string.
-3. ☑️ The walk is synchronous, with no lock (the reviewer's
+3. The walk is synchronous, with no lock (the reviewer's
    review of the first version, which held a lock across event-loop
    turns). A walk costs a few system calls on the scheduler's thread. In
    return:
@@ -4457,13 +4457,13 @@ clean "not yet on the node target" error.
       (`--heapsnapshot-signal`, `--report-on-signal`, `--cpu-prof`,
       `--heap-prof`) runs with the process inside a narrowing;
    2. one confined operation never waits for another.
-4. ☑️ Under a narrowing, `readText` and `writeText` of a file that is not
+4. Under a narrowing, `readText` and `writeText` of a file that is not
    regular (a FIFO, a device, a socket) is "file I/O failed", at once. ❗
    A deviation: native opens a FIFO and waits in that task. A synchronous
    open that waited would stop every task, and an asynchronous one would
    need the directory across a turn. On the root `fs`, node matches
    native.
-5. ☑️ Where the walk cannot match native safely, it fails closed:
+5. Where the walk cannot match native safely, it fails closed:
    1. a directory that changed during the walk is "permission denied";
    2. `makeDir` fails with native's error for the call if the new
       directory cannot be opened (for example, a umask that removes the
@@ -4471,16 +4471,16 @@ clean "not yet on the node target" error.
    3. a real path that is not UTF-8 is "permission denied" under a
       narrowing, and native's failure message otherwise. ❗ Native
       compares its bytes and may allow it.
-6. ☑️ A hard link inside the prefix to a file outside it is followed, as
+6. A hard link inside the prefix to a file outside it is followed, as
    natively: the check is on paths, and a hard link is a path inside.
-7. ☑️ `readText` gives native's `IoError(kind: "invalidData", message:
+7. `readText` gives native's `IoError(kind: "invalidData", message:
    "invalid UTF-8 at byte n")`, with the path, for a file that is not
    UTF-8 (`$utf8Text`, jsgen-runtime-bytes.js), and `readTextLossy` puts U+FFFD in place of
    each maximal invalid subpart, as native's `lsc.bytes.lossy_text` does
    (S1-02). Before S1-02, node replaced bad bytes and native kept them.
-8. ☑️ A service method that takes a runtime capability is a clean "not
+8. A service method that takes a runtime capability is a clean "not
    yet on the node target" error. No program has one.
-9. ☑️ `lsc caps --target node` prints `fs: runs on node`, and the node
+9. `lsc caps --target node` prints `fs: runs on node`, and the node
    command allows the whole file system (`--allow-fs-read=*`, plus
    `--allow-fs-write=*` for `fs` or `fs.write`), with the program at its
    real path. A second line says to replace each `*` with the real paths
@@ -4489,7 +4489,7 @@ clean "not yet on the node target" error.
    --allow-fs-write=<jail>`. The membrane, not node's permission model,
    confines a narrowing. Every operation resolves its path first, which is
    a read, so `fs.write` needs reads too.
-10. ☑️ Under node's permission model, a narrow grant names real paths.
+10. Under node's permission model, a narrow grant names real paths.
     1. The rule. Grant the real (canonical) path of each directory: on
        macOS `/private/var/...`, not `/var/...`, and `/private/tmp`, not
        `/tmp`. A path the program is given through a symbolic link needs
@@ -4523,7 +4523,7 @@ clean "not yet on the node target" error.
        prefix that is a string literal naming an existing directory by its
        real path, with `--allow-fs-read` (and `--allow-fs-write` for `fs`
        or `fs.write`). Any other prefix keeps the placeholders.
-11. ☑️ An operation on a prefix's own directory under a narrow grant (for
+11. An operation on a prefix's own directory under a narrow grant (for
     example `list(jail)` under `--allow-fs-read=<jail>`): native resolves
     the parent, which the grant does not cover. When node refuses that
     `realpath` (`ERR_ACCESS_DENIED`) and the last component is not a
@@ -4533,7 +4533,7 @@ clean "not yet on the node target" error.
     not change: a link swapped in between only moves the checked path,
     which must still lie under every prefix, and the walk verifies each
     directory of it.
-12. ☑️ `makeDir` under node's permission model. Node disables `fchmod` and
+12. `makeDir` under node's permission model. Node disables `fchmod` and
     `FileHandle.chmod` there, whatever the grant (`lib/fs.js`, node 24 and
     26). So the runtime creates the directory with the mode itself, and
     `lstat` (which never follows a link) must show a directory with exactly
@@ -4992,24 +4992,24 @@ slice.
 
 **Decisions.**
 
-1. ☑️ Roots are module-private stamped objects granted from `main`'s list,
+1. Roots are module-private stamped objects granted from `main`'s list,
    not hidden parameters. No C1 capability has a value narrowing (`fs.under`
    is C2), so native passes no C1 root as a parameter either.
-2. ☑️ Sleep uses the runtime's own timer list and blocks in `Atomics.wait`
+2. Sleep uses the runtime's own timer list and blocks in `Atomics.wait`
    when nothing else can wake a task. A program shares its thread with no
    other host code, and under the poisoned prelude node runs no timer
    callback at all: its `pushAsyncContext` writes array indices through the
    poisoned `Array.prototype[1]` setter.
-3. ☑️ A host callback runs the slice directly instead of through
+3. A host callback runs the slice directly instead of through
    `setImmediate`. Under the poisoned prelude, node runs an `fs.read`
    callback (driven from C++) but no `setImmediate` callback.
-4. ☑️ The slice loop yields to the event loop only while an event-loop
+4. The slice loop yields to the event loop only while an event-loop
    operation is pending. A program with no I/O keeps T1's scheduling and
    its speed.
-5. ☑️ Standard input is read with `fs.read` on descriptor 0, never
+5. Standard input is read with `fs.read` on descriptor 0, never
    `process.stdin`. `process.stdin` builds a stream through prototype
    methods and keeps node alive after `main` ends.
-6. ☑️ A program writes descriptor 1 with `fs.writeSync` and `fs.write`,
+6. A program writes descriptor 1 with `fs.writeSync` and `fs.write`,
    never `process.stdout`. Node's stream reports an `EPIPE` later, as an
    `error` event, which ended the program with a runtime error (review of
    the PR). It also cannot be told apart from a later write, and under the
@@ -5017,19 +5017,19 @@ slice.
    error on the write that caused it, as native does. They pass a
    `DataView`, whose `byteLength` getter the poisoned prelude leaves alone,
    never a typed array.
-7. ☑️ `args.executable()` is the realpath of the module file, not
+7. `args.executable()` is the realpath of the module file, not
    `process.execPath`. The module is the program, as the native binary is.
    Re-running it needs `node` in front, which matters for `proc` (C3). If
    the realpath fails, it is `null`, as native's
    `io_executable_callback` gives `null` when `realpath` fails.
-8. ☑️ `args` and the environment are copied at load, as native copies them
+8. `args` and the environment are copied at load, as native copies them
    at startup. A later change to `process.argv` or `process.env` changes
    nothing.
-9. ☑️ `close` closes the descriptor, as native does. Native keeps no
+9. `close` closes the descriptor, as native does. Native keeps no
    copy open after `close`, so the reader of standard output sees its end
    at once on both targets. Later reads and writes on the stream give
    `IoError`.
-10. ☑️ A library export that takes any capability except `task` is an
+10. A library export that takes any capability except `task` is an
     unsupported error naming it. This is a J2 restriction, not section
     3.14.8 item 6, which bars only `Task<T>`, `Channel<T>`, service
     handles and `Seq<T>`. Section 6.2 item 2 plans exports that take
@@ -5037,7 +5037,7 @@ slice.
     `task` only starts tasks on the runtime's own scheduler, so T5's
     waiting exports keep it. Since M3, `clock`, `random` and `log` cross
     with a capability object ("Capabilities across a library export").
-11. ☑️ `lsc caps --target node <source>` prints each capability in `main`'s
+11. `lsc caps --target node <source>` prints each capability in `main`'s
     list and whether node runs it. It then builds the program for node, as
     `lsc build --target node --main` does. If a construct blocks that
     build, it prints the error and exits 1, so it never reports a program
@@ -5047,11 +5047,11 @@ slice.
     starts, and under `--permission` each link on an unresolved path needs
     read access, so both paths must be the real one. `lsc caps` without
     `--target node` is an error, because native has no `lsc caps` yet.
-12. ☑️ `--memory` and `--stack` with `build --target node` are a CLI error.
+12. `--memory` and `--stack` with `build --target node` are a CLI error.
     Node sets its own limits, and a silently ignored budget would mislead.
     The flags are parsed as `lsc build` parses them, so `-o --stack` names
     an output file.
-13. ☑️ A library build defines each capability operation as a stand-in
+13. A library build defines each capability operation as a stand-in
     that throws, and the scheduler hook `$hostIdle` as an inert one
     (`jsgen-runtime-library.js`). Since M3, the `clock`, `random` and `log`
     operations and the timers are real ones ("Capabilities across a
@@ -5582,7 +5582,7 @@ the root-call record in `src/jsgen-runtime-tasks.js`).
 
 **Decisions.** Each follows section 3.14.8; each can be revisited.
 
-1. ☑️ Channels, services and task handles stay refused at an export, not
+1. Channels, services and task handles stay refused at an export, not
    wrapped as host handles.
    1. Section 3.14.8 item 6 makes them compile errors in J2.
    2. A handle that could wake a parked task would link two export calls.
@@ -5590,22 +5590,22 @@ the root-call record in `src/jsgen-runtime-tasks.js`).
       per-call deadlock detection needs.
    3. Wrapping needs an unforgeable handle that works in one library
       instance only, and a promise per method call. Nothing needs it yet.
-2. ☑️ A `Seq` or `Iterator` stays refused at an export. Section 3.14.8
+2. A `Seq` or `Iterator` stays refused at an export. Section 3.14.8
    item 6 requires it. A host-driven sequence would need a decision on who
    drives a waiting generator, and would expose the generator object, and
    through it `$INNER` and `$innerReq`. `holds_sequence`
    (`src/jsgen/generators.rs`) keeps its note: it is enough only while the
    checker refuses a stored `Seq`.
-3. ☑️ The first slice runs inside the export call. A call that fits one
+3. The first slice runs inside the export call. A call that fits one
    slice needs no host callback, so it settles even where node cannot run
    one (deviation 1). No host callback runs inside the slice either way.
    Since the change in "A JS object as an interface value", a JS object's method that lsc code calls is host
    code inside the slice. It must return; a throw fails only its call
    ("A JS object as an interface value", takeaway 5).
-4. ☑️ A deadlock rejects that call only (the recommended option, the
+4. A deadlock rejects that call only (the recommended option, the
    default until answered). A runtime error rejects every pending call
    and makes the runtime unusable (section 3.14.6 item 4.2).
-5. ☑️ Rejections wait one microtask; resolutions do not. A promise that
+5. Rejections wait one microtask; resolutions do not. A promise that
    rejects with no handler enters node's unhandled-rejection bookkeeping,
    which runs the iterator protocol over a `Map`. Under a patched
    `%IteratorPrototype%[Symbol.iterator]` that bookkeeping ends the host
@@ -5619,18 +5619,18 @@ the root-call record in `src/jsgen-runtime-tasks.js`).
       `tests/node_interface_objects.rs`. Node 26's `SafeMap` iterators are
       the built-in `Map` iterators; node 24's had their own
       `[Symbol.iterator]`.
-6. ☑️ The runtime attaches no handler of its own to an export's promise.
+6. The runtime attaches no handler of its own to an export's promise.
    A handler would need a `then` or an `await` that reads `constructor`
    on the export promise, which a host can patch. A host that ignores a
    rejected call gets node's default for an unhandled rejection, as with
    any promise API (section 3.14.9 item 3.2).
-7. ☑️ Every error the runtime builds uses a constructor captured at load
+7. Every error the runtime builds uses a constructor captured at load
    (`$ErrorCtor`, `$TypeErrorCtor`). T1 to T4 wrote `new TypeError` and
    `new Error` in the runtime and in `emit_struct_check`; every copy
    changed.
-8. ☑️ List parameters are accepted, plain and waiting, copied by the one
+8. List parameters are accepted, plain and waiting, copied by the one
    emitter that struct list fields use, with a checked `length`.
-9. ☑️ Calls from a deep stack, by room left (design item 4.7).
+9. Calls from a deep stack, by room left (design item 4.7).
    1. With ample room (4,096 probe frames), the first slice runs inline,
       as decision 3 says.
    2. With less room (512 frames), the first slice runs from a microtask.

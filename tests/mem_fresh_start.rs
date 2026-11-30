@@ -144,8 +144,8 @@ fn main[mem, log]():
   _ = churn(10, 50000)
   FRESH
   _ = churn(10, 50000)
-  _ <= log.out(f'bad ${broken(1, live)}')
-  _ <= log.out(f'taken ${before} ${after} ${grown}')
+  log(f'bad ${broken(1, live)}')
+  log(f'taken ${before} ${after} ${grown}')
 "#;
 
 /// The `taken <before> <after> <grown>` line's growth over the round of
@@ -233,7 +233,7 @@ fn resetter[mem, clock](times: int) -> int:
 
 fn main[mem, log, task, clock]():
   [a, b, c, d, r] <= [task worker(1), task worker(2), task worker(3), task worker(4), task resetter(200)]
-  _ <= log.out(f'bad ${a.add(b, saturate).add(c, saturate).add(d, saturate)} resets ${r}')
+  log(f'bad ${a.add(b, saturate).add(c, saturate).add(d, saturate)} resets ${r}')
 "#;
 
 #[test]
@@ -267,7 +267,7 @@ fn on_node_it_does_nothing() {
         return;
     }
     let dir = fresh("node");
-    let program = "fn main[mem, log]():\n  _ = mem.freshStart()\n  _ <= log.out(\"ok\")\n";
+    let program = "fn main[mem, log]():\n  _ = mem.freshStart()\n  log(\"ok\")\n";
     std::fs::write(dir.join("main.lsc"), program).unwrap();
     let out = lsc(&dir, &["build", "--target", "node", "--main", "main.lsc", "-o", "main.mjs"]);
     assert!(out.status.success(), "node build: {}", text(&out.stderr));
@@ -332,8 +332,8 @@ fn main[mem, log]():
   if (big.get(1) ?: "") != bigText(2, 8): now bad = bad.add(1, saturate)
   if (big.get(2) ?: "") != bigText(3, 5): now bad = bad.add(1, saturate)
   if (more.get(0) ?: "") != bigText(4, 3): now bad = bad.add(1, saturate)
-  _ <= log.out(f'bad ${bad}')
-  _ <= log.out(f'kept ${kept_before} ${kept_after}')
+  log(f'bad ${bad}')
+  log(f'kept ${kept_before} ${kept_after}')
 "#;
 
 #[cfg(target_os = "linux")]
@@ -393,7 +393,7 @@ fn main[mem, log]():
   let bad = 0
   for s in keep:
     if s != text(): now bad = bad.add(1, saturate)
-  _ <= log.out(f'fell ${fell} bad ${bad} live ${keep.length()} kept ${kept_before}')
+  log(f'fell ${fell} bad ${bad} live ${keep.length()} kept ${kept_before}')
 "#;
 
 /// The `fell <bytes> bad <n> live <n> kept <bytes>` line's numbers.

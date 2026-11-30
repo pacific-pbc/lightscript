@@ -30,9 +30,9 @@ now be built on top of the tape; it is planned, not built.
       each field: `json.JsonError(at: 0, message: m, path: "")` is an
       error about no part of a document (item 8 below). It stays
       separate from the built-in `ParseError`
-      (the lead's ruling, November 2026; docs/reference.md, "Built-in
-      errors"), since it also reports a value of the wrong type and a
-      missing key along a path.
+      (the maintainers' ruling, November 2026; docs/reference.md,
+      "Built-in errors"), since it also reports a value of the wrong type
+      and a missing key along a path.
    3. Strings are valid UTF-8 after unescaping. `\uXXXX` escapes decode,
       surrogate pairs included. A lone surrogate is an error.
    4. The nesting depth limit is 512. Deeper input is an error, not a
@@ -784,15 +784,15 @@ type Payment = Card | BankAccount | Cash
    the object, then reads the member it names from that object; the
    member's `@wire(unknown: reject)` does not count the tag.
 3. A union may be a field, a `List<U>`, a `Map<String, U>`, `U | null`
-   (☑️: `null` or the object, at no extra cost) and the type at the top,
-   as `json.decode<Payment>(text)`.
+   (decided: `null` or the object, at no extra cost) and the type at the
+   top, as `json.decode<Payment>(text)`.
 4. Problems, with B2's codes as Catalog's `decodeEnum` uses them, each at
    the tag's path (`/payment/kind`), with `expected` listing the values,
    as ``one of `visa`, `bank_account`, `cash` ``:
    1. no tag: `missing_field`, ``$.payment.kind: missing field `kind` of
       `Payment` ``;
    2. a tag that is not a string: `wrong_type`, ``found a number``;
-   3. ☑️ a string that names no member: `out_of_range`, ``found another
+   3. a string that names no member: `out_of_range`, ``found another
       string``, which never shows the string;
    4. a value that is not an object: `wrong_type` at the value, expecting
       `an object`.
@@ -800,7 +800,7 @@ type Payment = Card | BankAccount | Cash
    Once the tag names a member, its problems are those of any struct of
    that type, collected with the rest. With no member named, the
    object's other members are not read.
-5. ☑️ A union that holds a union, as `type Tender = Payment | Voucher`,
+5. A union that holds a union, as `type Tender = Payment | Voucher`,
    has its members flat (`Card`, `BankAccount`, `Cash`, `Voucher`). Each
    union that gives `@wire(tag:)` gives its tag, and those must agree, so
    that a member reads the same in each; else the call is an error that
@@ -810,13 +810,13 @@ type Payment = Card | BankAccount | Cash
    written in place, takes the tag of the unions it holds, or `type` when
    none gives one. So a nullable alias of a tagged union needs no tag of
    its own.
-6. ☑️ Generic unions. A type alias takes no type parameters, so a generic
+6. Generic unions. A type alias takes no type parameters, so a generic
    union is written in place, as `Box<int> | Cash`, or reached through a
    generic struct's field, as `Page<Payment>`. A member that is an
    instance of a generic struct has the struct's tag value, so two
    instances of one struct in one union, as `Box<int> | Box<String>`,
    have one tag value and are refused.
-7. ☑️ Refused at the call, each with what to write instead: a member that
+7. Refused at the call, each with what to write instead: a member that
    is not a struct (`int | Card`: "put `int` in a struct of its own, as
    a member of the union"), two members with one tag value, a tag that a
    member's field also has as its JSON name, and two tags that disagree
@@ -838,15 +838,15 @@ type Payment = Card | BankAccount | Cash
    `@wire` on a union takes only `tag:`, a string that is not empty;
    `@wire(tag:)` anywhere else, and a struct's tag value that is not one
    string that is not empty, are errors. `@tag` is an error that points
-   at `@wire(tag:)`. ☑️ A union without `@wire(tag:)` that holds no
+   at `@wire(tag:)`. A union without `@wire(tag:)` that holds no
    tagged union is checked at its call only, so a union a program never
    encodes, such as `Box<int> | Box<String>`, compiles as before.
-9. ☑️ `@wire("visa")` on a struct that no union holds is allowed, and
+9. `@wire("visa")` on a struct that no union holds is allowed, and
    means nothing there: the tag value belongs to the struct, so a library
    can name it for the unions its importers declare, and the struct
    encodes alone with no tag. An error would need every union of the
    program, and would refuse such a library built alone.
-10. ☑️ An enum, a union of structs with no fields, is an object with a tag
+10. An enum, a union of structs with no fields, is an object with a tag
     too (`{"kind":"cash"}`), as the serialization doc has every union of
     structs. Catalog `--serve` serves an enum as its member's name
     (`"Cash"`, docs/c0-catalog.md), but one whose union has
@@ -894,7 +894,7 @@ struct Op:
    checks the name, then builds the case from its number, which no
    program can read (lib/json's `typedCase`).
 3. A union of types of cases, `type Either = Effect | Access`, is a
-   name too, which says the type. ☑️ Where a name is a case of two of
+   name too, which says the type. Where a name is a case of two of
    them, the union has no JSON form: `.read` of `Effect` and of `Access`
    would read back as one, so the error says to rename one case or put
    each type in a struct field of its own.
@@ -925,13 +925,13 @@ pub fn newNoteSchema() -> str:
   "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},...},\"required\":[\"title\",\"body\"]}"
 ```
 
-1. Which types (☑️, lane4-schema). Each type that the program's own
+1. Which types. Each type that the program's own
    code, any module of the root package, passes to `json.decode<T>` or
    `json.encode<T>`, once, in the order the program first names it. A
    dependency's calls are its own business and are left out. So the
    module follows the code with no list to keep: a handler that decodes a
    new type gets its schema at the next `lsc schema`.
-   1. `--type <T>` (☑️), given once or more, names the
+   1. `--type <T>`, given once or more, names the
       types instead, in that order, for a library that decodes none
       itself or a type the program does not decode. With it the module
       holds those types only. `T` is written as the root module writes
@@ -941,7 +941,7 @@ pub fn newNoteSchema() -> str:
       it, and a dependency by the name the program gives it. A type that
       is not one, a module the program does not have, and a type with no
       JSON form are errors that name the `--type`.
-2. The module (☑️). One `pub fn <name>Schema() -> str` per type, with
+2. The module. One `pub fn <name>Schema() -> str` per type, with
    a `#` comment that names the type as written. The name is the type's
    words as the program writes it, in lowerCamel: `Note` is
    `noteSchema`, `List<Note>` `listNoteSchema`, `Note | null`
@@ -959,7 +959,7 @@ pub fn newNoteSchema() -> str:
    moves a name to another. Two types that would take one name, as
    `List<Item>` and a struct `ListItem`, or `Card | Cash` and a struct
    `CardOrCash`, are an error that says to rename one.
-3. Where it goes (☑️). `-o <file.lsc>` writes the module; without it,
+3. Where it goes. `-o <file.lsc>` writes the module; without it,
    `lsc schema` prints it. Beside the program's sources, its functions
    are the root module's own; in a directory of its own, `import` it. `-o`
    writes over a file only when its first line is the module's, so it
@@ -1019,8 +1019,8 @@ pub fn newNoteSchema() -> str:
       for a reader that takes `required` of a `writeOnly` property as the
       request's alone, as OpenAPI 3.0 did. OpenAPI 3.1 and JSON Schema
       2020-12 leave `writeOnly` a note, so a strict validator of a
-      response refuses it (☑️: the schema is what decode takes; a schema
-      of what encode writes is a follow-up).
+      response refuses it (decided: the schema is what decode takes; a
+      schema of what encode writes is a follow-up).
    7. A `///` doc comment is a `description`: a
       struct's on its object, a field's on its property, a member
       struct's on its member of a union, and a type alias's on a union
@@ -1060,14 +1060,14 @@ pub fn newNoteSchema() -> str:
       sets aside, as it does an item `@wire(items: lenient)` drops.
 6. Not yet:
    1. A field whose default is a struct's literal, as `tls: Tls =
-      Tls()`, gets no `default` keyword yet ☑️: its JSON is the whole
+      Tls()`, gets no `default` keyword yet: its JSON is the whole
       struct that the literal builds. A field that holds a `Secret`
       never gets one, since anyone may read a schema. Either is still
       left out of `required`, since decode fills it when it is absent
       (B6).
    2. A `title`: a struct's name in `$defs` names it already, and a doc
       comment's first line is its `description`'s.
-   3. OpenAPI 3.1 (☑️): lib/web writes it from its routes and these
+   3. OpenAPI 3.1: lib/web writes it from its routes and these
       functions, as the serialization doc has it ("the routes are its
       job"), so `lsc schema` takes no `--openapi`. A `$ref` to `#/$defs`
       inside an OpenAPI document resolves against the document, so
@@ -1106,7 +1106,7 @@ pub fn newNoteSchema() -> str:
    codec writer does, at a spread it does not copy, and at a field
    default whose `default` it does not write as lsc does yet, as a float
    lsc writes in another form (`schemaDefaultAside`). It also
-   stands aside at `--test-gpu-max-length` (☑️). `schema` loads the
+   stands aside at `--test-gpu-max-length`. `schema` loads the
    program for the native target, so a source whose name marks another
    target, as `main.dom.lsc`, is no stand-aside but lsc's error on
    standard error, `` error: `main.dom.lsc` builds for target `dom` only,
@@ -1125,7 +1125,7 @@ pub fn newNoteSchema() -> str:
 ## Secrets on the wire (Nov 5 2026)
 
 Step 3 of the typed-decode-errors design,
-designed in the secret-type design (S8 ☑️).
+designed in the secret-type design (S8).
 `Secret<T>` is in docs/reference.md, "Secrets" (`lsc doc secrets`).
 
 1. `json.decode<T>` reads a `Secret<T>` as a `T` and wraps it, so
@@ -1304,7 +1304,7 @@ tests/json_typed/codecs/).
    lenient form, with its strict entry beside it in `$defs`. The schema
    says nothing of `omit:` and `group:`, so only `required` differs
    (`tests/json_schema.rs`, `a_lenient_read_has_a_lenient_defs_entry`).
-   ☑️ `@wire(items: lenient)` (item 11) does not loosen it: the schema
+   `@wire(items: lenient)` (item 11) does not loosen it: the schema
    describes the items decode keeps, and a bad item is dropped, not
    accepted. The lock (wire.lock) is the stored form too, so the
    fingerprint is unchanged.

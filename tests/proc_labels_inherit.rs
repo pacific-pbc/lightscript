@@ -435,7 +435,7 @@ fn main[proc, log]() -> null | IoError:
 fn the_old_self_pid_spelling_is_an_error_and_fix_rewrites_it() {
     let dir = fresh("rename");
     let src = dir.join("old.lsc");
-    std::fs::write(&src, "fn main[proc, log]():\n  _ <= log.out(proc.pid() > 0)\n").unwrap();
+    std::fs::write(&src, "fn main[proc, log]():\n  log(proc.pid() > 0)\n").unwrap();
     let out = lsc(&["check", src.to_str().unwrap()]);
     assert!(!out.status.success());
     let stderr = text(&out.stderr);
@@ -455,10 +455,7 @@ fn the_old_self_pid_spelling_is_an_error_and_fix_rewrites_it() {
     assert!(text(&out.stderr).contains("error: `proc.pid` is now `proc.selfPid`"), "{}", text(&out.stderr));
     let out = lsc(&["fix", src.to_str().unwrap()]);
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(
-        std::fs::read_to_string(&src).unwrap(),
-        "fn main[proc, log]():\n  _ <= log.out(proc.selfPid() > 0)\n"
-    );
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), "fn main[proc, log]():\n  log(proc.selfPid() > 0)\n");
     let out = lsc(&["check", src.to_str().unwrap()]);
     assert!(out.status.success() && out.stderr.is_empty(), "{}", text(&out.stderr));
     assert!(!exe.exists(), "no binary was built");

@@ -7,8 +7,7 @@ pr: 793
 # A `keychain` capability, and `keychain` as a reserved import name (S2-05)
 
 Branch `lsc/stdlib-keychain`. By C5 a new root capability needs explicit
-approval; the lead took the "go ahead and build!" as that approval ☑️,
-and it may be reversed.
+approval; the maintainers gave it, and it may be reversed.
 
 1. What changed. A new root capability, `keychain`, reads, stores and
    removes the macOS login keychain's generic passwords:

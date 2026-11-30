@@ -17,7 +17,7 @@ does not change then.
    milestones add `task`, `proc`, `net`, `listen`, `args`, `env`,
    `stdio`, `signals`, `gpu`, `camera`, `arch`, `irq`, `cpu` (which
    holds `cpu.noYield`, Lane 6 L6.4) and `dom` (a page's DOM, M6), and
-   S2-05 `keychain`, approved ☑️ by the lead (item 7 under
+   S2-05 `keychain`, approved by the maintainers (item 7 under
    "Operations").
 3. Narrowings of M5:
    1. `fs.read` and `fs.write` are inside `fs`.
@@ -105,7 +105,7 @@ does not change then.
       apart. A prod build refuses `print`, wherever the call is, a
       dependency's included, and its error names `log.out` and `--dev`.
       It came a release after `log.out`, once the code that printed had
-      moved (the project lead). A script that
+      moved (the maintainers). A script that
       prints says so in its header, `#!/usr/bin/env -S lsc run --dev`.
 2. `log.err(x)` writes a line to standard error; it needs `log` or
    `log.stderr`. `log.errBytes(b)` writes `Bytes` to standard error

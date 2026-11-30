@@ -84,7 +84,7 @@ fn own_project(name: &str, source: &str) -> PathBuf {
 /// checked where they are, show no such line.
 #[test]
 fn a_brace_placeholders_lsc_fix_line_follows_the_projects_record() {
-    let source = "fn main[log]():\n  line = 3\n  _ <= log.out(f'line {line}: bad')\n";
+    let source = "fn main[log]():\n  line = 3\n  log(f'line {line}: bad')\n";
     let fix_line = "help: `lsc fix <file>` writes `${line}`, a name the file writes elsewhere";
     let dir = own_project("brace-line-no-record", source);
     for words in [&["check", "main.lsc"][..], &["build", "main.lsc", "-o", "main"][..]] {
@@ -114,16 +114,16 @@ fn a_brace_placeholders_lsc_fix_line_follows_the_projects_record() {
 #[test]
 fn a_python_placeholder_in_an_f_string_puts_in_its_value() {
     fixes_in(
-        own_project("placeholder", "fn main[log]():\n  line = 3\n  _ <= log.out(f'line {line}: bad')\n"),
+        own_project("placeholder", "fn main[log]():\n  line = 3\n  log(f'line {line}: bad')\n"),
         "placeholder",
         "f-string-placeholders",
-        "fn main[log]():\n  line = 3\n  _ <= log.out(f'line ${line}: bad')\n",
+        "fn main[log]():\n  line = 3\n  log(f'line ${line}: bad')\n",
         "line 3: bad\n",
     );
     // A project whose lightscript.migrated predates `f-string-braces` keeps
     // the brace, which printed as text there, and its error; one whose
     // record lists it gets the rewrite.
-    let source = "fn main[log]():\n  line = 3\n  _ <= log.out(f'line {line}: bad')\n";
+    let source = "fn main[log]():\n  line = 3\n  log(f'line {line}: bad')\n";
     let dir = own_project("placeholder-old-record", source);
     std::fs::write(
         dir.join("lightscript.migrated"),
@@ -147,10 +147,10 @@ fn a_python_placeholder_in_an_f_string_puts_in_its_value() {
     assert!(fix.status.success(), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn main[log]():\n  line = 3\n  _ <= log.out(f'line ${line}: bad')\n"
+        "fn main[log]():\n  line = 3\n  log(f'line ${line}: bad')\n"
     );
     // `{key}` names nothing the file writes: it may be text, so it stays.
-    let source = "fn main[log]():\n  _ <= log.out(f'set {key} first')\n";
+    let source = "fn main[log]():\n  log(f'set {key} first')\n";
     let dir = own_project("placeholder-unknown", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(!fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
@@ -162,8 +162,8 @@ fn an_empty_list_made_as_java_makes_one_is_the_literal_with_its_type() {
     fixes(
         "empty-list",
         "empty-list-literal",
-        "struct Box:\n  items: List<int>\n\nfn main[log]():\n  mut xs = List<int>()\n  now xs.push(2)\n  mut pairs = Vec<(str, int)>()\n  now pairs.push((\"a\", 1))\n  b = Box(items: List<int>())\n  _ <= log.out(xs.length() + pairs.length() + b.items.length())\n",
-        "struct Box:\n  items: List<int>\n\nfn main[log]():\n  mut xs: List<int> = []\n  now xs.push(2)\n  mut pairs: List<(str, int)> = []\n  now pairs.push((\"a\", 1))\n  b = Box(items: [])\n  _ <= log.out(xs.length() + pairs.length() + b.items.length())\n",
+        "struct Box:\n  items: List<int>\n\nfn main[log]():\n  mut xs = List<int>()\n  now xs.push(2)\n  mut pairs = Vec<(str, int)>()\n  now pairs.push((\"a\", 1))\n  b = Box(items: List<int>())\n  log(xs.length() + pairs.length() + b.items.length())\n",
+        "struct Box:\n  items: List<int>\n\nfn main[log]():\n  mut xs: List<int> = []\n  now xs.push(2)\n  mut pairs: List<(str, int)> = []\n  now pairs.push((\"a\", 1))\n  b = Box(items: [])\n  log(xs.length() + pairs.length() + b.items.length())\n",
         "2\n",
     );
     // A module's type as the element, alone and nested in another type, as
@@ -171,8 +171,8 @@ fn an_empty_list_made_as_java_makes_one_is_the_literal_with_its_type() {
     fixes(
         "empty-list-module-type",
         "empty-list-literal",
-        "import lsc/time\n\nfn main[log]():\n  stamps = List<time.Timestamp>()\n  by_day = List<Map<str, time.Timestamp>>()\n  _ <= log.out(stamps.length() + by_day.length())\n",
-        "import lsc/time\n\nfn main[log]():\n  stamps: List<time.Timestamp> = []\n  by_day: List<Map<str, time.Timestamp>> = []\n  _ <= log.out(stamps.length() + by_day.length())\n",
+        "import lsc/time\n\nfn main[log]():\n  stamps = List<time.Timestamp>()\n  by_day = List<Map<str, time.Timestamp>>()\n  log(stamps.length() + by_day.length())\n",
+        "import lsc/time\n\nfn main[log]():\n  stamps: List<time.Timestamp> = []\n  by_day: List<Map<str, time.Timestamp>> = []\n  log(stamps.length() + by_day.length())\n",
         "0\n",
     );
 }
@@ -192,35 +192,35 @@ fn a_generic_struct_literal_with_type_arguments_takes_its_binding_type() {
         "typed-construction",
         "typed-construction",
         &format!(
-            "{head}fn main[log]():\n  r = Records<State>(dir: \"a\")\n  let s = Records<State>(dir: \"x\")\n  now s = Records(dir: \"b\")\n  mut t = Records<Map<str, int>>(dir: \"x\")\n  now t.dir = \"c\"\n  _ <= log.out(r.dir + s.dir + t.dir)\n"
+            "{head}fn main[log]():\n  r = Records<State>(dir: \"a\")\n  let s = Records<State>(dir: \"x\")\n  now s = Records(dir: \"b\")\n  mut t = Records<Map<str, int>>(dir: \"x\")\n  now t.dir = \"c\"\n  log(r.dir + s.dir + t.dir)\n"
         ),
         &format!(
-            "{head}fn main[log]():\n  r: Records<State> = Records(dir: \"a\")\n  let s: Records<State> = Records(dir: \"x\")\n  now s = Records(dir: \"b\")\n  mut t: Records<Map<str, int>> = Records(dir: \"x\")\n  now t.dir = \"c\"\n  _ <= log.out(r.dir + s.dir + t.dir)\n"
+            "{head}fn main[log]():\n  r: Records<State> = Records(dir: \"a\")\n  let s: Records<State> = Records(dir: \"x\")\n  now s = Records(dir: \"b\")\n  mut t: Records<Map<str, int>> = Records(dir: \"x\")\n  now t.dir = \"c\"\n  log(r.dir + s.dir + t.dir)\n"
         ),
         "abc\n",
     );
     leaves(
         "typed-call",
         &format!(
-            "{head}fn openRecords<T>(d: str) -> Records<T>:\n  Records(dir: d)\n\nfn main[log]():\n  r = openRecords<State>(\"x\")\n  _ <= log.out(r.dir)\n"
+            "{head}fn openRecords<T>(d: str) -> Records<T>:\n  Records(dir: d)\n\nfn main[log]():\n  r = openRecords<State>(\"x\")\n  log(r.dir)\n"
         ),
     );
     // The literal is not the binding's whole value: `n` is a `str`, so
     // `n: Records<State>` would be wrong.
     leaves(
         "typed-field",
-        &format!("{head}fn main[log]():\n  n = Records<State>(dir: \"x\").dir\n  _ <= log.out(n)\n"),
+        &format!("{head}fn main[log]():\n  n = Records<State>(dir: \"x\").dir\n  log(n)\n"),
     );
     leaves(
         "typed-argument",
         &format!(
-            "{head}fn dir(r: Records<State>) -> str:\n  r.dir\n\nfn main[log]():\n  _ <= log.out(dir(Records<State>(dir: \"x\")))\n"
+            "{head}fn dir(r: Records<State>) -> str:\n  r.dir\n\nfn main[log]():\n  log(dir(Records<State>(dir: \"x\")))\n"
         ),
     );
     // Money is made by multiplying, never by a call, so `x: Money<USD> =
     // Money(500)` would not check: the error stays, with one currency or two.
-    leaves("typed-money", "fn main[log]():\n  x = Money<USD>(500)\n  _ <= log.out(x)\n");
-    leaves("typed-money-two", "fn main[log]():\n  x = Money<USD, EUR>(500)\n  _ <= log.out(x)\n");
+    leaves("typed-money", "fn main[log]():\n  x = Money<USD>(500)\n  log(x)\n");
+    leaves("typed-money-two", "fn main[log]():\n  x = Money<USD, EUR>(500)\n  log(x)\n");
 }
 
 #[test]
@@ -228,18 +228,18 @@ fn a_chain_of_comparisons_is_two_joined_by_and() {
     fixes(
         "chained",
         "chained-comparisons",
-        "fn inside(x: int, lo: int, hi: int) -> bool:\n  lo < x <= hi\n\nfn main[log]():\n  _ <= log.out(inside(2, 1, 3))\n",
-        "fn inside(x: int, lo: int, hi: int) -> bool:\n  lo < x and x <= hi\n\nfn main[log]():\n  _ <= log.out(inside(2, 1, 3))\n",
+        "fn inside(x: int, lo: int, hi: int) -> bool:\n  lo < x <= hi\n\nfn main[log]():\n  log(inside(2, 1, 3))\n",
+        "fn inside(x: int, lo: int, hi: int) -> bool:\n  lo < x and x <= hi\n\nfn main[log]():\n  log(inside(2, 1, 3))\n",
         "true\n",
     );
     // `not` before the chain: `and` would negate only the first
     // comparison, so the error stays.
     leaves(
         "chained-not",
-        "fn outside(i: int, n: int) -> bool:\n  if not 0 <= i < n: return true\n  false\n\nfn main[log]():\n  _ <= log.out(outside(5, 3))\n",
+        "fn outside(i: int, n: int) -> bool:\n  if not 0 <= i < n: return true\n  false\n\nfn main[log]():\n  log(outside(5, 3))\n",
     );
     // A call in the middle would run twice: the error stays.
-    leaves("chained-call", "fn f(x: int) -> int: x\n\nfn main[log]():\n  _ <= log.out(1 < f(2) < 3)\n");
+    leaves("chained-call", "fn f(x: int) -> int: x\n\nfn main[log]():\n  log(1 < f(2) < 3)\n");
 }
 
 #[test]
@@ -247,8 +247,8 @@ fn a_python_f_string_with_double_quotes_is_an_f_string() {
     fixes(
         "f-double",
         "literal-prefixes",
-        "fn main[log]():\n  code = 2\n  _ <= log.out(f\"exited with ${code}\")\n",
-        "fn main[log]():\n  code = 2\n  _ <= log.out(f'exited with ${code}')\n",
+        "fn main[log]():\n  code = 2\n  log(f\"exited with ${code}\")\n",
+        "fn main[log]():\n  code = 2\n  log(f'exited with ${code}')\n",
         "exited with 2\n",
     );
 }
@@ -260,14 +260,14 @@ fn a_python_f_string_with_double_quotes_is_an_f_string() {
 /// the syntax edits it made even when an error it can't fix is left).
 #[test]
 fn the_edits_before_an_error_the_fix_cannot_rewrite_are_written() {
-    let before = "fn main[log]():\n  code = 2\n  _ <= log.out(f\"exited ${code}\")\n  f = (x) => { x }\n";
+    let before = "fn main[log]():\n  code = 2\n  log(f\"exited ${code}\")\n  f = (x) => { x }\n";
     let dir = workspace("partial", before);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
     assert_eq!(fix.status.code(), Some(1), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn main[log]():\n  code = 2\n  _ <= log.out(f'exited ${code}')\n  f = (x) => { x }\n",
+        "fn main[log]():\n  code = 2\n  log(f'exited ${code}')\n  f = (x) => { x }\n",
         "{said}"
     );
     assert!(said.contains("literal-prefixes"), "the edit is not listed: {said}");
@@ -285,13 +285,13 @@ fn the_edits_before_an_error_the_fix_cannot_rewrite_are_written() {
 /// `char'a'` (a tuning sample: `c >= 'a'`; `char-literals`).
 #[test]
 fn a_one_character_quote_is_written_with_the_other_literals() {
-    let before = "fn main[log]():\n  n = 2\n  _ <= log.out(f\"n is ${n}\")\n  _ <= log.out(n >= 'a')\n";
+    let before = "fn main[log]():\n  n = 2\n  log(f\"n is ${n}\")\n  log(n >= 'a')\n";
     let dir = workspace("one-char", before);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn main[log]():\n  n = 2\n  _ <= log.out(f'n is ${n}')\n  _ <= log.out(n >= char'a')\n",
+        "fn main[log]():\n  n = 2\n  log(f'n is ${n}')\n  log(n >= char'a')\n",
         "{said}"
     );
 }
@@ -301,7 +301,7 @@ fn a_one_character_quote_is_written_with_the_other_literals() {
 /// error is left in the file.
 #[test]
 fn a_partial_write_notes_a_quote_that_now_interpolates() {
-    let before = "fn main[log]():\n  name = \"Ana\"\n  _ <= log.out('Hi ${name}')\n  f = (x) => { x }\n";
+    let before = "fn main[log]():\n  name = \"Ana\"\n  log('Hi ${name}')\n  f = (x) => { x }\n";
     let dir = workspace("partial-note", before);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -315,14 +315,14 @@ fn a_partial_write_notes_a_quote_that_now_interpolates() {
 /// closure that `lsc fix` cannot rewrite, and the summary counts it once.
 #[test]
 fn a_partial_write_keeps_a_dropped_capability_import() {
-    let before = "import stdio\n\nfn main[log]():\n  _ <= log.out(\"hi\")\n  f = (x) => { x }\n";
+    let before = "import stdio\n\nfn main[log]():\n  log(\"hi\")\n  f = (x) => { x }\n";
     let dir = workspace("partial-capability", before);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
     assert_eq!(fix.status.code(), Some(1), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "\nfn main[log]():\n  _ <= log.out(\"hi\")\n  f = (x) => { x }\n",
+        "\nfn main[log]():\n  log(\"hi\")\n  f = (x) => { x }\n",
         "{said}"
     );
     assert!(said.contains("capability-imports at 1 place"), "the edit is not counted once: {said}");
@@ -366,11 +366,8 @@ fn each_file_takes_the_placeholder_rule_of_its_own_project() {
         for project in ["app", "dep"] {
             std::fs::create_dir_all(dir.join(project).join(".git")).unwrap();
         }
-        std::fs::write(
-            dir.join("app/main.lsc"),
-            "import ext\n\nfn main[log]():\n  _ <= log.out(ext.shown(3))\n",
-        )
-        .unwrap();
+        std::fs::write(dir.join("app/main.lsc"), "import ext\n\nfn main[log]():\n  log(ext.shown(3))\n")
+            .unwrap();
         std::fs::write(dir.join("dep/value.lsc"), dep_source).unwrap();
         if record {
             std::fs::write(
@@ -429,7 +426,7 @@ fn each_file_takes_the_placeholder_rule_of_its_own_project() {
 /// counts `fxWritePartial` now drops.
 #[test]
 fn a_fix_that_writes_nothing_counts_no_edit() {
-    let source = "fn main[log]():\n  n = 1\n  _ <= log.out(f'{n} {zzz}')\n";
+    let source = "fn main[log]():\n  n = 1\n  log(f'{n} {zzz}')\n";
     let dir = own_project("placeholder-unwritten", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -451,8 +448,8 @@ fn a_codec_called_at_once_is_the_direct_call() {
     fixes(
         "codec-direct",
         "codec-direct",
-        "import lsc/json\n\nstruct Config:\n  name: str\n\nfn main[log]() -> null | json.DecodeError | json.JsonError:\n  c = json.codec<Config>().decode(\"{\\\"name\\\": \\\"a\\\"}\")!\n  _ <= log.out(json.codec<List<Config>>().encode([c])!)\n  _ <= log.out(f'${json.codec<Config>().encode(c)!}')\n  configs = json.codec<Config>()\n  _ <= log.out(configs.encode(c)!)\n  null\n",
-        "import lsc/json\n\nstruct Config:\n  name: str\n\nfn main[log]() -> null | json.DecodeError | json.JsonError:\n  c = json.decode<Config>(\"{\\\"name\\\": \\\"a\\\"}\")!\n  _ <= log.out(json.encode<List<Config>>([c]))\n  _ <= log.out(f'${json.encode<Config>(c)}')\n  configs = json.codec<Config>()\n  _ <= log.out(configs.encode(c)!)\n  null\n",
+        "import lsc/json\n\nstruct Config:\n  name: str\n\nfn main[log]() -> null | json.DecodeError | json.JsonError:\n  c = json.codec<Config>().decode(\"{\\\"name\\\": \\\"a\\\"}\")!\n  log(json.codec<List<Config>>().encode([c])!)\n  log(f'${json.codec<Config>().encode(c)!}')\n  configs = json.codec<Config>()\n  log(configs.encode(c)!)\n  null\n",
+        "import lsc/json\n\nstruct Config:\n  name: str\n\nfn main[log]() -> null | json.DecodeError | json.JsonError:\n  c = json.decode<Config>(\"{\\\"name\\\": \\\"a\\\"}\")!\n  log(json.encode<List<Config>>([c]))\n  log(f'${json.encode<Config>(c)}')\n  configs = json.codec<Config>()\n  log(configs.encode(c)!)\n  null\n",
         "[{\"name\":\"a\"}]\n{\"name\":\"a\"}\n{\"name\":\"a\"}\n",
     );
 }
@@ -463,7 +460,7 @@ fn a_codec_called_at_once_is_the_direct_call() {
 /// `lsc check` still prints the warning, for a hand edit.
 #[test]
 fn a_codec_chain_split_across_lines_is_left_with_its_warning() {
-    let source = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.DecodeError:\n  p = (json.codec<P>()\n    .decode(\"{\\\"x\\\": 1}\"))!\n  _ <= log.out(p.x)\n  null\n";
+    let source = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.DecodeError:\n  p = (json.codec<P>()\n    .decode(\"{\\\"x\\\": 1}\"))!\n  log(p.x)\n  null\n";
     let dir = workspace("codec-direct-split", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -487,8 +484,8 @@ fn a_codec_chain_split_across_lines_is_left_with_its_warning() {
 /// so does the link's error. `--check` writes nothing and names the file.
 #[test]
 fn the_source_level_rewrites_are_written_past_a_stand_aside() {
-    let before = "import lsc/json\n\nfn main[log]():\n  x = 3\n  _ <= log.out(f'x is {x}')\n  _ <= log.out('abc')\n  total = 0\n  total = total + x\n  _ <= log.out(json.foo(total))\n";
-    let after = "import lsc/json\n\nfn main[log]():\n  x = 3\n  _ <= log.out(f'x is ${x}')\n  _ <= log.out(\"abc\")\n  total = 0\n  total = total + x\n  _ <= log.out(json.foo(total))\n";
+    let before = "import lsc/json\n\nfn main[log]():\n  x = 3\n  log(f'x is {x}')\n  log('abc')\n  total = 0\n  total = total + x\n  log(json.foo(total))\n";
+    let after = "import lsc/json\n\nfn main[log]():\n  x = 3\n  log(f'x is ${x}')\n  log(\"abc\")\n  total = 0\n  total = total + x\n  log(json.foo(total))\n";
     let dir = own_project("past-aside", before);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -511,7 +508,7 @@ fn the_source_level_rewrites_are_written_past_a_stand_aside() {
 /// before (fix_past_stop.lsc).
 #[test]
 fn the_source_level_rewrites_are_written_past_a_check_error() {
-    let before = "struct A:\n  b: Nope\n\nfn main[log]():\n  x = 3\n  _ <= log.out(f'x is {x}')\n";
+    let before = "struct A:\n  b: Nope\n\nfn main[log]():\n  x = 3\n  log(f'x is {x}')\n";
     let dir = own_project("past-check-error", before);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -519,7 +516,7 @@ fn the_source_level_rewrites_are_written_past_a_check_error() {
     assert!(said.contains("main.lsc:2:6: error: unknown type `Nope`"), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "struct A:\n  b: Nope\n\nfn main[log]():\n  x = 3\n  _ <= log.out(f'x is ${x}')\n",
+        "struct A:\n  b: Nope\n\nfn main[log]():\n  x = 3\n  log(f'x is ${x}')\n",
         "{said}"
     );
 }
@@ -532,24 +529,24 @@ fn the_source_level_rewrites_are_written_past_a_check_error() {
 #[test]
 fn a_python_f_string_puts_the_value_in_its_placeholders() {
     fixes_in(
-        own_project("python-f-plain", "fn main[log]():\n  x = 3\n  _ <= log.out(f\"it's {x}\")\n"),
+        own_project("python-f-plain", "fn main[log]():\n  x = 3\n  log(f\"it's {x}\")\n"),
         "python-f-plain",
         "f-string-placeholders",
-        "fn main[log]():\n  x = 3\n  _ <= log.out(f'it\\'s ${x}')\n",
+        "fn main[log]():\n  x = 3\n  log(f'it\\'s ${x}')\n",
         "it's 3\n",
     );
     fixes_in(
         own_project(
             "python-f-mixed",
-            "fn main[log]():\n  path = \"a\"\n  code = 2\n  _ <= log.out(f\"read {path}: ${code}\")\n",
+            "fn main[log]():\n  path = \"a\"\n  code = 2\n  log(f\"read {path}: ${code}\")\n",
         ),
         "python-f-mixed",
         "f-string-placeholders",
-        "fn main[log]():\n  path = \"a\"\n  code = 2\n  _ <= log.out(f'read ${path}: ${code}')\n",
+        "fn main[log]():\n  path = \"a\"\n  code = 2\n  log(f'read ${path}: ${code}')\n",
         "read a: 2\n",
     );
     // A format spec keeps its error and its text.
-    let source = "fn main[log]():\n  x = 3\n  _ <= log.out(f\"{x:.2f}\")\n";
+    let source = "fn main[log]():\n  x = 3\n  log(f\"{x:.2f}\")\n";
     let dir = own_project("python-f-spec", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(!fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
@@ -574,7 +571,7 @@ fn a_refusal_on_a_later_line_of_a_multiline_string_gives_its_words_no_names() {
         // closing line.
         ("opener-after-refusal", "  s = \"\\s\" + \"\n    word here\n    \"\n  t = \"\n    other\n    \"\n"),
     ] {
-        let source = format!("fn main[log]():\n  _ <= log.out(f'{{word}}')\n{string}");
+        let source = format!("fn main[log]():\n  log(f'{{word}}')\n{string}");
         let dir = own_project(name, &source);
         let fix = lsc(&dir, &["fix", "main.lsc"]);
         let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -583,8 +580,7 @@ fn a_refusal_on_a_later_line_of_a_multiline_string_gives_its_words_no_names() {
     }
     // Control: the name written in code, and the same refusal after it,
     // still reads past the refusal and gives the `$`.
-    let source =
-        "fn main[log]():\n  word = 1\n  _ <= log.out(f'{word}')\n  s = \"\n    word \\s here\n    \"\n";
+    let source = "fn main[log]():\n  word = 1\n  log(f'{word}')\n  s = \"\n    word \\s here\n    \"\n";
     let dir = own_project("later-line-control", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -592,7 +588,7 @@ fn a_refusal_on_a_later_line_of_a_multiline_string_gives_its_words_no_names() {
     assert!(std::fs::read_to_string(dir.join("main.lsc")).unwrap().contains("f'${word}'"), "{said}");
     // Control: a closed one-line string with a bad escape at its line's end
     // is blanked from its opening quote and the rest is still read.
-    let source = "fn main[log]():\n  word = 1\n  _ <= log.out(f'{word}')\n  s = \"a\\s\"\n";
+    let source = "fn main[log]():\n  word = 1\n  log(f'{word}')\n  s = \"a\\s\"\n";
     let dir = own_project("closed-at-line-end-control", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -606,14 +602,14 @@ fn a_refusal_on_a_later_line_of_a_multiline_string_gives_its_words_no_names() {
 /// `"..."`).
 #[test]
 fn a_plain_interpolation_before_another_lexer_error_is_respelled() {
-    let before = "fn main[log]():\n  note = \"n\"\n  _ <= log.out(\"] ${note}\")\n  x = 1; y = 2\n";
+    let before = "fn main[log]():\n  note = \"n\"\n  log(\"] ${note}\")\n  x = 1; y = 2\n";
     let dir = workspace("plain-before-semicolon", before);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
     assert_eq!(fix.status.code(), Some(1), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn main[log]():\n  note = \"n\"\n  _ <= log.out(f'] ${note}')\n  x = 1; y = 2\n",
+        "fn main[log]():\n  note = \"n\"\n  log(f'] ${note}')\n  x = 1; y = 2\n",
         "{said}"
     );
     assert!(said.contains("main.lsc:4:"), "{said}");
@@ -628,8 +624,8 @@ fn an_interpolation_with_calls_and_fields_is_respelled() {
     fixes(
         "plain-calls",
         "literal-prefixes",
-        "struct Inner:\n  name: str\n\nstruct Outer:\n  inner: Inner\n\nfn main[log]():\n  parts = [\"a\", \"b\"]\n  sep = \"-\"\n  o = Outer(inner: Inner(name: \"x\"))\n  n = 4\n  _ <= log.out(f\"got ${parts.length()}: ${o.inner.name}\")\n  _ <= log.out(\"next ${n.add(1, saturate)} of ${parts.join(sep)}\")\n",
-        "struct Inner:\n  name: str\n\nstruct Outer:\n  inner: Inner\n\nfn main[log]():\n  parts = [\"a\", \"b\"]\n  sep = \"-\"\n  o = Outer(inner: Inner(name: \"x\"))\n  n = 4\n  _ <= log.out(f'got ${parts.length()}: ${o.inner.name}')\n  _ <= log.out(f'next ${n.add(1, saturate)} of ${parts.join(sep)}')\n",
+        "struct Inner:\n  name: str\n\nstruct Outer:\n  inner: Inner\n\nfn main[log]():\n  parts = [\"a\", \"b\"]\n  sep = \"-\"\n  o = Outer(inner: Inner(name: \"x\"))\n  n = 4\n  log(f\"got ${parts.length()}: ${o.inner.name}\")\n  log(\"next ${n.add(1, saturate)} of ${parts.join(sep)}\")\n",
+        "struct Inner:\n  name: str\n\nstruct Outer:\n  inner: Inner\n\nfn main[log]():\n  parts = [\"a\", \"b\"]\n  sep = \"-\"\n  o = Outer(inner: Inner(name: \"x\"))\n  n = 4\n  log(f'got ${parts.length()}: ${o.inner.name}')\n  log(f'next ${n.add(1, saturate)} of ${parts.join(sep)}')\n",
         "got 2: x\nnext 5 of a-b\n",
     );
 }
@@ -642,14 +638,14 @@ fn an_interpolation_with_calls_and_fields_is_respelled() {
 /// `"..."` does not interpolate".
 #[test]
 fn a_one_character_quote_inside_an_interpolation_is_respelled_with_it() {
-    let before = "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  whole = 3\n  cents = 5\n  line = f\"${whole}.${pad(cents.text(), '0')}\"\n  _ <= log.out(line)\n";
+    let before = "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  whole = 3\n  cents = 5\n  line = f\"${whole}.${pad(cents.text(), '0')}\"\n  log(line)\n";
     let dir = workspace("nested-one-char", before);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
     assert_eq!(fix.status.code(), Some(0), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  whole = 3\n  cents = 5\n  line = f'${whole}.${pad(cents.text(), \"0\")}'\n  _ <= log.out(line)\n",
+        "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  whole = 3\n  cents = 5\n  line = f'${whole}.${pad(cents.text(), \"0\")}'\n  log(line)\n",
         "{said}"
     );
 }
@@ -663,8 +659,8 @@ fn a_quoted_string_inside_an_interpolation_is_respelled_with_it() {
     fixes(
         "nested-multi",
         "literal-prefixes",
-        "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  n = 5\n  _ <= log.out(f\"${pad(n.text(), 'ab')}\")\n  _ <= log.out(f\"${pad(n.text(), 'a\\'b')}\")\n",
-        "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  n = 5\n  _ <= log.out(f'${pad(n.text(), \"ab\")}')\n  _ <= log.out(f'${pad(n.text(), \"a'b\")}')\n",
+        "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  n = 5\n  log(f\"${pad(n.text(), 'ab')}\")\n  log(f\"${pad(n.text(), 'a\\'b')}\")\n",
+        "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  n = 5\n  log(f'${pad(n.text(), \"ab\")}')\n  log(f'${pad(n.text(), \"a'b\")}')\n",
         "ab5\na'b5\n",
     );
 }
@@ -673,14 +669,14 @@ fn a_quoted_string_inside_an_interpolation_is_respelled_with_it() {
 /// is `"ab"`, the one-character `'0'` is `"0"`, and the string is `f'...'`.
 #[test]
 fn a_quoted_string_beside_a_one_character_quote_is_respelled() {
-    let before = "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  s = \"5\"\n  line = f\"${pad(pad(s, 'ab'), '0')}\"\n  _ <= log.out(line)\n";
+    let before = "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  s = \"5\"\n  line = f\"${pad(pad(s, 'ab'), '0')}\"\n  log(line)\n";
     let dir = workspace("nested-both", before);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
     assert_eq!(fix.status.code(), Some(0), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  s = \"5\"\n  line = f'${pad(pad(s, \"ab\"), \"0\")}'\n  _ <= log.out(line)\n",
+        "fn pad(s: str, fill: str) -> str:\n  fill + s\n\nfn main[log]():\n  s = \"5\"\n  line = f'${pad(pad(s, \"ab\"), \"0\")}'\n  log(line)\n",
         "{said}"
     );
 }

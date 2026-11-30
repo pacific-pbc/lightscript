@@ -68,7 +68,7 @@ fn assert_clean(directory: &Path) {
 /// and the file keeps every other line, its last among them.
 #[test]
 fn lsc_fix_writes_a_line_dropping_repair_in_a_linked_file() {
-    let main = "const ANSWER = 42\n\nfn groupSize(p: Process) -> int:\n  1\n\nfn size(p: Process) -> int:\n  (\n    p\n  ).groupSize()\n\nfn main[log]():\n  _ <= log.out(ANSWER)\n// the end\n";
+    let main = "const ANSWER = 42\n\nfn groupSize(p: Process) -> int:\n  1\n\nfn size(p: Process) -> int:\n  (\n    p\n  ).groupSize()\n\nfn main[log]():\n  log(ANSWER)\n// the end\n";
     let directory = project("const", &[("main.lsc", main)]);
     let fixed = fix(&directory);
     let said = text(&fixed);
@@ -83,8 +83,7 @@ fn lsc_fix_writes_a_line_dropping_repair_in_a_linked_file() {
 /// importing file keeps its text.
 #[test]
 fn lsc_fix_writes_a_line_dropping_repair_in_a_program_of_two_files() {
-    let main =
-        "// a\n// b\nimport util\n\nfn main[log]():\n  _ <= log.out(util.answer())\n// end 1\n// end 2\n";
+    let main = "// a\n// b\nimport util\n\nfn main[log]():\n  log(util.answer())\n// end 1\n// end 2\n";
     let util = "pub fn answer() -> int:\n  42\n\nfn groupSize(p: Process) -> int:\n  1\n\npub fn size(p: Process) -> int:\n  (\n    p\n  ).groupSize()\n";
     let directory = project("two-files", &[("main.lsc", main), ("util/util.lsc", util)]);
     let fixed = fix(&directory);
@@ -99,7 +98,7 @@ fn lsc_fix_writes_a_line_dropping_repair_in_a_program_of_two_files() {
 /// call, its lines and all.
 #[test]
 fn lsc_fix_still_writes_the_plain_call_in_a_lone_file() {
-    let main = "fn groupSize(p: Process) -> int:\n  1\n\nfn size(p: Process) -> int:\n  (\n    p\n  ).groupSize()\n\nfn main[log]():\n  _ <= log.out(1)\n";
+    let main = "fn groupSize(p: Process) -> int:\n  1\n\nfn size(p: Process) -> int:\n  (\n    p\n  ).groupSize()\n\nfn main[log]():\n  log(1)\n";
     let directory = project("lone", &[("main.lsc", main)]);
     let fixed = fix(&directory);
     let said = text(&fixed);
@@ -116,7 +115,7 @@ fn lsc_fix_still_writes_the_plain_call_in_a_lone_file() {
 /// other line.
 #[test]
 fn lsc_fix_drops_a_generator_mark_over_a_line_break_in_a_linked_file() {
-    let main = "const ONE = 1\n\nfn sizes(xs: List<int>) -> Seq<int>:\n  yield xs.length()\n\nfn main[log]():\n  mut ys: List<int> = [ONE]\n  now ys.push(2)\n  for n in sizes(mut\n    ys):\n    _ <= log.out(n)\n// the end\n";
+    let main = "const ONE = 1\n\nfn sizes(xs: List<int>) -> Seq<int>:\n  yield xs.length()\n\nfn main[log]():\n  mut ys: List<int> = [ONE]\n  now ys.push(2)\n  for n in sizes(mut\n    ys):\n    log(n)\n// the end\n";
     let directory = project("generator-const", &[("main.lsc", main)]);
     let fixed = fix(&directory);
     let said = text(&fixed);
@@ -128,7 +127,7 @@ fn lsc_fix_drops_a_generator_mark_over_a_line_break_in_a_linked_file() {
 /// The same mark in a lone file is still taken out, with its line break.
 #[test]
 fn lsc_fix_still_drops_a_generator_mark_over_a_line_break_in_a_lone_file() {
-    let main = "fn sizes(xs: List<int>) -> Seq<int>:\n  yield xs.length()\n\nfn main[log]():\n  mut ys: List<int> = [1]\n  now ys.push(2)\n  for n in sizes(mut\n    ys):\n    _ <= log.out(n)\n";
+    let main = "fn sizes(xs: List<int>) -> Seq<int>:\n  yield xs.length()\n\nfn main[log]():\n  mut ys: List<int> = [1]\n  now ys.push(2)\n  for n in sizes(mut\n    ys):\n    log(n)\n";
     let directory = project("generator-lone", &[("main.lsc", main)]);
     let fixed = fix(&directory);
     let said = text(&fixed);
@@ -143,7 +142,7 @@ fn lsc_fix_still_drops_a_generator_mark_over_a_line_break_in_a_lone_file() {
 /// function, and the note names the step's own line there.
 #[test]
 fn lsc_fix_places_later_repairs_after_a_line_dropping_repair_in_an_earlier_file() {
-    let main = "import util\n\nfn groupSize(p: Process) -> int:\n  1\n\nfn size(p: Process) -> int:\n  (\n    p\n  ).groupSize()\n\nfn main[log]():\n  _ <= log.out(util.count())\n";
+    let main = "import util\n\nfn groupSize(p: Process) -> int:\n  1\n\nfn size(p: Process) -> int:\n  (\n    p\n  ).groupSize()\n\nfn main[log]():\n  log(util.count())\n";
     let util = "pub fn count() -> int:\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  let floor = 1\n  now floor = 2\n  [1, 2, 3].filter(x => x > floor).length().add(runs, saturate)\n";
     let directory = project("after-own-method", &[("main.lsc", main), ("util/util.lsc", util)]);
     let fixed = fix(&directory);
@@ -170,7 +169,7 @@ fn lsc_fix_places_later_repairs_after_a_line_dropping_repair_in_an_earlier_file(
 /// `head`.
 fn own_then_step(head: &str) -> String {
     format!(
-        "{head}fn groupSize(p: Process) -> int:\n  1\n\nfn size(p: Process) -> int:\n  (\n    p\n  ).groupSize()\n\nfn count() -> int:\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  runs\n\nfn main[log]():\n  _ <= log.out(count())\n"
+        "{head}fn groupSize(p: Process) -> int:\n  1\n\nfn size(p: Process) -> int:\n  (\n    p\n  ).groupSize()\n\nfn count() -> int:\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  runs\n\nfn main[log]():\n  log(count())\n"
     )
 }
 

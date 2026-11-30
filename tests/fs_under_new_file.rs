@@ -3,7 +3,7 @@
 //! `narrowingPath`; node's `$fsNarrowingPath`): it narrows to its parent's
 //! real path and its name, so the write creates the file. A sibling and a
 //! missing parent are refused. A narrowing whose last name is a link to a
-//! file, or a dangling link, is the link itself (the language lead's option A):
+//! file, or a dangling link, is the link itself (the maintainers' option A):
 //! a write follows the link, lands outside it and is refused. A
 //! link planted at the name after the check fails at the open, which
 //! takes `O_NOFOLLOW`. The race test swaps a link in and out at the name
@@ -49,7 +49,7 @@ const PROGRAM: &str = r#"fn put[fs.write](path: str) -> null | IoError:
 
 fn tryPut[fs, log](label: str, narrow: str, path: str):
   r <= put[fs.write.under(narrow)](path)
-  _ <= log.out(label + ": " + (if r is IoError: "refused" else: "ok"))
+  log(label + ": " + (if r is IoError: "refused" else: "ok"))
 
 fn main[fs, args, log]() -> int in 0..255:
   root = args.list().get(0) ?: return 2
@@ -158,11 +158,11 @@ fn main[fs, args, log]() -> int in 0..255:
   for _ in 0.until(3000):
     r <= put[fs.write.under(target)](target)
     if r is null: now wrote = wrote.add(1, saturate)
-  _ <= log.out(wrote > 0)
+  log(wrote > 0)
   0
 "#;
 
-/// The lead's condition, raced: while the program writes `d/new.txt` 3,000
+/// The maintainers' condition, raced: while the program writes `d/new.txt` 3,000
 /// times under `fs.write.under(d/new.txt)`, a thread swaps a link to a
 /// file outside in and out at that name, removing whatever is there and
 /// planting the link again. A link there at the check is refused there; one

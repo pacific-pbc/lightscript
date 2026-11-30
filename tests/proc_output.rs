@@ -240,11 +240,11 @@ const HELPERS: &str = concat!(
 
 fn show[log](label: str, out: ProcessOutput | IoError):
   if out:
-    | is IoError: _ <= log.out(label + \": \" + out.message)
+    | is IoError: log(label + \": \" + out.message)
     | else:
-      _ <= log.out(label + f' status: ${out.status}')
-      _ <= log.out(label + \" out: \" + said(out.stdout))
-      _ <= log.out(label + \" err: \" + said(out.stderr))
+      log(label + f' status: ${out.status}')
+      log(label + \" out: \" + said(out.stdout))
+      log(label + \" err: \" + said(out.stderr))
 ",
     kind_of!()
 );
@@ -284,7 +284,7 @@ fn main[proc, env, log]():
   k <= proc.output(\"/bin/echo\", args: [], unset: [\"A=B\"], cwd: \"/\", timeout_ms: 10000)
   await show(\"bad unset cwd\", k)
   l <= proc.start(\"/bin/echo\", args: [], unset: [\"A=B\"])
-  if l is IoError: _ <= log.out(\"start bad unset: \" + l.message)
+  if l is IoError: log(\"start bad unset: \" + l.message)
 "
     );
     let native = same(
@@ -323,15 +323,15 @@ fn labels_come_in_any_order_and_run_as_written() {
     let source = format!(
         "{HELPERS}
 fn note[log](label: str, value: int) -> int:
-  _ <= log.out(\"ran \" + label)
+  log(\"ran \" + label)
   value
 
 fn words[log](label: str, out: List<str>) -> List<str>:
-  _ <= log.out(\"ran \" + label)
+  log(\"ran \" + label)
   out
 
 fn failed[log](label: str, out: ProcessOutput | IoError):
-  if out is IoError: _ <= log.out(label + \": \" + kindOf(out) + \" \" + out.message)
+  if out is IoError: log(label + \": \" + kindOf(out) + \" \" + out.message)
 
 fn main[proc, env, log]():
   a <= proc.output(\"/bin/sh\", timeout_ms: note(\"timeout_ms\", 10000).await, env: words(\"env\", [\"LANG=C\"]).await, args: words(\"args\", [\"-c\", \"echo $LANG\"]).await)
@@ -383,17 +383,17 @@ fn reads_both_streams_at_once() {
     let source = "fn main[proc, log]():
   a <= proc.output(\"/bin/sh\", args: [\"-c\", \"head -c 1000000 /dev/zero >&2; echo done\"], timeout_ms: 20000)
   if a is ProcessOutput:
-    _ <= log.out(f'chatty: ${a.status} ${a.stdout.length()} ${a.stderr.length()}')
+    log(f'chatty: ${a.status} ${a.stdout.length()} ${a.stderr.length()}')
   else:
-    _ <= log.out(\"chatty: \" + a.message)
+    log(\"chatty: \" + a.message)
   mut big = Bytes.withCapacity(1048576)
   while big.length() < 1048576:
     now big.push(120)
   b <= proc.output(\"/bin/cat\", args: [], input: big, timeout_ms: 20000)
   if b is ProcessOutput:
-    _ <= log.out(f'echoed: ${b.status} ${b.stdout.length()} ${b.stdout == big}')
+    log(f'echoed: ${b.status} ${b.stdout.length()} ${b.stdout == big}')
   else:
-    _ <= log.out(\"echoed: \" + b.message)
+    log(\"echoed: \" + b.message)
 ";
     let native = same(&build("both", source), &[], Duration::from_secs(15));
     assert_eq!(text(&native.stdout), "chatty: 0 5 1000000\nechoed: 0 1048576 true\n");
@@ -419,13 +419,13 @@ fn the_deadline_covers_the_whole_call() {
 fn main[proc, log, clock]():
   t0 = clock.monoNs()
   a <= proc.output(\"/bin/sh\", args: [\"-c\", \"while true; do echo tick; sleep 0.05; done\"], timeout_ms: 400)
-  if a is IoError: _ <= log.out(f'trickle: ${{a.message}}, within 3 s: ${{inTime(t0)}}')
+  if a is IoError: log(f'trickle: ${{a.message}}, within 3 s: ${{inTime(t0)}}')
   t1 = clock.monoNs()
   b <= proc.output(\"/bin/sh\", args: [\"-c\", \"exec >&- 2>&-; sleep 30\"], timeout_ms: 400)
-  if b is IoError: _ <= log.out(f'closed: ${{b.message}}, within 3 s: ${{inTime(t1)}}')
+  if b is IoError: log(f'closed: ${{b.message}}, within 3 s: ${{inTime(t1)}}')
   t2 = clock.monoNs()
   c <= proc.output(\"/bin/sh\", args: [\"-c\", \"sleep 1; touch {}\"], timeout_ms: 200)
-  if c is IoError: _ <= log.out(f'killed: ${{c.message}}, within 3 s: ${{inTime(t2)}}')
+  if c is IoError: log(f'killed: ${{c.message}}, within 3 s: ${{inTime(t2)}}')
 ",
         marker.display()
     );
@@ -448,13 +448,13 @@ fn max_bytes_caps_each_stream() {
     }
     let source = "fn main[proc, log]():
   a <= proc.output(\"/usr/bin/yes\", args: [], timeout_ms: 10000, max_bytes: 4096)
-  if a is IoError: _ <= log.out(\"stdout: \" + a.message)
+  if a is IoError: log(\"stdout: \" + a.message)
   b <= proc.output(\"/bin/sh\", args: [\"-c\", \"yes >&2\"], timeout_ms: 10000, max_bytes: 4096)
-  if b is IoError: _ <= log.out(\"stderr: \" + b.message)
+  if b is IoError: log(\"stderr: \" + b.message)
   c <= proc.output(\"/bin/sh\", args: [\"-c\", \"printf 1234\"], timeout_ms: 10000, max_bytes: 4)
-  if c is ProcessOutput: _ <= log.out(f'exact: ${c.stdout.length()}')
+  if c is ProcessOutput: log(f'exact: ${c.stdout.length()}')
   d <= proc.output(\"/bin/sh\", args: [\"-c\", \"printf 12345\"], timeout_ms: 10000, max_bytes: 4)
-  if d is IoError: _ <= log.out(\"one over: \" + d.message)
+  if d is IoError: log(\"one over: \" + d.message)
 ";
     let native = same(&build("max", source), &[], Duration::from_secs(8));
     assert_eq!(
@@ -623,23 +623,23 @@ fn wait_takes_a_timeout() {
   t0 = clock.monoNs()
   a <= child.wait(timeout_ms: 200)
   ms = clock.monoNs().sub(t0, saturate) / 1000000
-  if a is IoError: _ <= log.out(\"running: \" + a.message)
-  _ <= log.out(f'waited about 200 ms: ${ms >= 150 and ms < 2000}')
+  if a is IoError: log(\"running: \" + a.message)
+  log(f'waited about 200 ms: ${ms >= 150 and ms < 2000}')
   now child.kill(force: true)
   b <= child.wait(timeout_ms: 5000)
-  if b is int: _ <= log.out(f'killed: ${b}')
+  if b is int: log(f'killed: ${b}')
   c <= child.wait()
-  if c is int: _ <= log.out(f'again: ${c}')
+  if c is int: log(f'again: ${c}')
   now child.close()
   quick <= proc.start(\"/bin/sh\", args: [\"-c\", \"exit 7\"])
   if quick is IoError: return
   q = quick
   now q.stdin.close()
   d <= q.wait(timeout_ms: 5000)
-  if d is int: _ <= log.out(f'quick: ${d}')
+  if d is int: log(f'quick: ${d}')
   e = task q.wait(timeout_ms: 10)
   f <= e
-  if f is int: _ <= log.out(f'task: ${f}')
+  if f is int: log(f'task: ${f}')
   now q.close()
 ";
     let native = same(&build("wait", source), &[], Duration::from_secs(5));
@@ -672,7 +672,7 @@ fn main[proc, log, clock]():
   t0 = clock.monoNs()
   a <= proc.output(\"/bin/sh\", args: [\"-c\", \"(sleep 6; touch {}) & echo started\"], timeout_ms: 300)
   await show(\"held\", a)
-  _ <= log.out(f'held within 3 s: ${{clock.monoNs().sub(t0, saturate) < 3000000000}}')
+  log(f'held within 3 s: ${{clock.monoNs().sub(t0, saturate) < 3000000000}}')
   b <= proc.output(\"/bin/sh\", args: [\"-c\", \"sleep 6 >/dev/null 2>&1 & echo started\"], timeout_ms: 5000)
   await show(\"redirected\", b)
 ",
@@ -714,7 +714,7 @@ fn main[proc, log, clock]():
   t0 = clock.monoNs()
   a <= proc.output(\"/bin/sh\", args: [\"-c\", \"(sleep 3; touch {}) & echo started\"], timeout_ms: 300, group: true)
   await show(\"grouped\", a)
-  _ <= log.out(f'grouped within 3 s: ${{clock.monoNs().sub(t0, saturate) < 3000000000}}')
+  log(f'grouped within 3 s: ${{clock.monoNs().sub(t0, saturate) < 3000000000}}')
   b <= proc.output(\"/bin/sh\", group: true, args: [\"-c\", \"echo hi; echo oops >&2; exit 3\"], timeout_ms: 5000)
   await show(\"done\", b)
 ",
@@ -755,7 +755,7 @@ fn node_refuses_group() {
     {
         let src = dir.join(format!("{name}.lsc"));
         let source = format!(
-            "fn main[proc, log]():\n  o <= proc.output(\"/bin/echo\", args: [], timeout_ms: 100, group: {group})\n  if o is ProcessOutput: _ <= log.out(f'${{o.status}}')\n\nfn grouped() -> bool: true\n"
+            "fn main[proc, log]():\n  o <= proc.output(\"/bin/echo\", args: [], timeout_ms: 100, group: {group})\n  if o is ProcessOutput: log(f'${{o.status}}')\n\nfn grouped() -> bool: true\n"
         );
         std::fs::write(&src, source).unwrap();
         let js = dir.join(format!("{name}.mjs"));
@@ -823,9 +823,9 @@ fn main[proc, log, task]():
   x <= a
   y <= b
   z <= c
-  _ <= log.out(x)
-  _ <= log.out(y)
-  _ <= log.out(z)
+  log(x)
+  log(y)
+  log(z)
 ";
     let helper = "pub fn run[proc](word: str) -> str:
   out <= proc.output(\"/bin/sh\", args: [\"-c\", \"sleep 0.2; echo $0; echo $0 >&2\", word], timeout_ms: 10000)
@@ -893,7 +893,7 @@ fn main[proc, log, clock]():
   t0 = clock.monoNs()
   a <= proc.output(\"/bin/sleep\", args: [\"30\"], input: big, timeout_ms: 300)
   await show(\"sleep\", a)
-  _ <= log.out(f'sleep within 3 s: ${{clock.monoNs().sub(t0, saturate) < 3000000000}}')
+  log(f'sleep within 3 s: ${{clock.monoNs().sub(t0, saturate) < 3000000000}}')
   b <= proc.output(\"/bin/sh\", args: [\"-c\", \"exec >&- 2>&-; sleep 1; touch {}\"], input: big, timeout_ms: 300)
   await show(\"closed\", b)
 ",
@@ -929,7 +929,7 @@ fn main[proc, log]():
     b <= proc.output(\"/usr/bin/yes\", args: [], timeout_ms: 10000, max_bytes: 100)
     if b is IoError and b.message == \"output too large\": now large = large + 1
     now i = i + 1
-  _ <= log.out(f'timed out: ${{timed}}, too large: ${{large}}')
+  log(f'timed out: ${{timed}}, too large: ${{large}}')
   c <= proc.output(\"/bin/echo\", args: [\"still\"], timeout_ms: 10000)
   await show(\"after\", c)
   count = \"/bin/ps -A -o ppid=,stat= | /usr/bin/awk -v p=\\\"$0\\\" '$1 == p && $2 ~ /^Z/ {{n++}} END {{print n + 0}}'\"
@@ -969,14 +969,14 @@ fn a_process_output_literal_takes_its_fields_in_any_order() {
     let source = format!(
         "{HELPERS}
 fn noted[log](name: str) -> Bytes:
-  _ <= log.out(name)
+  log(name)
   name.bytes()
 
 fn main[log]():
   a = ProcessOutput(stderr: noted(\"err\").await, status: 3, stdout: noted(\"out\").await)
-  _ <= log.out(f'${{a.status}} ${{said(a.stdout)}} ${{said(a.stderr)}}')
+  log(f'${{a.status}} ${{said(a.stdout)}} ${{said(a.stderr)}}')
   b = ProcessOutput(stdout: \"o\".bytes(), stderr: \"e\".bytes(), status: 0)
-  _ <= log.out(f'${{b == ProcessOutput(status: 0, stdout: \"o\".bytes(), stderr: \"e\".bytes())}}')
+  log(f'${{b == ProcessOutput(status: 0, stdout: \"o\".bytes(), stderr: \"e\".bytes())}}')
 "
     );
     let native = same(&build("order", &source), &[], Duration::from_secs(10));
@@ -1022,7 +1022,7 @@ pub fn status(code: int) -> int:
 
 fn main[proc, log]():
   out <= proc.output(\"/bin/echo\", args: [\"hi\"], timeout_ms: 1000)
-  if out is ProcessOutput: _ <= log.out(f'${out.status}')
+  if out is ProcessOutput: log(f'${out.status}')
 ",
     )
     .unwrap();
@@ -1083,7 +1083,7 @@ fn main[proc, log, clock]():
     t1 = clock.monoNs()
     b <= captured()
     t2 = clock.monoNs()
-    _ <= log.out(f'${a} ${b} ${t1.sub(t0, saturate) / 1000} ${t2.sub(t1, saturate) / 1000}')
+    log(f'${a} ${b} ${t1.sub(t0, saturate) / 1000} ${t2.sub(t1, saturate) / 1000}')
     now i = i + 1
 ";
     let b = build("latency", source);

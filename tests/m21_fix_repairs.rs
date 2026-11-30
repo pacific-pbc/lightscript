@@ -82,7 +82,7 @@ fn reassigned_mut_bindings_become_let_mut_in_every_module_and_library() {
     // note's shapes: an app's own module (apps/mail-wake/mailbox.lsc:561),
     // and a library with no `main` that a test package takes as a
     // dependency (lib/note-repo/rules.lsc:298).
-    let main = "import parts\n\nfn main[log, proc]():\n  mut argv: List<str> = []\n  now argv = [\"a\", \"b\"]\n  _ <= log.out(argv.length())\n  _ <= log.out(parts.count(3))\n  _ <= log.out(proc.pid() > 0)\n";
+    let main = "import parts\n\nfn main[log, proc]():\n  mut argv: List<str> = []\n  now argv = [\"a\", \"b\"]\n  log(argv.length())\n  log(parts.count(3))\n  log(proc.pid() > 0)\n";
     let parts = "pub fn count(n: int) -> int:\n  mut reach: List<bool> = [true]\n  if n > 1:\n    now reach = [true, false]\n  now reach.push(false)\n  reach.length()\n";
     let library =
         "pub fn reached(n: int) -> int:\n  mut pool: List<int> = []\n  now pool = [n]\n  pool.length()\n";
@@ -112,7 +112,7 @@ fn reassigned_mut_bindings_become_let_mut_in_every_module_and_library() {
 /// up to `main` and through a module (fix_held.lsc, `held-capability`).
 #[test]
 fn a_needed_capability_is_listed_up_the_chain_of_callers() {
-    let main = "import parts\n\nfn tick[clock]() -> int:\n  clock.nowMs()\n\nfn mid() -> int:\n  tick()\n\nfn top[log]() -> int:\n  mid()\n\nfn main[log]():\n  _ <= log.out(top() > 0)\n  _ <= log.out(parts.count())\n";
+    let main = "import parts\n\nfn tick[clock]() -> int:\n  clock.nowMs()\n\nfn mid() -> int:\n  tick()\n\nfn top[log]() -> int:\n  mid()\n\nfn main[log]():\n  log(top() > 0)\n  log(parts.count())\n";
     let parts =
         "pub fn count() -> int:\n  stamp()\n\nfn stamp[clock]() -> int:\n  if clock.nowMs() > 0: 1 else: 0\n";
     let dir = workspace("held-capability", &[("main.lsc", main), ("parts/parts.lsc", parts)]);
@@ -154,7 +154,7 @@ fn a_needed_capability_is_listed_up_the_chain_of_callers() {
 /// line, and a comment on a line of its own stays where it was.
 #[test]
 fn a_capability_list_with_comments_takes_it_before_the_comment() {
-    let main = "fn tick[clock]() -> int:\n  clock.nowMs()\n\nfn mid[\n  // what mid uses\n  log // kept\n]() -> int:\n  tick()\n\nfn main[log]():\n  _ <= log.out(mid() > 0)\n";
+    let main = "fn tick[clock]() -> int:\n  clock.nowMs()\n\nfn mid[\n  // what mid uses\n  log // kept\n]() -> int:\n  tick()\n\nfn main[log]():\n  log(mid() > 0)\n";
     let dir = workspace("held-capability-lines-comment", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
@@ -171,7 +171,7 @@ fn a_capability_list_with_comments_takes_it_before_the_comment() {
 /// a module, whose text `lsc fix` splits back out by line counts.
 #[test]
 fn a_capability_list_across_lines_takes_it_on_its_last_line() {
-    let main = "import parts\n\nfn tick[clock]() -> int:\n  clock.nowMs()\n\nfn mid[\n  log\n]() -> int:\n  _ <= log.out(\"m\")\n  tick()\n\nfn top[\n  log,\n]() -> int:\n  _ <= log.out(\"t\")\n  mid()\n\nfn main[log]():\n  _ <= log.out(top() > 0)\n  _ <= log.out(parts.count())\n";
+    let main = "import parts\n\nfn tick[clock]() -> int:\n  clock.nowMs()\n\nfn mid[\n  log\n]() -> int:\n  log(\"m\")\n  tick()\n\nfn top[\n  log,\n]() -> int:\n  log(\"t\")\n  mid()\n\nfn main[log]():\n  log(top() > 0)\n  log(parts.count())\n";
     let parts = "pub fn count() -> int:\n  1\n";
     let dir = workspace("held-capability-lines-module", &[("main.lsc", main), ("parts/parts.lsc", parts)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
@@ -181,10 +181,6 @@ fn a_capability_list_across_lines_takes_it_on_its_last_line() {
         main.replace("fn mid[\n  log\n]", "fn mid[\n  log, clock\n]")
             .replace("fn top[\n  log,\n]", "fn top[\n  log, clock,\n]")
             .replace("fn main[log]()", "fn main[log, clock]()")
-            // `mid` and `top` write to the log, so their callers wait for
-            // them, which `lsc fix`'s missing-wait repair writes too.
-            .replace("  mid()\n", "  await mid()\n")
-            .replace("log.out(top() > 0)", "log.out(top().await > 0)")
     );
     assert_eq!(read(&dir, "parts/parts.lsc"), parts, "the module after it keeps its lines");
     let again = lsc(&dir, &["fix", "--check", "main.lsc"]);
@@ -197,7 +193,7 @@ fn a_capability_list_across_lines_takes_it_on_its_last_line() {
 /// Two items on the last line: the capability goes after the second.
 #[test]
 fn a_capability_goes_after_two_items_on_the_last_line() {
-    let main = "fn tick[clock]() -> int:\n  clock.nowMs()\n\nfn mid[\n  log, args\n]() -> int:\n  _ <= log.out(args.list().length())\n  tick()\n\nfn main[log, args]():\n  _ <= log.out(mid() > 0)\n";
+    let main = "fn tick[clock]() -> int:\n  clock.nowMs()\n\nfn mid[\n  log, args\n]() -> int:\n  log(args.list().length())\n  tick()\n\nfn main[log, args]():\n  log(mid() > 0)\n";
     let dir = workspace("held-capability-lines-two", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
@@ -205,7 +201,6 @@ fn a_capability_goes_after_two_items_on_the_last_line() {
         read(&dir, "main.lsc"),
         main.replace("  log, args\n", "  log, args, clock\n")
             .replace("fn main[log, args]()", "fn main[log, args, clock]()")
-            .replace("log.out(mid() > 0)", "log.out(mid().await > 0)")
     );
     let again = lsc(&dir, &["fix", "--check", "main.lsc"]);
     assert!(again.status.success(), "a second run finds nothing:\n{}", text(&again.stderr));
@@ -245,7 +240,7 @@ fn a_capability_listed_in_main_with_no_list_is_noted_in_the_log() {
 /// A function with bounded type parameters takes its list after them.
 #[test]
 fn a_capability_goes_after_bounded_type_parameters() {
-    let main = "fn tick[clock]() -> int:\n  clock.nowMs()\n\nfn same<E: Equal>(a: E, b: E) -> bool:\n  a == b and tick() > 0\n\nfn main[log]():\n  _ <= log.out(same(1, 1))\n";
+    let main = "fn tick[clock]() -> int:\n  clock.nowMs()\n\nfn same<E: Equal>(a: E, b: E) -> bool:\n  a == b and tick() > 0\n\nfn main[log]():\n  log(same(1, 1))\n";
     let dir = workspace("held-capability-generic", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
@@ -260,7 +255,7 @@ fn a_capability_goes_after_bounded_type_parameters() {
 /// what to change, and `lsc fix` lists nothing.
 #[test]
 fn a_call_with_its_own_list_is_left_as_written() {
-    let main = "fn tick[clock, log]() -> int:\n  clock.nowMs()\n\nfn mid[log]() -> int:\n  tick[log]()\n\nfn main[log]():\n  _ <= log.out(mid() > 0)\n";
+    let main = "fn tick[clock, log]() -> int:\n  clock.nowMs()\n\nfn mid[log]() -> int:\n  tick[log]()\n\nfn main[log]():\n  log(mid() > 0)\n";
     let dir = workspace("held-capability-call-list", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(!fixed.status.success(), "{}", text(&fixed.stderr));
@@ -275,7 +270,7 @@ fn a_call_with_its_own_list_is_left_as_written() {
 /// and the summary says so (reference, "lsc", item 9.2).
 #[test]
 fn a_capability_is_listed_in_a_function_set_aside_for_another_error() {
-    let main = "fn tick[clock]() -> int:\n  clock.nowMs()\n\nfn mid(a: int) -> int:\n  y = a + 1\n  tick() + y\n\nfn main[log]():\n  _ <= log.out(mid(1) > 0)\n";
+    let main = "fn tick[clock]() -> int:\n  clock.nowMs()\n\nfn mid(a: int) -> int:\n  y = a + 1\n  tick() + y\n\nfn main[log]():\n  log(mid(1) > 0)\n";
     let dir = workspace("held-capability-aside", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(!fixed.status.success(), "{}", text(&fixed.stderr));
@@ -292,7 +287,8 @@ fn a_capability_is_listed_in_a_function_set_aside_for_another_error() {
 /// (fix_repairs.lsc, `fxReassigned`) declares it `let mut`.
 #[test]
 fn a_mut_binding_reassigned_with_coalescing_becomes_let_mut() {
-    let main = "fn main[log]():\n  mut xs: List<int> = []\n  now xs.push(1)\n  now xs ?= [2]\n  _ <= log.out(xs.length())\n";
+    let main =
+        "fn main[log]():\n  mut xs: List<int> = []\n  now xs.push(1)\n  now xs ?= [2]\n  log(xs.length())\n";
     let dir = workspace("let-mut-coalesce", &[("main.lsc", main)]);
     let check = lsc(&dir, &["check", "--dev", "main.lsc"]);
     assert!(text(&check.stderr).contains(REASSIGNED), "{}", text(&check.stderr));
@@ -312,7 +308,7 @@ fn a_mut_binding_reassigned_with_coalescing_becomes_let_mut() {
 /// here. No line is added, so the module's text is cut back out whole.
 #[test]
 fn binding_errors_take_the_keyword_they_ask_for() {
-    let main = "import parts\n\nfn main[log]():\n  mut asked = false\n  now asked = true\n  left = 3\n  now left = 4\n  xs = [1, 2]\n  now xs[0] = 5\n  let ys = [1]\n  now ys = [2]\n  now ys.push(3)\n  n = 1\n  n = 2\n  _ <= log.out(asked)\n  _ <= log.out(left)\n  _ <= log.out(xs.length())\n  _ <= log.out(ys.length())\n  _ <= log.out(n)\n  _ <= log.out(parts.count())\n";
+    let main = "import parts\n\nfn main[log]():\n  mut asked = false\n  now asked = true\n  left = 3\n  now left = 4\n  xs = [1, 2]\n  now xs[0] = 5\n  let ys = [1]\n  now ys = [2]\n  now ys.push(3)\n  n = 1\n  n = 2\n  log(asked)\n  log(left)\n  log(xs.length())\n  log(ys.length())\n  log(n)\n  log(parts.count())\n";
     let parts = "pub fn count() -> int:\n  let mut c = 0\n  now c = c.add(1, saturate)\n  c\n";
     let dir = workspace("binding-keyword", &[("main.lsc", main), ("parts/parts.lsc", parts)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
@@ -337,7 +333,7 @@ fn binding_errors_take_the_keyword_they_ask_for() {
 /// a keyword at, and its help names no `lsc fix`.
 #[test]
 fn a_reassigned_parameter_keeps_its_error() {
-    let main = "fn f(n: int) -> int:\n  now n = 2\n  n\n\nfn main[log]():\n  _ <= log.out(f(1))\n";
+    let main = "fn f(n: int) -> int:\n  now n = 2\n  n\n\nfn main[log]():\n  log(f(1))\n";
     let dir = workspace("binding-keyword-param", &[("main.lsc", main)]);
     let check = lsc(&dir, &["check", "main.lsc"]);
     assert!(!text(&check.stderr).contains("lsc fix"), "{}", text(&check.stderr));
@@ -356,8 +352,7 @@ fn a_binding_whose_type_cannot_be_mut_keeps_its_declaration() {
         ("binding-keyword-nullable", "  xs: List<int> | null = [5]\n"),
         ("binding-keyword-nullable-let", "  let xs: List<int> | null = [5]\n"),
     ] {
-        let main =
-            format!("fn main[log]():\n{decl}  if xs is List<int>:\n    now xs.push(1)\n  _ <= log.out(1)\n");
+        let main = format!("fn main[log]():\n{decl}  if xs is List<int>:\n    now xs.push(1)\n  log(1)\n");
         let dir = workspace(name, &[("main.lsc", main.as_str())]);
         let fixed = lsc(&dir, &["fix", "main.lsc"]);
         let said = text(&fixed.stderr);
@@ -377,13 +372,13 @@ fn a_sibling_scope_declaration_is_left_as_written() {
     let cases = [
         (
             "binding-keyword-for",
-            "fn main[log]():\n  if true:\n    n = 1\n    _ <= log.out(n)\n  for n in [1, 2]:\n    now n = n.add(1, saturate)\n    _ <= log.out(n)\n",
+            "fn main[log]():\n  if true:\n    n = 1\n    log(n)\n  for n in [1, 2]:\n    now n = n.add(1, saturate)\n    log(n)\n",
         ),
         (
             "binding-keyword-walrus",
-            "fn f() -> int | null:\n  3\n\nfn main[log]():\n  if true:\n    n = 1\n    _ <= log.out(n)\n  if n := f():\n    now n = 4\n    _ <= log.out(n)\n",
+            "fn f() -> int | null:\n  3\n\nfn main[log]():\n  if true:\n    n = 1\n    log(n)\n  if n := f():\n    now n = 4\n    log(n)\n",
         ),
-        ("binding-keyword-typed-again", "fn main[log]():\n  n = 1\n  n: int = 2\n  _ <= log.out(n)\n"),
+        ("binding-keyword-typed-again", "fn main[log]():\n  n = 1\n  n: int = 2\n  log(n)\n"),
     ];
     for (name, main) in cases {
         let dir = workspace(name, &[("main.lsc", main)]);
@@ -398,7 +393,7 @@ fn a_sibling_scope_declaration_is_left_as_written() {
 /// migrations that write the plain call.
 #[test]
 fn lsc_fix_leaves_a_method_call_of_the_programs_own_function_to_lsc_migrate() {
-    let main = "import sets\n\nfn join(xs: List<str>, sep: str) -> str:\n  let out = \"\"\n  for x in xs:\n    now out = out + x + sep\n  out\n\nfn main[log]():\n  words = [\"a\", \"b\"]\n  _ <= log.out(words.join(\"-\"))\n  _ <= log.out(f'${(words).join(\"+\")}')\n  _ <= log.out(sets.sizes())\n";
+    let main = "import sets\n\nfn join(xs: List<str>, sep: str) -> str:\n  let out = \"\"\n  for x in xs:\n    now out = out + x + sep\n  out\n\nfn main[log]():\n  words = [\"a\", \"b\"]\n  log(words.join(\"-\"))\n  log(f'${(words).join(\"+\")}')\n  log(sets.sizes())\n";
     let sets = "fn unique(xs: List<int>) -> int: xs.length()\n\npub fn sizes() -> int:\n  xs = [1, 1, 2]\n  xs.unique()\n";
     let dir = workspace("method-call-fix", &[("main.lsc", main), ("sets/sets.lsc", sets)]);
     std::fs::create_dir_all(dir.join(".git")).unwrap();
@@ -425,7 +420,7 @@ fn a_let_that_keeps_a_search_offset_is_given_its_plain_type() {
     // `lsc fix` writes the type the
     // error's help names, in the root module and in another, and in a
     // function it sets aside for another error, which keeps the repair.
-    let main = "import util\n\nfn position(s: str, x: str) -> int:\n  let at = s.indexOf(x)\n  if at is null:\n    now at = -1\n  at ?: -1\n\nfn main[log]():\n  words = [\"abc\", \"bcd\"]\n  let found = words.findIndex(w => w == \"zz\")\n  if found is null:\n    now found = -1\n  _ <= log.out(f'${found ?: 0} ${position(\"abc\", \"c\")} ${position(\"abc\", \"z\")}')\n  _ <= log.out(util.last(\"a/b\"))\n";
+    let main = "import util\n\nfn position(s: str, x: str) -> int:\n  let at = s.indexOf(x)\n  if at is null:\n    now at = -1\n  at ?: -1\n\nfn main[log]():\n  words = [\"abc\", \"bcd\"]\n  let found = words.findIndex(w => w == \"zz\")\n  if found is null:\n    now found = -1\n  log(f'${found ?: 0} ${position(\"abc\", \"c\")} ${position(\"abc\", \"z\")}')\n  log(util.last(\"a/b\"))\n";
     let util = "pub fn last(path: str) -> int:\n  let cut = path.lastIndexOf(\"/\")\n  if path.length() > 9:\n    now cut = -2\n  cut ?: -1\n";
     let dir = workspace("let-type", &[("main.lsc", main), ("util/util.lsc", util)]);
     let check = lsc(&dir, &["check", "--dev", "main.lsc"]);
@@ -447,7 +442,7 @@ fn a_let_that_keeps_a_search_offset_is_given_its_plain_type() {
     assert!(again.status.success(), "a second run finds nothing:\n{}", text(&again.stderr));
     runs_on_both(&dir, &["main.lsc"], "-1 2 -1\n1\n");
     // In a function with another error, the repair stays and is counted.
-    let broken = "fn broken() -> int:\n  let at = \"ab\".indexOf(\"b\")\n  now at = -1\n  x: int = \"text\"\n  x\n\nfn main[log]():\n  _ <= log.out(1)\n";
+    let broken = "fn broken() -> int:\n  let at = \"ab\".indexOf(\"b\")\n  now at = -1\n  x: int = \"text\"\n  x\n\nfn main[log]():\n  log(1)\n";
     let dir = workspace("let-type-aside", &[("main.lsc", broken)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert_eq!(fixed.status.code(), Some(1), "{}", text(&fixed.stderr));
@@ -459,7 +454,7 @@ fn a_let_that_keeps_a_search_offset_is_given_its_plain_type() {
 
 #[test]
 fn a_function_with_an_error_keeps_its_text_and_the_rest_is_fixed() {
-    let main = "import util\n\nfn broken[proc]() -> int:\n  x: int = \"text\"\n  proc.pid()\n\nfn main[log, proc]():\n  _ <= log.out(proc.pid() > 0)\n  _ <= log.out(util.twice(4))\n";
+    let main = "import util\n\nfn broken[proc]() -> int:\n  x: int = \"text\"\n  proc.pid()\n\nfn main[log, proc]():\n  log(proc.pid() > 0)\n  log(util.twice(4))\n";
     let util = "pub fn twice(n: int) -> int:\n  mut ys: List<int> = [n]\n  now ys = [n, n]\n  ys.length()\n";
     let dir = workspace("set-aside", &[("main.lsc", main), ("util/util.lsc", util)]);
     let check = lsc(&dir, &["fix", "--check", "main.lsc"]);
@@ -478,10 +473,7 @@ fn a_function_with_an_error_keeps_its_text_and_the_rest_is_fixed() {
     assert!(err.contains("main.lsc:4:12: error: expected `int`, found `str`\n"), "{err}");
     assert!(err.contains("so it rewrote no old spelling in it and fixed the rest"), "{err}");
     // `broken` keeps its text, its `proc.pid()` too; `main` is fixed.
-    assert_eq!(
-        read(&dir, "main.lsc"),
-        main.replace("log.out(proc.pid() > 0)", "log.out(proc.selfPid() > 0)")
-    );
+    assert_eq!(read(&dir, "main.lsc"), main.replace("log(proc.pid() > 0)", "log(proc.selfPid() > 0)"));
     assert_eq!(read(&dir, "util/util.lsc"), util.replace("  mut ys", "  let mut ys"));
     // `--fmt` formats no file of a program that does not build.
     let fmt = lsc(&dir, &["fix", "--fmt", "main.lsc"]);
@@ -498,8 +490,7 @@ fn a_function_with_an_error_keeps_its_text_and_the_rest_is_fixed() {
 
 #[test]
 fn an_error_outside_any_function_body_changes_no_file() {
-    let main =
-        "import util\n\nstruct S:\n  n: Missing\n\nfn main[log, proc](): _ <= log.out(proc.pid() > 0)\n";
+    let main = "import util\n\nstruct S:\n  n: Missing\n\nfn main[log, proc](): log(proc.pid() > 0)\n";
     let util = "pub fn f() -> int:\n  mut ys: List<int> = []\n  now ys = [1]\n  ys.length()\n";
     let dir = workspace("declaration", &[("main.lsc", main), ("util/util.lsc", util)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
@@ -514,7 +505,7 @@ fn a_plain_call_is_made_only_where_it_keeps_a_meaning() {
     // `List.get` was built in at every supported pin (probes f3 and f4), and `first(xs)` would not check.
     // The program's `get` and `first` take a `Config`, not the List, so each call is the List's built-in
     // method (a `fn get` beside `xs.get(0)`): it keeps its text with no error, and lsc fix fixes the rest.
-    let main = "struct Config:\n  name: str\n\nfn get(c: Config, key: str) -> str:\n  c.name + key\n\nfn first(c: Config) -> str:\n  c.name\n\nfn ids[proc]() -> int:\n  xs = [1, 2, 3]\n  mut seen = [0]\n  now seen = [1]\n  n = xs.get(0) ?: 0\n  n.add(seen.length(), saturate).add(proc.pid(), saturate)\n\nfn names() -> int:\n  xs = [1, 2]\n  xs.first() ?: 0\n\nfn main[log, proc]():\n  _ <= log.out(ids())\n  _ <= log.out(names())\n  _ <= log.out(proc.pid() > 0)\n";
+    let main = "struct Config:\n  name: str\n\nfn get(c: Config, key: str) -> str:\n  c.name + key\n\nfn first(c: Config) -> str:\n  c.name\n\nfn ids[proc]() -> int:\n  xs = [1, 2, 3]\n  mut seen = [0]\n  now seen = [1]\n  n = xs.get(0) ?: 0\n  n.add(seen.length(), saturate).add(proc.pid(), saturate)\n\nfn names() -> int:\n  xs = [1, 2]\n  xs.first() ?: 0\n\nfn main[log, proc]():\n  log(ids())\n  log(names())\n  log(proc.pid() > 0)\n";
     let dir = workspace("plain-call-refused", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
@@ -538,7 +529,7 @@ fn a_library_is_checked_as_a_program_that_imports_it_checks_it() {
     // `sqlite/api.Database` and a function in scope", as if the library were
     // a program's root module.
     let store = "pub struct Db:\n  n: int in 0..10\n\n  fn size(self) -> int in 0..10:\n    self.n\n\npub fn make() -> Db:\n  Db(n: 2)\n\npub fn size(db: Db) -> int in 0..11:\n  db.size() + 1\n\npub fn twice(n: int in 0..100) -> int in 0..200:\n  n.double()\n\nfn double(n: int in 0..100) -> int in 0..200:\n  n + n\n\npub fn id[proc]() -> int:\n  proc.pid()\n";
-    let main = "import store\n\nfn main[log, proc]():\n  _ <= log.out(store.size(store.make()))\n  _ <= log.out(store.twice(4))\n  _ <= log.out(store.id() > 0)\n";
+    let main = "import store\n\nfn main[log, proc]():\n  log(store.size(store.make()))\n  log(store.twice(4))\n  log(store.id() > 0)\n";
     let dir = workspace("library-as-dependency", &[("main.lsc", main), ("store/store.lsc", store)]);
     let fixed = lsc(&dir, &["fix", "store"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
@@ -554,7 +545,7 @@ fn a_library_is_checked_as_a_program_that_imports_it_checks_it() {
 /// one leaves the function as it is.
 #[test]
 fn a_reassigned_mut_binding_takes_let_mut_at_the_declaration_in_scope() {
-    let siblings = "fn main[log]():\n  for i in [1]:\n    mut ys = [2]\n    now ys.push(i)\n  mut ys = [1]\n  now ys.push(1)\n  if true:\n    mut xs = [4]\n    now xs.push(5)\n  now ys = [3]\n  _ <= log.out(ys.length())\n";
+    let siblings = "fn main[log]():\n  for i in [1]:\n    mut ys = [2]\n    now ys.push(i)\n  mut ys = [1]\n  now ys.push(1)\n  if true:\n    mut xs = [4]\n    now xs.push(5)\n  now ys = [3]\n  log(ys.length())\n";
     let dir = workspace("let-mut-siblings", &[("main.lsc", siblings)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
@@ -562,14 +553,14 @@ fn a_reassigned_mut_binding_takes_let_mut_at_the_declaration_in_scope() {
     assert_eq!(read(&dir, "main.lsc"), siblings.replace("\n  mut ys", "\n  let mut ys"));
     runs_on_both(&dir, &["main.lsc"], "1\n");
 
-    let own_blocks = "fn main[log]():\n  if true:\n    mut xs = [1]\n    now xs.push(1)\n    now xs = [3]\n    _ <= log.out(xs.length())\n  for i in [1]:\n    mut xs = [2]\n    now xs.push(i)\n    now xs = [4]\n    _ <= log.out(xs.length())\n";
+    let own_blocks = "fn main[log]():\n  if true:\n    mut xs = [1]\n    now xs.push(1)\n    now xs = [3]\n    log(xs.length())\n  for i in [1]:\n    mut xs = [2]\n    now xs.push(i)\n    now xs = [4]\n    log(xs.length())\n";
     let dir = workspace("let-mut-own-blocks", &[("main.lsc", own_blocks)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
     assert_eq!(read(&dir, "main.lsc"), own_blocks.replace("    mut xs", "    let mut xs"));
     runs_on_both(&dir, &["main.lsc"], "1\n1\n");
 
-    let shadowed = "fn main[log]():\n  mut xs = [1]\n  now xs.push(1)\n  for i in [1]:\n    mut xs = [2]\n    now xs.push(i)\n  now xs = [3]\n  _ <= log.out(xs.length())\n";
+    let shadowed = "fn main[log]():\n  mut xs = [1]\n  now xs.push(1)\n  for i in [1]:\n    mut xs = [2]\n    now xs.push(i)\n  now xs = [3]\n  log(xs.length())\n";
     let dir = workspace("let-mut-shadowed", &[("main.lsc", shadowed)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(!fixed.status.success());
@@ -588,7 +579,7 @@ fn a_reassigned_mut_binding_takes_let_mut_at_the_declaration_in_scope() {
 /// trade one error for another: the error, and the file, stay as they were.
 #[test]
 fn a_name_wait_bound_twice_is_reassigned_where_the_types_match() {
-    let main = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn main[clock, log]():\n  free <= get[clock]()\n  _ <= log.out(f'${free}')\n  free <= get[clock]()\n  _ <= log.out(f'${free}')\n";
+    let main = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn main[clock, log]():\n  free <= get[clock]()\n  log(f'${free}')\n  free <= get[clock]()\n  log(f'${free}')\n";
     let dir = workspace("rebind-wait", &[("main.lsc", main)]);
     let checked = lsc(&dir, &["check", "main.lsc"]);
     let said = text(&checked.stderr);
@@ -601,14 +592,14 @@ fn a_name_wait_bound_twice_is_reassigned_where_the_types_match() {
     );
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
-    let want = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn main[clock, log]():\n  let free <= get[clock]()\n  _ <= log.out(f'${free}')\n  now free <= get[clock]()\n  _ <= log.out(f'${free}')\n";
+    let want = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn main[clock, log]():\n  let free <= get[clock]()\n  log(f'${free}')\n  now free <= get[clock]()\n  log(f'${free}')\n";
     assert_eq!(read(&dir, "main.lsc"), want);
     let again = lsc(&dir, &["check", "main.lsc"]);
     assert!(again.status.success(), "{}", text(&again.stderr));
 
     // The real shape: a lock waited for twice, its union narrowed with `is`
     // and closed with `now` (a test tracker's `wfree`).
-    let lock = "fn take[fs](path: str) -> FileLock | IoError | null:\n  r <= fs.tryLock(path)\n  r\n\nfn main[fs, log]():\n  free <= take[fs](\"x.flock\")\n  if free is FileLock: now free.close()\n  free <= take[fs](\"x.flock\")\n  if free is FileLock: now free.close()\n  _ <= log.out(\"done\")\n";
+    let lock = "fn take[fs](path: str) -> FileLock | IoError | null:\n  r <= fs.tryLock(path)\n  r\n\nfn main[fs, log]():\n  free <= take[fs](\"x.flock\")\n  if free is FileLock: now free.close()\n  free <= take[fs](\"x.flock\")\n  if free is FileLock: now free.close()\n  log(\"done\")\n";
     let dir = workspace("rebind-wait-lock", &[("main.lsc", lock)]);
     let said = text(&lsc(&dir, &["check", "main.lsc"]).stderr);
     assert!(said.lines().next().unwrap_or("").ends_with("repairs this error"), "{said}");
@@ -627,7 +618,7 @@ fn a_name_wait_bound_twice_is_reassigned_where_the_types_match() {
 
     // A closure that reads the name: after `let`, it could capture only a
     // constant, so the error stays as it was and the file is left.
-    let closure = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn main[clock, log]():\n  free <= get[clock]()\n  show = => free\n  free <= get[clock]()\n  _ <= log.out(f'${show()}')\n";
+    let closure = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn main[clock, log]():\n  free <= get[clock]()\n  show = => free\n  free <= get[clock]()\n  log(f'${show()}')\n";
     let dir = workspace("rebind-wait-closure", &[("main.lsc", closure)]);
     let said = text(&lsc(&dir, &["check", "main.lsc"]).stderr);
     assert!(
@@ -643,7 +634,7 @@ fn a_name_wait_bound_twice_is_reassigned_where_the_types_match() {
     // A call's trailing block sees the caller's bindings directly, so a
     // second wait in one is repaired as anywhere else: `now free <= ...`
     // there reassigns the caller's `free`.
-    let held = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn each(xs: List<int>, f: (int) -> int) -> int:\n  f(xs.get(0) ?: 0)\n\nfn main[clock, log]():\n  free <= get[clock]()\n  n = each([1]): k =>\n    free <= get[clock]()\n    k\n  _ <= log.out(f'${free} ${n}')\n";
+    let held = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn each(xs: List<int>, f: (int) -> int) -> int:\n  f(xs.get(0) ?: 0)\n\nfn main[clock, log]():\n  free <= get[clock]()\n  n = each([1]): k =>\n    free <= get[clock]()\n    k\n  log(f'${free} ${n}')\n";
     let dir = workspace("rebind-wait-block", &[("main.lsc", held)]);
     let said = text(&lsc(&dir, &["check", "main.lsc"]).stderr);
     assert!(said.lines().next().unwrap_or("").ends_with("repairs this error"), "{said}");
@@ -658,7 +649,7 @@ fn a_name_wait_bound_twice_is_reassigned_where_the_types_match() {
     // A `=>` closure whose bracketed call block holds the second wait, and
     // reads the name nowhere else: `now free <= ...` there
     // would be a capture of a mutable binding, so the error stays.
-    let bracketed = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn each(xs: List<int>, f: (int) -> int) -> int:\n  f(xs.get(0) ?: 0)\n\nfn run(n: int) -> int:\n  n\n\nfn main[clock, log]():\n  free <= get[clock]()\n  later = => run(each([1]): k => free <= get[clock]())\n  _ <= log.out(f'${free} ${later()}')\n";
+    let bracketed = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn each(xs: List<int>, f: (int) -> int) -> int:\n  f(xs.get(0) ?: 0)\n\nfn run(n: int) -> int:\n  n\n\nfn main[clock, log]():\n  free <= get[clock]()\n  later = => run(each([1]): k => free <= get[clock]())\n  log(f'${free} ${later()}')\n";
     let dir = workspace("rebind-wait-bracketed", &[("main.lsc", bracketed)]);
     let said = text(&lsc(&dir, &["check", "main.lsc"]).stderr);
     assert!(
@@ -673,7 +664,7 @@ fn a_name_wait_bound_twice_is_reassigned_where_the_types_match() {
 
     // A service method is found as a function is (`checkedFunction`), so
     // the repair is offered there too.
-    let service = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nservice Box:\n  fn twice[clock]() -> int:\n    free <= get[clock]()\n    free <= get[clock]()\n    free\n\nfn main[clock, log]():\n  b = Box()\n  n <= b.twice[clock]()\n  _ <= log.out(f'${n}')\n";
+    let service = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nservice Box:\n  fn twice[clock]() -> int:\n    free <= get[clock]()\n    free <= get[clock]()\n    free\n\nfn main[clock, log]():\n  b = Box()\n  n <= b.twice[clock]()\n  log(f'${n}')\n";
     let dir = workspace("rebind-wait-service", &[("main.lsc", service)]);
     let said = text(&lsc(&dir, &["check", "main.lsc"]).stderr);
     assert!(
@@ -687,7 +678,7 @@ fn a_name_wait_bound_twice_is_reassigned_where_the_types_match() {
     let after = read(&dir, "main.lsc");
     assert!(after.contains("    let free <= get[clock]()\n    now free <= get[clock]()\n"), "{after}");
 
-    let mismatched = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn name[clock]() -> str:\n  await clock.sleepMs(0)\n  f'${clock.monoMs()}'\n\nfn main[clock, log]():\n  free <= get[clock]()\n  _ <= log.out(f'${free}')\n  free <= name[clock]()\n  _ <= log.out(free)\n";
+    let mismatched = "fn get[clock]() -> int:\n  await clock.sleepMs(0)\n  clock.monoMs()\n\nfn name[clock]() -> str:\n  await clock.sleepMs(0)\n  f'${clock.monoMs()}'\n\nfn main[clock, log]():\n  free <= get[clock]()\n  log(f'${free}')\n  free <= name[clock]()\n  log(free)\n";
     let dir = workspace("rebind-wait-types", &[("main.lsc", mismatched)]);
     let said = text(&lsc(&dir, &["check", "main.lsc"]).stderr);
     assert!(

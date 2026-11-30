@@ -39,4 +39,4 @@ off.
 Not loud: ☑️ a new file in the user's state folder is no change to a
 program's code, so no compile error can name it; the diagnostics log
 (docs/a2-diagnostics-log.md) is the same kind of write
-(the project lead's brief, Nov 15).
+(the maintainers' brief, Nov 15).

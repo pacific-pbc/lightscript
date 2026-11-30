@@ -107,13 +107,13 @@ fn a_failed_compile_counts_its_overflow_sites() {
     let three = dir.join("three.lsc");
     std::fs::write(
         &three,
-        "fn total(xs: List<int>, extra: int) -> int:\n  let sum = 0\n  for x in xs:\n    now sum = sum + x\n  sum - extra\n\nfn branch(a: int, b: int, c: bool) -> int:\n  v = if c: a * b else: 0\n  v\n\nfn main[log]():\n  _ <= log.out(total([1, 2], 3).text())\n  _ <= log.out(branch(1, 2, true).text())\n",
+        "fn total(xs: List<int>, extra: int) -> int:\n  let sum = 0\n  for x in xs:\n    now sum = sum + x\n  sum - extra\n\nfn branch(a: int, b: int, c: bool) -> int:\n  v = if c: a * b else: 0\n  v\n\nfn main[log]():\n  log(total([1, 2], 3).text())\n  log(branch(1, 2, true).text())\n",
     )
     .unwrap();
     let one = dir.join("one.lsc");
     std::fs::write(
         &one,
-        "fn add(a: int, b: int) -> int:\n  a + b\n\nfn main[log]():\n  _ <= log.out(add(1, 2).text())\n",
+        "fn add(a: int, b: int) -> int:\n  a + b\n\nfn main[log]():\n  log(add(1, 2).text())\n",
     )
     .unwrap();
     let doc = "the language reference on this error: `lsc doc integers`; all topics: `lsc doc`";
@@ -426,7 +426,7 @@ fn a_failed_compile_names_the_topic_of_its_error() {
         // A program's own item may not take a built-in's name, and a built-in method
         // wins over the program's own function of its name: "Names" explains both.
         (
-            "struct Watch:\n  path: str\nfn main[fs, log]():\n  w <= fs.watch(\".\")\n  if w is Watch: _ <= log.out(\"yes\") else: _ <= log.out(\"no\")\n",
+            "struct Watch:\n  path: str\nfn main[fs, log]():\n  w <= fs.watch(\".\")\n  if w is Watch: log(\"yes\") else: log(\"no\")\n",
             Some("names"),
         ),
         (

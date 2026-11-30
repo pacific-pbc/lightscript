@@ -37,6 +37,6 @@ as an unknown flag; declare `.negatable(true)` to take it, or leave the
 flag out, which means the same.
 
 Not loud: the word is in a program's arguments, which no compiler sees;
-the refusal names the flag and says what to write. ☑️ the standard-library lead's
+the refusal names the flag and says what to write. ☑️ the maintainers'
 call (Nov 24): a surprising `--no-x` should be a loud refusal, not a
 silent default run.

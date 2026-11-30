@@ -405,7 +405,7 @@ fn direct_automatic_child_prints_settled_scope_before_edit_details() {
 fn automatic_folder_still_failing_prints_diagnostic_before_scope_and_details() {
     let dir = workspace();
     std::fs::create_dir_all(dir.join("app")).unwrap();
-    let source = "fn main[log]() -> int in 0..255:\n  x = 1\n  x = 2\n  y: int = \"s\"\n  _ <= log.out(f'x is ${x} ${y}')\n  3\n";
+    let source = "fn main[log]() -> int in 0..255:\n  x = 1\n  x = 2\n  y: int = \"s\"\n  log(f'x is ${x} ${y}')\n  3\n";
     std::fs::write(dir.join("app/main.lsc"), source).unwrap();
     let out = lsc(&dir, &["check", "app/"]);
     let err = String::from_utf8_lossy(&out.stderr);

@@ -42,9 +42,9 @@ fn main[log]():
     now s.items = [3, 1, 4, 1, 5, 9, 2, 6, i]
     now total = total.add(now s.shrink(s.items, 7), saturate)
     old = now n.rename(n.name, i)
-    if i > 0 and old != "name " + (i - 1).text(): _ <= log.out("bad " + old)
+    if i > 0 and old != "name " + (i - 1).text(): log("bad " + old)
     now i = i.add(1, saturate)
-  _ <= log.out(total)
+  log(total)
 "#;
 
 /// The right build runs in under a second on a build host.

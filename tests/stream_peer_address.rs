@@ -82,15 +82,15 @@ fn bounded_output(mut child: Child) -> Output {
 const ACCEPT: &str = r#"
 fn main[listen, log]() -> null | IoError:
   server <= listen.tcp(Port(0))!
-  _ <= log.out(server.port().number.text())
+  log(server.port().number.text())
   conn <= server.accept(timeout_ms: 10000)!
   p = conn.peerAddress()!
-  _ <= log.out(f'${p.ip} ${p.port.number}')
+  log(f'${p.ip} ${p.port.number}')
   again = conn.peerAddress()!
-  _ <= log.out(f'${again.ip == p.ip} ${again.port.number == p.port.number}')
+  log(f'${again.ip == p.ip} ${again.port.number == p.port.number}')
   now conn.close()
   closed = conn.peerAddress()
-  _ <= log.out((closed is ClosedError).text())
+  log((closed is ClosedError).text())
   now server.close()
   null
 "#;
@@ -152,7 +152,7 @@ fn ipv6_connected_peer_on_native_and_node() {
 fn main[net, log]() -> null | IoError:
   conn <= net.connect("::1", Port({}))!
   p = conn.peerAddress()!
-  _ <= log.out(f'${{p.ip}} ${{p.port.number}}')
+  log(f'${{p.ip}} ${{p.port.number}}')
   now conn.close()
   null
 "#,
@@ -208,7 +208,7 @@ fn accepted_ipv6_stream_native_getpeername() {
         r#"
 fn main[stdio, log]() -> null | IoError:
   p = stdio.input.peerAddress()!
-  _ <= log.out(f'${p.ip} ${p.port.number}')
+  log(f'${p.ip} ${p.port.number}')
   null
 "#,
         false,
@@ -263,7 +263,7 @@ fn ipv4_mapped_peer_on_an_accepted_ipv6_socket() {
         r#"
 fn main[stdio, log]() -> null | IoError:
   p = stdio.input.peerAddress()!
-  _ <= log.out(f'${p.ip} ${p.port.number}')
+  log(f'${p.ip} ${p.port.number}')
   null
 "#,
         false,
@@ -293,9 +293,9 @@ fn pipe_stdin_has_no_tcp_peer_on_native_and_node() {
 fn main[stdio, log]() -> null | IoError:
   p = stdio.input.peerAddress()
   if p is UnsupportedError:
-    _ <= log.out(p.message)
+    log(p.message)
   else:
-    _ <= log.out("wrong peer result")
+    log("wrong peer result")
   null
 "#,
             node,
@@ -320,10 +320,10 @@ fn main[listen, net, proc, log]() -> null | IoError:
   client <= net.connect("127.0.0.1", server.port())!
   conn <= server.accept(timeout_ms: 10000)!
   before = conn.peerAddress()!
-  _ <= log.out((before.ip == "127.0.0.1").text())
+  log((before.ip == "127.0.0.1").text())
   child <= proc.start("/bin/true", args: [], stdin: conn)!
   after = conn.peerAddress()
-  _ <= log.out((after is ClosedError).text())
+  log((after is ClosedError).text())
   _ <= child.wait()
   now client.close()
   now server.close()
@@ -389,15 +389,15 @@ fn main[fs, net, listen, log]() -> null | IoError:
   conn <= server.accept()!
   p = conn.peerAddress()
   if p is UnsupportedError:
-    _ <= log.out(p.message)
+    log(p.message)
   else:
-    _ <= log.out("wrong peer result")
+    log("wrong peer result")
   now conn.close()
   closed = conn.peerAddress()
   if closed is ClosedError:
-    _ <= log.out(closed.message)
+    log(closed.message)
   else:
-    _ <= log.out("wrong closed result")
+    log("wrong closed result")
   now client.close()
   now server.close()
   _ <= fs.removeTree(dir)

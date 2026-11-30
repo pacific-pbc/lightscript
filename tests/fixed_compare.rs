@@ -5,7 +5,7 @@
 //! whose type has no range, as a plain `int | null`, may be any `int`,
 //! negative ones included; a literal inside a range is a real test; and a
 //! literal that is not negative, above a declared range or below a computed
-//! one, is never checked (the language lead, Nov 24 2026).
+//! one, is never checked (the maintainers, Nov 24 2026).
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

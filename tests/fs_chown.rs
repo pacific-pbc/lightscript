@@ -366,7 +366,7 @@ fn a_name_that_cannot_be_read_keeps_the_read_error() {
     std::fs::write(dir.join("f"), "f").unwrap();
     let file = dir.join("f");
     let source = format!(
-        "fn main[fs.write, log]():\n  n <= fs.chown(\"{f}\", group: \"{group}\")\n  if n is PermissionError: _ <= log.out(f'name: ${{n.message}} permission')\n  elif n is IoError: _ <= log.out(f'name: ${{n.message}} other')\n  else: _ <= log.out(\"name: ok\")\n  i <= fs.chown(\"{f}\", group: {gid})\n  if i is IoError: _ <= log.out(f'id: ${{i.message}}')\n  else: _ <= log.out(\"id: ok\")\n",
+        "fn main[fs.write, log]():\n  n <= fs.chown(\"{f}\", group: \"{group}\")\n  if n is PermissionError: log(f'name: ${{n.message}} permission')\n  elif n is IoError: log(f'name: ${{n.message}} other')\n  else: log(\"name: ok\")\n  i <= fs.chown(\"{f}\", group: {gid})\n  if i is IoError: log(f'id: ${{i.message}}')\n  else: log(\"id: ok\")\n",
         f = file.display()
     );
     std::fs::write(dir.join("main.lsc"), source).unwrap();
@@ -394,7 +394,7 @@ fn node_refuses_chown_at_compile_time() {
 #[test]
 fn macos_builds() {
     let dir = fresh("macos");
-    let source = "fn main[fs, log]():\n  r <= fs.chown(\"p\", owner: \"nobody\", group: 20)\n  if r is IoError: _ <= log.out(r.message)\n  m <= fs.chmod(\"p\", mode: 0o2775)\n  if m is IoError: _ <= log.out(m.message)\n";
+    let source = "fn main[fs, log]():\n  r <= fs.chown(\"p\", owner: \"nobody\", group: 20)\n  if r is IoError: log(r.message)\n  m <= fs.chmod(\"p\", mode: 0o2775)\n  if m is IoError: log(m.message)\n";
     std::fs::write(dir.join("main.lsc"), source).unwrap();
     let out = lsc(&dir, &["build", "--target", "arm64-macos", "main.lsc", "-o", "main-macos"]);
     assert!(out.status.success(), "{}", text(&out.stderr));

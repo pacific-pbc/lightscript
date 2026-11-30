@@ -212,7 +212,7 @@ fn main[task, log]():
       v <= next
       now total = total.add(v, saturate)
     now i = i + 1
-  _ <= log.out(total)
+  log(total)
 ",
     );
     let Some(run) = traced("then", &program, "2") else { return };
@@ -273,7 +273,7 @@ fn main[task, log]():
   let total = 0
   for value in results:
     now total = total.add(value, saturate)
-  _ <= log.out(total)
+  log(total)
 ",
     );
     let Some(run) = traced("churn", &program, "4") else { return };
@@ -323,8 +323,8 @@ fn main[task, log]():
       v <= h
       now total = total.add(v, saturate)
     now i = i + 1
-  _ <= log.out(sized)
-  _ <= log.out(total)
+  log(sized)
+  log(total)
 ",
     );
     let Some(run) = traced("sized", &program, "1") else { return };
@@ -374,7 +374,7 @@ fn main[task, log]():
   let total = 0
   for value in hs.await:
     now total = total.add(value, saturate)
-  _ <= log.out(total)
+  log(total)
 ",
     );
     let Some(run) = traced("workers", &program, "96") else { return };
@@ -407,7 +407,7 @@ fn main[task, log]():
   let total = 0
   for value in hs.await:
     now total = total.add(value, saturate)
-  _ <= log.out(total)
+  log(total)
 "
     )
 }
@@ -527,7 +527,7 @@ fn main[task, clock, log]():
   first <= burst(2000)
   await clock.sleepMs(300)
   second <= burst(2000)
-  _ <= log.out(first.add(second, saturate))
+  log(first.add(second, saturate))
 ",
     );
     let Some(run) = traced("idle", &program, "2") else { return };
@@ -571,7 +571,7 @@ fn resident[fs, log]():
   status <= fs.readTextStrict(\"/proc/self/status\") catch \"\"
   for line in status.split(\"\\n\"):
     if line.startsWith(\"VmRSS:\"):
-      _ <= log.out(line)
+      log(line)
 
 fn main[proc, task, fs, log]():
   let i = 0
@@ -582,7 +582,7 @@ fn main[proc, task, fs, log]():
     now i = i.add(8, saturate)
     if i == 1000: await resident()
   await resident()
-  _ <= log.out(\"done\")
+  log(\"done\")
 ";
     let run = |program: &PathBuf| {
         let output = Command::new(program).env("LSC_CPU_WORKERS", "2").stdin(Stdio::null()).output().unwrap();
@@ -653,7 +653,7 @@ fn main[task, log]():
   let total = 0
   for value in results:
     now total = total.add(value, saturate)
-  _ <= log.out(total)
+  log(total)
 ",
     );
     // At the least cap the cache refuses keeps, so `stackFreeList` unmaps

@@ -634,7 +634,7 @@ fn a_package_fix_reports_an_error_in_a_module_its_root_does_not_import() {
 /// literals too, and leaves the renamed built-ins to `lsc fix`.
 #[test]
 fn old_literal_spellings_are_rewritten_with_the_renames_beside_them() {
-    let old = "fn main[log, proc]():\n  c = c'x'\n  r = r'a\\b'\n  h = r#'it's'#\n  name = \"bob's\"\n  greeting = \"hi ${name},   it's ${c'y'} and ${[3, 1].sortWith((a, b) => a.compare(b)).length()}\"\n  xs = [3, 1, 2].sortWith((a, b) => a.compare(b))\n  _ <= log.out(f'${c} ${r} ${h} ${greeting} ${xs.length()} ${proc.pid() > 0}')\n";
+    let old = "fn main[log, proc]():\n  c = c'x'\n  r = r'a\\b'\n  h = r#'it's'#\n  name = \"bob's\"\n  greeting = \"hi ${name},   it's ${c'y'} and ${[3, 1].sortWith((a, b) => a.compare(b)).length()}\"\n  xs = [3, 1, 2].sortWith((a, b) => a.compare(b))\n  log(f'${c} ${r} ${h} ${greeting} ${xs.length()} ${proc.pid() > 0}')\n";
     let files = [("old.lsc", old)];
     let formatted = Workspace::new("old-literals-fmt", &files);
     let written = formatted.run(&["fmt", "--write", "old.lsc"]);
@@ -648,7 +648,7 @@ fn old_literal_spellings_are_rewritten_with_the_renames_beside_them() {
     assert!(fixed.status.success(), "{}", stderr(&fixed));
     assert_eq!(
         workspace.read("old.lsc"),
-        "fn main[log, proc]():\n  c = char'x'\n  r = raw'a\\b'\n  h = raw#'it's'#\n  name = \"bob's\"\n  greeting = f'hi ${name},   it\\'s ${char'y'} and ${[3, 1].sortedWith((a, b) => a.compare(b)).length()}'\n  xs = [3, 1, 2].sortedWith((a, b) => a.compare(b))\n  _ <= log.out(f'${c} ${r} ${h} ${greeting} ${xs.length()} ${proc.selfPid() > 0}')\n"
+        "fn main[log, proc]():\n  c = char'x'\n  r = raw'a\\b'\n  h = raw#'it's'#\n  name = \"bob's\"\n  greeting = f'hi ${name},   it\\'s ${char'y'} and ${[3, 1].sortedWith((a, b) => a.compare(b)).length()}'\n  xs = [3, 1, 2].sortedWith((a, b) => a.compare(b))\n  log(f'${c} ${r} ${h} ${greeting} ${xs.length()} ${proc.selfPid() > 0}')\n"
     );
     let run = workspace.run(&["run", "old.lsc"]);
     assert!(run.status.success(), "{}", stderr(&run));
@@ -663,13 +663,13 @@ fn old_literal_spellings_are_rewritten_with_the_renames_beside_them() {
 /// error, which `lsc migrate` writes as the plain call.
 #[test]
 fn a_rename_that_the_programs_own_function_would_take_is_left_to_the_writer() {
-    let source = "fn sortedWith(xs: List<int>, n: int in 0..10) -> int:\n  xs.length() + n\n\nfn main[log]():\n  xs = [3, 1, 2]\n  _ <= log.out(sortedWith(xs, 4))\n  _ <= log.out(xs.sortWith((a, b) => b.compare(a)).length())\n";
+    let source = "fn sortedWith(xs: List<int>, n: int in 0..10) -> int:\n  xs.length() + n\n\nfn main[log]():\n  xs = [3, 1, 2]\n  log(sortedWith(xs, 4))\n  log(xs.sortWith((a, b) => b.compare(a)).length())\n";
     let files = [("own.lsc", source)];
     let workspace = Workspace::new("own-sorted-with", &files);
     let fixed = workspace.run(&["fix", "own.lsc"]);
     assert!(!fixed.status.success());
     let said = stderr(&fixed);
-    assert!(said.contains("own.lsc:7:18: error: `sortWith` is now `sortedWith`"), "{said}");
+    assert!(said.contains("own.lsc:7:9: error: `sortWith` is now `sortedWith`"), "{said}");
     assert!(
         said.contains("help: your function `sortedWith` takes this receiver too, and the built-in method's call beside it would be an error: rename that function, then `lsc fix` rewrites this call"),
         "{said}"
@@ -692,7 +692,7 @@ fn a_rename_that_the_programs_own_function_would_take_is_left_to_the_writer() {
 #[test]
 fn a_rename_that_an_imported_or_a_modules_function_would_take_is_left_to_the_writer() {
     let util = "pub fn sortedBy(xs: List<int>, k: int in 0..10) -> int:\n  xs.length() + k\n";
-    let main = "import util.{sortedBy}\n\nfn main[log]():\n  xs = [3, 1, 2]\n  _ <= log.out(sortedBy(xs, 4))\n  _ <= log.out(xs.sortBy(x => x).length())\n";
+    let main = "import util.{sortedBy}\n\nfn main[log]():\n  xs = [3, 1, 2]\n  log(sortedBy(xs, 4))\n  log(xs.sortBy(x => x).length())\n";
     let own = "fn sortedBy(xs: List<int>, k: int in 0..10) -> int:\n  xs.length() + k\n\npub fn go() -> int:\n  [3, 1, 2].sortBy(x => x).length()\n";
     let sibling = "import util.{sortedBy}\n\nfn helper() -> int:\n  sortedBy([1], 2)\n";
     let cases = [
@@ -700,26 +700,23 @@ fn a_rename_that_an_imported_or_a_modules_function_would_take_is_left_to_the_wri
             "imported",
             vec![("src/main.lsc", main), ("src/util/util.lsc", util)],
             "src/main.lsc",
-            "src/main.lsc:6:18",
+            "src/main.lsc:6:9",
         ),
         (
             "module",
-            vec![
-                ("src/main.lsc", "import m\n\nfn main[log]():\n  _ <= log.out(m.go())\n"),
-                ("src/m/m.lsc", own),
-            ],
+            vec![("src/main.lsc", "import m\n\nfn main[log]():\n  log(m.go())\n"), ("src/m/m.lsc", own)],
             "src/main.lsc",
             "src/m/m.lsc:5:12",
         ),
         (
             "sibling",
             vec![
-                ("src/main.lsc", "fn main[log]():\n  _ <= log.out([3, 1].sortBy(x => x).length())\n"),
+                ("src/main.lsc", "fn main[log]():\n  log([3, 1].sortBy(x => x).length())\n"),
                 ("src/other.lsc", sibling),
                 ("src/util/util.lsc", util),
             ],
             "src",
-            "src/main.lsc:2:22",
+            "src/main.lsc:2:13",
         ),
     ];
     for (name, files, source, at) in cases {
@@ -753,14 +750,13 @@ fn a_rename_that_an_imported_or_a_modules_function_would_take_is_left_to_the_wri
 #[test]
 fn an_old_name_beside_an_imported_or_a_modules_function_of_it_is_the_rename() {
     let util = "pub fn sortWith(xs: List<int>, n: int in 0..10) -> int:\n  xs.length() + n\n";
-    let main =
-        "import util.{sortWith}\n\nfn main[log]():\n  xs = [3, 1, 2]\n  _ <= log.out(xs.sortWith(3))\n";
+    let main = "import util.{sortWith}\n\nfn main[log]():\n  xs = [3, 1, 2]\n  log(xs.sortWith(3))\n";
     let own = "fn sortWith(xs: List<int>, n: int in 0..10) -> int:\n  xs.length() + n\n\npub fn go() -> int:\n  [3, 1, 2].sortWith(3)\n";
     for (name, files, at) in [
-        ("imported", [("src/main.lsc", main), ("src/util/util.lsc", util)], "src/main.lsc:5:18"),
+        ("imported", [("src/main.lsc", main), ("src/util/util.lsc", util)], "src/main.lsc:5:9"),
         (
             "module",
-            [("src/main.lsc", "import m\n\nfn main[log]():\n  _ <= log.out(m.go())\n"), ("src/m/m.lsc", own)],
+            [("src/main.lsc", "import m\n\nfn main[log]():\n  log(m.go())\n"), ("src/m/m.lsc", own)],
             "src/m/m.lsc:5:12",
         ),
     ] {
@@ -777,7 +773,7 @@ fn an_old_name_beside_an_imported_or_a_modules_function_of_it_is_the_rename() {
         assert!(!fixed.status.success(), "{name}");
         workspace.assert_unchanged(&files);
     }
-    let comparator = "import util.{sortWith}\n\nfn main[log]():\n  _ <= log.out([3, 1, 2].sortWith((a, b) => b.compare(a)).length())\n";
+    let comparator = "import util.{sortWith}\n\nfn main[log]():\n  log([3, 1, 2].sortWith((a, b) => b.compare(a)).length())\n";
     let files = [("src/main.lsc", comparator), ("src/util/util.lsc", util)];
     let workspace = Workspace::new("old-name-comparator", &files);
     let fixed = workspace.run(&["fix", "src/main.lsc"]);
@@ -805,11 +801,8 @@ fn a_package_fix_says_which_modules_it_leaves_as_they_are() {
             "pub fn odd(xs: List<int>) -> List<int>:\n  s = \"unterminated ${xs.length()\n  xs.sortBy(x => x)\n",
         ),
         ("kit/gen/order.lsc", "pub fn order(xs: List<int>) -> List<int>:\n  xs.sortBy(x => x % 7)\n"),
-        ("kit/progs/one.lsc", "fn main[log]():\n  _ <= log.out([2, 1].sortBy(x => x).length())\n"),
-        (
-            "kit/progs/two.lsc",
-            "fn main[log]():\n  _ <= log.out([2, 1].sortWith((a, b) => a.compare(b)).length())\n",
-        ),
+        ("kit/progs/one.lsc", "fn main[log]():\n  log([2, 1].sortBy(x => x).length())\n"),
+        ("kit/progs/two.lsc", "fn main[log]():\n  log([2, 1].sortWith((a, b) => a.compare(b)).length())\n"),
     ];
     let workspace = Workspace::new("package-left-alone", &files);
     let left = [files[2], files[4], files[5]];
@@ -857,7 +850,7 @@ fn a_package_fix_drops_an_unused_capability_from_package_lsc_unless_a_grant_need
         "Package(\n  name: \"acme/kit\"\n  version: \"0.1.0\"\n  capabilities: [clock]\n  deps: []\n)\n";
     let files = [
         ("app/package.lsc", app),
-        ("app/main.lsc", "import kit\n\nfn main[log, clock, env]():\n  _ <= log.out(kit.one())\n"),
+        ("app/main.lsc", "import kit\n\nfn main[log, clock, env]():\n  log(kit.one())\n"),
         ("kit/package.lsc", kit),
         ("kit/kit.lsc", "pub fn one() -> int:\n  1\n\npub fn ms[clock]() -> int:\n  clock.nowMs()\n"),
     ];
@@ -890,7 +883,7 @@ fn a_package_fix_drops_an_unused_capability_from_package_lsc_unless_a_grant_need
         ),
         "{log}"
     );
-    assert_eq!(workspace.read("app/main.lsc"), "import kit\n\nfn main[log]():\n  _ <= log.out(kit.one())\n");
+    assert_eq!(workspace.read("app/main.lsc"), "import kit\n\nfn main[log]():\n  log(kit.one())\n");
     assert_eq!(workspace.read("app/package.lsc"), app.replace("[log, clock, env]", "[log, clock]"));
     let again = workspace.run(&["check", "app"]);
     assert!(again.status.success() && stderr(&again).is_empty(), "{}", stderr(&again));
@@ -903,7 +896,7 @@ fn a_package_fix_drops_an_unused_capability_from_package_lsc_unless_a_grant_need
 fn a_package_fix_drops_an_unused_optional_capability_from_package_lsc() {
     let app =
         "Package(\n  name: \"acme/app\"\n  version: \"0.1.0\"\n  capabilities: [log, fs?]\n  deps: []\n)\n";
-    let files = [("app/package.lsc", app), ("app/main.lsc", "fn main[log, fs?]():\n  _ <= log.out(1)\n")];
+    let files = [("app/package.lsc", app), ("app/main.lsc", "fn main[log, fs?]():\n  log(1)\n")];
     let workspace = Workspace::new("package-unused-optional-capability", &files);
     let lock = workspace.run(&["pkg", "lock", "app"]);
     assert!(lock.status.success(), "{}", stderr(&lock));
@@ -918,7 +911,7 @@ fn a_package_fix_drops_an_unused_optional_capability_from_package_lsc() {
         "{}",
         stderr(&fixed)
     );
-    assert_eq!(workspace.read("app/main.lsc"), "fn main[log]():\n  _ <= log.out(1)\n");
+    assert_eq!(workspace.read("app/main.lsc"), "fn main[log]():\n  log(1)\n");
     assert_eq!(workspace.read("app/package.lsc"), app.replace("[log, fs?]", "[log]"));
 }
 
@@ -929,18 +922,13 @@ fn a_package_fix_drops_an_unused_optional_capability_from_package_lsc() {
 #[test]
 fn a_folder_fix_beside_a_test_file_keeps_signals_in_main() {
     let files = [
-        ("app/main.lsc", "fn main[signals, log, clock]():\n  _ <= log.out(1)\n"),
+        ("app/main.lsc", "fn main[signals, log, clock]():\n  log(1)\n"),
         ("app/one.test.lsc", "it \"adds\":\n  pass\n"),
     ];
     let workspace = Workspace::new("test-file-main-signals", &files);
     let fixed = workspace.run(&["fix", "app"]);
     assert!(fixed.status.success(), "{}", stderr(&fixed));
-    assert_eq!(
-        workspace.read("app/main.lsc"),
-        "fn main[signals, log]():\n  _ <= log.out(1)\n",
-        "{}",
-        stderr(&fixed)
-    );
+    assert_eq!(workspace.read("app/main.lsc"), "fn main[signals, log]():\n  log(1)\n", "{}", stderr(&fixed));
 }
 
 /// A `cpu.noYield:` block uses the `cpu.noYield` its function holds, so
@@ -949,7 +937,7 @@ fn a_folder_fix_beside_a_test_file_keeps_signals_in_main() {
 /// needs it (PREEMPT_SOURCE).
 #[test]
 fn a_cpu_no_yield_block_uses_the_capability() {
-    let main = "fn spin[cpu.noYield](n: int in 0..10) -> int:\n  let i = 0\n  cpu.noYield:\n    while i < n:\n      now i = i.add(1, saturate)\n  i\n\nfn main[log, cpu]():\n  _ <= log.out(spin(3).text())\n";
+    let main = "fn spin[cpu.noYield](n: int in 0..10) -> int:\n  let i = 0\n  cpu.noYield:\n    while i < n:\n      now i = i.add(1, saturate)\n  i\n\nfn main[log, cpu]():\n  log(spin(3).text())\n";
     let files = [("main.lsc", main)];
     let workspace = Workspace::new("no-yield-uses", &files);
     let check = workspace.run(&["check", "main.lsc"]);

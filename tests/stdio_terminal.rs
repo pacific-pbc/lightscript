@@ -583,13 +583,13 @@ const SECRETS: &str = concat!(
   for prompt in args.list():
     s <= stdio.readSecret(prompt)
     if s is IoError:
-      _ <= log.out(f'error: ${kindOf(s)}: ${s.message}')
+      log(f'error: ${kindOf(s)}: ${s.message}')
     else:
       b = s.bytes()
       if b.length() > 64:
-        _ <= log.out(f'secret of ${b.length()} bytes')
+        log(f'secret of ${b.length()} bytes')
       else:
-        _ <= log.out(f'secret ${b.hex()}')
+        log(f'secret ${b.hex()}')
 ",
     kind_of!()
 );
@@ -671,9 +671,9 @@ fn ctrl_backslash_restores_the_terminal_then_quits() {
 fn a_program_that_takes_sigint_gets_interrupted() {
     let source = "fn main[log, signals, stdio]():
   s <= stdio.readSecret(\"Password: \")
-  if s is IoError: _ <= log.out(s.message)
+  if s is IoError: log(s.message)
   event <= signals.next()
-  _ <= log.out(event ?: \"none\")
+  log(event ?: \"none\")
 ";
     for (backend, command) in builds_for("survive", source, false, false) {
         let run = on_terminal(backend, command, "Password: ", &[b"abc\x03"], false);
@@ -717,9 +717,9 @@ fn a_secret_must_be_utf8() {
 fn input_after_the_line_is_left_for_stdio_input() {
     let source = "fn main[log, stdio]():
   s <= stdio.readSecret(\"Password: \")
-  if s is str: _ <= log.out(f'secret ${s.bytes().hex()}')
+  if s is str: log(f'secret ${s.bytes().hex()}')
   rest <= stdio.input.read(max: 100)
-  if rest is Bytes: _ <= log.out(f'rest ${rest.hex()}')
+  if rest is Bytes: log(f'rest ${rest.hex()}')
 ";
     for (backend, command) in builds("rest", source, false) {
         let run = on_terminal(backend, command, "Password: ", &[b"pw\rrest\n"], false);
@@ -741,7 +741,7 @@ fn a_task_reads_a_secret() {
     let source = "fn main[log, stdio, task]():
   t = task stdio.readSecret(\"Password: \")
   s <= t
-  if s is str: _ <= log.out(f'secret ${s.bytes().hex()}')
+  if s is str: log(f'secret ${s.bytes().hex()}')
 ";
     for (backend, command) in builds("task", source, false) {
         let run = on_terminal(backend, command, "Password: ", &[b"tasked\r"], false);
@@ -782,7 +782,7 @@ fn one_secret_read_runs_at_a_time() {
     let source = concat!(
         "fn read[log, stdio](name: str) -> str | IoError:
   s <= stdio.readSecret(f'${name}> ')
-  if s is IoError: _ <= log.err(f'${name}: ${kindOf(s)}: ${s.message}')
+  if s is IoError: log.error(f'${name}: ${kindOf(s)}: ${s.message}')
   s
 
 fn main[log, stdio, task]():
@@ -791,9 +791,9 @@ fn main[log, stdio, task]():
   x <= a
   y <= b
   for s in [x, y]:
-    if s is str: _ <= log.out(f'secret ${s.bytes().hex()}')
+    if s is str: log(f'secret ${s.bytes().hex()}')
   again <= stdio.readSecret(\"c> \")
-  if again is str: _ <= log.out(f'then ${again.bytes().hex()}')
+  if again is str: log(f'then ${again.bytes().hex()}')
 ",
         kind_of!()
     );
@@ -835,9 +835,9 @@ fn main[log, stdio, task, clock, fs]():
   a = task stdio.readSecret(\"a> \")
   await waitFor(\"{}\")
   b <= stdio.readSecret(\"b> \")
-  if b is IoError: _ <= log.err(f'b: ${{kindOf(b)}}: ${{b.message}}')
+  if b is IoError: log.error(f'b: ${{kindOf(b)}}: ${{b.message}}')
   x <= a
-  if x is str: _ <= log.out(f'secret ${{x.bytes().hex()}}')
+  if x is str: log(f'secret ${{x.bytes().hex()}}')
 ",
             kind_of!()
         ),
@@ -872,11 +872,11 @@ fn main[log, stdio, task, clock, fs, proc]():
   a = task stdio.readSecret(\"a> \")
   await waitFor(\"{}\")
   refused <= proc.exec(\"/bin/echo\", args: [\"ran\"])
-  _ <= log.err(f'exec: ${{kindOf(refused)}}: ${{refused.message}}')
+  log.error(f'exec: ${{kindOf(refused)}}: ${{refused.message}}')
   x <= a
-  if x is str: _ <= log.out(f'secret ${{x.bytes().hex()}}')
+  if x is str: log(f'secret ${{x.bytes().hex()}}')
   failed <= proc.exec(\"/bin/echo\", args: [\"ran\"])
-  _ <= log.err(f'second exec: ${{failed.message}}')
+  log.error(f'second exec: ${{failed.message}}')
 ",
             kind_of!()
         ),
@@ -999,9 +999,9 @@ fn a_program_with_signals_keeps_its_capture() {
     let source = "fn main[log, signals, stdio, task]():
   t = task stdio.readSecret(\"Password: \")
   event <= signals.next()
-  _ <= log.err(f'event ${event ?: \"none\"}')
+  log.error(f'event ${event ?: \"none\"}')
   s <= t
-  if s is str: _ <= log.out(f'secret ${s.bytes().hex()}')
+  if s is str: log(f'secret ${s.bytes().hex()}')
 ";
     for (backend, command) in builds_for("capture", source, false, false) {
         let steps = [Step::Prompt, Step::Signal(15), Step::Await("event term"), Step::Type(b"pw\r")];
@@ -1026,9 +1026,9 @@ fn a_program_with_signals_keeps_its_capture() {
 fn a_typed_quit_still_ends_a_program_that_never_asks() {
     let source = "fn main[log, signals, stdio]():
   s <= stdio.readSecret(\"Password: \")
-  if s is IoError: _ <= log.out(s.message)
+  if s is IoError: log(s.message)
   event <= signals.next()
-  _ <= log.out(event ?: \"none\")
+  log(event ?: \"none\")
 ";
     for (backend, command) in builds_for("quit-unasked", source, false, true) {
         let run = on_terminal(backend, command, "Password: ", &[b"abc\x1c"], false);
@@ -1046,9 +1046,9 @@ fn a_typed_quit_under_the_capture_interrupts_the_read() {
     let source = "fn main[log, signals, stdio]():
   signals.capture(\"quit\")
   s <= stdio.readSecret(\"Password: \")
-  if s is IoError: _ <= log.out(s.message)
+  if s is IoError: log(s.message)
   event <= signals.next()
-  _ <= log.out(event ?: \"none\")
+  log(event ?: \"none\")
 ";
     for (backend, command) in builds_for("quit-typed", source, false, true) {
         let run = on_terminal(backend, command, "Password: ", &[b"abc\x1c"], false);
@@ -1073,9 +1073,9 @@ fn a_stop_during_a_terminal_child_gives_the_read_its_protection_at_the_reap() {
   p <= proc.start(\"/bin/sh\", args: [\"-c\", \"end=$(($(date +%s) + 20)); while [ ! -e '{go}' ] && [ $(date +%s) -lt $end ]; do sleep 0.01; done\"], terminal: true)
   if p is Process:
     signals.stop()
-    _ <= log.err(f'stopped after ${{first ?: \"none\"}}')
+    log.error(f'stopped after ${{first ?: \"none\"}}')
     _ <= p.wait()
-    _ <= log.err(\"reaped\")
+    log.error(\"reaped\")
   s <= t
 ",
         go = go.display()
@@ -1116,9 +1116,9 @@ fn a_stop_after_quit_s_capture_restores_a_read_s_protection() {
   t = task stdio.readSecret(\"Password: \")
   event <= signals.next()
   signals.stop()
-  _ <= log.err(f'stopped after ${event ?: \"none\"}')
+  log.error(f'stopped after ${event ?: \"none\"}')
   s <= t
-  if s is str: _ <= log.out(f'secret ${s.bytes().hex()}')
+  if s is str: log(f'secret ${s.bytes().hex()}')
 ";
     for (backend, command) in builds_for("capture-stop", source, false, true) {
         let steps = [Step::Prompt, Step::Signal(15), Step::Await("stopped after term"), Step::Signal(3)];
@@ -1137,11 +1137,11 @@ fn a_capture_during_a_read_takes_quit_as_an_event() {
   t = task stdio.readSecret(\"Password: \")
   first <= signals.next()
   signals.capture(\"quit\")
-  _ <= log.err(f'captured after ${first ?: \"none\"}')
+  log.error(f'captured after ${first ?: \"none\"}')
   second <= signals.next()
-  _ <= log.err(f'event ${second ?: \"none\"}')
+  log.error(f'event ${second ?: \"none\"}')
   s <= t
-  if s is str: _ <= log.out(f'secret ${s.bytes().hex()}')
+  if s is str: log(f'secret ${s.bytes().hex()}')
 ";
     for (backend, command) in builds_for("read-capture", source, false, true) {
         let steps = [
@@ -1164,7 +1164,7 @@ const TERMINALS: &str = "fn main[log, stdio]():
   before = input.isTerminal()
   output = stdio.output.isTerminal()
   now input.close()
-  _ <= log.err(f'input ${before}, output ${output}, closed ${input.isTerminal()}')
+  log.error(f'input ${before}, output ${output}, closed ${input.isTerminal()}')
 ";
 
 #[test]
@@ -1198,15 +1198,15 @@ fn chunk(b: Bytes) -> Bytes | IoError | null:
   b
 
 fn main[log]():
-  _ <= log.debug(Point(x: 1, name: \"a\\\"b\"))
-  _ <= log.debug(chunk(\"hi\".bytes()))
-  _ <= log.debug(OtherIoError(message: \"boom\"))
-  _ <= log.debug([1, 2, 3])
-  _ <= log.debug((1, \"t\"))
-  _ <= log.debug(\"plain\")
-  _ <= log.debug(-7)
-  _ <= log.debug(false)
-  _ <= log.out(\"done\")
+  log.debug(Point(x: 1, name: \"a\\\"b\"))
+  log.debug(chunk(\"hi\".bytes()))
+  log.debug(OtherIoError(message: \"boom\"))
+  log.debug([1, 2, 3])
+  log.debug((1, \"t\"))
+  log.debug(\"plain\")
+  log.debug(-7)
+  log.debug(false)
+  log(\"done\")
 ";
     let expected = [
         "Point(x: 1, name: \"a\\\"b\")",
@@ -1409,9 +1409,9 @@ const CAPTURE_THEN_EVENT: &str = "fn main[log, signals, stdio, task]():
   t = task stdio.readSecret(\"Password: \")
   h <= signals.next()
   signals.capture(\"quit\")
-  _ <= log.err(\"captured\")
+  log.error(\"captured\")
   q <= signals.next()
-  _ <= log.err(f'then ${q ?: \"none\"}')
+  log.error(f'then ${q ?: \"none\"}')
   s <= t
 ";
 
@@ -1476,11 +1476,11 @@ const CAPTURE_DURING_READ: &str = "fn main[log, signals, stdio, task]():
   t = task stdio.readSecret(\"Password: \")
   h <= signals.next()
   signals.capture(\"quit\")
-  _ <= log.err(\"captured\")
+  log.error(\"captured\")
   s <= t
-  _ <= log.err(\"read\")
+  log.error(\"read\")
   q <= signals.next()
-  _ <= log.err(f'then ${q ?: \"none\"}')
+  log.error(f'then ${q ?: \"none\"}')
 ";
 
 /// A read's setup looks at SIGQUIT's action and puts
@@ -1574,10 +1574,10 @@ fn main[log, signals, stdio, task, fs.read, clock]():
   t = task stdio.readSecret(\"Password: \")
   await waitFor(\"{go}\")
   signals.stop()
-  _ <= log.err(\"stopped\")
+  log.error(\"stopped\")
   s <= t
-  if s is str: _ <= log.err(\"read ok\")
-  else: _ <= log.err(s.message)
+  if s is str: log.error(\"read ok\")
+  else: log.error(s.message)
 ",
         go = go.display()
     );
@@ -1662,9 +1662,9 @@ const EMPTY_PROMPT: &str = "fn main[log, stdio]():
   _ <= log.errBytes(\"my-prompt> \".bytes())
   s <= stdio.readSecret(\"\")
   if s is IoError:
-    _ <= log.out(\"error\")
+    log(\"error\")
   else:
-    _ <= log.out(\"got\")
+    log(\"got\")
 ";
 
 #[test]
@@ -1687,9 +1687,9 @@ fn main[log, stdio, clock, task]():
   s <= stdio.readSecret(\"first: \")
   await h
   if s is IoError:
-    _ <= log.out(\"error\")
+    log(\"error\")
   else:
-    _ <= log.out(\"got\")
+    log(\"got\")
 ";
 
 #[test]
@@ -1713,7 +1713,7 @@ const LINE_THEN_WAIT: &str = "fn main[log, proc]():
   p <= proc.start(\"/bin/sleep\", args: [\"2\"])
   if p is Process:
     code <= p.wait()
-  _ <= log.out(\"lived\")
+  log(\"lived\")
 ";
 
 /// The hook: SIGHUP to the program itself in `$scrubSignalsFollow` as its
@@ -1850,13 +1850,13 @@ fn after_read(go: &Path) -> String {
 fn main[log, stdio, clock, fs]():
   s <= stdio.readSecret(\"pw: \")
   if s is IoError:
-    _ <= log.out(\"error\")
+    log(\"error\")
   else:
-    _ <= log.out(\"got\")
-  _ <= log.err(\"read-done\")
+    log(\"got\")
+  log.error(\"read-done\")
   _ <= log.errBytes(\"after-read \".bytes())
   await waitFor(\"{}\")
-  _ <= log.out(f'${{\"ab\".repeat(1500000000).length()}}')
+  log(f'${{\"ab\".repeat(1500000000).length()}}')
 ",
         go.display()
     )
@@ -1963,9 +1963,9 @@ fn restored_after_a_flood_in_a_secret_read(
   await clock.sleepMs(300)
   let i = 0
   while i < 5000:
-    _ <= log.out(\"a line printed while the secret read waits, padded out to about one hundred bytes\")
+    log(\"a line printed while the secret read waits, padded out to about one hundred bytes\")
     now i = i + 1
-  _ <= log.err(\"flood-done\")
+  log.error(\"flood-done\")
 
 fn main[log, stdio, task, clock]():
   h = task flood()
@@ -2049,7 +2049,7 @@ fn terminal_write_keeps_its_deadline(name: &str, mutant: &[(&str, &str)]) -> Opt
     let source = "fn main[log, stdio, clock]():
   _ <= log.errBytes(\"held \".bytes())
   r <= stdio.output.write(\"x\".repeat(1000000).bytes(), timeout_ms: 500)
-  _ <= log.err(if r is IoError: \"write: \" + r.message else: \"write: done\")
+  log.error(if r is IoError: \"write: \" + r.message else: \"write: done\")
   await clock.sleepMs(30000)
 ";
     terminal_stdout_stalls(name, source, mutant, "write: timed out")
@@ -2147,7 +2147,7 @@ fn terminal_refusal_answers(name: &str, mutant: &[(&str, &str)]) -> Option<(bool
     _ <= stdio.readSecret(\"never\")
   _ <= log.errBytes(\"REG:{key}\".bytes())
   r <= stdio.output.write(((\"s\".repeat(99) + \"\\n\").repeat(2000) + \"leak {key}\\n\").bytes())
-  _ <= log.err(if r is IoError: \"answer: error\" else: \"answer: done\")
+  log.error(if r is IoError: \"answer: error\" else: \"answer: done\")
   await clock.sleepMs(30000)
 "
     );
@@ -2190,7 +2190,7 @@ fn fatal_on_a_terminal(name: &str, fill: bool, mutant: &[(&str, &str)]) -> Optio
     if fill {
         source.push_str("  r <= stdio.error.write(\"x\".repeat(1000000).bytes(), timeout_ms: 300)\n");
     }
-    source.push_str("  _ <= log.out(\"before-fatal\")\n");
+    source.push_str("  log(\"before-fatal\")\n");
     source.push_str("  _ <= log.errBytes(\"DIE:fatal-line-shown\".bytes())\n  await clock.sleepMs(30000)\n");
     let mut patches = vec![SCRUB_REGISTER];
     patches.extend_from_slice(mutant);

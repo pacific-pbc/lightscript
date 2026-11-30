@@ -106,7 +106,7 @@ fn main[task, clock, fs, log, args]():
     v <= h
     now most = most.add(v, saturate)
   ticks <= cpuTicks()
-  _ <= log.out(
+  log(
     f'late_ms=${late} cpu_ticks=${ticks} polls=${most} wall_ms=${clock.monoMs() - start}'
   )
 "#;

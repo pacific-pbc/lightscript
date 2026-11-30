@@ -152,7 +152,7 @@ fn main[log]():
   while i < 1000:
     now b.push(97)
     now i = i + 1
-  _ <= log.out(scan(b, 0).text())
+  log(scan(b, 0).text())
 "#;
 
 #[test]
@@ -222,7 +222,7 @@ fn main[log]():
   while i < 1000:
     now b.push(1)
     now i = i + 1
-  _ <= log.out(spill(b).text())
+  log(spill(b).text())
 "#;
 
 /// 7. A byte read at an index whose buffer is spilled to a stack slot (a
@@ -287,7 +287,7 @@ fn fill(n: int) -> int:
   sum
 
 fn main[log]():
-  _ <= log.out(fill(1000).text())
+  log(fill(1000).text())
 "#;
 
 /// 4. A push with room counts its element in line: `fill` stores the new
@@ -322,7 +322,7 @@ fn squares(n: int) -> int:
   sum
 
 fn main[log]():
-  _ <= log.out(squares(10).text())
+  log(squares(10).text())
 "#;
 
 /// 5. A word read or written at an index is one memory operand at scale 8
@@ -351,7 +351,7 @@ fn count(n: int) -> int:
   i
 
 fn main[log]():
-  _ <= log.out(count(1000).text())
+  log(count(1000).text())
 "#;
 
 /// 6. A branch on a constant is a jump or nothing (target_x86_64.lsc,
@@ -383,7 +383,7 @@ fn sumSkip(limit: int in 0..100000) -> int:
   total
 
 fn main[log]():
-  _ <= log.out(sumSkip(1000).text())
+  log(sumSkip(1000).text())
 "#;
 
 #[test]

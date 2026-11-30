@@ -107,7 +107,7 @@ scopes:
 fn main[stdio, fs.read, fs.write, args, log.stderr, random, clock]() -> null | IoError:
   dir = args.list().get(0) ?: ""
   if dir == "":
-    _ <= log.err("usage: lsc run . -- <data dir>")
+    log.error("usage: lsc run . -- <data dir>")
     return OtherIoError(message: "usage")
   key <= drawKey()!
   await serve[stdio, fs.read.under(dir), fs.write.under(dir), log.stderr, random, clock](dir, key)

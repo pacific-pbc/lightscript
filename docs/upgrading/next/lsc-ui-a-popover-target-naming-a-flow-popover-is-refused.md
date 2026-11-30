@@ -19,8 +19,8 @@ From a follow-up of a UI change.
 2. What they see. A view with such a button, which rendered with a dead
    button before, now gets that error from `ui.check` (so from `lsc test`
    over its sample models) and from `ui.html` (a first paint). The diff
-   checks only what a render changes, so a live page does not refuse it
-   (☑️): its button still does nothing there. A `ui.popoverTarget` that
+   checks only what a render changes, so a live page does not refuse it:
+   its button still does nothing there. A `ui.popoverTarget` that
    names a popover in the top layer (`ui.popover()`) is unchanged.
    `ui.check` does not look into component placements, so it makes this
    check only on a tree that places none; `ui.html` makes it on the

@@ -49,7 +49,7 @@ it named a folder `lsc/<x>` of the package's own, if it had one, and
 failed otherwise; an `lsc/...` row no longer hides the other carried
 packages.
 
-Not loud: ☑️ (the language lead's ruling, Nov 29) the one case that compiled
+Not loud: ☑️ (the maintainers' ruling, Nov 29) the one case that compiled
 before and now names another package, a package with both an `lsc/<x>`
 row and its own folder `lsc/<x>`, takes the row it pinned on purpose;
 `lsc check` warns in that case, naming the folder the row replaced, and

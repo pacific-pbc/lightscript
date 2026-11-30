@@ -41,5 +41,5 @@ that matches such a trace text (`lib/m.lsc:5`) now sees `m/m.lsc:5`.
 `lsc build --absolute-source-paths` brings the host paths back.
 
 Not loud: a trace's text is a string at run time, so no compile error can
-see it. ☑️ The language lead, Nov 27 2026: an upgrade note, not
+see it. ☑️ The maintainers, Nov 27 2026: an upgrade note, not
 an error.

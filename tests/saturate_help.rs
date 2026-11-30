@@ -264,7 +264,7 @@ fn a_counter_step_in_a_lone_file_names_plain_lsc_fix() {
 /// the first line counts it, and `lsc fix` on the folder repairs it.
 #[test]
 fn a_counter_step_in_a_module_names_plain_lsc_fix() {
-    let main = "import util\n\nfn main[log]():\n  _ <= log.out(util.count([1, 2]))\n";
+    let main = "import util\n\nfn main[log]():\n  log(util.count([1, 2]))\n";
     let util = format!("pub {COUNTER}");
     let directory = project(
         "counter-modules",
@@ -333,8 +333,7 @@ fn no_line_where_plain_lsc_fix_leaves_the_step() {
     let said = stderr(&lsc(&directory, &["check", "--dev", "main.lsc"]));
     assert!(said.contains("main.lsc:4:23: error: cannot prove that `+`"), "{said}");
     assert!(!said.contains(PLAIN), "{said}");
-    let main =
-        "import util\nimport more\n\nfn main[log]():\n  _ <= log.out(util.count([1, 2]) + more.add(1))\n";
+    let main = "import util\nimport more\n\nfn main[log]():\n  log(util.count([1, 2]) + more.add(1))\n";
     let util = format!("pub {COUNTER}");
     let directory = project(
         "counter-own-add",
@@ -350,7 +349,7 @@ fn no_line_where_plain_lsc_fix_leaves_the_step() {
     assert!(!said.contains(PLAIN), "{said}");
     // A step in a dependency's package, whose files `lsc fix app` names and
     // does not write.
-    let main = "import dep\n\nfn main[log]():\n  _ <= log.out(dep.count([1, 2]))\n";
+    let main = "import dep\n\nfn main[log]():\n  log(dep.count([1, 2]))\n";
     let dependency = format!("pub {COUNTER}");
     let directory = project(
         "counter-dependency",

@@ -6,7 +6,7 @@ pr: 1042
 
 # `Secret<T>`, and a built-in handle fits no interface with fields
 
-From `lsc/lane4-secret` (the secret-type design, ☑️).
+From the secret-type design.
 
 1. What changed. `Secret<T>` is new (`lsc doc secrets`): `Secret(x)`
    wraps a value that every text form writes as `(secret)`, and only

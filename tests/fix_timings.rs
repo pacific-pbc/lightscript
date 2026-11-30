@@ -317,7 +317,7 @@ fn lsc_fix_says_no_checks_for_a_lone_pass_that_fails() {
 #[test]
 fn lsc_fix_times_a_round_of_the_saturate_path_too() {
     let dir = workspace("saturate");
-    let main = "fn main[log]():\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  _ <= log.out(runs)\n";
+    let main = "fn main[log]():\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  log(runs)\n";
     std::fs::write(dir.join("main.lsc"), main).unwrap();
     let out = Command::new(lsc_test_compiler::path())
         .current_dir(&dir)
@@ -348,7 +348,7 @@ fn epochs_kept(name: &str, share: Option<&str>) -> (u64, String) {
     let padding = "// a file that never changes, long enough to show in a count\n".repeat(200);
     std::fs::write(
         dir.join("app/items/item.lsc"),
-        format!("{padding}pub fn both[clock, log]() -> int:\n  _ <= log.err(\"x\")\n  clock.monoMs()\n"),
+        format!("{padding}pub fn both[clock, log]() -> int:\n  log.error(\"x\")\n  clock.monoMs()\n"),
     )
     .unwrap();
     let mut command = Command::new(lsc_test_compiler::path());
@@ -453,7 +453,7 @@ fn lsc_fix_names_the_module_file_and_the_line_a_round_dropped() {
     assert!(!round.contains("main.lsc"), "{round}");
 }
 
-const CHAIN: &str = "fn leaf[fs.read]() -> int:\n  1\n\nfn mid[fs.read]() -> int:\n  leaf()\n\nfn top[fs.read]() -> int:\n  mid()\n\nfn main[fs.read, log]():\n  _ <= log.out(top())\n";
+const CHAIN: &str = "fn leaf[fs.read]() -> int:\n  1\n\nfn mid[fs.read]() -> int:\n  leaf()\n\nfn top[fs.read]() -> int:\n  mid()\n\nfn main[fs.read, log]():\n  log(top())\n";
 
 /// `lsc fix` of `source` with `LSC_FIX_REUSE_DROP_CHECK` set to `reuse` (or
 /// unset) and `LSC_FIX_TRANSITIVE_DROP` to `transitive` (or unset): the file
@@ -566,7 +566,7 @@ fn lsc_fix_does_not_check_a_text_twice_between_rounds_of_the_capability_removal(
 /// none, and the file is what `LSC_FIX_TRANSITIVE_DROP=off` writes in five.
 #[test]
 fn lsc_fix_removes_a_chain_of_pass_it_on_capabilities_in_one_round() {
-    let chain = "fn leaf[fs.read]() -> int:\n  1\n\nfn mid[fs.read]() -> int:\n  leaf()\n\nfn top[fs.read]() -> int:\n  mid()\n\nfn deep[fs.read]() -> int:\n  top()\n\nfn main[fs.read, log]():\n  _ <= log.out(deep())\n";
+    let chain = "fn leaf[fs.read]() -> int:\n  1\n\nfn mid[fs.read]() -> int:\n  leaf()\n\nfn top[fs.read]() -> int:\n  mid()\n\nfn deep[fs.read]() -> int:\n  top()\n\nfn main[fs.read, log]():\n  log(deep())\n";
     let (all, all_checks, on) = run_fix("transitive-on", chain, None, None);
     let (one, one_checks, off) = run_fix("transitive-off", chain, None, Some("off"));
     assert_eq!(all, one);
@@ -587,7 +587,7 @@ fn lsc_fix_removes_a_chain_of_pass_it_on_capabilities_in_one_round() {
 /// first round, and the file is what `LSC_FIX_TRANSITIVE_DROP=off` writes.
 #[test]
 fn lsc_fix_keeps_a_capability_the_caller_uses_itself_when_the_callee_drops_it() {
-    let source = "fn leaf[fs.read]() -> int:\n  1\n\nfn mid[fs.read]() -> int:\n  n <= fs.readText(\"x.txt\") catch\n    \"\"\n  if n.length() > 0:\n    leaf()\n  else:\n    0\n\nfn top[fs.read]() -> int:\n  mid()\n\nfn main[fs.read, log]():\n  _ <= log.out(top())\n";
+    let source = "fn leaf[fs.read]() -> int:\n  1\n\nfn mid[fs.read]() -> int:\n  n <= fs.readText(\"x.txt\") catch\n    \"\"\n  if n.length() > 0:\n    leaf()\n  else:\n    0\n\nfn top[fs.read]() -> int:\n  mid()\n\nfn main[fs.read, log]():\n  log(top())\n";
     let (on_text, _, on) = run_fix("direct-on", source, None, None);
     let (off_text, _, off) = run_fix("direct-off", source, None, Some("off"));
     assert_eq!(on_text, off_text);
@@ -605,7 +605,7 @@ fn lsc_fix_keeps_a_capability_the_caller_uses_itself_when_the_callee_drops_it() 
 /// its caller's capability as it does without the widening.
 #[test]
 fn lsc_fix_keeps_an_interface_callers_capability_as_without_the_widening() {
-    let interface = "interface Reader:\n  fn read[fs.read](self) -> int\n\nstruct R impl Reader:\n  n: int\n\n  fn read[fs.read](self) -> int:\n    leaf()\n\nfn leaf[fs.read]() -> int:\n  1\n\nfn use[fs.read](r: Reader) -> int:\n  r.read()\n\nfn main[fs.read, log]():\n  r = R(n: 1)\n  _ <= log.out(use(r as Reader))\n";
+    let interface = "interface Reader:\n  fn read[fs.read](self) -> int\n\nstruct R impl Reader:\n  n: int\n\n  fn read[fs.read](self) -> int:\n    leaf()\n\nfn leaf[fs.read]() -> int:\n  1\n\nfn use[fs.read](r: Reader) -> int:\n  r.read()\n\nfn main[fs.read, log]():\n  r = R(n: 1)\n  log(use(r as Reader))\n";
     let (on_text, _, _) = run_fix("interface-on", interface, None, None);
     let (off_text, _, _) = run_fix("interface-off", interface, None, Some("off"));
     assert_eq!(on_text, off_text);
@@ -618,7 +618,7 @@ fn lsc_fix_keeps_an_interface_callers_capability_as_without_the_widening() {
 /// round, and the file is the one the switch off writes in more.
 #[test]
 fn lsc_fix_widens_through_a_call_in_a_closure() {
-    let closure = "fn leaf[fs.read]() -> int:\n  1\n\nfn mid[fs.read]() -> int:\n  xs = [1, 2].map(x => leaf())\n  xs.length()\n\nfn top[fs.read]() -> int:\n  mid()\n\nfn main[fs.read, log]():\n  _ <= log.out(top())\n";
+    let closure = "fn leaf[fs.read]() -> int:\n  1\n\nfn mid[fs.read]() -> int:\n  xs = [1, 2].map(x => leaf())\n  xs.length()\n\nfn top[fs.read]() -> int:\n  mid()\n\nfn main[fs.read, log]():\n  log(top())\n";
     let (on_text, _, on) = run_fix("closure-on", closure, None, None);
     let (off_text, _, off) = run_fix("closure-off", closure, None, Some("off"));
     assert_eq!(on_text, off_text);
@@ -633,7 +633,7 @@ fn lsc_fix_widens_through_a_call_in_a_closure() {
 /// off writes.
 #[test]
 fn lsc_fix_redoes_a_round_whose_widened_removals_do_not_check() {
-    let source = "fn leaf[fs.read]() -> int:\n  1\n\nfn mid[fs.read]() -> int:\n  n <= fs.readText(\"x.txt\") catch\n    \"\"\n  if n.length() > 0:\n    leaf()\n  else:\n    0\n\nfn top[fs.read]() -> int:\n  mid()\n\nfn main[fs.read, log]():\n  _ <= log.out(top())\n";
+    let source = "fn leaf[fs.read]() -> int:\n  1\n\nfn mid[fs.read]() -> int:\n  n <= fs.readText(\"x.txt\") catch\n    \"\"\n  if n.length() > 0:\n    leaf()\n  else:\n    0\n\nfn top[fs.read]() -> int:\n  mid()\n\nfn main[fs.read, log]():\n  log(top())\n";
     let (wrong, _, lines) = run_fix_testing("redo-on", source, None, None, Some("trust-callers"));
     let (off, _, _) = run_fix("redo-off", source, None, Some("off"));
     assert_eq!(wrong, off);
@@ -846,7 +846,7 @@ const DEAD_THREE: &str =
 /// file written is the one the switch off writes.
 #[test]
 fn lsc_fix_edits_dead_tests_of_different_functions_in_one_round() {
-    let main = "fn main[log]():\n  _ <= log.out(one() + two() + three())\n";
+    let main = "fn main[log]():\n  log(one() + two() + three())\n";
     let body = format!("{DEAD_ONE}{DEAD_TWO}{DEAD_THREE}{main}");
     let (_, batched, on, on_said) = dead_test_rounds("batch-on", &body, None);
     let (_, single, off, off_said) = dead_test_rounds("batch-off", &body, Some("off"));
@@ -865,7 +865,7 @@ fn lsc_fix_edits_dead_tests_of_different_functions_in_one_round() {
 /// before: the switch changes neither the rounds nor the file.
 #[test]
 fn lsc_fix_keeps_dead_tests_of_one_function_in_separate_rounds() {
-    let main = "fn main[log]():\n  _ <= log.out(two())\n";
+    let main = "fn main[log]():\n  log(two())\n";
     let body = format!("{DEAD_TWO}{main}");
     let (_, batched, on, on_said) = dead_test_rounds("same-fn-on", &body, None);
     let (_, single, off, off_said) = dead_test_rounds("same-fn-off", &body, Some("off"));
@@ -882,7 +882,7 @@ fn lsc_fix_keeps_dead_tests_of_one_function_in_separate_rounds() {
 #[test]
 fn lsc_fix_batches_past_a_dead_test_it_leaves() {
     let left = "fn left() -> str:\n  t = json.encode<P>(P(x: 5))\n  if t is json.JsonError:\n    return \"e\"\n  else:\n    return t\n\n";
-    let main = "fn main[log]():\n  _ <= log.out(one() + two() + three() + left())\n";
+    let main = "fn main[log]():\n  log(one() + two() + three() + left())\n";
     let body = format!("{DEAD_ONE}{DEAD_TWO}{DEAD_THREE}{left}{main}");
     let (ok_on, batched, on, on_said) = dead_test_rounds("left-on", &body, None);
     let (ok_off, single, off, off_said) = dead_test_rounds("left-off", &body, Some("off"));
@@ -899,7 +899,7 @@ fn lsc_fix_batches_past_a_dead_test_it_leaves() {
 #[test]
 fn lsc_fix_edits_the_dead_test_above_one_it_leaves_in_the_same_function() {
     let mixed = "fn mixed() -> str:\n  a = json.encode<P>(P(x: 6))\n  if a is json.JsonError:\n    return \"e\"\n  b = json.encode<P>(P(x: 7))\n  if b is json.JsonError:\n    return \"f\"\n  else:\n    return b\n\n";
-    let main = "fn main[log]():\n  _ <= log.out(one() + mixed() + three())\n";
+    let main = "fn main[log]():\n  log(one() + mixed() + three())\n";
     let body = format!("{DEAD_ONE}{mixed}{DEAD_THREE}{main}");
     let (_, batched, on, on_said) = dead_test_rounds("mixed-on", &body, None);
     let (_, single, off, off_said) = dead_test_rounds("mixed-off", &body, Some("off"));
@@ -926,7 +926,7 @@ fn lsc_fix_edits_dead_tests_of_several_files_in_one_round() {
     let mut files = vec![
         (
             "app/main.lsc".to_string(),
-            "import items\nimport lsc/json\n\nstruct R:\n  x: int\n\nfn root() -> str:\n  a = json.encode<R>(R(x: 9))\n  if a is json.JsonError:\n    return \"e\"\n  b = json.encode<R>(R(x: 9))\n  if b is json.JsonError:\n    return \"f\"\n  a + b\n\nfn main[log]():\n  _ <= log.out(items.f0() + items.f1() + items.f2() + items.f3() + items.f4() + root())\n".to_string(),
+            "import items\nimport lsc/json\n\nstruct R:\n  x: int\n\nfn root() -> str:\n  a = json.encode<R>(R(x: 9))\n  if a is json.JsonError:\n    return \"e\"\n  b = json.encode<R>(R(x: 9))\n  if b is json.JsonError:\n    return \"f\"\n  a + b\n\nfn main[log]():\n  log(items.f0() + items.f1() + items.f2() + items.f3() + items.f4() + root())\n".to_string(),
         ),
         (
             "app/items/a0.lsc".to_string(),

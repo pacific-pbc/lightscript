@@ -346,9 +346,9 @@ fn main[log]() -> null | flags.FlagError:
   for arguments in [short, long, words]:
     read = flags.parse(program, arguments)
     if read is flags.Parsed:
-      _ <= log.out(read.getList(\"tag\")!.length().text() + \" \" + read.getList(\"rest\")!.length().text())
+      log(read.getList(\"tag\")!.length().text() + \" \" + read.getList(\"rest\")!.length().text())
     else:
-      _ <= log.out(\"not parsed\")
+      log(\"not parsed\")
   null
 ";
 
@@ -396,14 +396,14 @@ fn cli() -> flags.Command:
 fn main[args, log]() -> int in 0..255 | flags.FlagError:
   read = flags.parse(cli(), args.list())
   if read is flags.Help:
-    _ <= log.out(read.text)
+    log(read.text)
     return 0
   if read is flags.FlagError:
-    _ <= log.err(read.message)
+    log.error(read.message)
     return 2
-  _ <= log.out(f'[${read.command}] json=${read.getBool(\"json\")!}')
+  log(f'[${read.command}] json=${read.getBool(\"json\")!}')
   if read.command == \"run\":
-    _ <= log.out(f'steps=${read.getInt(\"max-steps\")!} prompt=${read.getList(\"prompt\")!.join(\" \")}')
+    log(f'steps=${read.getInt(\"max-steps\")!} prompt=${read.getList(\"prompt\")!.join(\" \")}')
   0
 ";
 

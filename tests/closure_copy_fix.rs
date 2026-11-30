@@ -262,7 +262,7 @@ fn lsc_fix_counts_a_copy_beside_a_function_it_sets_aside() {
 /// the module's lines where they were and the program's last line kept.
 /// Before, it refused: a copy cut back by the old line counts moved a line
 /// into the next file and dropped the program's last.
-/// The language lead's design, Nov 22: about 80% of these errors in a week of
+/// The maintainers' design, Nov 22: about 80% of these errors in a week of
 /// lsc's logs were in programs of several files.
 #[test]
 fn lsc_fix_copies_in_a_program_of_several_files() {

@@ -47,7 +47,7 @@
 //    then (`$netRelease`), so node's event loop does not wait for them. A
 //    name lookup that a timed connect gave up on cannot be unref'd, and
 //    node's exit would wait for it: `$netEndNow` ends the process without
-//    that wait (S1-12, the lead's ruling 3).
+//    that wait (S1-12, the maintainers' ruling 3).
 // ---------------------------------------------------------------------
 
 import {
@@ -1754,7 +1754,7 @@ function $netConnectTimedOut(op) {
 }
 
 // ---------------------------------------------------------------------
-// Lookups a timed connect gave up on (S1-12, the lead's ruling 3).
+// Lookups a timed connect gave up on (S1-12, the maintainers' ruling 3).
 //
 // node runs `dns.lookup` on a thread of libuv's pool and can neither
 // cancel nor unref it, so a given-up lookup keeps node's event loop alive

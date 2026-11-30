@@ -1501,7 +1501,7 @@ fn lsc2_builds_fs_open_in_a_program_of_modules() {
         &directory,
         &[(
             "app/main.lsc",
-            "import lsc/zoneinfo\n\nfn main[fs.read, log]():\n  zone <= zoneinfo.load(\"UTC\")\n  if zone is IoError: _ <= log.out(\"error\")\n  else: _ <= log.out(\"loaded\")\n",
+            "import lsc/zoneinfo\n\nfn main[fs.read, log]():\n  zone <= zoneinfo.load(\"UTC\")\n  if zone is IoError: log(\"error\")\n  else: log(\"loaded\")\n",
         )],
     );
     let program = directory.join("app");
@@ -1544,7 +1544,7 @@ fn lsc2_looks_inside_a_text_from_a_modules_signature() {
         &[
             (
                 "app/main.lsc",
-                "import named\n\nfn isName<T>(x: T) -> bool:\n  x is named.Name\n\nfn main[log]():\n  _ <= log.out(isName(named.named(\"a\")))\n  _ <= log.out(isName(3))\n",
+                "import named\n\nfn isName<T>(x: T) -> bool:\n  x is named.Name\n\nfn main[log]():\n  log(isName(named.named(\"a\")))\n  log(isName(3))\n",
             ),
             (
                 "app/named/named.lsc",
@@ -1627,7 +1627,7 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
     let source = directory.join("split.lsc");
     std::fs::write(
         &source,
-        "fn later[fs.read](path: str) -> str:\n  r <= fs.readTextStrict(path)\n  if r is IoError: return \"refused\"\n  \"read \" + r\n\nfn budget[mem](n: int) -> int:\n  mem.budget()\n\nfn uses[fs.read, log](paths: List<str>):\n  _ <= log.out(paths.map(p => later(p).await).join(\" \"))\n\nfn main[fs, mem, log]():\n  _ <= log.out(budget[mem.split(1000)](1).text())\n  await uses[fs.read.under(\"/tmp\"), log]([\"/tmp/none\"])\n",
+        "fn later[fs.read](path: str) -> str:\n  r <= fs.readTextStrict(path)\n  if r is IoError: return \"refused\"\n  \"read \" + r\n\nfn budget[mem](n: int) -> int:\n  mem.budget()\n\nfn uses[fs.read, log](paths: List<str>):\n  log(paths.map(p => later(p).await).join(\" \"))\n\nfn main[fs, mem, log]():\n  log(budget[mem.split(1000)](1).text())\n  await uses[fs.read.under(\"/tmp\"), log]([\"/tmp/none\"])\n",
     )
     .unwrap();
     let out = directory.join("split.lsc2");
@@ -1641,7 +1641,7 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
     let source = directory.join("split-escape.lsc");
     std::fs::write(
         &source,
-        "fn grab[mem](n: int) -> bool:\n  if n < 0: return false\n  r = mem.request(n)\n  r is Budget\n\nfn work[mem](n: int) -> bool:\n  f = m => grab(m)\n  f(n)\n\nfn main[log, mem]():\n  _ <= log.out(work[mem.split(1000)](1).text())\n",
+        "fn grab[mem](n: int) -> bool:\n  if n < 0: return false\n  r = mem.request(n)\n  r is Budget\n\nfn work[mem](n: int) -> bool:\n  f = m => grab(m)\n  f(n)\n\nfn main[log, mem]():\n  log(work[mem.split(1000)](1).text())\n",
     )
     .unwrap();
     let refusal =
@@ -1657,11 +1657,11 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
     for (name, text) in [
         (
             "split-log-only",
-            "fn shout[log](x: str):\n  _ <= log.out(x)\n\nfn work[log, mem](xs: List<str>):\n  say = x => shout(x).await\n  for x in xs:\n    say(x)\n\nfn main[log, mem]():\n  out = Channel<str>(capacity: 8)\n  await work[log.into(out, out), mem.split(1000)]([\"a\"])\n",
+            "fn shout[log](x: str):\n  log(x)\n\nfn work[log, mem](xs: List<str>):\n  say = x => shout(x).await\n  for x in xs:\n    say(x)\n\nfn main[log, mem]():\n  out = Channel<str>(capacity: 8)\n  await work[log.into(out, out), mem.split(1000)]([\"a\"])\n",
         ),
         (
             "split-optional-check",
-            "fn work[fs?, mem](n: int) -> bool:\n  f = k => fs != null\n  f(n)\n\nfn main[log, mem, fs]():\n  r <= work[fs, mem.split(1000)](1)\n  _ <= log.out(r.text())\n",
+            "fn work[fs?, mem](n: int) -> bool:\n  f = k => fs != null\n  f(n)\n\nfn main[log, mem, fs]():\n  r <= work[fs, mem.split(1000)](1)\n  log(r.text())\n",
         ),
     ] {
         let source = directory.join(format!("{name}.lsc"));
@@ -1677,7 +1677,7 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
     let source = directory.join("split-generator.lsc");
     std::fs::write(
         &source,
-        "fn nums[mem]() -> Seq<int>:\n  yield 1\n\nfn main[log, mem]():\n  for n in nums[mem.split(1000)]():\n    _ <= log.out(n.text())\n",
+        "fn nums[mem]() -> Seq<int>:\n  yield 1\n\nfn main[log, mem]():\n  for n in nums[mem.split(1000)]():\n    log(n.text())\n",
     )
     .unwrap();
     let lowered = Command::new(lsc2()).current_dir(root()).arg("--lower").arg(&source).checked_output();
@@ -1698,7 +1698,7 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
     let source = directory.join("split-returned.lsc");
     std::fs::write(
         &source,
-        "fn grab[mem](n: int) -> bool:\n  if n < 0: return false\n  r = mem.request(n)\n  r is Budget\n\nfn work[mem](n: int) -> bool:\n  g = (=> m => grab(m))()\n  g(n)\n\nfn main[log, mem]():\n  _ <= log.out(work[mem.split(1000)](1).text())\n",
+        "fn grab[mem](n: int) -> bool:\n  if n < 0: return false\n  r = mem.request(n)\n  r is Budget\n\nfn work[mem](n: int) -> bool:\n  g = (=> m => grab(m))()\n  g(n)\n\nfn main[log, mem]():\n  log(work[mem.split(1000)](1).text())\n",
     )
     .unwrap();
     let lowered = Command::new(lsc2()).current_dir(root()).arg("--lower").arg(&source).checked_output();
@@ -1711,7 +1711,7 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
     let source = directory.join("split-fold.lsc");
     std::fs::write(
         &source,
-        "fn grab[mem](n: int) -> bool:\n  if n < 0: return false\n  r = mem.request(n)\n  r is Budget\n\ninterface Step:\n  fn apply(self, x: int) -> int\n\nstruct Plus:\n  by: int\n\n  fn apply(self, x: int) -> int:\n    x\n\nstruct Acc:\n  step: Step\n  hits: int in 0..1000\n\nfn work[mem](n: int) -> bool:\n  start = Acc(step: Plus(by: 1) as Step, hits: 0)\n  end = [1, 2].fold(start, (a, c) => Acc(step: a.step, hits: if grab(c): 1 else: 0))\n  end.hits > 0\n\nfn main[log, mem]():\n  _ <= log.out(work[mem.split(1000)](1).text())\n",
+        "fn grab[mem](n: int) -> bool:\n  if n < 0: return false\n  r = mem.request(n)\n  r is Budget\n\ninterface Step:\n  fn apply(self, x: int) -> int\n\nstruct Plus:\n  by: int\n\n  fn apply(self, x: int) -> int:\n    x\n\nstruct Acc:\n  step: Step\n  hits: int in 0..1000\n\nfn work[mem](n: int) -> bool:\n  start = Acc(step: Plus(by: 1) as Step, hits: 0)\n  end = [1, 2].fold(start, (a, c) => Acc(step: a.step, hits: if grab(c): 1 else: 0))\n  end.hits > 0\n\nfn main[log, mem]():\n  log(work[mem.split(1000)](1).text())\n",
     )
     .unwrap();
     let lowered = Command::new(lsc2()).current_dir(root()).arg("--lower").arg(&source).checked_output();
@@ -1723,7 +1723,7 @@ fn lsc2_refuses_narrowed_capabilities_it_cannot_pass_yet() {
     let source = directory.join("generator.lsc");
     std::fs::write(
         &source,
-        "fn later[fs.read](path: str) -> str:\n  r <= fs.readTextStrict(path)\n  if r is IoError: return \"refused\"\n  \"read \" + r\n\nfn lines[fs.read, task](paths: List<str>) -> Seq<str>:\n  f = p => (task later(p)).await\n  for p in paths:\n    yield f(p)\n\nfn main[fs, task, log]():\n  got = lines[fs.read.under(\"/tmp\"), task]([\"/tmp/none\"])\n  for line in got:\n    _ <= log.out(line)\n",
+        "fn later[fs.read](path: str) -> str:\n  r <= fs.readTextStrict(path)\n  if r is IoError: return \"refused\"\n  \"read \" + r\n\nfn lines[fs.read, task](paths: List<str>) -> Seq<str>:\n  f = p => (task later(p)).await\n  for p in paths:\n    yield f(p)\n\nfn main[fs, task, log]():\n  got = lines[fs.read.under(\"/tmp\"), task]([\"/tmp/none\"])\n  for line in got:\n    log(line)\n",
     )
     .unwrap();
     let refusal = "lsc has no narrowed capability in a closure or a task yet";
@@ -2010,7 +2010,7 @@ fn lsc2_arm64_parts_change_nothing() {
 
 /// A program whose `now x.inner.grow()` changes a field of `x`, which a
 /// test narrowed from `H2 | Failure`, a union holding an error family.
-const FAMILY_NARROWED_GROW: &str = "error interface Failure:\n  message: str\n\nerror struct Missing impl Failure:\n  message: str\n\nstruct In:\n  mut name: str\n\n  fn grow(mut self):\n    now self.name = self.name + \"+\"\n\nstruct H2:\n  mut inner: In\n  label: str\n\nfn makeH2(ok: bool) -> H2 | Failure:\n  if ok: return H2(inner: In(name: \"w1\" + \"w2\"), label: \"h\")\n  Missing(message: \"no\")\n\nfn main[log]():\n  x = makeH2(true)\n  if x is Failure: return\n  now x.inner.grow()\n  _ <= log.out(x.inner.name)\n";
+const FAMILY_NARROWED_GROW: &str = "error interface Failure:\n  message: str\n\nerror struct Missing impl Failure:\n  message: str\n\nstruct In:\n  mut name: str\n\n  fn grow(mut self):\n    now self.name = self.name + \"+\"\n\nstruct H2:\n  mut inner: In\n  label: str\n\nfn makeH2(ok: bool) -> H2 | Failure:\n  if ok: return H2(inner: In(name: \"w1\" + \"w2\"), label: \"h\")\n  Missing(message: \"no\")\n\nfn main[log]():\n  x = makeH2(true)\n  if x is Failure: return\n  now x.inner.grow()\n  log(x.inner.name)\n";
 
 /// A changing method on a field of a binding that a test narrowed from a
 /// union holding an error family, as `now x.c.bump()` after `if x is
@@ -2029,7 +2029,7 @@ fn lsc2_stands_aside_at_changes_through_a_family_narrowed_binding() {
     for (name, text, what) in [
         (
             "iface",
-            "interface Counter:\n  fn bump(mut self)\n  fn count(self) -> int\n\nstruct C impl Counter:\n  mut n: int\n\n  fn bump(mut self):\n    now self.n = self.n.add(1, saturate)\n\n  fn count(self) -> int:\n    self.n\n\nerror interface Failure:\n  message: str\n\nerror struct Missing impl Failure:\n  message: str\n\nstruct H:\n  mut c: Counter\n  label: str\n\nfn makeH(ok: bool) -> H | Failure:\n  if ok: return H(c: C(n: 7) as Counter, label: \"h\")\n  Missing(message: \"no\")\n\nfn main[log]():\n  x = makeH(true)\n  if x is Failure: return\n  now x.c.bump()\n  _ <= log.out(x.c.count().text())\n",
+            "interface Counter:\n  fn bump(mut self)\n  fn count(self) -> int\n\nstruct C impl Counter:\n  mut n: int\n\n  fn bump(mut self):\n    now self.n = self.n.add(1, saturate)\n\n  fn count(self) -> int:\n    self.n\n\nerror interface Failure:\n  message: str\n\nerror struct Missing impl Failure:\n  message: str\n\nstruct H:\n  mut c: Counter\n  label: str\n\nfn makeH(ok: bool) -> H | Failure:\n  if ok: return H(c: C(n: 7) as Counter, label: \"h\")\n  Missing(message: \"no\")\n\nfn main[log]():\n  x = makeH(true)\n  if x is Failure: return\n  now x.c.bump()\n  log(x.c.count().text())\n",
             "`now x.c.bump(...)` on a field of `x`, which a test narrowed from `Failure | H`",
         ),
         (
@@ -2183,7 +2183,7 @@ fn lsc2_copies_an_absent_optional_mem_in_a_closure_of_a_program_that_does_not_sp
     let directory = scratch("absent-mem-copies");
     let program = |held: &str, listed: &str| {
         format!(
-            "fn later[fs.read{held}](path: str) -> str:\n  r <= fs.readTextStrict(path)\n  if r is IoError: return \"refused\"\n  \"read \" + r\n\nfn uses[fs.read, log{held}](paths: List<str>):\n  _ <= log.out(paths.map(p => later[fs.read{listed}](p).await).join(\" \"))\n\nfn main[fs, log]():\n  await uses[fs.read.under(\"/tmp\"), log]([\"/tmp/none-29130\"])\n"
+            "fn later[fs.read{held}](path: str) -> str:\n  r <= fs.readTextStrict(path)\n  if r is IoError: return \"refused\"\n  \"read \" + r\n\nfn uses[fs.read, log{held}](paths: List<str>):\n  log(paths.map(p => later[fs.read{listed}](p).await).join(\" \"))\n\nfn main[fs, log]():\n  await uses[fs.read.under(\"/tmp\"), log]([\"/tmp/none-29130\"])\n"
         )
     };
     let made = |name: &str, text: &str| -> usize {
@@ -3627,9 +3627,9 @@ fn looks[fs, signals, log](dir: str) -> null:
   if w is IoError: return null
   select:
     e <= w.next():
-      _ <= log.out(\"a change\")
+      log(\"a change\")
     sig <= signals.next():
-      _ <= log.out(\"a signal\")
+      log(\"a signal\")
   null
 
 fn main[fs, signals, log, proc, task]() -> null | IoError:
@@ -3638,12 +3638,12 @@ fn main[fs, signals, log, proc, task]() -> null | IoError:
   one <= c.get()
   t = task sum(41)
   got <= t
-  _ <= log.out(got.add(one, saturate).text())
+  log(got.add(one, saturate).text())
   started <= proc.start(\"/bin/true\", args: [])
   p = started!
   waited <= p.wait()
   status = waited!
-  _ <= log.out(status.text())
+  log(status.text())
   null
 ";
 
@@ -3712,7 +3712,7 @@ fn lsc2_runs_callbacks_with_entries_near_a_segment_end() {
     let source = directory.join("levels.lsc");
     std::fs::write(
         &source,
-        "fn levels[task](n: int in 0..200) -> int:\n  if n == 0: return 0\n  ch = Channel<int in 0..200>(capacity: 1)\n  _ <= ch.send(n)\n  now ch.close()\n  let got = 0\n  while v <:= ch.receive():\n    now got = v\n  rest <= levels(n - 1)\n  rest.add(got, saturate)\n\nfn main[log, task]():\n  small = task(stack: 4096) levels(200)\n  a <= small\n  _ <= log.out(a.text())\n  larger = task(stack: 8192) levels(200)\n  b <= larger\n  _ <= log.out(b.text())\n",
+        "fn levels[task](n: int in 0..200) -> int:\n  if n == 0: return 0\n  ch = Channel<int in 0..200>(capacity: 1)\n  _ <= ch.send(n)\n  now ch.close()\n  let got = 0\n  while v <:= ch.receive():\n    now got = v\n  rest <= levels(n - 1)\n  rest.add(got, saturate)\n\nfn main[log, task]():\n  small = task(stack: 4096) levels(200)\n  a <= small\n  log(a.text())\n  larger = task(stack: 8192) levels(200)\n  b <= larger\n  log(b.text())\n",
     )
     .unwrap();
     let program = directory.join("levels");

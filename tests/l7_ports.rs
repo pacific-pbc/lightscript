@@ -87,10 +87,10 @@ fn secure(p: Port) -> bool:
   443 == p
 
 fn main[log]():
-  _ <= log.out(label(8080))
-  _ <= log.out(label(url.defaultPort(\"mailto\")))
-  _ <= log.out(url.defaultPort(\"https\") == 443)
-  _ <= log.out(secure(Port(443)))
+  log(label(8080))
+  log(label(url.defaultPort(\"mailto\")))
+  log(url.defaultPort(\"https\") == 443)
+  log(secure(Port(443)))
 ";
 
 #[test]
@@ -129,7 +129,7 @@ fn sum[listen]() -> Listener | IoError:
   l
 
 fn main[log]():
-  _ <= log.out(Port(80).number)
+  log(Port(80).number)
 ";
     let dir = workspace("leaves", &[("main.lsc", old)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
@@ -152,8 +152,8 @@ fn a_port_from_text_is_parsed_and_guarded() {
 fn main[log]():
   for t in [\"8080\", \"0\", \"65536\", \"x\"]:
     p = portOf(t)
-    if p is Port: _ <= log.out(p.number)
-    else: _ <= log.out(\"not a port: \" + t)
+    if p is Port: log(p.number)
+    else: log(\"not a port: \" + t)
 ";
     let dir = workspace("parse", &[("main.lsc", main)]);
     runs_on_both(&dir, "main.lsc", "8080\nnot a port: 0\nnot a port: 65536\nnot a port: x\n");
@@ -180,29 +180,29 @@ fn dial[net](port: Port) -> Stream | IoError:
 fn main[listen, net, random, log]():
   served <= serve()
   if served is IoError:
-    _ <= log.out(served.message)
+    log(served.message)
     return
   (l, port) = served
   s <= dial[net.only(\"127.0.0.1\", port)](port)
   if s is IoError:
-    _ <= log.out(s.message)
+    log(s.message)
     return
   c <= l.accept(timeout_ms: 5000)
   if c is IoError:
-    _ <= log.out(c.message)
+    log(c.message)
     return
   wrote <= s.write(\"hi\".bytes())
   if wrote is IoError:
-    _ <= log.out(wrote.message)
+    log(wrote.message)
     return
   got <= c.read(max: 2, timeout_ms: 5000)
-  if got is Bytes: _ <= log.out(got.length())
+  if got is Bytes: log(got.length())
   other = port.number.add(1, wrap)
   if other >= 0 and other <= 65535:
     refused <= dial[net.only(\"127.0.0.1\", port)](Port(other))
-    if refused is IoError: _ <= log.out(if refused is SandboxError: \"sandbox\" else: refused.message)
+    if refused is IoError: log(if refused is SandboxError: \"sandbox\" else: refused.message)
   plain <= net.connect(\"127.0.0.1\", port)
-  if plain is Stream: _ <= log.out(\"connected\")
+  if plain is Stream: log(\"connected\")
 ";
     let dir = workspace("sockets", &[("main.lsc", main)]);
     runs_on_both(&dir, "main.lsc", "2\nsandbox\nconnected\n");
@@ -225,44 +225,44 @@ fn listen_on_port_zero_gives_a_free_port_that_l_port_names_on_both_targets() {
 fn main[listen, net, log]():
   l <= listen.tcp(Port(0))
   if l is IoError:
-    _ <= log.out(l.message)
+    log(l.message)
     return
   port = l.port()
-  _ <= log.out(port.number > 0)
+  log(port.number > 0)
   other <= open(Port(0))
   if other is IoError:
-    _ <= log.out(other.message)
+    log(other.message)
     return
-  _ <= log.out(other.port().number > 0 and other.port() != port)
+  log(other.port().number > 0 and other.port() != port)
   now other.close()
-  _ <= log.out(other.port().number)
+  log(other.port().number)
   s <= net.connect(\"127.0.0.1\", port, timeout_ms: 5000)
   if s is IoError:
-    _ <= log.out(s.message)
+    log(s.message)
     return
   c <= l.accept(timeout_ms: 5000)
   if c is IoError:
-    _ <= log.out(c.message)
+    log(c.message)
     return
   wrote <= s.write(\"a\".bytes())
   if wrote is IoError:
-    _ <= log.out(wrote.message)
+    log(wrote.message)
     return
   got <= c.read(max: 1, timeout_ms: 5000)
-  if got is Bytes: _ <= log.out(got.textLossy())
+  if got is Bytes: log(got.textLossy())
   back <= c.write(\"b\".bytes())
   if back is IoError:
-    _ <= log.out(back.message)
+    log(back.message)
     return
   answer <= s.read(max: 1, timeout_ms: 5000)
-  if answer is Bytes: _ <= log.out(answer.textLossy())
+  if answer is Bytes: log(answer.textLossy())
   u <= listen.unix(\"s.sock\")
   if u is IoError:
-    _ <= log.out(u.message)
+    log(u.message)
     return
-  _ <= log.out(u.port().number)
+  log(u.port().number)
   now u.close()
-  _ <= log.out(u.port().number)
+  log(u.port().number)
 ";
     let dir = workspace("port_zero", &[("main.lsc", main)]);
     runs_on_both(&dir, "main.lsc", "true\ntrue\n0\na\nb\n0\n0\n");

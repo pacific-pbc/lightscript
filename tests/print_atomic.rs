@@ -232,7 +232,7 @@ fn report[log, task](ch: Channel<int>):
   while v <:= ch.receive():
     let i = 0
     while i < 1000:
-      _ <= log.err(f'alive ${i}')
+      log.error(f'alive ${i}')
       now i = i + 1
 
 fn main[log, task]():
@@ -415,9 +415,9 @@ fn print_and_stream_writes_to_the_same_file_never_interleave() {
 fn mix_source_reporting_failures() -> String {
     let source = MIX_SOURCE.replace("fn streamer[stdio](", "fn streamer[stdio, log](").replace(
         "    if written is IoError: return -1\n",
-        "    if written is IoError:\n      _ <= log.err(f'stream write failed: ${t} ${i}')\n      return -1\n",
+        "    if written is IoError:\n      log.error(f'stream write failed: ${t} ${i}')\n      return -1\n",
     );
-    assert!(source.contains("log.err(f'stream write failed"), "MIX_SOURCE changed; update this edit");
+    assert!(source.contains("log.error(f'stream write failed"), "MIX_SOURCE changed; update this edit");
     source
 }
 
@@ -509,7 +509,7 @@ fn main[stdio, log]():
     now s = s + s
     now n = n + 1
   written <= stdio.output.write(s.bytes())
-  if written is IoError: _ <= log.err("stream write failed")
+  if written is IoError: log.error("stream write failed")
 "#;
 
 // Under load, the mix program on a pipe hung about 1 run in 60
@@ -639,7 +639,7 @@ fn main[net, listen, log, task, clock]() -> null | IoError:
   taken <= client_side(client, signal)
   sent <= w
   pinged <= r
-  _ <= log.out(f'sent ${sent} pinged ${pinged} read ${taken}')
+  log(f'sent ${sent} pinged ${pinged} read ${taken}')
   null
 "#;
 
@@ -699,17 +699,17 @@ fn print_and_stream_writes_to_a_pipe_all_arrive() {
 /// each after it, all on `main`'s task.
 const KIND_SOURCE: &str = r#"
 fn main[log, stdio]():
-  _ <= log.out("out before")
-  _ <= log.err("err before")
+  log("out before")
+  log.error("err before")
   let out = stdio.output
   now out.close()
-  _ <= log.out("out after 1: not shown")
-  _ <= log.out("out after 2: not shown")
-  _ <= log.err("err between")
+  log("out after 1: not shown")
+  log("out after 2: not shown")
+  log.error("err between")
   let err = stdio.error
   now err.close()
-  _ <= log.err("err after 1: not shown")
-  _ <= log.err("err after 2: not shown")
+  log.error("err after 1: not shown")
+  log.error("err after 2: not shown")
 "#;
 
 /// The same with four tasks printing to both descriptors on the worker
@@ -740,27 +740,27 @@ service Gate:
 fn chatter[log, task](t: int, gate: Gate, started: Channel<int>) -> int:
   let i = 0
   while i < 200:
-    _ <= log.out(f'out ${t} ${i}')
-    _ <= log.err(f'err ${t} ${i}')
+    log(f'out ${t} ${i}')
+    log.error(f'err ${t} ${i}')
     now i = i + 1
   _ <= started.send(t)
   let done = false
   while not done:
-    _ <= log.out(f'out ${t} ${i}')
-    _ <= log.err(f'err ${t} ${i}')
+    log(f'out ${t} ${i}')
+    log.error(f'err ${t} ${i}')
     now i = i.add(1, saturate)
     s <= gate.isShut()
     now done = s
   let late = 0
   while late < 200:
-    _ <= log.out(f'out ${t} late ${late}')
-    _ <= log.err(f'err ${t} late ${late}')
+    log(f'out ${t} late ${late}')
+    log.error(f'err ${t} late ${late}')
     now late = late + 1
   t
 
 fn main[task, log, stdio]():
-  _ <= log.out("out warm")
-  _ <= log.err("err warm")
+  log("out warm")
+  log.error("err warm")
   gate = Gate()
   started = Channel<int>(capacity: 4)
   handles = [task chatter(0, gate, started), task chatter(1, gate, started), task chatter(2, gate, started), task chatter(3, gate, started)]

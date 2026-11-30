@@ -11,7 +11,7 @@ pr: 1468
    as the JSON that `json.encode` writes of it: a number, a String, a
    bool, `null`, `[]` or `{}`, a constant's value too. The field was
    already left out of `required`. A default that is a struct's
-   literal, as `Tls()`, has no `default` yet ☑️, and a field that holds
+   literal, as `Tls()`, has no `default` yet, and a field that holds
    a `Secret` never has one.
 2. What they see. A property such as
    `"wait_ms":{"type":"integer","minimum":-9223372036854775808,"maximum":9223372036854775807,"default":100}`.

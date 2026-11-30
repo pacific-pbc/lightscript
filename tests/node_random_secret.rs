@@ -160,7 +160,7 @@ fn a_library_compares_secrets_on_node() {
     std::fs::write(
         &src,
         "pub fn same(a: str, b: str) -> bool:\n  a.bytes().equalSecret(b.bytes())\n\n\
-         fn main[random, log]() -> null | IoError:\n  t <= random.token(bytes: 32)!\n  _ <= log.out(t)\n  h <= random.hex(bytes: 16)!\n  _ <= log.out(h)\n  b <= random.bytes(4)!\n  _ <= log.out(b.length())\n  null\n",
+         fn main[random, log]() -> null | IoError:\n  t <= random.token(bytes: 32)!\n  log(t)\n  h <= random.hex(bytes: 16)!\n  log(h)\n  b <= random.bytes(4)!\n  log(b.length())\n  null\n",
     )
     .unwrap();
     let js = dir.join("lib.mjs");

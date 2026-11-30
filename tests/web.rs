@@ -136,7 +136,7 @@ struct Other:
 fn main[log, clock, net]():
   c = web.Client(host: \"127.0.0.1\", port: 8490, token: \"\")
   got <= web.call<AckAsk>(c, Other(name: \"x\"), timeout_ms: 1000)
-  if got is Acked: _ <= log.out(got.acked)
+  if got is Acked: log(got.acked)
 ";
 
 /// A route's request type is checked at every call: `web.call<AckAsk>`
@@ -184,8 +184,8 @@ fn shown(r: web.Reply) -> str:
   r.status.text()
 
 fn main[log]():
-  _ <= log.out(shown(web.replyTo<NewNote>(Note(id: \"x\"), status: 201)))
-  _ <= log.out(shown(web.replyTo<DeckList>([Card(n: 1)])))
+  log(shown(web.replyTo<NewNote>(Note(id: \"x\"), status: 201)))
+  log(shown(web.replyTo<DeckList>([Card(n: 1)])))
 ";
 
 /// `REPLY_ONLY` with the typed client reading both routes' replies too,
@@ -213,10 +213,10 @@ fn shown(r: web.Reply) -> str:
   r.status.text()
 
 fn main[log]():
-  _ <= log.out(shown(web.replyTo<NewNote>(Note(id: \"x\"))))
+  log(shown(web.replyTo<NewNote>(Note(id: \"x\"))))
   read = web.reply<NewNote>(web.Answer(status: 200, headers: [], body: \"{\\\"id\\\":\\\"y\\\"}\"))
-  if read is Note: _ <= log.out(read.id)
-  _ <= log.out(shown(web.replyTo<DeckList>([Card(n: 1)])))
+  if read is Note: log(read.id)
+  log(shown(web.replyTo<DeckList>([Card(n: 1)])))
   _ = web.reply<DeckList>(web.Answer(status: 200, headers: [], body: \"[]\"))
 ";
 

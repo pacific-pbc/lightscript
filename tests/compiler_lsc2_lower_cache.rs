@@ -380,8 +380,8 @@ fn twin_program(directory: &Path) {
     edit(
         directory,
         "main.lsc",
-        "  _ <= log.out(util.twice(3))\n",
-        "  _ <= log.out(util.twice(3))\n  _ <= log.out(util.mark())\n  _ <= log.out(shapes.areaOf(shapes.Sq(side: 2)))\n",
+        "  log(util.twice(3))\n",
+        "  log(util.twice(3))\n  log(util.mark())\n  log(shapes.areaOf(shapes.Sq(side: 2)))\n",
     );
 }
 
@@ -420,17 +420,17 @@ const MAIN: &str = "import shapes
 import util
 
 fn main[log]():
-  _ <= log.out(util.greeting())
+  log(util.greeting())
   p = shapes.Point(x: 1)
-  _ <= log.out(shapes.describe(p))
-  _ <= log.out(util.twice(3))
-  _ <= log.out(util.firstOf([\"a\", \"b\"]) ?: \"\")
+  log(shapes.describe(p))
+  log(util.twice(3))
+  log(util.firstOf([\"a\", \"b\"]) ?: \"\")
   base = 10
   addBase = x => x.add(base, saturate)
-  _ <= log.out(addBase(1))
-  _ <= log.out(p.sum())
+  log(addBase(1))
+  log(p.sum())
   applied = shapes.applied(3): n => n.add(1, saturate)
-  _ <= log.out(applied)
+  log(applied)
 ";
 
 const UTIL: &str = "pub fn greeting() -> str:
@@ -679,12 +679,7 @@ fn two_programs_in_one_cache_keep_their_own_type_names() {
     )
     .unwrap();
     edit(&two, "main.lsc", "import util\n", "import util\nimport other\n");
-    edit(
-        &two,
-        "main.lsc",
-        "  _ <= log.out(util.twice(3))\n",
-        "  _ <= log.out(util.twice(3))\n  _ <= log.out(other.onlyTwo())\n",
-    );
+    edit(&two, "main.lsc", "  log(util.twice(3))\n", "  log(util.twice(3))\n  log(other.onlyTwo())\n");
     let cache = one.join("cache");
     outcome_in(&one, &cache, &args, &[]);
     outcome_in(&two, &cache, &args, &[]);
@@ -828,12 +823,7 @@ fn a_reached_only_edit_to_what_the_cut_drops_keeps_the_other_modules() {
         assert_eq!(printed, fresh_printed);
         // Called, `spared` joins the reached set: the root's nodes and
         // util's functions moved, shapes' key did not.
-        edit(
-            &directory,
-            "main.lsc",
-            "  _ <= log.out(p.sum())\n",
-            "  _ <= log.out(p.sum())\n  _ <= log.out(util.spared())\n",
-        );
+        edit(&directory, "main.lsc", "  log(p.sum())\n", "  log(p.sum())\n  log(util.spared())\n");
         let (bytes, printed, reached) = outcome(&directory, &args, &[]);
         assert_eq!(
             modules_said(&reached),
@@ -894,11 +884,11 @@ pub fn relay[fs.read?](path: str) -> str:
 const OPT_MAIN: &str = "import opt
 
 fn main[log, env, fs.read]():
-  _ <= log.out(opt.probe())
+  log(opt.probe())
   seen <= opt.relay(\"/lsc-optional-no-such-file\")
-  _ <= log.out(seen)
+  log(seen)
   none <= opt.relay[](\"/lsc-optional-no-such-file\")
-  _ <= log.out(none)
+  log(none)
 ";
 
 /// An edit to a callee's optional list, adding one and then reordering
@@ -933,7 +923,7 @@ fn an_edit_to_an_optional_list_misses_each_caller() {
         same("a capability added");
         edit(&directory, "opt/opt.lsc", "probe[log?, env?]", "probe[env?, log?]");
         same("the list reordered");
-        edit(&directory, "main.lsc", "_ <= log.out(none)", "_ <= log.out(none + \"!\")");
+        edit(&directory, "main.lsc", "log(none)", "log(none + \"!\")");
         let (_, _, body) = outcome(&directory, &args, &[]);
         assert_eq!(modules_said(&body), ["miss (root)", "hit opt"], "{target}: {}", text(&body.stderr));
         same("an edit to the root's body");
@@ -1339,9 +1329,9 @@ const SITE_MAIN: &str = "import early
 import fill
 
 fn main[log]():
-  _ <= log.out(\"started\")
-  _ <= log.out(early.count(3))
-  _ <= log.out(fill.fill())
+  log(\"started\")
+  log(early.count(3))
+  log(fill.fill())
 ";
 
 /// Line 3 allocates `xs`'s copy. The test's edit makes line 4 allocate
@@ -1564,8 +1554,8 @@ fn a_statement_in_an_earlier_module_keeps_the_later_one_in_each_cache() {
     // The root spreads a call, which `expandSpreads` gives a helper whose
     // expression ids follow the root's own.
     let main = "import early\nimport late\n\nfn main[log, task]():\n  w = early.Point(...early.Point(x: 3), x: 4)\n  \
-                _ <= log.out(early.run())\n  _ <= log.out(late.later())\n  _ <= log.out(w.y.text())\n  \
-                h <= early.halved(3)\n  _ <= log.out(h.text())\n";
+                log(early.run())\n  log(late.later())\n  log(w.y.text())\n  \
+                h <= early.halved(3)\n  log(h.text())\n";
     let args = ["build", "--target", "x86_64-linux", "main.lsc", "-o", "out"];
     for (name, old, new) in STATEMENT_EDITS {
         let directory = scratch(&format!("statement-{}", name.replace(' ', "-")));
@@ -1614,12 +1604,7 @@ const UTIL_LABEL: &str = "pub fn label(n: int in 0..1000) -> str:\n  f'n=${n}'\n
 fn labelled_program(directory: &Path) {
     program(directory);
     std::fs::write(directory.join("util/zlabel.lsc"), UTIL_LABEL).unwrap();
-    edit(
-        directory,
-        "main.lsc",
-        "  _ <= log.out(util.twice(3))\n",
-        "  _ <= log.out(util.twice(3))\n  _ <= log.out(util.label(5))\n",
-    );
+    edit(directory, "main.lsc", "  log(util.twice(3))\n", "  log(util.twice(3))\n  log(util.label(5))\n");
 }
 
 /// The build after an edit, built again without the cache and under
@@ -1695,7 +1680,7 @@ fn accessors_root(above: usize) -> String {
     }
     let fields: Vec<String> = (0..ACCESSOR_FIELDS).map(|k| format!("f{k}: {k}")).collect();
     out.push_str(&format!(
-        "fn main[log]():\n  ps = [acc.P({})]\n  _ <= log.out(acc.sums(ps).text())\n",
+        "fn main[log]():\n  ps = [acc.P({})]\n  log(acc.sums(ps).text())\n",
         fields.join(", ")
     ));
     out
@@ -1749,7 +1734,7 @@ fn verify_looks_at_each_accessor_of_a_one_file_program() {
     let directory = scratch("one-file-accessors");
     let fields: Vec<String> = (0..ACCESSOR_FIELDS).map(|k| format!("f{k}: {k}")).collect();
     let file = format!(
-        "{}\nfn main[log]():\n  ps = [P({})]\n  _ <= log.out(sums(ps).text())\n",
+        "{}\nfn main[log]():\n  ps = [P({})]\n  log(sums(ps).text())\n",
         accessors_module().replace("pub ", ""),
         fields.join(", ")
     );
@@ -1918,8 +1903,8 @@ const CLOSURES_MAIN: &str = "import early
 import late
 
 fn main[log]():
-  _ <= log.out(early.spare())
-  _ <= log.out(late.later())
+  log(early.spare())
+  log(late.later())
 ";
 
 /// The edits: each a statement above a closure in its own function in the
@@ -2030,7 +2015,7 @@ fn a_function_added_in_an_earlier_module_keeps_the_later_ones_lowering() {
     std::fs::write(directory.join("late/late.lsc"), RELOCATED_LATE).unwrap();
     std::fs::write(
         directory.join("main.lsc"),
-        "import early\nimport late\n\nfn main[log]():\n  said <= late.run()\n  _ <= log.out(said)\n",
+        "import early\nimport late\n\nfn main[log]():\n  said <= late.run()\n  log(said)\n",
     )
     .unwrap();
     let args = ["build", "--target", "x86_64-linux", "main.lsc", "-o", "out"];
@@ -2082,11 +2067,11 @@ const GEN_MAIN: &str = "import gen
 import user
 
 fn main[log]():
-  _ <= log.out(gen.label())
-  _ <= log.out(gen.firstOf(user.names()) ?: \"none\")
-  _ <= log.out(gen.countOf(user.names()))
-  _ <= log.out(user.ints().get(0) ?: 0)
-  _ <= log.out(user.total())
+  log(gen.label())
+  log(gen.firstOf(user.names()) ?: \"none\")
+  log(gen.countOf(user.names()))
+  log(user.ints().get(0) ?: 0)
+  log(user.total())
 ";
 
 /// The instances' nodes are in a section of their own, which the lowering
@@ -2138,8 +2123,8 @@ fn an_edit_to_a_generic_keeps_the_other_modules_lowering() {
     edit(
         &directory,
         "main.lsc",
-        "  _ <= log.out(user.total())\n",
-        "  _ <= log.out(user.total())\n  _ <= log.out(gen.firstOf(user.ints()) ?: 0)\n",
+        "  log(user.total())\n",
+        "  log(user.total())\n  log(gen.firstOf(user.ints()) ?: 0)\n",
     );
     let added = same("a new instance", &[]);
     assert_eq!(modules_said(&added), ["miss (root)", "hit gen", "hit user"], "{}", text(&added.stderr));
@@ -2207,7 +2192,7 @@ fn a_type_interned_in_an_earlier_module_keeps_the_later_ones_lowering() {
     std::fs::write(directory.join("late/late.lsc"), TYPES_LATE).unwrap();
     std::fs::write(
         directory.join("main.lsc"),
-        "import early\nimport late\n\nfn main[log]():\n  said = late.run()\n  _ <= log.out(said)\n",
+        "import early\nimport late\n\nfn main[log]():\n  said = late.run()\n  log(said)\n",
     )
     .unwrap();
     let args = ["build", "--target", "x86_64-linux", "main.lsc", "-o", "out"];
@@ -2298,7 +2283,7 @@ fn a_struct_field_retyped_misses_only_the_modules_that_reach_it() {
     std::fs::write(directory.join("other/other.lsc"), "pub fn five() -> int:\n  5\n").unwrap();
     std::fs::write(
         directory.join("main.lsc"),
-        "import reader\nimport other\n\nfn main[log]():\n  _ <= log.out(reader.weightOf().add(other.five(), saturate))\n",
+        "import reader\nimport other\n\nfn main[log]():\n  log(reader.weightOf().add(other.five(), saturate))\n",
     )
     .unwrap();
     let args = ["build", "--target", "x86_64-linux", "main.lsc", "-o", "out"];
@@ -2401,13 +2386,12 @@ fn many_user() -> String {
 }
 
 fn many_main() -> String {
-    let mut out = String::from(
-        "import first\nimport gen\nimport user\n\nfn main[log]():\n  _ <= log.out(user.firsts())\n",
-    );
+    let mut out =
+        String::from("import first\nimport gen\nimport user\n\nfn main[log]():\n  log(user.firsts())\n");
     for value in ["1", "\"a\"", "true", "1.5"] {
-        out += &format!("  _ <= log.out(gen.countAll([{value}]))\n");
+        out += &format!("  log(gen.countAll([{value}]))\n");
     }
-    out + "  _ <= log.out(first.g0([0]))\n"
+    out + "  log(first.g0([0]))\n"
 }
 
 /// Kept instances whose node ids move: an edit that grows the first generic's body (in a
@@ -2478,7 +2462,7 @@ fn slot_grown_tree(name: &str) -> PathBuf {
     .unwrap();
     std::fs::write(
         directory.join("main.lsc"),
-        "import grow\nimport later\n\nfn main[log]():\n  _ <= log.out(grow.small())\n  _ <= log.out(later.doubled([1, 2]).length())\n  label <= later.label()\n  _ <= log.out(label)\n",
+        "import grow\nimport later\n\nfn main[log]():\n  log(grow.small())\n  log(later.doubled([1, 2]).length())\n  label <= later.label()\n  log(label)\n",
     )
     .unwrap();
     directory
@@ -2577,7 +2561,7 @@ pub fn pointB() -> int:
 const FK_MAIN: &str = "import m
 
 fn main[log]():
-  _ <= log.out(f'${m.useB()} ${m.textB()} ${m.pointB()}')
+  log(f'${m.useB()} ${m.textB()} ${m.pointB()}')
 ";
 
 fn file_keyed_program(directory: &Path) {
@@ -2696,7 +2680,7 @@ const FK_REWRITE_MAIN: &str = "import m
 
 fn main[log, proc, env]():
   r <= m.runB(\"po\")
-  _ <= log.out(f'${r}')
+  log(f'${r}')
 ";
 
 /// A call that the link rewrites (`proc.output(..., env: x?.textLossy() ?:
@@ -3024,9 +3008,9 @@ import user
 import plain
 
 fn main[log]():
-  _ <= log.out(\"zero\")
-  _ <= log.out(f'${early.early()} ${user.useScale()} ${user.useBox()} ${user.useApplied()}')
-  _ <= log.out(f'${user.useText()} ${plain.plain()}')
+  log(\"zero\")
+  log(f'${early.early()} ${user.useScale()} ${user.useBox()} ${user.useApplied()}')
+  log(f'${user.useText()} ${plain.plain()}')
 ";
 
 /// Four modules and the root: `user` reaches `lib`'s callee, struct
@@ -3087,10 +3071,9 @@ fn the_key_memo_keys_a_program_with_typed_routes() {
             std::fs::create_dir_all(directory.join(name)).unwrap();
             std::fs::write(directory.join(format!("{name}/{name}.lsc")), body).unwrap();
         }
-        let main = MEMO_MAIN.replace("import plain\n", "import plain\nimport routes\n").replace(
-            "  _ <= log.out(\"zero\")\n",
-            "  _ <= log.out(\"zero\")\n  _ <= log.out(routes.routes().text())\n",
-        );
+        let main = MEMO_MAIN
+            .replace("import plain\n", "import plain\nimport routes\n")
+            .replace("  log(\"zero\")\n", "  log(\"zero\")\n  log(routes.routes().text())\n");
         std::fs::write(directory.join("main.lsc"), main).unwrap();
         let vars = [("LSC_LOWER_KEY_MEMO", mode), ("LSC_CHECK_RELOCATE", "on")];
         let same_as_fresh = |when: &str, kept: &[u8], printed: &str| {
@@ -3102,9 +3085,9 @@ fn the_key_memo_keys_a_program_with_typed_routes() {
         assert!(cold.status.success(), "{mode}: {}", text(&cold.stderr));
         // The first warm build keeps each kept module's memo; the second
         // takes them.
-        edit(&directory, "main.lsc", "log.out(\"zero\")", "log.out(\"one\")");
+        edit(&directory, "main.lsc", "log(\"zero\")", "log(\"one\")");
         outcome(&directory, &args, &vars);
-        edit(&directory, "main.lsc", "log.out(\"one\")", "log.out(\"two\")");
+        edit(&directory, "main.lsc", "log(\"one\")", "log(\"two\")");
         let (kept, printed, warm) = outcome(&directory, &args, &vars);
         let err = text(&warm.stderr);
         let (said_mode, hits) = memo_said(&warm).unwrap_or_else(|| panic!("{mode}: no memo line: {err}"));
@@ -3125,7 +3108,7 @@ fn the_key_memo_keys_a_program_with_typed_routes() {
         );
         same_as_fresh("a neutral edit", &kept, &printed);
         // A route's path changes, after a build that kept every memo.
-        edit(&directory, "main.lsc", "log.out(\"two\")", "log.out(\"three\")");
+        edit(&directory, "main.lsc", "log(\"two\")", "log(\"three\")");
         outcome(&directory, &args, &vars);
         edit(&directory, "rdefs/rdefs.lsc", "\"/v1/notes\"", "\"/v1/notes/new\"");
         let (kept, printed, changed) = outcome(&directory, &args, &vars);
@@ -3610,8 +3593,8 @@ pub fn run() -> str:
 const FRAME_MAIN: &str = "import user
 
 fn main[log]():
-  _ <= log.out(\"one\")
-  _ <= log.out(user.run())
+  log(\"one\")
+  log(user.run())
 ";
 
 /// Two programs whose closures' frames hold a type of one name, `Frame`,
@@ -3850,8 +3833,8 @@ import c
 fn main[log]():
   s = a.Sq(side: 3) as a.Shape
   measured <= b.measure(s)
-  _ <= log.out(measured)
-  _ <= log.out(c.label())
+  log(measured)
+  log(c.label())
 ";
 
 const WAITS_A: &str = "pub interface Shape:
@@ -3905,8 +3888,8 @@ import c
 
 fn main[log]():
   summed <= b.sum(a.evens())
-  _ <= log.out(summed)
-  _ <= log.out(c.label())
+  log(summed)
+  log(c.label())
 ";
 
 const GENERATORS_A: &str = "pub fn evens() -> Seq<int>:
@@ -4232,7 +4215,7 @@ fn waits_program_shifted(directory: &Path) {
     waits_program(directory);
     let main = WAITS_MAIN
         .replace("import a\n", "import aaa\nimport a\n")
-        .replace("fn main[log]():\n", "fn main[log]():\n  _ <= log.out(aaa.extra())\n");
+        .replace("fn main[log]():\n", "fn main[log]():\n  log(aaa.extra())\n");
     std::fs::write(directory.join("main.lsc"), main).unwrap();
     std::fs::create_dir_all(directory.join("aaa")).unwrap();
     let extra = "pub fn extra() -> str:\n  let out = \"extra\"\n  for x in [1, 2, 3]:\n    now out = out + x.text()\n  out\n";
@@ -4289,9 +4272,9 @@ import d
 
 fn main[log]():
   s = a.Sq(side: 3) as a.Shape
-  _ <= log.out(b.measure(s))
-  _ <= log.out(c.label())
-  _ <= log.out(d.held(s))
+  log(b.measure(s))
+  log(c.label())
+  log(d.held(s))
 ";
 
 const METHODS_A: &str = "pub interface Shape:
@@ -4474,7 +4457,7 @@ fn methods_program_shifted(directory: &Path) {
     methods_program(directory);
     let main = METHODS_MAIN
         .replace("import a\n", "import aaa\nimport a\n")
-        .replace("fn main[log]():\n", "fn main[log]():\n  _ <= log.out(aaa.extra())\n");
+        .replace("fn main[log]():\n", "fn main[log]():\n  log(aaa.extra())\n");
     std::fs::write(directory.join("main.lsc"), main).unwrap();
     std::fs::create_dir_all(directory.join("aaa")).unwrap();
     let extra = "pub struct Extra:\n  n: int\n\npub fn extra() -> str:\n  xs = [Extra(n: 1), Extra(n: 2)]\n  let out = \"extra\"\n  for x in xs:\n    now out = out + x.n.text()\n  out\n";

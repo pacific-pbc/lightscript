@@ -121,7 +121,7 @@ the runtime.
       A local bound or assigned such an address carries the mark for the
       rest of the function. Passing the address to a call is allowed: the
       call returns before the slot dies. What the checker trusts, and does
-      not check (from the project lead's review):
+      not check (from the maintainers' review):
       1. a callee neither keeps an `Addr` it is given, in a global or
          through a pointer, nor returns it, since a call's result carries
          no mark;
@@ -144,7 +144,7 @@ the runtime.
       that prints 100,000 strings and 100,000 ints to a file runs 112.28 M
       instructions with runtime.ll's print, 401.18 M with print's uses
       each an `rt.frame`, and 112.28 M with `rt.scratch`
-      (from the project lead's review). Nothing checks that a read stays inside
+      (from the maintainers' review). Nothing checks that a read stays inside
       what was written. Programs may not use it, and the checker holds its
       address as it holds `rt.frame`'s (the same misuse tests). The stack
       bound counts it as it counts `rt.frame`: it is the same `alloca`.
@@ -515,7 +515,7 @@ its generated `runtime-tasks-macos.ll`, `runtime-tasks-linux.ll` and
       each checked entry reads it afresh, so a task moved at the tick's
       hand-off reads its new thread's.
    4. No unit form makes that read in place, so `lsc_stack_fits` stays
-      hand-written IR (☑️, Nov 5): `rt.threadLocal` is the accessor's
+      hand-written IR (Nov 5): `rt.threadLocal` is the accessor's
       call by design (section 8), and an `asm` block's result is a named
       register, so the TPIDRRO_EL0 or TPIDR_EL1 read would first move the
       checked entry's first argument out of x0. A unit form for a read in
@@ -1123,8 +1123,8 @@ runtime files, as section 2's are.
    more instructions). Mach-O ignores the model. Each use calls the
    accessor. LLVM 18 declares that intrinsic `memory(none) speculatable`,
    so a use of it in place can be merged with an earlier one or hoisted
-   out of a loop, across a call that parks the task (from the project
-   lead's review). Since the work-sharing change (`shareWaiting`), a started
+   out of a loop, across a call that parks the task (from the
+   maintainers' review). Since the work-sharing change (`shareWaiting`), a started
    task can resume on another worker, so the fresh address is needed. The accessor is `noinline
    optnone`, so LLVM infers nothing about it and makes the call at each
    use, after any call before it. A test checks this at -O2 on x86_64 and
@@ -1156,7 +1156,7 @@ runtime files, as section 2's are.
    load and store that names no alignment `align 1`, so a `uint64` at an
    odd address is defined. A lowering test pins this for the volatile
    forms.
-   1. **`rt.copyBlock(to, from)`** (Oct 11, the project lead):
+   1. **`rt.copyBlock(to, from)`** (Oct 11, the maintainers):
       32 bytes, all read before any is written, volatile, at `align 1`,
       in runtime units only. It lowers to one `load volatile <4 x i64>`
       and its `store`, as `runtime-copy.ll`'s wide loop did, so the copy
@@ -1193,7 +1193,7 @@ runtime files, as section 2's are.
     take and return it. Compiled programs call these functions with
     `%lsc.seq` by value, so going through memory would change the ABI
     between code generation and the runtime, and the IR would stop
-    matching main's. The project lead's conditions (Oct 11):
+    matching main's. The maintainers' conditions (Oct 11):
     1. `Span` is a type only where `Addr` is, in a runtime unit, and
        `tests/errors` has a program that names it;
     2. an exported function's `Span` parameter or result is exactly
@@ -1208,7 +1208,7 @@ runtime files, as section 2's are.
     with a C name does not. A literal names each field once. A unit uses
     the runtime text's `%lsc.seq` (`runtime.rs`'s `PRELUDE`) and defines no
     type of its own.
-    1. **Tuple results** (Oct 11, the project lead): a dotted
+    1. **Tuple results** (Oct 11, the maintainers): a dotted
        export may return a tuple that lowers to one of five literal
        structs, `{ i1, i8 }`, `{ i1, i32 }`, `{ i1, i64 }`,
        `{ i1, i64, i64 }` and `{ i1, %lsc.seq }`. These are the results

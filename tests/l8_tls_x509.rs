@@ -744,13 +744,13 @@ const AS_SHIPPED_MAIN: &str = r#"fn main[fs.read, log]() -> null | IoError:
     elif kind == "end":
       got = verifyServerChain(chain, host, roots, now_ms)
       if got is TlsError:
-        _ <= log.out("limbo " + id + " fail " + got.alert.text() + " " + got.message)
+        log("limbo " + id + " fail " + got.alert.text() + " " + got.message)
       else:
         key = checkServerKey(got.spki)
         if key is TlsError:
-          _ <= log.out("limbo " + id + " fail " + key.alert.text() + " " + key.message)
+          log("limbo " + id + " fail " + key.alert.text() + " " + key.message)
         else:
-          _ <= log.out("limbo " + id + " ok")
+          log("limbo " + id + " ok")
   null
 "#;
 

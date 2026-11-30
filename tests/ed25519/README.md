@@ -5,8 +5,8 @@
 line for line, and both must give each vector's expected verdict
 (docs/ed25519.md, "Tests"). `reference.rs` is a third, slow Ed25519 written
 from RFC 8032 for the tests' own cases. Each file was fetched with `curl`
-on Oct 9 2026, except Wycheproof's (Nov 5 2026) and foundry's, which is a
-git blob.
+on Oct 9 2026, except Wycheproof's (Nov 5 2026) and
+`foundry-sig-vectors.json`, which comes from a private implementation.
 
 1. `rfc8032-section-7.1.txt`: lines 1295 to 1499 of
    https://www.rfc-editor.org/rfc/rfc8032.txt (sha256
@@ -36,13 +36,10 @@ git blob.
 3. `speccheck-cases.json`: `cases.json` of novifinancial/ed25519-speccheck
    at commit `65519336fda78a3d016e947df6d82848aca0c9da` (12 cases). Apache
    2.0: `speccheck-LICENSE`, the repository's `LICENSE` at that commit.
-4. `foundry-sig-vectors.json`: a private foundry repository's
-   `crates/foundryos-id-ot/tests/fixtures/sig-vectors.json`, git blob
-   `e7f12d3cc730612c0dfa95f64f568ec592eb1eb4`, as of foundry main
-   `ba2e1b4212691931561651272cc8ddda4ada1ae3` (Oct 9 2026; last changed in
-   `85ce00c7a35001dc199f2f909eb82e2df7323bfa`): 7 positive and 14 negative
-   cases. Its blob is the one foundry commit `0657ea7` pinned. Its seeds
-   are TEST-ONLY.
+4. `foundry-sig-vectors.json`: the signature vectors of a private
+   implementation of lsc/ot's host signer (Oct 9 2026), with its
+   descriptions reworded: 7 positive and 14 negative cases. Its seeds are
+   TEST-ONLY.
 
 sha256 of each file. `tests/ed25519.rs` checks these:
 
@@ -53,4 +50,4 @@ sha256 of each file. `tests/ed25519.rs` checks these:
 | `wycheproof-LICENSE` | `58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd` |
 | `speccheck-cases.json` | `08e47a36d9aead288664930505584f353fff113ab854f2800db1e4f5b3540450` |
 | `speccheck-LICENSE` | `c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4` |
-| `foundry-sig-vectors.json` | `eefa2fca56d900ff57f19d8e1fe0a6c426122baeb58016eb07b4ded3330e2f3b` |
+| `foundry-sig-vectors.json` | `0dc5a377ff758f53e363a6af9ae0030b73cd0a7f49db055bea18b53fefbfc138` |

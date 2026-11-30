@@ -237,7 +237,7 @@ fn ot_with_its_dependencies_builds_a_program() {
     assert!(ran.status.success(), "{}", shown("ot json sha256", &ran));
     check_export("ot json sha256", &work.join("named"), &["ot", "json", "sha256"]);
 
-    let program = "fn main[log]():\n  _ <= log.out(ot.genesisPrefix())\n";
+    let program = "fn main[log]():\n  log(ot.genesisPrefix())\n";
     std::fs::create_dir_all(work.join("vendored")).unwrap();
     std::fs::create_dir_all(work.join("carried")).unwrap();
     std::fs::write(work.join("vendored/main.lsc"), format!("import ot\n\n{program}")).unwrap();

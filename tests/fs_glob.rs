@@ -97,7 +97,7 @@ fn main[fs.read, args, log]() -> null | IoError:
       now found = globUnder[fs.read.under(root)](root, pattern, false).await
     else:
       now found = globUnder[fs.read.under(root)](root, pattern, true).await
-    _ <= log.out(mode + " " + pattern + ": " + shown(found))
+    log(mode + " " + pattern + ": " + shown(found))
   null
 "#,
     kind_of!()
@@ -572,15 +572,15 @@ fn stars_escaped_or_in_a_set_are_no_double_star() {
 const COUNTER: &str = r#"
 fn main[fs.read, log, args]() -> null | IoError:
   dir = args.list().get(0) ?: return null
-  _ <= log.out("go")
+  log("go")
   found <= fs.glob(dir, "*")
   if found is IoError:
-    _ <= log.out("error " + found.message)
+    log("error " + found.message)
     return null
   let old = 0
   for name in found:
     if name.startsWith("e"): now old = old.add(1, saturate)
-  _ <= log.out(f'old ${old} fresh ${found.contains("fresh")}')
+  log(f'old ${old} fresh ${found.contains("fresh")}')
   null
 "#;
 

@@ -52,8 +52,7 @@ fn node_available() -> bool {
     found
 }
 
-const SUM: &str =
-    "fn later(t0: int) -> int:\n  t0 + 300_000\n\nfn main[log]():\n  _ <= log.out(f'${later(1)}')\n";
+const SUM: &str = "fn later(t0: int) -> int:\n  t0 + 300_000\n\nfn main[log]():\n  log(f'${later(1)}')\n";
 const PROOF_ERROR: &str = "error: cannot prove that `+` does not overflow `int`";
 const PROD_HELP: &str = "help: this file is a test program: its unproven sums are checked at run time under `lsc check`, `lsc run --dev` and `lsc test`, and a prod build (`lsc build`, `lsc run` without `--dev`) refuses them; run it with `lsc run --dev`";
 const WARNING: &str =
@@ -121,7 +120,7 @@ fn an_imported_module_keeps_its_proof_in_every_mode() {
     let dir = project(
         "imported",
         &[
-            ("test_main.lsc", "import core\n\nfn main[log]():\n  _ <= log.out(f'${core.later(1)}')\n"),
+            ("test_main.lsc", "import core\n\nfn main[log]():\n  log(f'${core.later(1)}')\n"),
             ("core/core.lsc", "pub fn later(t0: int) -> int:\n  t0 + 300_000\n"),
         ],
     );
@@ -141,7 +140,7 @@ fn an_imported_module_keeps_its_proof_in_every_mode() {
     }
 }
 
-const STOP: &str = "fn later(t0: int) -> int:\n  t0 + 300_000\n\nfn main[fs, log]():\n  _ <= fs.writeText(\"marker.txt\", \"x\")\n  _ = fs.removeOnExit(\"marker.txt\")\n  _ <= log.out(f'${later(1)}')\n  _ <= log.out(f'${later(9223372036854775000)}')\n  _ <= log.out(\"not reached\")\n";
+const STOP: &str = "fn later(t0: int) -> int:\n  t0 + 300_000\n\nfn main[fs, log]():\n  _ <= fs.writeText(\"marker.txt\", \"x\")\n  _ = fs.removeOnExit(\"marker.txt\")\n  log(f'${later(1)}')\n  log(f'${later(9223372036854775000)}')\n  log(\"not reached\")\n";
 const STOP_LINE: &str = "lsc: test_stop.lsc:2:6: overflow: `t0 + 300000` is checked at run time because it is in a test program; to prove it instead, write `t0.add(300000, saturate)`";
 
 /// `out` stopped on the overflow: failed (a SIGKILL where `killed` is the
@@ -202,7 +201,7 @@ fn a_test_program_that_imports_a_module_traps_its_own_sums() {
     let files = [
         (
             "test_imp.lsc",
-            "import core\n\nfn later(t0: int) -> int:\n  t0 + 300_000\n\nfn main[log]():\n  _ <= log.out(f'${later(core.one())}')\n",
+            "import core\n\nfn later(t0: int) -> int:\n  t0 + 300_000\n\nfn main[log]():\n  log(f'${later(core.one())}')\n",
         ),
         ("core/core.lsc", "pub fn one() -> int:\n  1\n"),
     ];
@@ -251,8 +250,7 @@ fn a_node_run_without_dev_refuses_a_test_programs_sum() {
 /// test file too.
 #[test]
 fn another_width_keeps_its_error_in_a_test_file() {
-    let source =
-        "fn later(t0: int32) -> int32:\n  t0 + 300_000\n\nfn main[log]():\n  _ <= log.out(f'${later(1)}')\n";
+    let source = "fn later(t0: int32) -> int32:\n  t0 + 300_000\n\nfn main[log]():\n  log(f'${later(1)}')\n";
     let dir = project("width", &[("test_width.lsc", source)]);
     let out = lsc(&dir, &["check", "test_width.lsc"]);
     let err = text(&out.stderr);

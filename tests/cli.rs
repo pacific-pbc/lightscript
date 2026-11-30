@@ -125,7 +125,7 @@ fn an_unreached_function_whose_frame_is_past_the_stack_budget_is_a_warning() {
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-frame-unreached");
     std::fs::create_dir_all(&dir).unwrap();
     let mut source = function_with_a_large_frame("big");
-    source.push_str("fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    source.push_str("fn main[log]():\n  log(\"hi\")\n");
     let script = dir.join("big.lsc");
     std::fs::write(&script, source).unwrap();
     let exe = dir.join("small");
@@ -158,7 +158,7 @@ fn a_reached_function_past_the_stack_budget_stops_the_build_beside_an_unreached_
     std::fs::create_dir_all(&dir).unwrap();
     let mut source = function_with_a_large_frame("unused");
     source.push_str(&function_with_a_large_frame("big"));
-    source.push_str("fn main[log]():\n  _ <= log.out(f'${big(1)}')\n");
+    source.push_str("fn main[log]():\n  log(f'${big(1)}')\n");
     let script = dir.join("both.lsc");
     std::fs::write(&script, source).unwrap();
     let refused = Command::new(lsc_test_compiler::path())
@@ -191,7 +191,7 @@ fn importer(name: &str, head: &str, call: &str) -> std::path::PathBuf {
     let lib = format!("pub fn hello() -> int:\n  7\n\npub {}", function_with_a_large_frame("big"));
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     std::fs::write(dir.join("lib").join("lib.lsc"), lib).unwrap();
-    let main = format!("{head}import lib\n\nfn main[log]():\n  _ <= log.out(f'${{lib.{call}}}')\n");
+    let main = format!("{head}import lib\n\nfn main[log]():\n  log(f'${{lib.{call}}}')\n");
     std::fs::write(dir.join("main.lsc"), main).unwrap();
     dir
 }
@@ -277,7 +277,7 @@ fn a_function_whose_frame_is_past_the_stack_budget_is_a_build_error() {
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-frame-past-stack");
     std::fs::create_dir_all(&dir).unwrap();
     let mut source = function_with_a_large_frame("big");
-    source.push_str("fn main[log]():\n  _ <= log.out(f'${big(1)}')\n");
+    source.push_str("fn main[log]():\n  log(f'${big(1)}')\n");
     let script = dir.join("big.lsc");
     std::fs::write(&script, source).unwrap();
     let refused = Command::new(lsc_test_compiler::path())
@@ -322,7 +322,7 @@ fn a_function_too_wide_for_the_stack_reserve_is_a_build_error() {
     // It calls itself, so it is no leaf and its entry is checked.
     let rest: Vec<String> = (1..54).map(|i| format!("a{i}")).collect();
     let source = format!(
-        "fn wide({}) -> int:\n  if a0 <= 0: return a53\n  wide(a0.sub(1, saturate), {})\n\nfn main[log]():\n  _ <= log.out(f'${{wide({})}}')\n",
+        "fn wide({}) -> int:\n  if a0 <= 0: return a53\n  wide(a0.sub(1, saturate), {})\n\nfn main[log]():\n  log(f'${{wide({})}}')\n",
         params.join(", "),
         rest.join(", "),
         args.join(", ")
@@ -358,7 +358,7 @@ fn a_function_returning_a_string_counts_its_result_address() {
     let rest: Vec<String> = (1..53).map(|i| format!("a{i}")).collect();
     let args: Vec<String> = (0..53).map(|i| i.to_string()).collect();
     let source = format!(
-        "fn wide(\n  {}\n) -> str:\n  if a0 <= 0: return a52.text()\n  wide(a0.sub(1, saturate), {})\n\nfn main[log]():\n  _ <= log.out(wide({}))\n",
+        "fn wide(\n  {}\n) -> str:\n  if a0 <= 0: return a52.text()\n  wide(a0.sub(1, saturate), {})\n\nfn main[log]():\n  log(wide({}))\n",
         params.join("\n  "),
         rest.join(", "),
         args.join(", ")
@@ -395,7 +395,7 @@ fn a_too_wide_error_names_the_parameters_lsc_adds() {
     let rest: Vec<String> = (1..53).map(|i| format!("a{i}")).collect();
     let args: Vec<String> = (0..53).map(|i| i.to_string()).collect();
     let source = format!(
-        "fn wide[fs.read](\n  {}\n) -> int:\n  if a0 <= 0:\n    got <= fs.info(\".\")\n    if got is IoError: return 0\n    return a52\n  r <= wide(a0.sub(1, saturate), {})\n  r\n\nfn main[fs, log]():\n  v <= wide[fs.read.under(\".\")]({})\n  _ <= log.out(f'${{v}}')\n",
+        "fn wide[fs.read](\n  {}\n) -> int:\n  if a0 <= 0:\n    got <= fs.info(\".\")\n    if got is IoError: return 0\n    return a52\n  r <= wide(a0.sub(1, saturate), {})\n  r\n\nfn main[fs, log]():\n  v <= wide[fs.read.under(\".\")]({})\n  log(f'${{v}}')\n",
         params.join("\n  "),
         rest.join(", "),
         args.join(", ")
@@ -505,7 +505,7 @@ fn wide_importer(name: &str, call: &str) -> std::path::PathBuf {
         rest.join(", ")
     );
     std::fs::write(dir.join("lib").join("lib.lsc"), lib).unwrap();
-    let main = format!("import lib\n\nfn main[log]():\n  _ <= log.out(f'${{lib.{call}}}')\n");
+    let main = format!("import lib\n\nfn main[log]():\n  log(f'${{lib.{call}}}')\n");
     std::fs::write(dir.join("main.lsc"), main).unwrap();
     dir
 }
@@ -570,7 +570,7 @@ fn a_reached_too_wide_function_stops_the_build_beside_an_unreached_one() {
             rest.join(", ")
         ));
     }
-    source.push_str(&format!("fn main[log]():\n  _ <= log.out(f'${{wide({})}}')\n", args.join(", ")));
+    source.push_str(&format!("fn main[log]():\n  log(f'${{wide({})}}')\n", args.join(", ")));
     let script = dir.join("both.lsc");
     std::fs::write(&script, source).unwrap();
     let refused = Command::new(lsc_test_compiler::path())

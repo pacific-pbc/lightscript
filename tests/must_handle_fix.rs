@@ -71,13 +71,13 @@ fn send(ch: Channel<int in 0..9>) -> null | ChannelClosed:
 fn main[log]():
   quiet(9)
   r = passes(7)
-  if r is Bad: _ <= log.out(\"bad \" + r.n.text())
+  if r is Bad: log(\"bad \" + r.n.text())
   for n in numbers():
-    _ <= log.out(n)
+    log(n)
   ch = Channel<int in 0..9>(capacity: 3)
   await send(ch)
   if r is Bad: parse(9) else: parse(1)
-  _ <= log.out(\"done\")
+  log(\"done\")
 ";
 
 #[test]

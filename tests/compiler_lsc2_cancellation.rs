@@ -253,7 +253,7 @@ fn sequential_waits(n: usize) -> String {
     for i in 0..n {
         source += &format!("  s{i} <= get(\"/tmp/f{i}\")\n  now acc.push(s{i})\n");
     }
-    source + "  z <= h\n  _ <= log.out(f'${acc.length()}')\n"
+    source + "  z <= h\n  log(f'${acc.length()}')\n"
 }
 
 /// The bytes of lsc2's native build of `source`.

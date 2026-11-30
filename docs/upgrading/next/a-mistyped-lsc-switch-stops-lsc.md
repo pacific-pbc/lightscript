@@ -34,4 +34,4 @@ unset or empty keeps its default.
 
 Not loud: an environment value is no source a compile error can point at;
 lsc refuses it at start instead, before any work, and
-tests/lsc_switches.rs holds that refusal (☑️ the language team).
+tests/lsc_switches.rs holds that refusal (☑️ the maintainers).

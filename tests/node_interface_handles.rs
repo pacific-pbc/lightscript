@@ -37,7 +37,7 @@ fn poison_prelude() -> String {
     source[from..from + len].to_string()
 }
 
-/// Note-lead's repro, plus a `mut self` method, a second interface, and two
+/// An application's repro, plus a `mut self` method, a second interface, and two
 /// waiting exports.
 const LIBRARY: &str = "
 pub interface Greeter:

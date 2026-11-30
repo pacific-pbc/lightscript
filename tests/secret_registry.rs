@@ -758,7 +758,7 @@ fn node_counts_a_registration_that_throws() {
     if !node_available() {
         return;
     }
-    let source = READ_PROGRAM.replace("log.errBytes(\"DUMP\".bytes())", "log.err(\"read\")");
+    let source = READ_PROGRAM.replace("_ <= log.errBytes(\"DUMP\".bytes())", "log.error(\"read\")");
     let tail = "$secretRegisterValue = () => { throw new Error(\"no memory\"); };\nprocess.on(\"exit\", () => $probeDump());\n";
     let js = node_script("node-throw", &source, tail);
     let mut node = Command::new("node");
@@ -1242,7 +1242,7 @@ fn node_available() -> bool {
 fn node_registry(name: &str, tail: &str) -> String {
     let js = node_script(
         name,
-        "fn main[stdio, log]():\n  if stdio.input.isTerminal():\n    s <= stdio.readSecret(\"> \")\n    if s is str: _ <= log.out(\"read\")\n",
+        "fn main[stdio, log]():\n  if stdio.input.isTerminal():\n    s <= stdio.readSecret(\"> \")\n    if s is str: log(\"read\")\n",
         tail,
     );
     let ran = Command::new("node").arg(&js).stdin(Stdio::null()).checked_output();
@@ -1386,7 +1386,7 @@ fn read_secret_registers_its_line_on_node() {
         return;
     }
     // node's `log.errBytes` writes, so the state comes at the exit.
-    let source = READ_PROGRAM.replace("log.errBytes(\"DUMP\".bytes())", "log.out(\"read\")");
+    let source = READ_PROGRAM.replace("_ <= log.errBytes(\"DUMP\".bytes())", "log(\"read\")");
     let js = node_script("pty-node", &source, "process.on(\"exit\", () => $probeDump());\n");
     let mut node = Command::new("node");
     node.arg(&js);

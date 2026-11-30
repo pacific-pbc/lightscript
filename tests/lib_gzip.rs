@@ -649,15 +649,15 @@ const SCRIPT: &str = concat!(
 fn main[log]() -> null | ParseError | IoError:
   bundle = \"{\\\"messages\\\": [\\\"hello\\\", \\\"hello again\\\", \\\"hello once more\\\"]}\".bytes()
   packed = gzip.gzip(bundle, 9)
-  _ <= log.out(packed.length())
-  _ <= log.out(gzip.gunzip(packed, 1048576)!.textLossy())
-  _ <= log.out(gzip.crc32(\"123456789\".bytes()).text(radix: 16))
-  _ <= log.out(gzip.inflate(gzip.deflate(bundle, 1), 1000)! == bundle)
-  _ <= log.out(gzip.unzlib(gzip.zlib(bundle, 6), 1000)! == bundle)
+  log(packed.length())
+  log(gzip.gunzip(packed, 1048576)!.textLossy())
+  log(gzip.crc32(\"123456789\".bytes()).text(radix: 16))
+  log(gzip.inflate(gzip.deflate(bundle, 1), 1000)! == bundle)
+  log(gzip.unzlib(gzip.zlib(bundle, 6), 1000)! == bundle)
   small = gzip.gunzip(packed, 10)
-  if small is IoError: _ <= log.out(kindOf(small) + \": \" + small.message)
+  if small is IoError: log(kindOf(small) + \": \" + small.message)
   bad = gzip.gunzip(\"not gzip\".bytes(), 100)
-  if bad is ParseError: _ <= log.out(bad.at.text() + \": \" + bad.message)
+  if bad is ParseError: log(bad.at.text() + \": \" + bad.message)
   null
 ",
     kind_of!()

@@ -42,7 +42,7 @@ use shared_lsc2::cpu_limit;
 /// The program: `mem.stackBudget()` is the probe's result.
 const PROGRAM: &str = "\
 fn main[log, mem]():
-  _ <= log.out(f'pages ${mem.stackBudget()}')
+  log(f'pages ${mem.stackBudget()}')
 ";
 
 /// The probe, added to the copy of runtime/tasks.lsc, which exports it as

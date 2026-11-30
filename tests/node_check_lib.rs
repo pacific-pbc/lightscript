@@ -94,7 +94,7 @@ fn a_checked_library_builds_and_runs_on_node() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// An error family crosses no node export (☑️, error families, Q8): a
+/// An error family crosses no node export (error families, Q8): a
 /// parameter of one is refused at the build, and an interface that holds
 /// one takes only a handle, never a JS object, which would be no member.
 #[test]

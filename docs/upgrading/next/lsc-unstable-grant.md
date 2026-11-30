@@ -8,8 +8,8 @@ pr: 4513
 
 1. What changed. `lsc check`, `build` and `run` take
    `--grant <capability>[=<value>]`, once per capability, before
-   the first source (the launch-grants design,
-   ☑️). `main` then gets only what the grants give, as if a caller had
+   the first source (the launch-grants
+   design). `main` then gets only what the grants give, as if a caller had
    passed them in brackets: `lsc run --grant fs.read.under=./data
    --grant log prog.lsc` runs `prog.lsc`'s
    `main[fs.read, log]` as `main[fs.read.under("./data"), log]()`, so a

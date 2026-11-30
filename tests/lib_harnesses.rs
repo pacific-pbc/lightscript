@@ -237,8 +237,8 @@ fn a_harness_that_does_not_build_is_named_with_what_lsc_said() {
             "Package(\n  name: \"me/{name}\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: []\n)\n"
         )
     };
-    let fine = "fn main[log]():\n  _ <= log.out(\"built\")\n";
-    let broken = "fn main[log]():\n  _ <= log.out(undefined_name())\n";
+    let fine = "fn main[log]():\n  log(\"built\")\n";
+    let broken = "fn main[log]():\n  log(undefined_name())\n";
     for (folder, main) in
         [("lib/good/harness", fine), ("lib/pair/harness/broken", broken), ("lib/pair/harness/fine", fine)]
     {

@@ -52,8 +52,9 @@ Takeaways.
    Since part 4 (review round 3), the client is the package
    `lsc/tls_client`, which declares `random`; `lsc/tls` keeps parts 1
    and 2, X25519 and the key schedule, with no capability, as the
-   2026-11 release shipped it (the lead's ruling 5). Where this plan
-   says `tls.connect`, `tls.config` or `TlsStream`, read the client's.
+   2026-11 release shipped it (the maintainers' ruling 5). Where this
+   plan says `tls.connect`, `tls.config` or `TlsStream`, read the
+   client's.
 2. A second package, `lsc/tls_roots`, reads the system's CA bundle with
    `fs.read` and `env`. The split follows from the grant rules: a package
    must use each capability it declares, and every importer must grant
@@ -65,8 +66,8 @@ Takeaways.
    `hash.sha512` of stdlib S2-16, and the package `lsc/bigint`.
 4. `lsc/http` gains an interface `Conn`. A `TlsStream` fits it by its
    methods, so https is `tls_client.connect`, then
-   `http.send(t as http.Conn, ...)`. Under the lead's ruling 5 no
-   existing program may break. Part 9 (☑️) widens the
+   `http.send(t as http.Conn, ...)`. Under the maintainers' ruling 5 no
+   existing program may break. Part 9 widens the
    client functions to `Stream | http.Conn` rather than doubling them or
    giving TLS as a real `Stream` (which read a cut connection as a whole
    body), and adds the package `lsc/https`: `https.fetch` and
@@ -148,7 +149,7 @@ changed under the client:
    check on the block's public offsets, as main's own comment on
    `words256` says. `schedule256` had 6 and 7. The TLS entry in
    docs/upgrading is N49, since main took N31 to N48.
-6. No Python in the tree ☑️ (the rule for new tooling is LightScript
+6. No Python in the tree (the rule for new tooling is LightScript
    only): lib/tls_client/harness/handshake/trace.py and
    tests/l8_bigint/cases.py are gone. The files they wrote stay, with
    their provenance: trace.lsc's header names the RFC text's sha256
@@ -169,9 +170,9 @@ changed under the client:
    `tls.verifyCertificateVerify`. No placeholder or stub is left on a
    path that ships. The stubs live in lib/tls_client/harness/handshake
    and lib/tls/harness/x509/stub.lsc, and the tests build them into
-   programs of the packages' files with `pub` dropped (the lead's ruling
-   3). `Config` has no field and `connect` no argument that skips a
-   check, and nothing outside the two hooks reaches them.
+   programs of the packages' files with `pub` dropped (the maintainers'
+   ruling 3). `Config` has no field and `connect` no argument that skips
+   a check, and nothing outside the two hooks reaches them.
 3. Part 7's major (its review round 3): `Roots` no longer holds
    `parsed`, a list of parsed roots that a caller could edit field by
    field. `trustedRoots` parses `certificates` at each call, so a
@@ -185,8 +186,8 @@ changed under the client:
    for part 6b now agree (webpki::forbidden-dsa-leaf,
    forbidden-p192-leaf and forbidden-weak-rsa-in-leaf).
 5. `tls.verifyCertificateVerify(spki, scheme, content, signature)` takes
-   only the four schemes of the lead's ruling 1; RSASSA-PKCS1-v1_5 is
-   illegal_parameter (47) before any key is read (part 6b's review,
+   only the four schemes of the maintainers' ruling 1; RSASSA-PKCS1-v1_5
+   is illegal_parameter (47) before any key is read (part 6b's review,
    RFC 8446 section 4.4.3). The client also refuses a scheme it did not
    offer (47), and sends decrypt_error (51) for every other failure.
 6. A distrusted root's subject and key on an intermediate, as a
@@ -243,19 +244,20 @@ changed under the client:
     4055, section 5, has a verifier take as well as NULL, map to 0x0401,
     0x0501 and 0x0601, and RSASSA-PSS with either SHA-256
     AlgorithmIdentifier inside it absent of parameters (section 2.1)
-    maps to 0x0804, as Go takes them (☑️: the PSS forms go beyond the
-    audit's ask). ECDSA with NULL parameters stays refused (RFC 5758).
-    Each stays an exact match on the DER, and certificates only.
+    maps to 0x0804, as Go takes them (decided: the PSS forms go beyond
+    the audit's ask). ECDSA with NULL parameters stays refused (RFC
+    5758). Each stays an exact match on the DER, and certificates only.
 16. keyUsage in DER (the certificates audit, issue 4): a named bit list
     has no trailing 0 bits (X.690, section 11.2.2), so a keyUsage whose
     last bit before the unused ones is 0, as 03 02 00 80 or 03 03 00 80
     00, is malformed (42), where it read the same bits as BER. Go takes
-    them; the lead's ruling 4 asks for DER. The only such certificates
-    found are two roots, Trustwave Global ECC P256 and P384 (03 03 07 06
-    00), which macOS's /etc/ssl/cert.pem still holds and Mozilla removed:
-    lib/tls/distrust.lsc lists both by their DER, so they were left out
-    before. Ubuntu's 120-block bundle has none (☑️: keep DER strict; a
-    real chain refused for this would reopen it).
+    them; the maintainers' ruling 4 asks for DER. The only such
+    certificates found are two roots, Trustwave Global ECC P256 and P384
+    (03 03 07 06 00), which macOS's /etc/ssl/cert.pem still holds and
+    Mozilla removed: lib/tls/distrust.lsc lists both by their DER, so
+    they were left out before. Ubuntu's 120-block bundle has none
+    (decided: keep DER strict; a real chain refused for this would reopen
+    it).
 17. Crossed curve and hash in certificates (the integration review's
     follow-up 1): a certificate's ecdsa-with-SHA256 or -SHA384 names the
     hash, not the curve, so `verifyCertificateSignature` (signature.lsc),
@@ -698,7 +700,7 @@ current checkout (unverified):
 2. An internal entry the shim can use. The runner's servers present test
    certificates that no root the shim is given verifies and that name
    no host the client must check; bssl_shim verifies nothing unless
-   `-verify-peer`. The public API cannot skip the check (the lead's
+   `-verify-peer`. The public API cannot skip the check (the maintainers'
    ruling 3), so the shim must be a harness program, as
    tests/l8_tls_handshake.rs builds them: lib/tls_client's files with
    `pub` dropped and a servercert.lsc that takes the leaf's key without
@@ -760,7 +762,7 @@ fuzzing ("Tests", item 6).
       secp256r1 (group 0x0017), a second key share in the first
       ClientHello;
    4. CertificateVerify with ecdsa_secp256r1_sha256 (0x0403) and
-      rsa_pss_rsae_sha256 (0x0804), and, as the project lead ruled for
+      rsa_pss_rsae_sha256 (0x0804), and, as the maintainers ruled for
       part 6b, ecdsa_secp384r1_sha384 (0x0503) and ed25519 (0x0807);
    5. a certificate chain to a trusted root, by a subset of RFC 5280 [8];
    6. the host name check of RFC 9525 [7], which replaces RFC 6125 [6]:
@@ -998,8 +1000,8 @@ _ <= http.send(t as http.Conn, http.request("GET", http.authority(host, Port(443
    other repositories are unverified.
 8. The alternative keeps the `Stream` functions and adds `Conn` ones
    beside them. That breaks nothing but doubles five functions. The
-   lead's ruling 5 (no existing program may break) makes it the plan:
-   item 6's callers keep working.
+   maintainers' ruling 5 (no existing program may break) makes it the
+   plan: item 6's callers keep working.
 9. IMAPS: no IMAP code exists in this repository. Part 9 only connects to
    imap.gmail.com:993 and reads the `* OK` greeting.
 
@@ -1008,8 +1010,8 @@ _ <= http.send(t as http.Conn, http.request("GET", http.authority(host, Port(443
 Built Nov 5 2026 on lsc/tls-https, from 238a43f6, then merged with
 lsc/tls-harden at 1e66f9c7: `fetch` and `connect` use its
 `tls_client.config(roots)`, and lsc/https grants lsc/tls_client
-`[random, clock]`. The choice (☑️, with an
-independent review) replaces items 4 to 8 above:
+`[random, clock]`. The choice (decided, with a
+review) replaces items 4 to 8 above:
 
 1. (a), as a union: `send`, `readResponse`, `responseFrom` and
    `writeRequest` take `Stream | http.Conn`, and `Body.stream` holds
@@ -1189,7 +1191,7 @@ The parts, in order:
    2. GHASH after BearSSL's `ghash_ctmul`, `ghash_ctmul64` or
       `ghash_ctmul32` [17], and GCM [12]. Part 3 measures each on both
       targets and keeps one. Part 3b built `aes_ct64` and `ghash_ctmul64`
-      only, by the project lead's ruling, and measured them on both
+      only, by the maintainers' ruling, and measured them on both
       (deviation 1 of part 3b).
    3. ChaCha20 and Poly1305 [4], after Monocypher 4.0.3 [20], whose C is
       in git at `a5b003d3^:vendor/monocypher/`.
@@ -1412,7 +1414,7 @@ part 6a, every input is public: a key, a signature and the signed bytes.
    CertificateVerify and part 5 for each certificate's signature. null
    means the signature verified; every path that returns null has
    verified it.
-   1. The schemes, by the key each takes, as the project lead ruled for
+   1. The schemes, by the key each takes, as the maintainers ruled for
       this part:
       1. rsa_pkcs1_sha256, rsa_pkcs1_sha384 and rsa_pkcs1_sha512 (0x0401,
          0x0501, 0x0601), and rsa_pss_rsae_sha256 (0x0804): an RSA key,
@@ -1586,7 +1588,7 @@ integration (Nov 5) with part 6b's real `verify`, which checks every
 signature of a chain. Its public face is part 7's `tls.serverKey`
 ("Integration", decisions 1 to 4).
 
-The second review found faults that broke the lead's ruling 4 (any
+The second review found faults that broke the maintainers' ruling 4 (any
 input ends in a value or a `TlsError`, never a hang), all fixed on the
 branch ("Review round 2" below):
 
@@ -1668,7 +1670,7 @@ branch ("Review round 2" below):
    1. It gives the leaf. The leaf's `spki` then checks the
       CertificateVerify through `verify`.
    2. The function is not `pub`, and no flag turns a check off (the
-      lead's ruling 3). The RFC 8448 test needs an internal entry
+      maintainers' ruling 3). The RFC 8448 test needs an internal entry
       around it (part 4).
 2. Part 7's `parseRoots` should parse each root with
    `parseCertificate`.
@@ -1929,7 +1931,7 @@ The second review (Nov 4 2026) found these, all fixed on the branch:
 6. Minor: no test bounded the time of a worst-case input. Now
    `the_worst_chains_in_the_bounds_end_quickly` does ("Tests", item 6).
 7. Minor, not changed: open question 4's default for nameConstraints,
-   which is the lead's to decide.
+   which is the maintainers' to decide.
 
 ### Tests
 
@@ -2130,7 +2132,7 @@ and "Review round 3" below). `tls.parseRoots`, `tls.serverKey` and
 `lsc/tls_roots` are public, with their reference section (`lsc doc
 tls`). Merged by the integration (Nov 5), which removed `Roots.parsed`
 (review round 3's major; "Integration", decision 3). Two choices wait
-for the lead:
+for the maintainers:
 
 1. Which roots macOS should trust ("Risks and open questions", item 8).
    Until then the default is /etc/ssl/cert.pem less the roots of
@@ -2209,7 +2211,7 @@ Lenient with white space, strict with the rest (RFC 7468 and RFC 4648):
 5. A CERTIFICATE block that does not decode, or does not parse through
    part 5's `parseCertificate`, is left out, and `skipped` holds one line
    for it: its number among the CERTIFICATE blocks, its BEGIN line, and
-   why. One bad root never fails the rest (the lead's brief).
+   why. One bad root never fails the rest (the maintainers' brief).
 6. A block with no END line ends at the next BEGIN line or at the end of
    its PEM, so it hides no block after it. An END line of another label
    ends the block, which is left out.
@@ -2337,15 +2339,15 @@ Lenient with white space, strict with the rest (RFC 7468 and RFC 4648):
 9. Files are read through `fs.open`, not `fs.readTextLossy`, which the
    first build used: through a link to a FIFO, `readTextLossy` waits for
    a writer (a native run on the Mac still waited after 5 s), against
-   the lead's ruling 4. `fs.info` cannot tell first, since it does not
-   follow a link and node has no `fs.realPath`. `fs.open` also bounds
+   the maintainers' ruling 4. `fs.info` cannot tell first, since it does
+   not follow a link and node has no `fs.realPath`. `fs.open` also bounds
    the read and gives the bytes as they are, where `readTextLossy` gave
    U+FFFD for bytes that are not UTF-8. The cost: a native build on
    Intel macOS refuses `fs.open`, so it refuses `systemPem` too; node
    works there.
-10. On macOS, option A: /etc/ssl/cert.pem, until the lead rules. The
-    Mac mini has it (333,483 bytes, 128 certificates, Nov 5 2026), but
-    it is stale (round 2, item 2): it holds roots that every root
+10. On macOS, option A: /etc/ssl/cert.pem, until the maintainers rule.
+    The Mac mini has it (333,483 bytes, 128 certificates, Nov 5 2026),
+    but it is stale (round 2, item 2): it holds roots that every root
     program removed, TrustCor's among them. lsc/tls's distrust list
     leaves 36 of its roots out. A root that an admin adds or distrusts
     in the Keychain does not count. Risk 8 is open again.
@@ -2395,7 +2397,7 @@ Lenient with white space, strict with the rest (RFC 7468 and RFC 4648):
 ### Review round 2
 
 The second review (Nov 5 2026) found these; each is fixed on the branch
-but item 2, where the lead must still rule:
+but item 2, where the maintainers must still rule:
 
 1. Blocker: `parseRoots` made a list of every line before it read
    one, about 90 times the PEM's size. 16 MiB of bare line ends crashed
@@ -2433,9 +2435,9 @@ but item 2, where the lead must still rule:
       5 of them held under the same subject and key (Google Trust
       Services issued GTS Root R1 to R4 and GlobalSign ECC Root CA - R4
       again, with the same keys).
-   3. Not done, the lead's to rule: whether macOS should read another
-      store. "Risks and open questions", item 8, has the options and
-      what this review measured.
+   3. Not done, the maintainers' to rule: whether macOS should read
+      another store. "Risks and open questions", item 8, has the options
+      and what this review measured.
 3. Major: `Roots.certificates` and `Roots.parsed` could disagree, and
    the handshake was to read `parsed`. `tls.Roots(...r, certificates:
    [one])` kept trusting all 126 roots. Now `trustedRoots` is what the
@@ -2464,7 +2466,7 @@ but item 2, where the lead must still rule:
 ### Review round 3
 
 The third review (Nov 5 2026) found these. Each is fixed on the branch;
-the owner of the roots (item 2) is the lead's to confirm:
+the owner of the roots (item 2) is the maintainers' to confirm:
 
 1. Blocker: the list missed roots that root programs distrust: Entrust's
    nine (AffirmTrust Commercial, Networking, Premium and Premium ECC,
@@ -2493,7 +2495,7 @@ the owner of the roots (item 2) is the lead's to confirm:
       certificates issued after Nov 15 2024 (trustd's valid database on
       macOS 27, flags 193), and Chrome after Jul 31 2025; both dates and
       398 days have passed, so it is listed. Mozilla still includes it.
-      The lead may overrule.
+      The maintainers may overrule.
    4. tests/l8_tls_roots/ccadb.tsv pins the reports' rows, and
       `the_distrust_list_follows_ccadb` holds the list to them. Test 7
       now also fails on a root the bundle keeps that Mozilla removed,
@@ -2722,7 +2724,7 @@ whose body is to parse the roots itself, and merge notes 1 and 2 that
 move parts 5 and 6 into lib/tls_client. Part 7's roots must be the one
 source of trust for that client: a `Roots` trusts exactly its
 `certificates`, never a distrusted root, and never `parsed` alone
-(review round 3, item 2). Two ways, the lead's to choose:
+(review round 3, item 2). Two ways, the maintainers' to choose:
 
 1. X, built here: `lsc/tls` owns the roots and the chain check. Parts 5
    and 7 stay in lib/tls, which needs no capability for them, so ruling
@@ -2929,7 +2931,7 @@ Rules 1 and 4 come from lsc2.
 
 ### The choice and where the checks run
 
-1. The project lead chose on Oct 13 2026: A for part 1, since X25519 is
+1. The maintainers chose on Oct 13 2026: A for part 1, since X25519 is
    built so, and B from part 3, where AES and GHASH bring table and
    multiply leaks. The reasons: the volatile mask, the key wipe, and the
    ctgrind harness as it is. Part 3:
@@ -3464,7 +3466,7 @@ What they show:
 ### Deviations from the plan, and why
 
 1. "The parts", item 3.2, said part 3 builds the GHASH variants, measures
-   each on both targets and keeps one. The project lead's ruling for 3b
+   each on both targets and keeps one. The maintainers' ruling for 3b
    named `aes_ct64` and `ghash_ctmul64`, so only those were built, and
    measured on both targets (above). `aes_ct`, `ghash_ctmul` and
    `ghash_ctmul32` are BearSSL's code for 32-bit CPUs (`ghash_ctmul32`
@@ -3509,8 +3511,8 @@ What they show:
 Built Nov 5 2026 on branch lsc/tls-p256, on the TLS branch: ECDSA on
 P-256 with SHA-256 (ES256), signing and verifying, so that a chat app can sign
 its Web Push (VAPID, RFC 8292) JWTs without running `openssl`. The
-decisions, each ☑️, and their review are recorded in
-a design decision.
+decisions and their review are recorded in a design
+decision.
 
 ### The API
 
@@ -3648,7 +3650,7 @@ without a hand-written signer.
 
 A private key is its PKCS #1 RSAPrivateKey DER and a public key its
 RSAPublicKey DER, so keys stay `Bytes`, as P-256's do, and the namespace
-gains no type ☑️. Two primes and a modulus of 2048, 3072 or 4096 bits
+gains no type. Two primes and a modulus of 2048, 3072 or 4096 bits
 only. docs/reference.md, "Crypto", items 25 and 26, has the rules.
 
 ### How it is built
@@ -3673,7 +3675,7 @@ only. docs/reference.md, "Crypto", items 25 and 26, has the rules.
 3. Blinding needs a value no attacker can predict. The namespace holds
    no `random` capability, as `p256Sign` takes none, so r comes from RFC
    6979's HMAC-DRBG seeded with the SHA-256 of the key's secret parts
-   and the message's digest ☑️: unknown without the key, and different
+   and the message's digest: unknown without the key, and different
    for each message. One key and message give the same r each time;
    PKCS #1 v1.5 signatures are deterministic anyway.
 4. One entry, `lsc_crypto_rsa`, with a packet of ten words. Op 1 signs
@@ -3824,7 +3826,7 @@ capability.
    0x0401, 0x0501, 0x0601), ALPN when the caller offers any,
    supported_versions (TLS 1.3) and key_share (an X25519 share, then a
    65-byte uncompressed secp256r1 share). Its record says
-   0x0301, as RFC 8448's does. The lead's ruling 1 sets the offers.
+   0x0301, as RFC 8448's does. The maintainers' ruling 1 sets the offers.
 2. The host must be a DNS name: `normalizeHost` (part 5's names.lsc)
    takes off one trailing dot and lowers the case, and an IP address, a
    name that is not ASCII, or an ALPN name that is not 1 to 255 bytes is
@@ -3941,7 +3943,7 @@ capability.
     post-handshake messages included); BoringSSL bounds empty records
     and KeyUpdates at 32 each, and warning alerts at 4.
 
-### Bounds (the lead's ruling 4)
+### Bounds (the maintainers' ruling 4)
 
 1. A Certificate message's body is at most 262,144 bytes, as Go's
    crypto/tls bounds it, and any other message's at most 65,536; a longer
@@ -4019,8 +4021,8 @@ capability.
 tests/l8_tls_handshake.rs builds the internal entry as part 5's test
 does: lib/tls_client's files as one program, `pub` dropped, with
 lib/tls_client/harness/handshake/servercert.lsc and signature.lsc in
-place of the hooks (the lead's ruling 3), and that directory's cases;
-the program depends on lib/tls as the package does. It runs
+place of the hooks (the maintainers' ruling 3), and that directory's
+cases; the program depends on lib/tls as the package does. It runs
 natively, then on node, plain and under the poisoned prelude, and each
 output must be native's, byte for byte. Each of its cases prints a
 line; a case that does not get its alert and its alert record ends the
@@ -4071,12 +4073,12 @@ own hooks and random values, natively and on node: a TLS 1.2 server gets
 protocol_version (70) back, and an IP address host is refused with
 nothing sent.
 
-tests/l8_tls.rs's `lsc_tls_still_needs_no_grant` holds the lead's ruling
-5 for lsc/tls: lib/tls/package.lsc declares no capability, and a program
-that depends on it with no grant locks (its lock records `caps -`),
-builds and runs `tls.x25519` and `tls.nextTrafficSecret`, natively and on
-node. Against b31e0123's lib/tls, its lock fails as the reviewer's
-program did.
+tests/l8_tls.rs's `lsc_tls_still_needs_no_grant` holds the maintainers'
+ruling 5 for lsc/tls: lib/tls/package.lsc declares no capability, and a
+program that depends on it with no grant locks (its lock records
+`caps -`), builds and runs `tls.x25519` and `tls.nextTrafficSecret`,
+natively and on node. Against b31e0123's lib/tls, its lock fails as the
+reviewer's program did.
 
 By hand, on Nov 4 (not in CI, which has no network): a scratch copy of
 lib/tls, as part 4 then was, with hooks that trust every chain and
@@ -4113,7 +4115,7 @@ says. Review round 3 moved the code and did not repeat these runs.
    every capability any of its functions uses (docs/p1-manifests.md,
    "Declared capabilities"), so `connect[random]` in `lsc/tls` made every
    program that depends on it without `grant: [random]` fail to build,
-   and its lock too (review round 3). The lead's ruling 5 allows no
+   and its lock too (review round 3). The maintainers' ruling 5 allows no
    such break, so the reviewer's option (a) is built: `lsc/tls` keeps
    parts 1 and 2 as they were, and `lsc/tls_client` holds part 4,
    declares `random`, and depends on `lsc/tls`. The split is the one
@@ -4123,8 +4125,8 @@ says. Review round 3 moved the code and did not repeat these runs.
    check; both are back as part 3b had them. Error texts still say
    "lsc/tls", the library's name in this doc, so that part 5's files
    stay byte for byte. Option (b), an exception to ruling 5 recorded by
-   the lead, would fold the client back into `lsc/tls` and add an
-   upgrading note; that is the lead's to choose.
+   the maintainers, would fold the client back into `lsc/tls` and add an
+   upgrading note; that is the maintainers' to choose.
 6. Records, item 10 also counts a handshake record that ends no message,
    which Go does not. Without it, a server could send 32 tickets of
    65,540 bytes a byte per record: about 2 million records between two of
@@ -4203,13 +4205,13 @@ The reviewers' findings on 774ca55d, and what changed:
 The reviewers' findings on b31e0123, and what changed:
 
 1. Major: `capabilities: [random]` in lib/tls/package.lsc broke the
-   lead's ruling 5. A program that depends on lsc/tls by path with no
-   grant, as parts 1 and 2 allowed, stopped building with "the
+   maintainers' ruling 5. A program that depends on lsc/tls by path with
+   no grant, as parts 1 and 2 allowed, stopped building with "the
    dependency `tls` declares `random`, which its grant does not allow".
    The reviewer's option (a) is built: lib/tls is part 3b's again, and
    the client is the package `lsc/tls_client` (Deviations, item 5), with
    a test that pins it ("Tests"). Option (b), an exception to the ruling,
-   is the lead's to choose instead.
+   is the maintainers' to choose instead.
 2. The ALPN name the server chose went into the error raw, so a server
    could put a line break or a terminal escape in the client's error
    and its logs. Each byte outside 0x20 to 0x7e is now escaped ("What
@@ -4693,7 +4695,7 @@ otherwise.
    under ctgrind), after a full check of the server's point.
 3. Option A, B or C. Decided on Oct 13 2026: A for
    part 1, B from part 3 (see "The choice and where the checks run").
-4. nameConstraints. Resolved for iPAddress by the language lead's
+4. nameConstraints. Resolved for iPAddress by the maintainers'
    Nov 26, 2026 follow-up: parse and enforce permitted/excluded IPv4
    and IPv6 subtrees on every below-CA IP SAN, rather than ignore them.
    DNS-only chains through a CA excluding all IP addresses can pass.
@@ -4720,16 +4722,16 @@ otherwise.
       IP hosts are refused, so ignoring constraints on forms lsc/tls never
       matches (iPAddress, rfc822Name, URI, directoryName) cannot widen
       what the client accepts.
-   4. Part 5 originally kept the default under its lead ruling; the
-      Nov 26 follow-up above supersedes it for iPAddress only.
+   4. Part 5 originally kept the default under its maintainers' ruling;
+      the Nov 26 follow-up above supersedes it for iPAddress only.
 5. The RSA PKCS#1 hashes in chains. Default: SHA-256, SHA-384 and
    SHA-512. Which others real chains use is unverified.
 6. One state channel or two. Default: two. Part 4 built two.
-7. The break in `lsc/http`. The lead's ruling 5 settles it: the
+7. The break in `lsc/http`. The maintainers' ruling 5 settles it: the
    `Stream` functions stay as they are, and part 9 adds `Conn` ones
    beside them ("https in lib/http", item 8).
-8. macOS roots. Open: the lead must rule (part 7, review round 2, item
-   2). Default until then: /etc/ssl/cert.pem, less the 108 roots of
+8. macOS roots. Open: the maintainers must rule (part 7, review round 2,
+   item 2). Default until then: /etc/ssl/cert.pem, less the 108 roots of
    lib/tls/distrust.lsc, 36 of which it holds; 92 roots remain.
    1. The file is stale. On the Mac mini (macOS 27.0, Nov 5 2026) it is
       dated Sep 3 2026 but holds 33 roots that Apple's own store does
@@ -4916,7 +4918,7 @@ otherwise.
     stopped while it holds a direction's state never puts it back, so
     later calls in that direction wait until `close` (read from the code,
     unverified). Default: part 9 decides for lsc/http, for example by
-    closing the `TlsStream` after a stopped call. Part 9 (☑️):
+    closing the `TlsStream` after a stopped call. Part 9 (decided):
     `https.fetch` runs the handshake, the request and the body as one
     task under `within` and closes the socket itself after a stop; a
     caller of `https.connect` that stops a call closes the connection.
@@ -4927,11 +4929,11 @@ otherwise.
     keys; under the release rule they would become public API. Default:
     documented as internal and not stable (reference.md, "TLS", item 17);
     before part 9 hands `TlsStream` to lsc/http, decide whether to hide
-    them, for example behind an opaque handle type. Part 9 (☑️): lsc/http
-    and lsc/websocket get the connection as `t as http.Conn`, which
-    shows them only `read`, `write` and `close`; the fields stay public
-    on the `TlsStream` that `tls_client.connect` and `https.connect`
-    give, until the language can hide them.
+    them, for example behind an opaque handle type. Part 9 (decided):
+    lsc/http and lsc/websocket get the connection as `t as http.Conn`,
+    which shows them only `read`, `write` and `close`; the fields stay
+    public on the `TlsStream` that `tls_client.connect` and
+    `https.connect` give, until the language can hide them.
 16. A read that waits on a write (part 4 review, round 3). A read that
     must send an alert or the KeyUpdate the server asked for takes the
     write state, so it waits for a write in progress in another task,
@@ -5003,7 +5005,7 @@ otherwise.
     40 of the 108 listed certificates are at hand to compute it. Mozilla
     also constrains TUBITAK's root to .tr names, and keeps some roots
     for email only (item 8.3); lsc/tls applies neither. Default: open,
-    the lead's.
+    the maintainers'.
 24. The constant-time tests' coverage (part 3b's review). Its reviewer's
     ctgrind and stack drivers (scratchpad tls-review/aes-adv/review_aes:
     ctgrind_all.rs and stack_h.rs) are not adopted, and the select check

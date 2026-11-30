@@ -1466,7 +1466,7 @@ fn migrate_callable_names_one_file_and_takes_no_target() {
 /// run records nothing.
 #[test]
 fn migrate_walk_covers_a_callable_entry_and_records() {
-    let main = "fn main[log]():\n  _ <= log.out(\"hi\")\n".to_string();
+    let main = "fn main[log]():\n  log(\"hi\")\n".to_string();
     let dir = migrate_project(
         "migrate-walk",
         &[("tool/main.lsc", main.clone()), ("obs_callable/obs.dom.lsc", fixture("counter.dom.lsc"))],

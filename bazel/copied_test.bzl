@@ -376,7 +376,7 @@ def _copied_selfcheck_test_impl(ctx):
                 "mkdir -p \"$TEST_TMPDIR/name-only\" && printf '#!/bin/sh\\n' > \"$TEST_TMPDIR/name-only/lsc-bazel-flock\" && chmod +x \"$TEST_TMPDIR/name-only/lsc-bazel-flock\"",
                 "if ( PATH=\"$TEST_TMPDIR/name-only:$PATH\"; lsc_bazel_require lsc-bazel-flock /lsc-bazel/absent/lsc-bazel-flock ) 2>/dev/null; then bad 'a name on PATH passed for a missing absolute path'; fi",
                 # A LightScript child that inherits PATH finds the declared lsc.
-                "printf '%s\\n' 'fn main[proc, env, log]() -> null | IoError:' '  o <= proc.output(\"/bin/sh\", args: [\"-c\", \"command -v lsc\"], inherit: [\"PATH\"], timeout_ms: 30_000)' '  r = o!' '  _ <= log.out(r.stdout.textLossy().trim())' '  null' > \"$TEST_TMPDIR/pathcheck.lsc\"",
+                "printf '%s\\n' 'fn main[proc, env, log]() -> null | IoError:' '  o <= proc.output(\"/bin/sh\", args: [\"-c\", \"command -v lsc\"], inherit: [\"PATH\"], timeout_ms: 30_000)' '  r = o!' '  log(r.stdout.textLossy().trim())' '  null' > \"$TEST_TMPDIR/pathcheck.lsc\"",
                 "viaLsc=\"$(lsc run \"$TEST_TMPDIR/pathcheck.lsc\" 2>\"$TEST_TMPDIR/pathcheck.err\")\" || bad \"lsc run of the PATH check failed: $(tail -5 \"$TEST_TMPDIR/pathcheck.err\")\"",
                 "[ \"$(readlink -f \"$viaLsc\")\" = \"$(readlink -f \"$src/%s\")\" ] || bad \"a LightScript child that inherits PATH found lsc at $viaLsc, not the declared lsc\"" % lsc.short_path,
             ] + _case_check_fn() + [

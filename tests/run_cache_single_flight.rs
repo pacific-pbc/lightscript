@@ -167,10 +167,10 @@ fn wait_bounded(child: &mut Run, what: &str, secs: u64) -> ExitStatus {
 }
 
 /// A program that prints one line, so a run that started it says so.
-const A: &str = "fn main[log]():\n  _ <= log.out(\"a ran\")\n";
+const A: &str = "fn main[log]():\n  log(\"a ran\")\n";
 
 /// Another program, with another key.
-const B: &str = "fn main[log]():\n  _ <= log.out(\"b ran\")\n";
+const B: &str = "fn main[log]():\n  log(\"b ran\")\n";
 
 /// What a miss logs when another run holds the key's flight.
 const WAITING: &str = "lsc run: another run is building this entry; waiting for it";
@@ -529,7 +529,7 @@ fn big_program(n: usize) -> String {
     for i in 1..n {
         text.push_str(&format!("fn f{i}(x: int) -> int:\n  f{}(x).add({i}, wrap)\n\n", i - 1));
     }
-    text.push_str(&format!("fn main[log]():\n  _ = f{}(0)\n  _ <= log.out(\"c ran\")\n", n - 1));
+    text.push_str(&format!("fn main[log]():\n  _ = f{}(0)\n  log(\"c ran\")\n", n - 1));
     text
 }
 
@@ -710,7 +710,7 @@ fn a_wait_bound_of_0_never_waits() {
 
 /// A program that says it ran, then waits until a file `go` is in its
 /// folder (for at most 2 minutes), as a long-running program does.
-const D: &str = "fn main[clock, fs.read, log]():\n  _ <= log.out(\"d ran\")\n  let n = 0\n  while n < 6000:\n    info <= fs.info(\"go\")\n    now n = if info is FileInfo: 6000 else: n.add(1, wrap)\n    if n < 6000: await clock.sleepMs(20)\n";
+const D: &str = "fn main[clock, fs.read, log]():\n  log(\"d ran\")\n  let n = 0\n  while n < 6000:\n    info <= fs.info(\"go\")\n    now n = if info is FileInfo: 6000 else: n.add(1, wrap)\n    if n < 6000: await clock.sleepMs(20)\n";
 
 /// The builder ends the flight as soon as its program is kept, before it
 /// starts it: a waiter runs the kept program while the builder's program
@@ -745,7 +745,7 @@ fn the_flight_ends_before_the_builders_program_runs() {
 }
 
 /// A program that fails to compile.
-const BAD: &str = "fn main[log]():\n  x: int = \"s\"\n  _ <= log.out(\"bad ran\")\n";
+const BAD: &str = "fn main[log]():\n  x: int = \"s\"\n  log(\"bad ran\")\n";
 
 /// A build that fails marks the flight, so the run that waited for it
 /// builds at once on the failed-build path, rather than as the one that
@@ -1082,7 +1082,7 @@ fn a_test_build_child_ended_by_sigint_leaves_the_flight_unmarked() {
 
 /// A program with warnings, so each spelling of its path keeps its own set
 /// of them (compiler/lsc2/run.lsc, `runWarningSet`).
-const WARNED: &str = "fn read_value() -> int: 7\n\nfn main[log](): _ <= log.out(read_value())\n";
+const WARNED: &str = "fn read_value() -> int: 7\n\nfn main[log](): log(read_value())\n";
 
 /// Two runs of one warned program by a relative and an absolute path wait
 /// on the key's flight (its key names files from the program's folder, so

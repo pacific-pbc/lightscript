@@ -4,7 +4,7 @@
 //! "expected a new line, found `=`", whose help says to start it with
 //! `now`; `lsc fix` writes the `now` where the line then parses (a tuning
 //! replay of main 34e720c0's fix arm: about 80 of 171 rows stopped at that
-//! error had this shape; the language lead's spec).
+//! error had this shape; the maintainers' spec).
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

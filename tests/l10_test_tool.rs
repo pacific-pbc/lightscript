@@ -143,7 +143,7 @@ fn a_failed_build_counts_a_failure_whatever_its_last_line_says() {
     write(
         &dir,
         "hang/hang.test.lsc",
-        "describe \"dies\" [log, proc]:\n  it \"says its counts, then dies\":\n    _ <= log.out(\"4 passed, 0 failed\")\n    _ <= proc.output(\"/bin/kill\", args: [\"-s\", \"KILL\", proc.selfPid().text()], timeout_ms: 5000)\n",
+        "describe \"dies\" [log, proc]:\n  it \"says its counts, then dies\":\n    log(\"4 passed, 0 failed\")\n    _ <= proc.output(\"/bin/kill\", args: [\"-s\", \"KILL\", proc.selfPid().text()], timeout_ms: 5000)\n",
     );
     let out = lsc(&dir, "test", &["hang"]);
     let stdout = text(&out.stdout);
@@ -400,7 +400,7 @@ fn the_rerun_line_runs_the_failed_test_alone() {
 #[test]
 fn other_builds_leave_the_test_files_out() {
     let dir = fresh("left-out");
-    write(&dir, "app/main.lsc", "fn main[log]():\n  _ <= log.out(\"app\")\n");
+    write(&dir, "app/main.lsc", "fn main[log]():\n  log(\"app\")\n");
     // Not even parsed by `lsc run`: it would not build.
     write(&dir, "app/main.test.lsc", "it \"is broken\":\n  missing()!\n");
     let out = lsc(&dir, "run", &["app"]);
@@ -469,7 +469,7 @@ fn the_rules_of_test_files_are_errors() {
     }
     // Anywhere else `describe` and `it` are ordinary names.
     let dir = fresh("names");
-    write(&dir, "ok.lsc", "fn it(x: str) -> str:\n  x\n\nfn main[log]():\n  _ <= log.out(it(\"a\"))\n");
+    write(&dir, "ok.lsc", "fn it(x: str) -> str:\n  x\n\nfn main[log]():\n  log(it(\"a\"))\n");
     let out = lsc(&dir, "run", &["ok.lsc"]);
     assert_eq!(text(&out.stdout), "a\n", "{}", text(&out.stderr));
 }
@@ -492,14 +492,14 @@ fn a_test_program_name_with_test_blocks_says_to_rename_it() {
     assert!(all.contains("test_sum.lsc:3"), "{all}");
 }
 
-/// foundry's `tools/*.test.lsc` are programs, each with a `fn main` and no
+/// A downstream project's `tools/*.test.lsc` are programs, each with a `fn main` and no
 /// test block, that `lsc run` runs by name. They still run so, and `lsc
 /// test` does not take their folder for a test build.
 #[test]
 fn a_program_named_like_a_test_file_still_runs_by_name() {
     let dir = fresh("program");
-    write(&dir, "tools/alarm.lsc", "fn main[log]():\n  _ <= log.out(\"alarm\")\n");
-    write(&dir, "tools/alarm.test.lsc", "fn main[log]():\n  _ <= log.out(\"alarm checked\")\n");
+    write(&dir, "tools/alarm.lsc", "fn main[log]():\n  log(\"alarm\")\n");
+    write(&dir, "tools/alarm.test.lsc", "fn main[log]():\n  log(\"alarm checked\")\n");
     let out = lsc(&dir, "run", &["tools/alarm.test.lsc"]);
     assert_eq!(text(&out.stdout), "alarm checked\n", "{}", text(&out.stderr));
     let out = lsc(&dir, "run", &["tools/alarm.lsc"]);
@@ -517,7 +517,7 @@ fn a_program_named_like_a_test_file_still_runs_by_name() {
 #[test]
 fn a_test_file_beside_a_test_program_leaves_the_program_running() {
     let dir = fresh("beside");
-    write(&dir, "pkg/tests/main.lsc", "fn main[log]():\n  _ <= log.out(\"program ran\")\n");
+    write(&dir, "pkg/tests/main.lsc", "fn main[log]():\n  log(\"program ran\")\n");
     write(&dir, "pkg/tests/helper.lsc", "fn helper() -> int: 1\n");
     write(&dir, "pkg/tests/x.test.lsc", "it \"helps\":\n  if helper() != 1: return null\n");
     let out = lsc(&dir, "test", &["--verbose", "pkg"]);
@@ -535,7 +535,7 @@ fn a_folder_main_that_ends_on_a_statement_still_builds_with_tests() {
     write(
         &dir,
         "app/main.lsc",
-        "error struct Bad:\n  message: str\n\nfn check(n: int) -> null | Bad:\n  if n > 1: return Bad(message: \"big\")\n  null\n\nfn main[log]() -> null | Bad:\n  check(1)!\n  _ <= log.out(\"ok\")\n",
+        "error struct Bad:\n  message: str\n\nfn check(n: int) -> null | Bad:\n  if n > 1: return Bad(message: \"big\")\n  null\n\nfn main[log]() -> null | Bad:\n  check(1)!\n  log(\"ok\")\n",
     );
     write(&dir, "app/main.test.lsc", "it \"checks one\":\n  check(1)!\n");
     let out = lsc(&dir, "test", &["app"]);
@@ -613,17 +613,13 @@ fn a_test_programs_declared_lsc_run_is_built_before_its_clock() {
     write(
         &dir,
         "tools/test_uses.lsc",
-        "# lsc runs: hello.lsc\n// lsc runs: old.lsc\n\nfn main[log]():\n  _ <= log.out(\"ok\")\n",
+        "# lsc runs: hello.lsc\n// lsc runs: old.lsc\n\nfn main[log]():\n  log(\"ok\")\n",
     );
     let tested = lsc(&dir, "test", &["tools/test_uses.lsc"]);
     // From a folder below, `../` names the same program: it is built as
     // `tools/up.lsc`, the spelling the run below uses.
     write(&dir, "tools/up.lsc", &marking("up"));
-    write(
-        &dir,
-        "tools/sub/test_up.lsc",
-        "// lsc runs: ../up.lsc\n\nfn main[log]():\n  _ <= log.out(\"ok\")\n",
-    );
+    write(&dir, "tools/sub/test_up.lsc", "// lsc runs: ../up.lsc\n\nfn main[log]():\n  log(\"ok\")\n");
     let up = lsc(&dir, "test", &["tools/sub/test_up.lsc"]);
     assert!(up.status.success(), "{}{}", text(&up.stdout), text(&up.stderr));
     assert!(tested.status.success(), "{}{}", text(&tested.stdout), text(&tested.stderr));
@@ -645,12 +641,8 @@ fn a_test_programs_declared_lsc_run_is_built_before_its_clock() {
         assert!(tree.join(format!("{name}.ran")).exists(), "{name} did not run");
     }
 
-    write(&dir, "tools/broken.lsc", "fn main[log]():\n  _ <= log.out(nope)\n");
-    write(
-        &dir,
-        "tools/test_broken.lsc",
-        "# lsc runs: broken.lsc\n\nfn main[log]():\n  _ <= log.out(\"ok\")\n",
-    );
+    write(&dir, "tools/broken.lsc", "fn main[log]():\n  log(nope)\n");
+    write(&dir, "tools/test_broken.lsc", "# lsc runs: broken.lsc\n\nfn main[log]():\n  log(\"ok\")\n");
     let failed = lsc(&dir, "test", &["tools/test_broken.lsc"]);
     let said = format!("{}{}", text(&failed.stdout), text(&failed.stderr));
     assert!(!failed.status.success(), "{said}");
@@ -712,8 +704,8 @@ fn lsc_run_build_only_starts_nothing() {
 #[test]
 fn an_undeclared_lsc_run_in_a_test_is_warned_about() {
     let dir = fresh("undeclared-run");
-    write(&dir, "tools/hello.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
-    let body = "fn words() -> List<str>:\n  [\"run\", \"hello.lsc\", \"--\", \"x\"]\n\nfn main[log]():\n  _ <= log.out(words().join(\" \"))\n";
+    write(&dir, "tools/hello.lsc", "fn main[log]():\n  log(\"hi\")\n");
+    let body = "fn words() -> List<str>:\n  [\"run\", \"hello.lsc\", \"--\", \"x\"]\n\nfn main[log]():\n  log(words().join(\" \"))\n";
     write(&dir, "tools/test_plain.lsc", body);
     write(&dir, "tools/test_named.lsc", &format!("# lsc runs: hello.lsc\n\n{body}"));
     let warning = "starts `lsc run` but has no `# lsc runs: <path>` line";
@@ -726,15 +718,15 @@ fn an_undeclared_lsc_run_in_a_test_is_warned_about() {
     let said = format!("{}{}", text(&named.stdout), text(&named.stderr));
     assert!(named.status.success(), "{said}");
     assert!(!said.contains(warning), "{said}");
-    let data = "fn step() -> List<str>:\n  [\"lsc\", \"run\", \"bazel/ci.lsc\"]\n\nfn main[log]():\n  _ <= log.out(step().join(\" \"))\n";
+    let data = "fn step() -> List<str>:\n  [\"lsc\", \"run\", \"bazel/ci.lsc\"]\n\nfn main[log]():\n  log(step().join(\" \"))\n";
     write(&dir, "tools/test_data.lsc", data);
     // Past the text check (each holds "run" and "--"), the lexer's reading:
     // a `"run"` list that ends at its first item, `["run", "--"]` with no
     // program, and the shape in a comment start nothing; a program item
     // that is a call is still the program.
-    let mixed = "// [\"run\", \"hello.lsc\", \"--\"]\nfn words() -> List<List<str>>:\n  [[\"run\", \"-h\"], [\"x\", \"--\", \"y\"], [\"run\", \"--\"]]\n\nfn main[log]():\n  _ <= log.out(words().length().text())\n";
+    let mixed = "// [\"run\", \"hello.lsc\", \"--\"]\nfn words() -> List<List<str>>:\n  [[\"run\", \"-h\"], [\"x\", \"--\", \"y\"], [\"run\", \"--\"]]\n\nfn main[log]():\n  log(words().length().text())\n";
     write(&dir, "tools/test_mixed.lsc", mixed);
-    let nested = "fn named(x: str) -> str:\n  x\n\nfn words() -> List<str>:\n  [\"run\", named(\"hello.lsc\"), \"--\"]\n\nfn main[log]():\n  _ <= log.out(words().join(\" \"))\n";
+    let nested = "fn named(x: str) -> str:\n  x\n\nfn words() -> List<str>:\n  [\"run\", named(\"hello.lsc\"), \"--\"]\n\nfn main[log]():\n  log(words().join(\" \"))\n";
     write(&dir, "tools/test_nested.lsc", nested);
     let mixed_run = lsc(&dir, "test", &["tools/test_mixed.lsc"]);
     let said = format!("{}{}", text(&mixed_run.stdout), text(&mixed_run.stderr));
@@ -748,7 +740,7 @@ fn an_undeclared_lsc_run_in_a_test_is_warned_about() {
     // warns, given as `args:` or by position, after a comma or on the next
     // line; the same words as data, as another call's `args:`, or one item
     // to a line, don't.
-    let spawn = "fn spawn(cmd: str, args: List<str>) -> int:\n  args.length() + cmd.length()\n\nfn main[log]():\n  _ <= log.out(n().text())\n\nfn n() -> int:\n  ";
+    let spawn = "fn spawn(cmd: str, args: List<str>) -> int:\n  args.length() + cmd.length()\n\nfn main[log]():\n  log(n().text())\n\nfn n() -> int:\n  ";
     let list = "[\"lsc\", \"run\", \"hello.lsc\", \"--\", \"x\"]";
     let cases = [
         ("test_env_args.lsc", format!("{spawn}spawn(\"/usr/bin/env\", args: {list})\n"), 1),
@@ -756,8 +748,8 @@ fn an_undeclared_lsc_run_in_a_test_is_warned_about() {
         ("test_env_pos.lsc", format!("{spawn}spawn(\"/usr/bin/env\", {list})\n"), 1),
         ("test_env_pos_line.lsc", format!("{spawn}spawn(\n    \"/usr/bin/env\"\n    {list}\n  )\n"), 1),
         ("test_other_args.lsc", format!("{spawn}spawn(\"lsc\", args: {list})\n"), 0),
-        ("test_env_data.lsc", format!("fn words() -> List<str>:\n  {list}\n\nfn main[log]():\n  _ <= log.out(words().join(\" \"))\n"), 0),
-        ("test_lines.lsc", "fn words() -> List<str>:\n  [\n    \"run\"\n    \"hello.lsc\"\n    \"--\"\n  ]\n\nfn main[log]():\n  _ <= log.out(words().join(\" \"))\n".to_string(), 0),
+        ("test_env_data.lsc", format!("fn words() -> List<str>:\n  {list}\n\nfn main[log]():\n  log(words().join(\" \"))\n"), 0),
+        ("test_lines.lsc", "fn words() -> List<str>:\n  [\n    \"run\"\n    \"hello.lsc\"\n    \"--\"\n  ]\n\nfn main[log]():\n  log(words().join(\" \"))\n".to_string(), 0),
     ];
     for (name, source, warns) in cases {
         let file = format!("tools/{name}");
@@ -767,7 +759,7 @@ fn an_undeclared_lsc_run_in_a_test_is_warned_about() {
         assert!(ran.status.success(), "{file}: {said}");
         assert_eq!(said.matches(warning).count(), warns, "{file}: {said}");
     }
-    let flagged = "fn words() -> List<List<str>>:\n  [[\"run\", \"--dep=x=y\", \"hello.lsc\", \"--\"], [\"run\", \"--stamp\", \"hello.lsc\", \"--\"]]\n\nfn main[log]():\n  _ <= log.out(words().length().text())\n";
+    let flagged = "fn words() -> List<List<str>>:\n  [[\"run\", \"--dep=x=y\", \"hello.lsc\", \"--\"], [\"run\", \"--stamp\", \"hello.lsc\", \"--\"]]\n\nfn main[log]():\n  log(words().length().text())\n";
     write(&dir, "tools/test_flagged.lsc", flagged);
     let flagged_run = lsc(&dir, "test", &["tools/test_flagged.lsc"]);
     let said = format!("{}{}", text(&flagged_run.stdout), text(&flagged_run.stderr));

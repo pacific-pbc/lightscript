@@ -318,7 +318,7 @@ fn main[net, clock, task, log]() -> null | IoError:
    "Running a program for its output", item 10) starts the child in a
    process group of its own, and its timeout, too much output, a failed
    read, and a stop of the calling task each kill the whole group.
-   Decided (the lead's ruling, Nov 3 2026): `group:` stays opt-in
+   Decided (the maintainers' ruling, Nov 3 2026): `group:` stays opt-in
    (`false` by default) until node has `group:` (S2-03), since a default
    of `true` would kill a grandchild natively and leave it running on
    node, which C7 forbids (docs/m8-processes-sockets.md item 5.6.1.2).
@@ -475,7 +475,7 @@ fn main[net, clock, task, log]() -> null | IoError:
        spinner starts its children before `main` asks it to stop; lsc2
        did the same before S1-13 (item 12).
 
-    `proc.output`'s `group:` is not open: the lead ruled to keep it
+    `proc.output`'s `group:` is not open: the maintainers ruled to keep it
     opt-in until node has `group:` (S2-03), for C7 (item 8).
 
 ## The scheduler
@@ -543,8 +543,8 @@ fn main[net, clock, task, log]() -> null | IoError:
       `lsc.event_wait_until`); node: a timer that the wake stops. The
       label is required: `ch.receive(5)` is an error.
       1. A timed receive is not I/O, so its timeout is `TimedOut`, not
-         `IoError("timed out")` as the I/O waits give (the lead's ruling,
-         Nov 3 2026). A channel of results, such as
+         `IoError("timed out")` as the I/O waits give (the maintainers'
+         ruling, Nov 3 2026). A channel of results, such as
          `Channel<String | IoError>`, keeps a received `IoError`, even one
          of kind `"timedOut"`, apart from the timeout, in a generic
          function too. Only a channel whose values can themselves be a
@@ -588,7 +588,7 @@ fn main[net, clock, task, log]() -> null | IoError:
       each one), and before each one on bare metal; a wait gives the
       worker to the others too. On node each one goes to the back of the
       run queue every time. (S1-12
-      fifth review, the lead's ruling: this item promised node's answers on both
+      fifth review, the maintainers' ruling: this item promised node's answers on both
       targets, and native gave a value after three tasks in 108 of 200
       runs on the Mac, 187 of 200 on a build host.)
 3. A channel is a handle: copying it copies the handle, not the queue.
@@ -862,7 +862,7 @@ select:
          release. No hand-off: a task takes its own permit, and a
          dispatcher bounds its handlers with `parallelMap(f, limit: n)`
          or `n` worker tasks on a channel. A block form may come later
-         with trailing `:` blocks (the blocks lane): `s.hold:` with a
+         with trailing `:` blocks: `s.hold:` with a
          body would scope a permit to a block, beside the call and pass
          scoping.
    3. A permit taken outside any task (a library's plain export on node)

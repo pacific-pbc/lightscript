@@ -121,14 +121,14 @@ fn found() -> str | null:    \"found\"\n\
 \n\
 fn main[proc, log, task]()  {\n\
 \x20   pid   =\tproc.pid()      // proc.pid() stays in a comment\n\
-\x20 _ <= log.out( pid > 0 )   \r\n\
+\x20 log( pid > 0 )   \r\n\
 \x20 with tasks.all:\n\
 \x20     pending  = task found()\n\
-\x20     if label := <= pending: _ <= log.out(label)\n\
+\x20     if label := <= pending: log(label)\n\
 \x20 later( )\n\
 \x20 xs = [1,2,3].map(n -> n)\n\
-\x20 _ <= log.out(xs.length( ))\n\
-\x20 _ <= log.out(f'${get_label(1)} ... … tasks:')\n\
+\x20 log(xs.length( ))\n\
+\x20 log(f'${get_label(1)} ... … tasks:')\n\
 }";
 
 /// `MESSY` with each old spelling rewritten, and nothing else.
@@ -140,14 +140,14 @@ fn found() -> str | null:    \"found\"\n\
 \n\
 fn main[proc, log, task]()  {\n\
 \x20   pid   =\tproc.selfPid()      // proc.pid() stays in a comment\n\
-\x20 _ <= log.out( pid > 0 )   \r\n\
+\x20 log( pid > 0 )   \r\n\
 \x20 tasks.all:\n\
 \x20     pending  = task found()\n\
-\x20     if label <:= pending: _ <= log.out(label)\n\
+\x20     if label <:= pending: log(label)\n\
 \x20 later( )\n\
 \x20 xs = [1,2,3].map(n => n)\n\
-\x20 _ <= log.out(xs.length( ))\n\
-\x20 _ <= log.out(f'${getLabel(1)} ... … tasks:')\n\
+\x20 log(xs.length( ))\n\
+\x20 log(f'${getLabel(1)} ... … tasks:')\n\
 }";
 
 const MESSY_OUTPUT: &str = "true\nfound\n3\nn=1 ... … tasks:\n";
@@ -169,9 +169,9 @@ fn a_fix_changes_only_the_text_it_rewrites() {
              main.lsc:3: `fn get_label(  n: int ) -> str {   f'n=${n}'   }` -> `fn getLabel(  n: int ) -> str {   f'n=${n}'   }`  [camel-case-functions]\n\
              main.lsc:8: `pid   =\tproc.pid()      // proc.pid() stays in a comment` -> `pid   =\tproc.selfPid()      // proc.pid() stays in a comment`  [proc-self-pid]\n\
              main.lsc:10: `with tasks.all:` -> `tasks.all:`  [task-group-call]\n\
-             main.lsc:12: `if label := <= pending: _ <= log.out(label)` -> `if label <:= pending: _ <= log.out(label)`  [wait-bind]\n\
+             main.lsc:12: `if label := <= pending: log(label)` -> `if label <:= pending: log(label)`  [wait-bind]\n\
              main.lsc:14: `xs = [1,2,3].map(n -> n)` -> `xs = [1,2,3].map(n => n)`  [arrow-closures]\n\
-             main.lsc:16: `_ <= log.out(f'${get_label(1)} ... … tasks:')` -> `_ <= log.out(f'${getLabel(1)} ... … tasks:')`  [camel-case-functions]\n",
+             main.lsc:16: `log(f'${get_label(1)} ... … tasks:')` -> `log(f'${getLabel(1)} ... … tasks:')`  [camel-case-functions]\n",
         )
         .and_then(|rest| rest.strip_suffix("lsc fix: would make 7 edits in 1 file; check only, so no files or logs were written\n"))
         .unwrap_or_else(|| panic!("{log}"));
@@ -250,7 +250,7 @@ fn fmt_also_formats_each_file() {
 /// is not reported.
 #[test]
 fn files_of_a_linked_program_change_only_at_their_fixes() {
-    let main = "import util\nimport ext\n\n\nfn main[log, proc]()  {\n  _ <= log.out(  util.twice( 3 ).bit_and(7) )   // bit_and stays\n  _ <= log.out(ext.size(  ))\n  _ <= log.out(proc.pid() > 0)\n}\n";
+    let main = "import util\nimport ext\n\n\nfn main[log, proc]()  {\n  log(  util.twice( 3 ).bit_and(7) )   // bit_and stays\n  log(ext.size(  ))\n  log(proc.pid() > 0)\n}\n";
     let twice = "pub fn twice(n: int in 0..100) -> int:    n.bit_or(0) * 2";
     let helper = "fn helper() -> int:\r\n  [1].map(x -> x).length()\r\n";
     let dep = "pub fn size()->int   {  [1,  2].length()  }\n";

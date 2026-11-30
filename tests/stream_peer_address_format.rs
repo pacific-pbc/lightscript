@@ -110,7 +110,7 @@ fn native_sockaddr_formatting_is_canonical_and_scope_is_link_local_only() {
     let mut program = String::from("fn main[stdio, log]() -> null | IoError:\n");
     for index in 0..FIXTURES.len() {
         program.push_str(&format!(
-            "  p{index} = stdio.input.peerAddress()!\n  _ <= log.out(f'${{p{index}.ip}} ${{p{index}.port.number}}')\n"
+            "  p{index} = stdio.input.peerAddress()!\n  log(f'${{p{index}.ip}} ${{p{index}.port.number}}')\n"
         ));
     }
     program.push_str("  null\n");

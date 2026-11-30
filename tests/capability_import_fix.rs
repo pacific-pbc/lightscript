@@ -55,7 +55,7 @@ fn ran(dir: &Path) -> String {
 /// program runs.
 #[test]
 fn lsc_fix_drops_capability_imports_and_lists_the_capability() {
-    let source = "import fs\nimport lsc/stdio\nimport lsc/json\n\nfn main[log]():\n  there <= fs.exists(\".\")\n  if there is bool: _ <= log.out(f'${there}')\n  _ <= log.out(json.quote(\"a\"))\n";
+    let source = "import fs\nimport lsc/stdio\nimport lsc/json\n\nfn main[log]():\n  there <= fs.exists(\".\")\n  if there is bool: log(f'${there}')\n  log(json.quote(\"a\"))\n";
     let dir = workspace("fs", source);
     let check = lsc(&dir, &["check", "main.lsc"]);
     assert!(!check.status.success(), "it checked before the fix");
@@ -75,7 +75,7 @@ fn lsc_fix_drops_capability_imports_and_lists_the_capability() {
 /// `lsc fix` leaves it, and stops where it did.
 #[test]
 fn lsc_fix_leaves_an_import_that_names_no_capability() {
-    let source = "import lsc/strings\n\nfn main[log]():\n  _ <= log.out(strings.upper(\"x\"))\n";
+    let source = "import lsc/strings\n\nfn main[log]():\n  log(strings.upper(\"x\"))\n";
     let dir = workspace("strings", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(!fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
@@ -88,7 +88,7 @@ fn lsc_fix_leaves_an_import_that_names_no_capability() {
 /// `log-capability-import` instead (tests/fix_habits.rs).
 #[test]
 fn lsc_fix_leaves_import_lsc_log() {
-    let source = "import lsc/log\n\nfn main[log]():\n  await log.new().info(\"x\")\n  _ <= log.out(\"x\")\n";
+    let source = "import lsc/log\n\nfn main[log]():\n  await log.new().info(\"x\")\n  log(\"x\")\n";
     let dir = workspace("lsc-log", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -104,7 +104,7 @@ fn lsc_fix_leaves_import_lsc_log() {
 /// string as it is while it drops the real import above it.
 #[test]
 fn lsc_fix_leaves_an_import_line_inside_a_string() {
-    let source = "import fs\n\nfn main[log]():\n  t = \"\nimport fs\nkept\n  \"\n  there <= fs.exists(\".\")\n  if there is bool: _ <= log.out(t.trim())\n";
+    let source = "import fs\n\nfn main[log]():\n  t = \"\nimport fs\nkept\n  \"\n  there <= fs.exists(\".\")\n  if there is bool: log(t.trim())\n";
     let dir = workspace("in-string", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -122,7 +122,7 @@ fn lsc_fix_leaves_an_import_line_inside_a_string() {
 fn lsc_fix_drops_a_capability_import_with_a_comment_and_keeps_the_comment() {
     for (name, mark) in [("slashes", "//"), ("hash", "#")] {
         let source = format!(
-            "import fs {mark} read the folder\n\nfn main[log]():\n  there <= fs.exists(\".\")\n  if there is bool: _ <= log.out(f'${{there}}')\n"
+            "import fs {mark} read the folder\n\nfn main[log]():\n  there <= fs.exists(\".\")\n  if there is bool: log(f'${{there}}')\n"
         );
         let dir = workspace(name, &source);
         let check = lsc(&dir, &["check", "main.lsc"]);

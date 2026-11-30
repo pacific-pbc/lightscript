@@ -790,11 +790,8 @@ fn the_installed_lsc_runs_from_a_fresh_folder_outside_the_checkout() {
 
     let fresh = base.join("fresh");
     std::fs::create_dir(&fresh).unwrap();
-    std::fs::write(
-        fresh.join("hello.lsc"),
-        "fn main[log]():\n  _ <= log.out(\"hello from the system lsc\")\n",
-    )
-    .unwrap();
+    std::fs::write(fresh.join("hello.lsc"), "fn main[log]():\n  log(\"hello from the system lsc\")\n")
+        .unwrap();
     let lsc = setup.root.join("bin/lsc");
     let ran = Command::new(&lsc).args(["run", "hello.lsc"]).current_dir(&fresh).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "hello from the system lsc\n", "{ran:?}");

@@ -209,11 +209,8 @@ fn uncached(compiler: &Path, directory: &Path, args: &[&str], out: &str) -> Vec<
 
 /// A program of two modules: main.lsc imports util.
 fn program(directory: &Path) {
-    std::fs::write(
-        directory.join("main.lsc"),
-        "import util\n\nfn main[log]():\n  _ <= log.out(util.greeting())\n",
-    )
-    .unwrap();
+    std::fs::write(directory.join("main.lsc"), "import util\n\nfn main[log]():\n  log(util.greeting())\n")
+        .unwrap();
     std::fs::create_dir_all(directory.join("util")).unwrap();
     std::fs::write(directory.join("util/util.lsc"), "pub fn greeting() -> str:\n  \"hello\"\n").unwrap();
 }
@@ -233,11 +230,8 @@ fn an_outside_dep_built_in_another_folder_hits_the_cache() {
         // dependency, whatever is above the scratch folder.
         std::fs::create_dir_all(at.join("prog/.git")).unwrap();
         std::fs::create_dir_all(at.join("elsewhere/util")).unwrap();
-        std::fs::write(
-            at.join("prog/main.lsc"),
-            "import util\n\nfn main[log]():\n  _ <= log.out(util.greeting())\n",
-        )
-        .unwrap();
+        std::fs::write(at.join("prog/main.lsc"), "import util\n\nfn main[log]():\n  log(util.greeting())\n")
+            .unwrap();
         std::fs::write(
             at.join("elsewhere/util/util.lsc"),
             format!("pub fn greeting() -> str:\n  \"{greeting}\"\n"),
@@ -287,7 +281,7 @@ fn a_program_built_by_absolute_path_in_two_checkouts_hits_the_cache() {
         std::fs::create_dir_all(program.join("spot")).unwrap();
         std::fs::write(
             program.join("main.lsc"),
-            "import spot\n\nfn main[log]():\n  _ <= log.out(spot.place() + \" \" + spot.there())\n",
+            "import spot\n\nfn main[log]():\n  log(spot.place() + \" \" + spot.there())\n",
         )
         .unwrap();
         std::fs::write(
@@ -353,11 +347,8 @@ fn a_git_made_above_an_absolutely_named_program_renames_it_through_the_link_cach
     // that imports nothing is linked alone, with no link cache).
     std::fs::create_dir_all(program.join("spot")).unwrap();
     std::fs::write(program.join("spot/a.lsc"), "pub fn place() -> str:\n  callerLocation()\n").unwrap();
-    std::fs::write(
-        program.join("main.lsc"),
-        "import spot\n\nfn main[log]():\n  _ <= log.out(spot.place())\n",
-    )
-    .unwrap();
+    std::fs::write(program.join("main.lsc"), "import spot\n\nfn main[log]():\n  log(spot.place())\n")
+        .unwrap();
     let main = program.join("main.lsc").display().to_string();
     let out = top.join("out").display().to_string();
     let build = || {
@@ -411,7 +402,7 @@ fn a_hit_in_another_checkout_warns_with_its_own_paths() {
         std::fs::write(program.join("spot/a.lsc"), "pub fn read_value() -> int: 7\n").unwrap();
         std::fs::write(
             program.join("main.lsc"),
-            "import spot\n\nfn main[log]():\n  _ <= log.out(spot.read_value())\n",
+            "import spot\n\nfn main[log]():\n  log(spot.read_value())\n",
         )
         .unwrap();
         program.join("main.lsc")
@@ -446,11 +437,8 @@ fn a_checkout_reached_through_a_link_names_its_files_from_its_root() {
         std::fs::create_dir_all(top.join(side).join(".git")).unwrap();
         std::fs::create_dir_all(program.join("spot")).unwrap();
         std::fs::write(program.join("spot/a.lsc"), "pub fn place() -> str:\n  callerLocation()\n").unwrap();
-        std::fs::write(
-            program.join("main.lsc"),
-            "import spot\n\nfn main[log]():\n  _ <= log.out(spot.place())\n",
-        )
-        .unwrap();
+        std::fs::write(program.join("main.lsc"), "import spot\n\nfn main[log]():\n  log(spot.place())\n")
+            .unwrap();
     };
     checkout("x");
     checkout("y");
@@ -481,11 +469,8 @@ fn a_package_set_in_two_checkouts_hits_the_cache() {
             "Package(\n  name: \"demo/app\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [Dep(name: \"util\", path: \"../util\")]\n)\n",
         )
         .unwrap();
-        std::fs::write(
-            app.join("app/main.lsc"),
-            "import util\n\nfn main[log]():\n  _ <= log.out(util.greet())\n",
-        )
-        .unwrap();
+        std::fs::write(app.join("app/main.lsc"), "import util\n\nfn main[log]():\n  log(util.greet())\n")
+            .unwrap();
         std::fs::write(app.join("util/package.lsc"), "Package(name: \"demo/util\", version: \"0.1.0\")\n")
             .unwrap();
         std::fs::write(app.join("util/util.lsc"), "pub fn greet() -> str:\n  \"hi\"\n").unwrap();
@@ -655,7 +640,7 @@ fn each_input_makes_a_miss() {
     assert_eq!(build(&["build", "main.lsc", "-o", "elsewhere"]), "hit");
     // The same sources as several files, and as a directory.
     std::fs::create_dir_all(directory.join("one")).unwrap();
-    std::fs::write(directory.join("one/a.lsc"), "fn main[log]():\n  _ <= log.out(\"a\")\n").unwrap();
+    std::fs::write(directory.join("one/a.lsc"), "fn main[log]():\n  log(\"a\")\n").unwrap();
     assert_eq!(build(&["build", "one", "-o", "one-out"]), "miss");
     assert_eq!(build(&["build", "one", "-o", "one-out"]), "hit");
     assert_eq!(build(&["build", "one/a.lsc", "-o", "one-out"]), "miss");
@@ -676,7 +661,7 @@ fn each_keyed_flag_makes_a_miss() {
     let directory = scratch("flags");
     program(&directory);
     std::fs::create_dir_all(directory.join("dir")).unwrap();
-    std::fs::write(directory.join("dir/a.lsc"), "fn main[log]():\n  _ <= log.out(\"a\")\n").unwrap();
+    std::fs::write(directory.join("dir/a.lsc"), "fn main[log]():\n  log(\"a\")\n").unwrap();
     let build = |args: &[&str]| said(&build_with(lsc2(), &directory, args));
     assert_eq!(build(&["build", "main.lsc", "-o", "out"]), "miss");
     assert_eq!(build(&["build", "dir", "-o", "out"]), "miss");
@@ -716,7 +701,7 @@ fn each_set_of_grants_makes_an_entry_of_its_own() {
     let directory = scratch("grants");
     std::fs::write(
         directory.join("main.lsc"),
-        "fn main[fs.read, log]() -> null | IoError:\n  read <= fs.readTextStrict(\"in/a.txt\")\n  _ <= log.out(read!)\n  null\n",
+        "fn main[fs.read, log]() -> null | IoError:\n  read <= fs.readTextStrict(\"in/a.txt\")\n  log(read!)\n  null\n",
     )
     .unwrap();
     std::fs::create_dir_all(directory.join("in")).unwrap();
@@ -975,7 +960,7 @@ fn a_hit_prints_the_warnings_its_build_printed() {
     let directory = scratch("warns");
     std::fs::write(
         directory.join("main.lsc"),
-        "fn read_value() -> int:\n  someValue = 3.bitAnd(1)\n  someValue\n\nfn main[log]():\n  _ <= log.out(f'${read_value()}')\n",
+        "fn read_value() -> int:\n  someValue = 3.bitAnd(1)\n  someValue\n\nfn main[log]():\n  log(f'${read_value()}')\n",
     )
     .unwrap();
     let quiet = |out: &str| {
@@ -1010,12 +995,12 @@ fn a_hit_prints_the_warnings_its_build_printed() {
 #[test]
 fn a_hit_never_writes_over_a_source() {
     let directory = scratch("over");
-    let main = "import util\n\nfn main[log]():\n  _ <= log.out(f'${util.one()}')\n";
+    let main = "import util\n\nfn main[log]():\n  log(f'${util.one()}')\n";
     let util = "pub fn one() -> int:\n  1\n";
     std::fs::create_dir_all(directory.join("util")).unwrap();
     std::fs::write(directory.join("main.lsc"), main).unwrap();
     std::fs::write(directory.join("util/u.lsc"), util).unwrap();
-    let alone = "fn main[log]():\n  _ <= log.out(\"a\")\n";
+    let alone = "fn main[log]():\n  log(\"a\")\n";
     std::fs::write(directory.join("a.lsc"), alone).unwrap();
     std::fs::hard_link(directory.join("a.lsc"), directory.join("hard")).unwrap();
     assert_eq!(said(&build_with(lsc2(), &directory, &["build", "main.lsc", "-o", "out"])), "miss");
@@ -1221,7 +1206,7 @@ fn a_store_walks_the_cache_only_when_due() {
     let edit = |n: u32| {
         std::fs::write(
             directory.join("main.lsc"),
-            format!("import util\n\nfn main[log]():\n  _ <= log.out(util.greeting() + \"{n}\")\n"),
+            format!("import util\n\nfn main[log]():\n  log(util.greeting() + \"{n}\")\n"),
         )
         .unwrap();
     };
@@ -1303,7 +1288,7 @@ fn a_check_store_walks_the_cache_only_when_due() {
     std::fs::File::options().write(true).open(&stale).unwrap().set_modified(ago).unwrap();
     std::fs::write(
         directory.join("main.lsc"),
-        "import util\n\nfn main[log]():\n  _ <= log.out(util.greeting() + \"!\")\n",
+        "import util\n\nfn main[log]():\n  log(util.greeting() + \"!\")\n",
     )
     .unwrap();
     // Each key and meta file the check writes from here on is one of its
@@ -1386,7 +1371,7 @@ fn a_copy_of_a_run_entry_adds_its_bytes_to_the_ledger() {
     assert_eq!(lines().len(), 1, "{:?}", lines());
     std::fs::write(
         directory.join("main.lsc"),
-        "import util\n\nfn main[log]():\n  _ <= log.out(util.greeting() + \"?\")\n",
+        "import util\n\nfn main[log]():\n  log(util.greeting() + \"?\")\n",
     )
     .unwrap();
     let ran = build_with(lsc2(), &directory, &["run", "main.lsc"]);
@@ -1412,9 +1397,9 @@ fn loaded_sources_hit_as_they_build() {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
     };
-    write("fold/main.lsc", "import lib\n\nfn main[log]():\n  _ <= log.out(f'${lib.seven()}')\n");
+    write("fold/main.lsc", "import lib\n\nfn main[log]():\n  log(f'${lib.seven()}')\n");
     write("fold/lib/helper.lsc", "pub fn seven() -> int:\n  7\n");
-    write("root/app/main.lsc", "import util\n\nfn main[log]():\n  _ <= log.out(util.word())\n");
+    write("root/app/main.lsc", "import util\n\nfn main[log]():\n  log(util.word())\n");
     write("root/app/deps.lsc", "[Dep(name: \"util\", path: \"../lib\")]\n");
     write("root/lib/lib.lsc", "pub fn word() -> str:\n  \"w\"\n");
     let fold = ["build", "main.lsc", "lib/helper.lsc", "-o", "out"];
@@ -1474,7 +1459,7 @@ fn a_no_op_parses_no_module() {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
     };
-    write("main.lsc", "import a\nimport b\n\nfn main[log]():\n  _ <= log.out(a.word() + b.word())\n");
+    write("main.lsc", "import a\nimport b\n\nfn main[log]():\n  log(a.word() + b.word())\n");
     write("a/a.lsc", "import c\n\npub fn word() -> str:\n  \"a\" + c.word()\n");
     write("b/b.lsc", "pub fn word() -> str:\n  \"b\"\n");
     write("b/more.lsc", "pub fn more() -> int:\n  2\n");
@@ -1775,7 +1760,7 @@ fn a_changed_input_after_a_store_gives_the_fresh_outcome() {
 
     // A file that imports nothing, with `--dep`: a folder named like the
     // dependency is refused, though an entry was stored without it.
-    std::fs::write(directory.join("a.lsc"), "fn main[log]():\n  _ <= log.out(\"a\")\n").unwrap();
+    std::fs::write(directory.join("a.lsc"), "fn main[log]():\n  log(\"a\")\n").unwrap();
     std::fs::create_dir_all(directory.join("dep")).unwrap();
     std::fs::write(directory.join("dep/d.lsc"), "pub fn one() -> int:\n  1\n").unwrap();
     let dep_args = ["build", "--dep", "d=dep", "a.lsc", "-o", "a-out"];
@@ -1794,11 +1779,8 @@ fn a_changed_input_after_a_store_gives_the_fresh_outcome() {
         "Package(\n  name: \"demo/app\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [Dep(name: \"util\", path: \"../util\")]\n)\n",
     )
     .unwrap();
-    std::fs::write(
-        app.join("app/main.lsc"),
-        "import util\n\nfn main[log]():\n  _ <= log.out(util.greet())\n",
-    )
-    .unwrap();
+    std::fs::write(app.join("app/main.lsc"), "import util\n\nfn main[log]():\n  log(util.greet())\n")
+        .unwrap();
     std::fs::write(app.join("util/package.lsc"), "Package(name: \"demo/util\", version: \"0.1.0\")\n")
         .unwrap();
     std::fs::write(app.join("util/util.lsc"), "pub fn greet() -> str:\n  \"hi\"\n").unwrap();
@@ -1829,11 +1811,8 @@ fn a_dependency_named_lsc_is_keyed_by_its_text() {
     let directory = scratch("dep-lsc");
     std::fs::create_dir_all(directory.join("mine/thing")).unwrap();
     std::fs::write(directory.join("mine/thing/t.lsc"), "pub fn word() -> str:\n  \"one\"\n").unwrap();
-    std::fs::write(
-        directory.join("main.lsc"),
-        "import lsc/thing\n\nfn main[log]():\n  _ <= log.out(thing.word())\n",
-    )
-    .unwrap();
+    std::fs::write(directory.join("main.lsc"), "import lsc/thing\n\nfn main[log]():\n  log(thing.word())\n")
+        .unwrap();
     let args = ["build", "--dep", "lsc=mine", "main.lsc", "-o", "out"];
     let (code, _, err) = same_with_and_without(&directory, &args);
     assert_eq!(code, Some(0), "{err}");
@@ -1922,7 +1901,7 @@ fn an_edit_reuses_the_runtime_units_ops() {
     // An edit that asks more of them: a float's text.
     std::fs::write(
         directory.join("main.lsc"),
-        "import util\n\nfn main[log]():\n  x = 2.5\n  _ <= log.out(util.greeting() + x.text())\n",
+        "import util\n\nfn main[log]():\n  x = 2.5\n  log(util.greeting() + x.text())\n",
     )
     .unwrap();
     assert_eq!(build(&args), ("miss", "miss"));
@@ -2012,7 +1991,7 @@ fn a_damaged_units_entry_is_a_miss() {
 /// A program the tasks unit schedules, which holds a float: its units
 /// hold the scheduler's atomic ops and the float ops, and its own
 /// functions get checked entries over the units' (stacks.lsc).
-const SCHEDULED: &str = "fn fib(n: int in 0..40) -> int:\n  let a = 0\n  let b = 1\n  let i = 0\n  while i < n:\n    c = a.add(b, saturate)\n    now a = b\n    now b = c\n    now i = i + 1\n  a\n\nfn main[log, task]():\n  h = task fib(10)\n  x <= h\n  y = 2.5\n  _ <= log.out(x.text() + \" \" + y.text())\n";
+const SCHEDULED: &str = "fn fib(n: int in 0..40) -> int:\n  let a = 0\n  let b = 1\n  let i = 0\n  while i < n:\n    c = a.add(b, saturate)\n    now a = b\n    now b = c\n    now i = i + 1\n  a\n\nfn main[log, task]():\n  h = task fib(10)\n  x <= h\n  y = 2.5\n  log(x.text() + \" \" + y.text())\n";
 
 #[test]
 fn a_scheduled_program_reuses_the_units_ops() {
@@ -2198,7 +2177,7 @@ fn an_edit_moves_no_other_module() {
     // and in util.
     std::fs::write(
         directory.join("main.lsc"),
-        "import util\n\nfn main[log]():\n  word = util.greeting()\n  _ <= log.out(word + \".\")\n",
+        "import util\n\nfn main[log]():\n  word = util.greeting()\n  log(word + \".\")\n",
     )
     .unwrap();
     std::fs::write(
@@ -2215,7 +2194,7 @@ fn an_edit_moves_no_other_module() {
     for i in 1..300 {
         main.push_str(&format!("  w{i} = w{} + \".\"\n", i - 1));
     }
-    main.push_str("  _ <= log.out(w299)\n");
+    main.push_str("  log(w299)\n");
     std::fs::write(directory.join("main.lsc"), main).unwrap();
     assert_eq!(module_places(&build_with(lsc2(), &directory, &args)), first);
     let built = std::fs::read(directory.join("out")).unwrap();
@@ -2464,7 +2443,7 @@ fn a_registry_program_hits_only_while_its_lock_holds() {
         )
     };
     write("app/package.lsc", &manifest("../reg"));
-    write("app/main.lsc", "import util\n\nfn main[log]():\n  _ <= log.out(util.two())\n");
+    write("app/main.lsc", "import util\n\nfn main[log]():\n  log(util.two())\n");
     let lsc = |args: &[&str]| {
         output_of(
             Command::new(lsc2())
@@ -2584,7 +2563,7 @@ fn the_summary_line_says_what_the_caches_gave() {
     // (check_cache.lsc, `checkRuns`).
     write(
         "main.lsc",
-        "import a\nimport b\n\nfn joined() -> str:\n  a.word() + b.word()\n\nfn main[log]():\n  _ <= log.out(joined())\n",
+        "import a\nimport b\n\nfn joined() -> str:\n  a.word() + b.word()\n\nfn main[log]():\n  log(joined())\n",
     );
     write("a/a.lsc", "pub fn word() -> str:\n  \"a\"\n");
     write("b/b.lsc", "pub fn word() -> str:\n  \"b\"\n");
@@ -3025,8 +3004,8 @@ struct Io:
 
 fn main[log]():
   stdio = Io(output: Out(tag: \"local\"))
-  _ <= log.out(stdio.output.writeSecret(Secret(\"x\".bytes())))
-  _ <= log.out(util.greeting())
+  log(stdio.output.writeSecret(Secret(\"x\".bytes())))
+  log(util.greeting())
 ",
     )
     .unwrap();

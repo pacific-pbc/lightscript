@@ -1445,10 +1445,7 @@ fn a_module_function_takes_no_capability_operation_or_builtin_method() {
     let dir = workspace(
         "module-fn-capability",
         &[
-            (
-                "main.lsc",
-                "import disk\n\nfn main[log, fs.read]():\n  n <= disk.open(\"/\")\n  _ <= log.out(n)\n",
-            ),
+            ("main.lsc", "import disk\n\nfn main[log, fs.read]():\n  n <= disk.open(\"/\")\n  log(n)\n"),
             (
                 "disk/disk.lsc",
                 "pub fn open[fs.read](path: str) -> int:\n  f <= fs.open(path, write: false, create: false, noFollow: false)\n  if f is IoError:\n    return 1\n  0\n",
@@ -1461,7 +1458,7 @@ fn a_module_function_takes_no_capability_operation_or_builtin_method() {
     let dir = workspace(
         "module-fn-arch",
         &[
-            ("main.lsc", "import k\n\nfn main[log]():\n  _ <= log.out(1)\n"),
+            ("main.lsc", "import k\n\nfn main[log]():\n  log(1)\n"),
             (
                 "k/k.lsc",
                 "fn panicRegs(s: str) -> int:\n  1\n\npub fn boom[arch](n: int) -> int:\n  arch.panicRegs(\"tree {}\", n)\n",
@@ -1476,7 +1473,7 @@ fn a_module_function_takes_no_capability_operation_or_builtin_method() {
     fails(
         "module-fn-builtin-method",
         &[
-            ("main.lsc", "import codec\n\nfn main[log](): _ <= log.out(codec.open(\"ab\".bytes()))\n"),
+            ("main.lsc", "import codec\n\nfn main[log](): log(codec.open(\"ab\".bytes()))\n"),
             (
                 "codec/codec.lsc",
                 "fn hex(b: Bytes) -> str:\n  \"own\"\n\npub fn open(b: Bytes) -> str:\n  b.hex()\n",
@@ -1488,7 +1485,7 @@ fn a_module_function_takes_no_capability_operation_or_builtin_method() {
     let dir = workspace(
         "module-fn-other-method",
         &[
-            ("main.lsc", "import codec\n\nfn main[log](): _ <= log.out(codec.open(\"ab\".bytes()))\n"),
+            ("main.lsc", "import codec\n\nfn main[log](): log(codec.open(\"ab\".bytes()))\n"),
             (
                 "codec/codec.lsc",
                 "fn hex(s: str) -> Bytes:\n  s.bytes()\n\npub fn open(b: Bytes) -> str:\n  b.hex()\n",

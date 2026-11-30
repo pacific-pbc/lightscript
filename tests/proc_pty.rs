@@ -394,7 +394,7 @@ fn main[proc, args, env, stdio, log]() -> int in 0..255 | IoError:
 /// Whether this kernel has the Landlock and seccomp the sandbox needs.
 #[cfg(target_os = "linux")]
 fn sandbox_here(dir: &Path) -> bool {
-    let probe = "fn main[proc, log]() -> null | IoError:\n  grants = proc.grantsOf([\"fs\"], best_effort: true)!\n  for warning in proc.sandboxWarnings(grants):\n    _ <= log.out(warning)\n  null\n";
+    let probe = "fn main[proc, log]() -> null | IoError:\n  grants = proc.grantsOf([\"fs\"], best_effort: true)!\n  for warning in proc.sandboxWarnings(grants):\n    log(warning)\n  null\n";
     let probe_dir = dir.join("probe");
     std::fs::create_dir_all(&probe_dir).unwrap();
     let probe = built(&probe_dir, probe, &[]).unwrap();

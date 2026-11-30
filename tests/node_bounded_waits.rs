@@ -209,7 +209,7 @@ fn a_timed_connect_bounds_its_name_lookup_on_node() {
     same_on_node("lookup", &[&host]);
 }
 
-/// The lead's ruling 3: a lookup that a timed connect gave up on does not
+/// The maintainers' ruling 3: a lookup that a timed connect gave up on does not
 /// keep node's process alive. `main` fails at about 300 ms with a Unix
 /// listener open, while its lookup, a `.local` name that no one answers,
 /// runs about 5 s more on a thread of libuv's pool, which node's own exit
@@ -403,7 +403,8 @@ fn watch_next_takes_a_deadline_on_node() {
 /// Nov 5 2026 (tests/node_signals.rs).
 #[test]
 fn node_refuses_the_native_waits() {
-    let source = "fn main[signals, task, log]():\n  h = task signals.next()\n  sig <= h\n  _ <= log.out(sig ?: \"stopped\")\n";
+    let source =
+        "fn main[signals, task, log]():\n  h = task signals.next()\n  sig <= h\n  log(sig ?: \"stopped\")\n";
     let dir = fresh("node-refuses");
     let src = dir.join("main.lsc");
     std::fs::write(&src, source).unwrap();

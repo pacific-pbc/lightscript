@@ -20,9 +20,9 @@ fn text(bytes: &[u8]) -> String {
 const PROGRAM: &str = r#"fn main[fs, log, args]() -> null | IoError:
   for dir in args.list():
     names <= fs.list(dir)
-    _ <= log.out("folder " + names!.length().text())
+    log("folder " + names!.length().text())
     for name in names!:
-      _ <= log.out(name)
+      log(name)
   null
 "#;
 

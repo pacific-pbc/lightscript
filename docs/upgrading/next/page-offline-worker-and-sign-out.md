@@ -7,7 +7,7 @@ pr: 33998
 # A page can open offline (`data-lsc-offline`), and a `net` reply marked `LSC-Signed-Out: 1` clears the page's `storage`
 
 From docs/j1-js-backend.md, "Offline: a page module is its scope's
-service worker" (☑️).
+service worker".
 
 1. What changed. A page whose module script grants
    `data-lsc-offline="<scope>"` registers a page module as that scope's

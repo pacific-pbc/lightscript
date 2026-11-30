@@ -6,7 +6,7 @@ describes it, an exact count of each currency's minor unit, with the
 syntax batch's
 literal `100_000.00_usd`. The build's own choices are
 in the building-money doc
-(☑️ tentative).
+(tentative).
 
 A float cannot hold `0.10` exactly, and a plain `int` of cents can be
 added to a count of yen. M28 builds money on M27's units: each currency

@@ -42,8 +42,8 @@ fn text(bytes: &[u8]) -> String {
 const LEAVES_OUT: &str = "which this call's capability list leaves out";
 const FIX_HELP: &str = "help: `lsc fix <file>` makes this edit";
 
-const TICK: &str = "fn tick[clock, log]():\n  _ <= log.out(clock.nowMs().text())\n\n";
-const BOX: &str = "struct Box:\n  n: int\n\n  fn send[clock, log](self, to: str) -> bool:\n    _ <= log.out(to + clock.nowMs().text())\n    true\n\n";
+const TICK: &str = "fn tick[clock, log]():\n  log(clock.nowMs().text())\n\n";
+const BOX: &str = "struct Box:\n  n: int\n\n  fn send[clock, log](self, to: str) -> bool:\n    log(to + clock.nowMs().text())\n    true\n\n";
 
 /// Each case: its source, then the lines `lsc fix` leaves, after which
 /// the program checks clean. The first check says `lsc fix` makes the
@@ -59,7 +59,7 @@ fn lsc_fix_adds_a_capability_to_a_calls_own_list() {
         (
             "a-full-list-stays",
             format!(
-                "{TICK}fn other[log]():\n  _ <= log.out(\"o\")\n\nfn main[clock, log]():\n  await tick[clock]()\n  await other[log]()\n"
+                "{TICK}fn other[log]():\n  log(\"o\")\n\nfn main[clock, log]():\n  await tick[clock]()\n  await other[log]()\n"
             ),
             &["  await tick[clock, log]()", "  await other[log]()"],
         ),

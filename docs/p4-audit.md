@@ -2,7 +2,7 @@
 
 P4 builds on the design "LightScript: packages, the lock file and the
 registry".
-Status: plan approved by the project lead and the reviewer,
+Status: plan approved by the maintainers and the reviewer,
 with their changes folded in; P4a is built.
 
 ## Takeaways
@@ -40,7 +40,7 @@ with their changes folded in; P4a is built.
    2. Every line is escaped before it prints: C0 and C1 control
       characters and the bidi overrides U+202A to U+202E and U+2066 to
       U+2069 print as `\u{…}`, so no ANSI or Trojan Source sequence from a
-      package or a registry reaches the terminal (the project lead). A
+      package or a registry reaches the terminal (the maintainers). A
       yank's or block's reason refuses them on write and on read too.
    3. The key is the full fingerprint; `audit` never shortens it.
 2. The gates run in `lsc pkg lock` against the old lock, for registry
@@ -48,7 +48,7 @@ with their changes folded in; P4a is built.
    the grant that allows them, are reviewed with it. The error lists every
    unaccepted change, each with the one line that accepts it.
 3. The root manifest's acceptances, one list with one constructor per
-   meaning (the project lead), so no line mixes two:
+   meaning (the maintainers), so no line mixes two:
    `accept: [NewKey(pkg: "lsc/http", key: "SHA256:…"), NewPackage(pkg: "acme/tls"), MoreCaps(pkg: "lsc/http", caps: [net]), Unsigned(pkg: "acme/old")]`.
    1. `NewKey`: a signing key new for a package, by its full `ssh-keygen
       -l` fingerprint. An owner transfer is always one, since the owner is
@@ -61,7 +61,7 @@ with their changes folded in; P4a is built.
       lock holds two versions of a package, the new one is compared with
       their capabilities together.
    4. `Unsigned`: a package that was signed and now comes unsigned, from a
-      registry with no log (the project lead). The loss of a signature is a
+      registry with no log (the maintainers). The loss of a signature is a
       change of its own; a key new to the lock is `NewKey`.
    5. `KnownSurface(pkg: "lsc/json", version: "0.2.0", carried:
       "sha256:…")` is no lock change: it tells `lsc check` that the
@@ -71,13 +71,13 @@ with their changes folded in; P4a is built.
       (`lsc doc reference`, "A package outside `lib/`", item 3). The gates
       pass it by; `lsc check` warns of each one that quiets nothing
       (the cases are listed there).
-4. An acceptance that matches no change (the project lead):
+4. An acceptance that matches no change (the maintainers):
    1. stale, when the new lock records its change: a warning names the
       line, so the next `lock` and CI's `lock --check` stay green after an
       update lands;
    2. an error, when it names a change that did not happen: a key the
       build does not have, a package not in the build.
-5. No old lock means no file (the project lead). Then nothing is gated,
+5. No old lock means no file (the maintainers). Then nothing is gated,
    and the audit of every package with capabilities is printed; `lsc pkg
    lock --check` in CI, which fails on any change to the lock, is the gate
    with force there. A lock file that does not parse is an error that names
@@ -125,7 +125,7 @@ with their changes folded in; P4a is built.
    2. The sources are the registry's `advisories/`, and each entry of
       `advisories:` in the root manifest. The registry is the party under
       audit and could leave an advisory out, so another source, such as a
-      git repository of OSV files, is merged in (the project lead).
+      git repository of OSV files, is merged in (the maintainers).
    3. An advisory affects a package of the ecosystem `LightScript` by
       `SEMVER` ranges (`introduced`, `fixed`, `last_affected`; `introduced:
       "0"` is from the first version) or by a list of versions. Other
@@ -137,7 +137,7 @@ with their changes folded in; P4a is built.
       affected package. Any advisory fails the audit, so CI can run it.
    5. Each source is read on its own, and each hit names its source: no
       merge by id, so a registry cannot hide another source's advisory by
-      publishing an empty one with the same id (the project lead).
+      publishing an empty one with the same id (the maintainers).
    6. Only a missing `index` (a missing file, or HTTP 404) is an empty
       source. Any other failure, such as an outage or an HTTP 500, fails
       the fetch and leaves the cache as it was. The new copy replaces the

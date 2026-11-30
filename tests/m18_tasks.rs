@@ -818,7 +818,7 @@ fn fallback_constructor(fallbacks: usize, prebound: bool, before: &str, x: &str,
     };
     source.push_str(&format!(
         "  big\nfn main[task, log]():\n  result {bind} make(Map<str, str>())\n  \
-         if result is Big: _ <= log.out(result.x)\n",
+         if result is Big: log(result.x)\n",
     ));
     source
 }
@@ -843,7 +843,7 @@ fn many_fallbacks(n: usize) -> Vec<(&'static str, String)> {
         (
             "arguments",
             format!(
-                "fn join({}) -> str: a0\n{main}  _ <= log.out(join({}))\n",
+                "fn join({}) -> str: a0\n{main}  log(join({}))\n",
                 params.join(", "),
                 fallbacks.join(", ")
             ),
@@ -851,7 +851,7 @@ fn many_fallbacks(n: usize) -> Vec<(&'static str, String)> {
         (
             "grouped-wait",
             format!(
-                "fn work(text: str) -> str: text\n{main}  [{}] <= [{}]\n  _ <= log.out(a0)\n",
+                "fn work(text: str) -> str: text\n{main}  [{}] <= [{}]\n  log(a0)\n",
                 names.join(", "),
                 works.join(", ")
             ),
@@ -860,7 +860,7 @@ fn many_fallbacks(n: usize) -> Vec<(&'static str, String)> {
             "and-fields",
             format!(
                 "struct Flags:\n{flags}fn flags(values: Map<str, str>) -> Flags: Flags({})\n{main}  \
-                 if flags(values).a0: _ <= log.out(\"yes\")\n",
+                 if flags(values).a0: log(\"yes\")\n",
                 set.join(", ")
             ),
         ),
@@ -868,7 +868,7 @@ fn many_fallbacks(n: usize) -> Vec<(&'static str, String)> {
             "pipe-cases",
             format!(
                 "fn pick(flag: bool, values: Map<str, str>) -> int:\n  if flag:\n{cases}    | else: -1\n\
-                 {main}  _ <= log.out(pick(true, values).text())\n"
+                 {main}  log(pick(true, values).text())\n"
             ),
         ),
     ]
@@ -925,7 +925,7 @@ fn a_stack_arena_the_address_space_cannot_hold_is_refused_with_a_line() {
     let directory = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("m18-stack-arena");
     std::fs::create_dir_all(&directory).unwrap();
     let file = directory.join("main.lsc");
-    std::fs::write(&file, "fn main[log]():\n  _ <= log.out(\"ran\")\n").unwrap();
+    std::fs::write(&file, "fn main[log]():\n  log(\"ran\")\n").unwrap();
     let executable = directory.join("main");
     let built = std::process::Command::new(lsc_test_compiler::path())
         .args(["build", "--stack", "1_gib"])

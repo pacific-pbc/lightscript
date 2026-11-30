@@ -116,14 +116,14 @@ fn main[fs, listen, net, proc, log]() -> null | IoError:
   let groups = ""
   for g in ids.groups:
     now groups = groups + f' ${g}'
-  _ <= log.out(f'self ${proc.selfPid()} ${ids.uid} ${ids.euid} ${ids.gid} ${ids.egid}${groups}')
+  log(f'self ${proc.selfPid()} ${ids.uid} ${ids.euid} ${ids.gid} ${ids.egid}${groups}')
   accepted = conn.peer()!
   connected = client.peer()!
-  _ <= log.out("accepted " + shown(accepted))
-  _ <= log.out("connected " + shown(connected))
+  log("accepted " + shown(accepted))
+  log("connected " + shown(connected))
   ours = accepted.pid == proc.selfPid() and connected.pid == proc.selfPid()
   same = accepted.uid == ids.euid and accepted.gid == ids.egid and connected.uid == ids.euid
-  _ <= log.out(f'ours ${ours} ${same}')
+  log(f'ours ${ours} ${same}')
   now conn.close()
   now client.close()
   now server.close()
@@ -176,11 +176,11 @@ fn main[fs, listen, proc, args, log]() -> null | IoError:
   if peer is IoError:
     now child.kill()
     return peer
-  _ <= log.out(f'peer ${peer.pid} child ${child.pid} self ${proc.selfPid()}')
-  _ <= log.out(f'same user ${peer.uid == proc.selfIds().euid}')
+  log(f'peer ${peer.pid} child ${child.pid} self ${proc.selfPid()}')
+  log(f'same user ${peer.uid == proc.selfIds().euid}')
   now conn.close()
   code <= child.wait()
-  _ <= log.out(f'client ${code!}')
+  log(f'client ${code!}')
   now server.close()
   _ <= fs.removeTree(dir)
   null
@@ -230,8 +230,8 @@ fn tcp[listen, net, proc, log]() -> null | IoError:
     if l is Listener:
       client <= net.connect("127.0.0.1", Port(port))!
       conn <= l.accept()!
-      _ <= log.out("tcp accepted " + shown(conn.peer()))
-      _ <= log.out("tcp connected " + shown(client.peer()))
+      log("tcp accepted " + shown(conn.peer()))
+      log("tcp connected " + shown(client.peer()))
       now conn.close()
       now client.close()
       now l.close()
@@ -242,17 +242,17 @@ fn tcp[listen, net, proc, log]() -> null | IoError:
 
 fn main[fs, listen, net, proc, stdio, log]() -> null | IoError:
   await tcp()!
-  _ <= log.out("stdin " + shown(stdio.input.peer()))
+  log("stdin " + shown(stdio.input.peer()))
   started <= proc.start("/bin/sleep", args: ["0"])
   child = started!
-  _ <= log.out("pipe " + shown(child.stdout.peer()))
+  log("pipe " + shown(child.stdout.peer()))
   _ <= child.wait()
   made <= fs.makeTempDir("lsc-peer-closed-")
   dir = made!
   server <= listen.unix(dir + "/s.sock")!
   client <= net.unix(dir + "/s.sock")!
   now client.close()
-  _ <= log.out("closed " + shown(client.peer()))
+  log("closed " + shown(client.peer()))
   now server.close()
   _ <= fs.removeTree(dir)
   null
@@ -296,7 +296,7 @@ fn shown(p: StreamPeer | IoError) -> str:
     | else: f'peer ${p.pid} ${p.uid} ${p.gid}'
 
 fn main[stdio, log]():
-  _ <= log.out(shown(stdio.input.peer()))
+  log(shown(stdio.input.peer()))
 "#;
 
 #[test]
@@ -444,8 +444,7 @@ fn a_failed_socket_type_read_is_the_systems_error() {
 #[test]
 fn a_refused_id_read_is_two_to_the_32_minus_its_errno() {
     let dir = fresh("ids-refused");
-    let exe =
-        built(&dir, "main", "fn main[proc, log]():\n  ids = proc.selfIds()\n  _ <= log.out(f'${ids.uid}')\n");
+    let exe = built(&dir, "main", "fn main[proc, log]():\n  ids = proc.selfIds()\n  log(f'${ids.uid}')\n");
     let getuid = syscall_numbers::getuid();
     for (errno, expected) in [(13u32, "4294967283"), (1, "4294967295")] {
         let out = seccomp_filter::under_filter(
@@ -477,7 +476,7 @@ fn a_refused_groups_read_gives_no_groups_and_ends() {
     let exe = built(
         &dir,
         "main",
-        "fn main[proc, log]():\n  ids = proc.selfIds()\n  _ <= log.out(f'${ids.uid} ${ids.groups.length()}')\n",
+        "fn main[proc, log]():\n  ids = proc.selfIds()\n  log(f'${ids.uid} ${ids.groups.length()}')\n",
     );
     // The EINVAL case proves the bound only if a fill happens, so only if
     // the count is positive: with no supplementary groups the count call
@@ -586,11 +585,7 @@ fn node_refuses_peer_and_self_ids() {
             "fn main[net]() -> null | IoError:\n  s <= net.unix(\"/tmp/x.sock\")\n  p = s!.peer()!\n  null\n",
             "`s.peer()` is native only",
         ),
-        (
-            "node-ids",
-            "fn main[proc, log]():\n  _ <= log.out(proc.selfIds().uid)\n",
-            "`proc.selfIds` is native only",
-        ),
+        ("node-ids", "fn main[proc, log]():\n  log(proc.selfIds().uid)\n", "`proc.selfIds` is native only"),
     ] {
         let dir = fresh(name);
         let src = dir.join("main.lsc");

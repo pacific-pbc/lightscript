@@ -667,7 +667,7 @@ fn net_request_is_lsc_page_s_and_page_send_a_page_s() {
     refuses(&dir, &["check", "raw.dom.lsc"], "page.send(page.Request(");
     std::fs::write(
         dir.join("node.lsc"),
-        "fn main[net, log]():\n  got <= net.request(\"GET\", \"/a\", \"none\", \"\", [], [])\n  if got is IoError: _ <= log.out(got.message)\n",
+        "fn main[net, log]():\n  got <= net.request(\"GET\", \"/a\", \"none\", \"\", [], [])\n  if got is IoError: log(got.message)\n",
     )
     .unwrap();
     refuses(&dir, &["check", "node.lsc"], "`net.request` is a page's: target `native` has no `net.request`");

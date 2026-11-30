@@ -346,8 +346,8 @@ fn repeat_past_the_longest_string_stops_the_program() {
         let source = format!(
             "fn main[log, args]():
   n = args.list().length()
-  _ <= log.out(\"start\")
-  _ <= log.out({call}.text())
+  log(\"start\")
+  log({call}.text())
 "
         );
         let root = fresh(name);
@@ -401,9 +401,9 @@ fn an_interpolation_past_the_longest_string_stops_the_program() {
   half = \"ab\".repeat(536870912 + z)
   short = \"a\".repeat(1073741823 + z)
   within = f'${half}${short}'
-  _ <= log.out(within.length().text())
+  log(within.length().text())
   over = f'${half}${half}'
-  _ <= log.out(over.length().text())
+  log(over.length().text())
 ";
     let root = fresh(name);
     let src = source_file(name, source);
@@ -451,9 +451,9 @@ fn a_push_past_the_longest_list_stops_the_program() {
   z = if args.list().length() > 1000000: 1 else: 0
   {setup}
   now xs.push(uint8(1))
-  _ <= log.out(xs.length().text())
+  log(xs.length().text())
   now xs.push(uint8(2))
-  _ <= log.out(xs.length().text())
+  log(xs.length().text())
 "
         );
         let root = fresh(name);
@@ -483,9 +483,9 @@ fn a_printed_form_past_the_longest_string_stops_the_program() {
   // 0, from the arguments, so that no constant folds the counts.
   z = if args.list().length() > 1000000: 1 else: 0
   edge = \"a\".repeat(2147483643 + z)
-  _ <= log.out(debugText([edge]).length().text())
+  log(debugText([edge]).length().text())
   half = \"ab\".repeat(536870912 + z)
-  _ <= log.out(debugText([half, half]).length().text())
+  log(debugText([half, half]).length().text())
 ";
     let root = fresh(name);
     let src = source_file(name, source);
@@ -518,9 +518,9 @@ fn a_reserve_past_the_longest_list_stops_the_program() {
     let source = "fn main[log, args]():
   n = args.list().length()
   mut xs = [1]
-  _ <= log.out(\"start\")
+  log(\"start\")
   now xs.reserve(2147483647 + n)
-  _ <= log.out(xs.length().text())
+  log(xs.length().text())
 ";
     let root = fresh(name);
     let b = build(name, source);
@@ -555,10 +555,10 @@ fn an_append_in_place_past_the_longest_string_stops_the_program() {
     let source = "fn main[log]():
   let s = \"ab\".repeat(1073741823)
   now s = s + \"a\"
-  _ <= log.out(\"start\")
-  _ <= log.out(s.length().text())
+  log(\"start\")
+  log(s.length().text())
   now s = s + \"abc\"
-  _ <= log.out(s.length().text())
+  log(s.length().text())
 ";
     let name = "long-append";
     let root = fresh(name);
@@ -596,31 +596,31 @@ fn other_results_past_the_limit_name_their_cause() {
         (
             "long-chain",
             "let s = \"ab\".repeat(1073741823 + z)",
-            "now s = s + \"b\" + \"c\"\n  _ <= log.out(s.length().text())",
+            "now s = s + \"b\" + \"c\"\n  log(s.length().text())",
             "String +: the result would be longer than 2147483647 bytes",
         ),
         (
             "long-bytes-plus",
             "xs = \"a\".repeat(2147483646 + z).bytes()",
-            "_ <= log.out((xs + \"ab\".bytes()).length().text())",
+            "log((xs + \"ab\".bytes()).length().text())",
             "Bytes +: the result would be longer than 2147483647 bytes",
         ),
         (
             "long-bytes-append",
             "let xs = \"a\".repeat(2147483646 + z).bytes()",
-            "now xs = xs + \"ab\".bytes()\n  _ <= log.out(xs.length().text())",
+            "now xs = xs + \"ab\".bytes()\n  log(xs.length().text())",
             "Bytes +: the result would be longer than 2147483647 bytes",
         ),
         (
             "long-join",
             "half = \"ab\".repeat(536870912 + z)",
-            "_ <= log.out([half, half].join(\"\").length().text())",
+            "log([half, half].join(\"\").length().text())",
             "List.join: the result would be longer than 2147483647 bytes",
         ),
         (
             "long-list-concat",
             "xs = [uint8(0)].repeat(2147483646 + z)",
-            "_ <= log.out(xs.concat([uint8(1), uint8(2)]).length().text())",
+            "log(xs.concat([uint8(1), uint8(2)]).length().text())",
             "List.concat: the list would be longer than 2147483647 elements",
         ),
     ] {
@@ -629,7 +629,7 @@ fn other_results_past_the_limit_name_their_cause() {
   // 0, from the arguments, so that no constant folds the counts.
   z = if args.list().length() > 1000000: 1 else: 0
   {setup}
-  _ <= log.out(\"start\")
+  log(\"start\")
   {result}
 "
         );
@@ -713,17 +713,17 @@ fn cpu_count_and_alive_match_native() {
         return;
     }
     let source = "fn main[env, proc, log]() -> null | IoError:
-  _ <= log.out(f'cpus: ${env.cpuCount() >= 1}')
-  _ <= log.out(f'self: ${proc.alive(proc.selfPid())}')
-  _ <= log.out(f'init: ${proc.alive(1)}')
+  log(f'cpus: ${env.cpuCount() >= 1}')
+  log(f'self: ${proc.alive(proc.selfPid())}')
+  log(f'init: ${proc.alive(1)}')
   for pid in [0, -1, -2147483648, 2147483648, 9223372036854775807]:
-    _ <= log.out(f'${pid}: ${proc.alive(pid)}')
+    log(f'${pid}: ${proc.alive(pid)}')
   started <= proc.start(\"/bin/sleep\", args: [\"30\"])
   p = started!
-  _ <= log.out(f'child: ${proc.alive(p.pid)}')
+  log(f'child: ${proc.alive(p.pid)}')
   now p.kill(force: true)
   status <= p.wait()
-  _ <= log.out(f'waited: ${proc.alive(p.pid)}')
+  log(f'waited: ${proc.alive(p.pid)}')
   null
 ";
     let b = build("host", source);
@@ -763,10 +763,10 @@ fn alive_turns_false_once_a_child_ends() {
   while proc.alive(p.pid) and n < 500:
     <= clock.sleepMs(10)
     now n = n + 1
-  _ <= log.out(f'ended: ${not proc.alive(p.pid)}')
+  log(f'ended: ${not proc.alive(p.pid)}')
   code <= p.wait()
-  _ <= log.out(f'status: ${code!}')
-  _ <= log.out(f'after wait: ${proc.alive(p.pid)}')
+  log(f'status: ${code!}')
+  log(f'after wait: ${proc.alive(p.pid)}')
   null
 ";
     let b = build("alive-ends", source);
@@ -782,7 +782,7 @@ fn cpu_count_is_rusts_available_parallelism() {
     if !node_available() {
         return;
     }
-    let b = build("cpus", "fn main[env, log]():\n  _ <= log.out(env.cpuCount().text())\n");
+    let b = build("cpus", "fn main[env, log]():\n  log(env.cpuCount().text())\n");
     same_with(
         "cpus",
         &b,
@@ -827,7 +827,7 @@ fn cpu_count_follows_the_cgroup_quota() {
         return;
     }
     let online = std::thread::available_parallelism().unwrap().get();
-    let b = build("cpus-quota", "fn main[env, log]():\n  _ <= log.out(env.cpuCount().text())\n");
+    let b = build("cpus-quota", "fn main[env, log]():\n  log(env.cpuCount().text())\n");
     let node = node();
     let mut cases = vec![("200%", None, 2.min(online)), ("50%", None, 1), ("350%", None, 3.min(online))];
     if Path::new("/usr/bin/taskset").exists() {
@@ -903,17 +903,17 @@ fn done(root: str, r: null | IoError) -> str:
 
 fn set[fs, log](label: str, root: str, path: str, ms: int):
   r <= fs.setModifiedMs(path, ms)
-  _ <= log.out(label + \": \" + done(root, r))
+  log(label + \": \" + done(root, r))
 
 fn touched[fs, log](label: str, root: str, path: str):
   r <= fs.touch(path)
-  _ <= log.out(label + \": \" + done(root, r))
+  log(label + \": \" + done(root, r))
 
 fn shown[fs.read, log](root: str, path: str, follow: bool):
   got <= fs.info(path, follow: follow)
   if got:
-    | is IoError: _ <= log.out(\"  \" + done(root, got))
-    | else: _ <= log.out(f'  ${rel(root, path)} ${got.kind} ${got.modifiedMs} ${got.modified}')
+    | is IoError: log(\"  \" + done(root, got))
+    | else: log(f'  ${rel(root, path)} ${got.kind} ${got.modifiedMs} ${got.modified}')
 
 fn jailed[fs, log](root: str):
   jail = root + \"/jail\"
@@ -944,22 +944,22 @@ fn main[fs, args, log, clock]():
   after = clock.nowMs()
   got <= fs.info(root + \"/t.txt\")
   if got is FileInfo:
-    _ <= log.out(f'  t.txt ${got.kind} ${got.size} ${before <= got.modifiedMs and got.modifiedMs <= after}')
+    log(f'  t.txt ${got.kind} ${got.size} ${before <= got.modifiedMs and got.modifiedMs <= after}')
   <= set(\"back\", root, f, 5000)
   <= touched(\"touch existing\", root, f)
   again <= fs.info(f)
-  if again is FileInfo: _ <= log.out(f'  f.txt ${again.size} now: ${again.modifiedMs >= before}')
+  if again is FileInfo: log(f'  f.txt ${again.size} now: ${again.modifiedMs >= before}')
   <= set(\"back again\", root, f, 5000)
   <= touched(\"touch a link\", root, root + \"/link\")
   link <= fs.info(root + \"/link\")
-  if link is FileInfo: _ <= log.out(f'  link ${link.kind} now: ${link.modifiedMs >= before}')
+  if link is FileInfo: log(f'  link ${link.kind} now: ${link.modifiedMs >= before}')
   <= shown(root, f, false)
   <= touched(\"touch a dangling link\", root, root + \"/dangling\")
   dangling <= fs.info(root + \"/dangling\")
-  if dangling is FileInfo: _ <= log.out(f'  dangling ${dangling.kind} now: ${dangling.modifiedMs >= before}')
+  if dangling is FileInfo: log(f'  dangling ${dangling.kind} now: ${dangling.modifiedMs >= before}')
   <= touched(\"touch a directory\", root, root + \"/jail\")
   dir <= fs.info(root + \"/jail\")
-  if dir is FileInfo: _ <= log.out(f'  jail ${dir.kind} now: ${dir.modifiedMs >= before}')
+  if dir is FileInfo: log(f'  jail ${dir.kind} now: ${dir.modifiedMs >= before}')
   <= touched(\"touch in a missing directory\", root, root + \"/none/x\")
   <= jailed[fs.under(root + \"/jail\"), log](root)
   <= shown(root, root + \"/jail/a.txt\", false)
@@ -1038,9 +1038,9 @@ fn set_modified_keeps_the_access_time() {
   for a in args.list():
     now root = a
   r <= fs.setModifiedMs(root + \"/f.txt\", 1700000000123)
-  _ <= log.out(if r is IoError: r.message else: \"ok\")
+  log(if r is IoError: r.message else: \"ok\")
   old <= fs.setModifiedMs(root + \"/old.txt\", 1700000000123)
-  _ <= log.out(if old is IoError: old.message else: \"ok\")
+  log(if old is IoError: old.message else: \"ok\")
 ";
     let b = build("atime", source);
     let fixture = |root: &Path| {
@@ -1088,14 +1088,14 @@ fn modified_ms_rounds_down() {
     now root = a
   for name in [\"a\", \"b\", \"c\"]:
     r <= fs.info(root + \"/\" + name)
-    if r is FileInfo: _ <= log.out(f'${name} ${r.modified} ${r.modifiedMs} ${r.modifiedNs}')
-    if r is FileInfo and clock.nowMs() - r.modifiedMs > 10000: _ <= log.out(f'${name} is old')
+    if r is FileInfo: log(f'${name} ${r.modified} ${r.modifiedMs} ${r.modifiedNs}')
+    if r is FileInfo and clock.nowMs() - r.modifiedMs > 10000: log(f'${name} is old')
   fake = FileInfo(kind: \"file\", mode: 0o644, mine: true, size: 3, modified: 5, device: 1, inode: 2, rootOwned: false, modifiedNs: 5000000000, uid: 1000, gid: 1000, links: 1, changedNs: 0)
-  _ <= log.out(f'fake ${fake.modifiedMs} ${fake.modifiedNs}')
+  log(f'fake ${fake.modifiedMs} ${fake.modifiedNs}')
   nanos = FileInfo(kind: \"file\", mode: 0o644, mine: true, size: 3, modified: -2, device: 1, inode: 2, rootOwned: false, modifiedNs: -1500000001, uid: 1000, gid: 1000, links: 1, changedNs: 0)
-  _ <= log.out(f'nanos ${nanos.modifiedMs}')
+  log(f'nanos ${nanos.modifiedMs}')
   far = FileInfo(kind: \"file\", mode: 0o644, mine: true, size: 3, modified: 9223372036, device: 1, inode: 2, rootOwned: false, modifiedNs: 9223372036854775807, uid: 1000, gid: 1000, links: 1, changedNs: 0)
-  _ <= log.out(f'far ${far.modifiedMs}')
+  log(f'far ${far.modifiedMs}')
 ";
     let b = build("modified-ms", source);
     let fixture = |root: &Path| {
@@ -1154,14 +1154,14 @@ fn main[fs, args, log]():
     now root = a
   for name in [\"new\", \"file\", \"sub\", \"link\", \"flink\"]:
     r <= fs.touch(root + \"/\" + name + \"/\")
-    _ <= log.out(show(\"touch \" + name + \"/\", r))
+    log(show(\"touch \" + name + \"/\", r))
   for name in [\"new2\", \"file\", \"sub\"]:
     r <= fs.setModifiedMs(root + \"/\" + name + \"/\", 1700000000123)
-    _ <= log.out(show(\"set \" + name + \"/\", r))
+    log(show(\"set \" + name + \"/\", r))
   plain <= fs.touch(root + \"/plain\")
-  _ <= log.out(show(\"touch plain\", plain))
+  log(show(\"touch plain\", plain))
   owned <= fs.touch(\"/dev/null\")
-  _ <= log.out(show(\"touch /dev/null\", owned))
+  log(show(\"touch /dev/null\", owned))
 ",
         kind_of!()
     );
@@ -1220,10 +1220,10 @@ fn take_bytes_keeps_whole_characters() {
     let source = "fn main[log]():
   s = \"h\u{e9}llo w\u{f6}rld\"
   for n in [-5, 0, 1, 2, 3, 4, 100, 9223372036854775807]:
-    _ <= log.out(f'${n}: [${s.takeBytes(n)}]')
+    log(f'${n}: [${s.takeBytes(n)}]')
   for n in [1, 2, 4, 5, 6]:
-    _ <= log.out(f'emoji ${n}: [${\"a\u{1f600}b\".takeBytes(n)}]')
-  _ <= log.out(f'empty: [${\"\".takeBytes(3)}]')
+    log(f'emoji ${n}: [${\"a\u{1f600}b\".takeBytes(n)}]')
+  log(f'empty: [${\"\".takeBytes(3)}]')
 ";
     let b = build("take-bytes", source);
     same(
@@ -1267,21 +1267,21 @@ fn main[fs, args, log, proc, task]() -> null | IoError:
     now root = a
   p = root + \"/gate\"
   made <= fs.makeFifo(p)
-  _ <= log.out(if made is IoError: made.message else: \"made\")
+  log(if made is IoError: made.message else: \"made\")
   info <= fs.info(p)
-  _ <= log.out(info!.kind + \" \" + info!.mode.text(radix: 8))
+  log(info!.kind + \" \" + info!.mode.text(radix: 8))
   again <= fs.makeFifo(p)
-  if again is IoError: _ <= log.out(again.message + \" \" + kindOf(again))
+  if again is IoError: log(again.message + \" \" + kindOf(again))
   exact <= fs.makeFifo(root + \"/exact\", mode: 0o640)
-  _ <= log.out(if exact is IoError: exact.message else: \"exact\")
+  log(if exact is IoError: exact.message else: \"exact\")
   defaulted <= fs.makeFifo(root + \"/null-mode\", mode: null)
-  _ <= log.out(if defaulted is IoError: defaulted.message else: \"null mode\")
+  log(if defaulted is IoError: defaulted.message else: \"null mode\")
   outside <= fifoIn[fs.under(root + \"/jail\")](root + \"/escape\")
-  if outside is IoError: _ <= log.out(outside.message + \" \" + kindOf(outside))
+  if outside is IoError: log(outside.message + \" \" + kindOf(outside))
   reader = task proc.output(\"/bin/cat\", args: [p], timeout_ms: 20000)
   wrote <= fs.writeText(p, \"released\\n\")
   out <= reader
-  _ <= log.out(f'${wrote == null} ${out!.stdout.textLossy().trim()}')
+  log(f'${wrote == null} ${out!.stdout.textLossy().trim()}')
   null
 
 fn fifoIn[fs](path: str) -> null | IoError:
@@ -1400,15 +1400,13 @@ fn the_new_operations_are_typed_and_named() {
     refused("nproc", "fn main[env]():\n  n = env.nproc()\n", &["env.cpuCount()"]);
     // `env.cpuCount()` is an `int in 1..2147483647`: no check is needed
     // to divide by it.
-    let (ok, stderr) =
-        check("cpu-divides", "fn main[env, log]():\n  _ <= log.out((1000 / env.cpuCount()).text())\n");
+    let (ok, stderr) = check("cpu-divides", "fn main[env, log]():\n  log((1000 / env.cpuCount()).text())\n");
     assert!(ok, "{stderr}");
 }
 
 #[test]
 fn stamps_are_checked() {
-    let src =
-        source_file("stamp-errors", "fn main[log]():\n  _ <= log.out(build.get(\"commit\") ?: \"none\")\n");
+    let src = source_file("stamp-errors", "fn main[log]():\n  log(build.get(\"commit\") ?: \"none\")\n");
     let path = src.to_str().unwrap();
     for (args, wanted) in [
         (vec!["check", "--stamp", "1x=y", path], "`1x` is not a stamp name"),
@@ -1426,30 +1424,26 @@ fn stamps_are_checked() {
     assert_eq!(text(&out.stdout), "a=b c\n", "{}", text(&out.stderr));
     refused(
         "stamp-name-variable",
-        "fn main[log]():\n  key = \"commit\"\n  _ <= log.out(build.get(key) ?: \"none\")\n",
+        "fn main[log]():\n  key = \"commit\"\n  log(build.get(key) ?: \"none\")\n",
         &["`build.get` takes the stamp's name as a string literal", "`lsc doc commands`"],
     );
     refused(
         "stamp-unknown",
-        "fn main[log]():\n  _ <= log.out(build.gte(\"commit\") ?: \"none\")\n",
+        "fn main[log]():\n  log(build.gte(\"commit\") ?: \"none\")\n",
         &["unknown operation `build.gte`"],
     );
     refused(
         "stamp-bad-name",
-        "fn main[log]():\n  _ <= log.out(build.get(\"9\") ?: \"none\")\n",
+        "fn main[log]():\n  log(build.get(\"9\") ?: \"none\")\n",
         &["`9` is not a stamp name"],
     );
     // The value is `str | null`, stamped or not: a program checks the
     // same either way.
-    refused(
-        "stamp-null",
-        "fn main[log]():\n  s: str = build.get(\"commit\")\n  _ <= log.out(s)\n",
-        &["str | null"],
-    );
+    refused("stamp-null", "fn main[log]():\n  s: str = build.get(\"commit\")\n  log(s)\n", &["str | null"]);
     // A local `build` is the program's own.
     let (ok, stderr) = check(
         "stamp-local",
-        "struct B:\n  n: int\n\n  fn get(self, k: str) -> str: k + self.n.text()\n\nfn main[log]():\n  build = B(n: 1)\n  _ <= log.out(build.get(\"x\"))\n",
+        "struct B:\n  n: int\n\n  fn get(self, k: str) -> str: k + self.n.text()\n\nfn main[log]():\n  build = B(n: 1)\n  log(build.get(\"x\"))\n",
     );
     assert!(ok, "{stderr}");
 }
@@ -1463,7 +1457,7 @@ fn a_root_build_leaves_the_stamps_of_other_modules() {
     std::fs::create_dir_all(dir.join("version")).unwrap();
     std::fs::write(
         dir.join("main.lsc"),
-        "import version\n\nfn build() -> int:\n  1\n\nfn main[log]():\n  _ <= log.out(version.commit())\n  _ <= log.out(build().text())\n",
+        "import version\n\nfn build() -> int:\n  1\n\nfn main[log]():\n  log(version.commit())\n  log(build().text())\n",
     )
     .unwrap();
     std::fs::write(
@@ -1520,10 +1514,10 @@ fn css_quote_matches_native() {
     let source = "import lsc/css
 
 fn main[log]():
-  _ <= log.out(css.quote(\"plain\"))
-  _ <= log.out(css.quote(\"a\\\"b'c\\\\d<e>f&g\\nh\\u{0}i\\u{7f}j é\"))
-  _ <= log.out(css.quote(\"\"))
-  _ <= log.out(css.quote(\"</style><script>\"))
+  log(css.quote(\"plain\"))
+  log(css.quote(\"a\\\"b'c\\\\d<e>f&g\\nh\\u{0}i\\u{7f}j é\"))
+  log(css.quote(\"\"))
+  log(css.quote(\"</style><script>\"))
 ";
     let b = build("css", source);
     same(

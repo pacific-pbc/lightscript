@@ -27,7 +27,7 @@ pr: 20201
 3. Who it hits. A program that narrows to a link to a file and writes or
    reads through it. A search of this repo finds none. Whoever can write a
    narrowing's folder could plant such a link before a check and point the
-   narrowing at any file the program may reach (the language team lead's
+   narrowing at any file the program may reach (the maintainers'
    option A).
 4. What to do. Narrow to the file the link names, its real path, or to
    the folder that holds it.
@@ -42,6 +42,6 @@ call.
 
 Not loud: ☑️ what a narrowing's last name is, a link or a file or
 nothing, is a fact of the file system when the program runs, which no
-compile error can see (the language team lead's option A). The refusal is
+compile error can see (the maintainers' option A). The refusal is
 "permission denied", kind `"sandbox"`, at the call; `tests/fs_under_new_file.rs`
 holds each case natively and on node.

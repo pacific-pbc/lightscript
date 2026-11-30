@@ -64,7 +64,7 @@ JSON.parse loses things our decoding needs:
    - Lower a proven-in-bounds `bytes[i]` to a hoisted `u8[i]` (js_gen.lsc:5507).
    - Skip `$listCopy` when a `mut` local is moved into a returned struct.
    - Expected 20 to 30% of parse between them (estimate).
-4. If the lead wants the most on node soon: a `jsonTape` intrinsic in the carried runtime that scans the UTF-16 string directly (this also drops the TextEncoder pass). It is gated on item 2's number fields for most of its gain.
+4. If the most on node is wanted soon: a `jsonTape` intrinsic in the carried runtime that scans the UTF-16 string directly (this also drops the TextEncoder pass). It is gated on item 2's number fields for most of its gain.
 
 Unverified: everything in item 3 and the intrinsic figures are estimates from the prototype, not from lsc builds. No bench host was used (one busy CI host only, but ratios same-session).
 
@@ -83,10 +83,10 @@ The decisions on this read:
 
 Item 2 is built in the compiler: a range type within ±(2^53 - 1) is a JS `number` in parameters, results and struct fields. lib/json now states such ranges, so its parse runs on numbers on node:
 
-- `JsonAt` is `int in 0..2^53-1`, not `0..int.max`. A text is far shorter: the checker's range for `length()` is under 2^31, and no memory holds 2^53 bytes.
-- A tape node's offsets, tag, next node and parent, and a frame's node and state, are `JsonSpan`, `int in -1..2^53-1`.
+- `JsonAt` is `int in 0..2^53-2`, not `0..int.max`. A text is far shorter: the checker's range for `length()` is under 2^31, and no memory holds 2^53 bytes. The top is one under the last exact JS number, so an offset plus one is still a number ("Typed decode", below).
+- A tape node's offsets, tag, next node and parent, and a frame's node and state, are `JsonSpan`, `int in -1..2^53-2`.
 - A node's `count` and `slot` stay `int`. Their `wrap` step is one instruction natively, and a count kept in a range type costs a test for each value: 0.4% more instructions on jsonbench under callgrind.
-- `jsonTape` and the raw scans write `at` and `tag` with no `if` value. A write of an `if` value makes a local a `bigint` on JS, so each writes a binding of its own instead. A write in each branch cost about 16 instructions per container natively. `jsonByte` returns `int in 0..255`.
+- `jsonTape` and the raw scans start `at` at 0 and set it in a branch, not from an `if` value, which makes a local a `bigint` on JS. `jsonTape` writes `tag` from a binding of its own (`open_tag`, `literal_tag`): a write in each branch cost about 16 instructions per container natively. `jsonByte` returns `int in 0..255`.
 
 This is variant B's types without its per-step `jsonAt` clamps: the `+` steps are proven from `at < n`, as before.
 
@@ -113,8 +113,32 @@ Natively, instruction counts are unchanged. callgrind gave 176,220,118 old and 1
 
 What is left on node:
 
-- `decodedoc` is slower. A generated codec takes its node as a plain `int` and steps a member's key offset with `saturate`, so each read of a now-numeric field converts to a `bigint`. That needs the codec generator to state ranges as well.
+- `decodedoc` is slower. A generated codec takes its node as a plain `int` and steps a member's key offset with `saturate`, so each read of a now-numeric field converts to a `bigint`. The next section puts it back on numbers without changing the codec generator.
 - The rest is section 1's: `TextEncoder` and the byte buffer for `text.bytes()`, node allocation, the `top_count` step and `depth` as `bigint`s, and string slicing.
+
+## Typed decode (Nov 30)
+
+With the tape on numbers, a typed decode's walk (`decodedoc`) got slower on node: the steps that read a node's offsets converted each to a `bigint`. Two changes put it back on numbers:
+
+- `jsonDecode`, `jsonKeyIs`, `jsonKeyIsChecked`, `jsonKeyHash` and `typedKeyIs` take their offsets as `JsonSpan`. Every caller passes a node's fields or a scan's offsets, as generated codecs do, so codecs that an older lsc wrote still compile.
+- The JS backend counts `x.add(y, mode)`, `sub` and `mul` as a `number` when the result's range fits one. A `saturate` step of an offset, such as `key_start.add(1, saturate)` in each generated struct decoder, was computed on numbers, made a `bigint` and made a `number` again. Off under `LSC_JS_NUMBER_INTS=off`.
+
+The top of `JsonAt` and `JsonSpan` is 2^53 - 2 for the second change: an offset plus one stays within a number's exact range.
+
+A generated codec still takes its node as a plain `int`. The helpers it calls take an `int` node too, so that the codecs an older lsc wrote keep compiling. Making the node a range type would then convert it at every helper call; that was not built, as the walk was already faster than main without it. A direct byte read for a member's first key byte, in place of `get`, cost 0.07% more native instructions on the queue bench for no node gain beyond the two changes above.
+
+Measured as before, one bench host, 15 runs each, alternated, as [run7-typed-decode.log](js-json-parse/run7-typed-decode.log). "old" is main's lib/json and compiler, "tape" the section above, "new" both sections; "aa" is old's binaries run again:
+
+| measure | old | tape | new | new/old | aa/old |
+|---|---|---|---|---|---|
+| node, queue `decodedoc` (µs) | 1,852 | 2,007 | 1,664 | 0.898 | 0.989 |
+| node, queue `decode` (µs) | 3,570 | 2,994 | 2,132 | 0.597 | 1.006 |
+| node, queue `restore` (µs) | 3,212 | 2,394 | 2,172 | 0.676 | 1.029 |
+| node, queue `parse` (µs) | 1,408 | 684 | 680 | 0.483 | 0.993 |
+| native, queue `decode` (µs) | 351 | 350 | 351 | 1.000 | 0.999 |
+| native, queue instructions (callgrind) | 176,244,413 | 176,236,633 | 176,233,960 | 1.000 | |
+
+Outputs were identical on every build and target.
 
 ## Harness
 

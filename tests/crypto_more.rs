@@ -69,22 +69,22 @@ fn the_hidden_modules_check_with_no_warning() {
     let source = "fn main[log, random, clock]() -> null | IoError:
   mut h = hash.sha256()
   now h.update(\"a\".bytes())
-  _ <= log.out(h.finish().hex())
-  _ <= log.out(hash.sha512(\"ab\".bytes()).finish().hex())
+  log(h.finish().hex())
+  log(hash.sha512(\"ab\".bytes()).finish().hex())
   mut g = hash.sha384(\"a\".bytes())
   now g.update(\"b\".bytes())
-  _ <= log.out(g.finish().hex())
+  log(g.finish().hex())
   key <= random.bytes(32)!
   tag = hmac.sha256(key, \"m\".bytes())
-  _ <= log.out(hmac.sha384(key, \"m\".bytes()).hex())
-  _ <= log.out(hmac.sha512(key, \"m\".bytes()).hex())
-  _ <= log.out(hmac.verify(key, \"m\".bytes(), tag))
-  _ <= log.out(hkdf.sha256(key, key, key, 64).hex())
-  _ <= log.out(uuid.v4().await!)
-  _ <= log.out(uuid.v7().await!)
+  log(hmac.sha384(key, \"m\".bytes()).hex())
+  log(hmac.sha512(key, \"m\".bytes()).hex())
+  log(hmac.verify(key, \"m\".bytes(), tag))
+  log(hkdf.sha256(key, key, key, 64).hex())
+  log(uuid.v4().await!)
+  log(uuid.v7().await!)
   read = uuid.parse(uuid.v7().await!)
-  if read is Bytes: _ <= log.out(uuid.format(read) is str)
-  _ <= log.out(ed25519.generate().await!.publicKey().hex())
+  if read is Bytes: log(uuid.format(read) is str)
+  log(ed25519.generate().await!.publicKey().hex())
   null
 ";
     let dir = workspace("warnings", &[("main.lsc", source)]);
@@ -145,12 +145,12 @@ fn every_length_to_300_bytes_hashes_as_lsc_pkg_does() {
 fn each_misuse_says_what_to_write() {
     refused(
         "string",
-        "fn main[log]():\n  _ <= log.out(hash.sha256(\"abc\").finish().hex())\n",
+        "fn main[log]():\n  log(hash.sha256(\"abc\").finish().hex())\n",
         &["expected `Bytes`, found `str`", "help: these take Bytes: `s.bytes()`"],
     );
     refused(
         "digest",
-        "fn main[log]():\n  _ <= log.out(hash.sha256().digest().hex())\n",
+        "fn main[log]():\n  log(hash.sha256().digest().hex())\n",
         &[
             "unknown method `digest` for `hash.Sha256`",
             "help: `h.finish()` gives the digest as Bytes",
@@ -168,7 +168,7 @@ fn each_misuse_says_what_to_write() {
     );
     refused(
         "compare",
-        "fn main[log]():\n  _ <= log.out(hash.sha256() == hash.sha256())\n",
+        "fn main[log]():\n  log(hash.sha256() == hash.sha256())\n",
         &[
             "cannot compare values of type `hash.Sha256`",
             "help: a SHA-2 state is a handle: use its digest, `h.finish()`",
@@ -176,12 +176,12 @@ fn each_misuse_says_what_to_write() {
     );
     refused(
         "print",
-        "fn main[log]():\n  _ <= log.debug(hash.sha256())\n",
+        "fn main[log]():\n  log.debug(hash.sha256())\n",
         &["`hash.Sha256`", "help: a SHA-2 state is a handle: use its digest"],
     );
     refused(
         "set",
-        "fn main[log]():\n  s = Set([hash.sha256()])\n  _ <= log.out(s.length())\n",
+        "fn main[log]():\n  s = Set([hash.sha256()])\n  log(s.length())\n",
         &["a set's element must fit `Key`", "help: a SHA-2 state is a handle: use its digest"],
     );
     refused(
@@ -191,7 +191,7 @@ fn each_misuse_says_what_to_write() {
     );
     refused(
         "field",
-        "fn main[log]():\n  h = hash.sha256()\n  _ <= log.out(h.taken)\n",
+        "fn main[log]():\n  h = hash.sha256()\n  log(h.taken)\n",
         &[
             "a `hash.Sha256` is a handle with no fields: use its methods",
             "help: a SHA-2 state has `update(data)`",
@@ -204,19 +204,19 @@ fn each_misuse_says_what_to_write() {
     );
     refused(
         "md5",
-        "fn main[log]():\n  _ <= log.out(hash.md5(\"a\".bytes()))\n",
+        "fn main[log]():\n  log(hash.md5(\"a\".bytes()))\n",
         &[
             "`hash.md5` is not defined: `hash` has `sha256`, `sha384` and `sha512`, and the types `Sha256`, `Sha384` and `Sha512`",
         ],
     );
     refused(
         "verify-arity",
-        "fn main[log]():\n  _ <= log.out(hmac.verify(\"k\".bytes(), \"m\".bytes()))\n",
+        "fn main[log]():\n  log(hmac.verify(\"k\".bytes(), \"m\".bytes()))\n",
         &["`hmac.verify` takes 3 arguments, found 2"],
     );
     refused(
         "hkdf-length",
-        "fn main[log]():\n  b = Bytes.withCapacity(0)\n  _ <= log.out(hkdf.sha256(b, b, b, 9000).hex())\n",
+        "fn main[log]():\n  b = Bytes.withCapacity(0)\n  log(hkdf.sha256(b, b, b, 9000).hex())\n",
         &["fits in `int in 1..8160`", "help: `hkdf.sha256` derives 1 to 8160 bytes"],
     );
     refused(
@@ -231,7 +231,7 @@ fn each_misuse_says_what_to_write() {
     );
     refused(
         "hidden",
-        "fn hash(n: int) -> int:\n  n.add(1, saturate)\n\nfn main[log]():\n  _ <= log.out(hash.sha256().finish().hex())\n",
+        "fn hash(n: int) -> int:\n  n.add(1, saturate)\n\nfn main[log]():\n  log(hash.sha256().finish().hex())\n",
         &[
             "error: `hash` is a built-in name, so your `fn hash` cannot take it: rename yours",
             "help: the built-in `hash` is a namespace of functions, as in `hash.sha256(data)`",
@@ -240,25 +240,25 @@ fn each_misuse_says_what_to_write() {
     );
     refused(
         "two-pieces",
-        "fn main[log]():\n  key = \"k\".bytes()\n  _ <= log.out(hash.sha256(key, \"m\".bytes()).finish().hex())\n",
+        "fn main[log]():\n  key = \"k\".bytes()\n  log(hash.sha256(key, \"m\".bytes()).finish().hex())\n",
         &[
-            "main.lsc:3:36: error: `hash.sha256` takes one Bytes or none, found 2",
+            "main.lsc:3:27: error: `hash.sha256` takes one Bytes or none, found 2",
             "help: to hash data in pieces, `mut h = hash.sha256()`, then `now h.update(piece)` for each; for a tag of `message` under `key`, `hmac.sha256(key, message)`: a hash of a key and a message together is no MAC",
         ],
     );
     refused(
         "three-pieces",
-        "fn main[log]():\n  b = \"b\".bytes()\n  _ <= log.out(hash.sha512(b, b, b).finish().hex())\n",
+        "fn main[log]():\n  b = \"b\".bytes()\n  log(hash.sha512(b, b, b).finish().hex())\n",
         &["`hash.sha512` takes one Bytes or none, found 3", "`hmac.sha512(key, message)`"],
     );
     refused(
         "spread",
-        "fn main[log]():\n  parts = [\"a\".bytes()]\n  _ <= log.out(hash.sha256(...parts).finish().hex())\n",
+        "fn main[log]():\n  parts = [\"a\".bytes()]\n  log(hash.sha256(...parts).finish().hex())\n",
         &["`hash.sha256` takes one Bytes or none, not a spread list"],
     );
     refused(
         "state-for-bytes",
-        "fn main[log]():\n  digest: Bytes = hash.sha512(\"a\".bytes())\n  _ <= log.out(digest.hex())\n",
+        "fn main[log]():\n  digest: Bytes = hash.sha512(\"a\".bytes())\n  log(digest.hex())\n",
         &[
             "expected `Bytes`, found `hash.Sha512`",
             "help: `hash.sha512(...)` starts a SHA-512 state, not its digest: add `.finish()`, as in `hash.sha512(data).finish()`, for the 64-byte digest",
@@ -266,7 +266,7 @@ fn each_misuse_says_what_to_write() {
     );
     refused(
         "state-for-bytes-384",
-        "fn main[log]():\n  digest: Bytes = hash.sha384(\"a\".bytes())\n  _ <= log.out(digest.hex())\n",
+        "fn main[log]():\n  digest: Bytes = hash.sha384(\"a\".bytes())\n  log(digest.hex())\n",
         &[
             "expected `Bytes`, found `hash.Sha384`",
             "help: `hash.sha384(...)` starts a SHA-384 state, not its digest: add `.finish()`, as in `hash.sha384(data).finish()`, for the 48-byte digest",
@@ -274,12 +274,12 @@ fn each_misuse_says_what_to_write() {
     );
     refused(
         "two-pieces-384",
-        "fn main[log]():\n  b = \"b\".bytes()\n  _ <= log.out(hash.sha384(b, b).finish().hex())\n",
+        "fn main[log]():\n  b = \"b\".bytes()\n  log(hash.sha384(b, b).finish().hex())\n",
         &["`hash.sha384` takes one Bytes or none, found 2", "`hmac.sha384(key, message)`"],
     );
     refused(
         "field-384",
-        "fn main[log]():\n  h = hash.sha384()\n  _ <= log.out(h.inner)\n",
+        "fn main[log]():\n  h = hash.sha384()\n  log(h.inner)\n",
         &["a `hash.Sha384` is a handle with no fields: use its methods"],
     );
     refused(
@@ -289,17 +289,17 @@ fn each_misuse_says_what_to_write() {
     );
     refused(
         "state-for-tag",
-        "fn main[log]():\n  k = \"k\".bytes()\n  _ <= log.out(hmac.verify(k, k, hash.sha256(k)))\n",
+        "fn main[log]():\n  k = \"k\".bytes()\n  log(hmac.verify(k, k, hash.sha256(k)))\n",
         &["expected `Bytes`, found `hash.Sha256`", "add `.finish()`"],
     );
     refused(
         "interpolated",
-        "fn main[log]():\n  h = hash.sha256(\"a\".bytes())\n  _ <= log.out(f'${h}')\n",
+        "fn main[log]():\n  h = hash.sha256(\"a\".bytes())\n  log(f'${h}')\n",
         &["`hash.Sha256` does not impl `Text`", "help: a SHA-2 state is a handle: use its digest"],
     );
     refused(
         "parameter-hides",
-        "fn f(hash: str) -> str:\n  hash.sha256(hash.bytes()).finish().hex()\n\nfn main[log]():\n  _ <= log.out(f(\"x\"))\n",
+        "fn f(hash: str) -> str:\n  hash.sha256(hash.bytes()).finish().hex()\n\nfn main[log]():\n  log(f(\"x\"))\n",
         &[
             "unknown method `sha256` for `str`",
             "help: the local `hash` hides the `hash` namespace while it is in scope: rename the local, or the parameter, to call `hash.sha256(data)` here",
@@ -312,12 +312,12 @@ fn each_misuse_says_what_to_write() {
     );
     refused(
         "struct-hides",
-        "struct hmac:\n  n: int\n\nfn main[log]():\n  b = \"b\".bytes()\n  _ <= log.out(hmac.sha256(b, b).hex())\n",
+        "struct hmac:\n  n: int\n\nfn main[log]():\n  b = \"b\".bytes()\n  log(hmac.sha256(b, b).hex())\n",
         &["error: `hmac` is a built-in name, so your `struct hmac` cannot take it: rename yours"],
     );
     refused(
         "ed25519-members",
-        "fn main[log]():\n  _ <= log.out(ed25519.sign(Bytes.withCapacity(0)))\n",
+        "fn main[log]():\n  log(ed25519.sign(Bytes.withCapacity(0)))\n",
         &["`ed25519` has `key`, `generate`, `publicKey` and `verify`"],
     );
 }

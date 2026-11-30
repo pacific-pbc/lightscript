@@ -351,9 +351,9 @@ fn main[log, clock]():
     if whole < 0 or w < whole: now whole = w
     now size = n
     now round = round.add(1, saturate)
-  _ <= log.out(\"524288 \" + half.text())
-  _ <= log.out(\"1048576 \" + whole.text())
-  _ <= log.out(size.text())
+  log(\"524288 \" + half.text())
+  log(\"1048576 \" + whole.text())
+  log(size.text())
 ";
     let directory = scratch("growth");
     let source = directory.join("grow.lsc");
@@ -403,9 +403,9 @@ fn a_reserve_during_a_growth_rebuilds_nothing() {
       t = clock.monoNs()
       now m.reserve(1)
       took = clock.monoNs().sub(t, saturate)
-      _ <= log.out(i.text() + \" \" + took.text())
+      log(i.text() + \" \" + took.text())
     now i = i.add(1, wrap)
-  _ <= log.out(m.length().text())
+  log(m.length().text())
 ";
     let directory = scratch("reserve-growth");
     let source = directory.join("reserve.lsc");
@@ -472,12 +472,12 @@ fn main[log, clock]():
   first = churn()
   second = churn()
   if first.contains(-1) or second.contains(-1):
-    _ <= log.out(\"held wrong\")
+    log(\"held wrong\")
     return
   let both = 0
   for s in first:
     if second.contains(s): now both = both.add(1, wrap)
-  _ <= log.out(both.text() + \" \" + first.length().text() + \" \" + second.length().text())
+  log(both.text() + \" \" + first.length().text() + \" \" + second.length().text())
 ";
     let directory = scratch("churn");
     let source = directory.join("churn.lsc");
@@ -526,7 +526,7 @@ fn a_draining_map_never_grows() {
       t = mem.taken()
       if t > peak: now peak = t
     now j = j.add(1, wrap)
-  _ <= log.out(loaded.text() + \" \" + peak.text() + \" \" + m.length().text())
+  log(loaded.text() + \" \" + peak.text() + \" \" + m.length().text())
 ";
     let directory = scratch("drain");
     let source = directory.join("drain.lsc");
@@ -579,7 +579,7 @@ fn main[fs, log, mem]():
     now xs.push(i)
     now i = i.add(1, wrap)
   after <= vmData()
-  _ <= log.out(before + \" \" + after + \" \" + mem.kept().text() + \" \" + xs.length().text())
+  log(before + \" \" + after + \" \" + mem.kept().text() + \" \" + xs.length().text())
 ";
     let directory = scratch("grow-moves");
     let source = directory.join("grow.lsc");
@@ -639,7 +639,7 @@ fn a_drained_map_gives_back_its_entries_room() {
     now j = j.add(1, wrap)
   drained = mem.taken() - mem.kept()
   now m = Map<int, int>()
-  _ <= log.out(drained.text() + \" \" + (mem.taken() - mem.kept()).text())
+  log(drained.text() + \" \" + (mem.taken() - mem.kept()).text())
 ";
     let directory = scratch("trim");
     let source = directory.join("trim.lsc");

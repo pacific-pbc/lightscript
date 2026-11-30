@@ -651,7 +651,7 @@ fn stderr_bytes_arrive_unchanged() {
   _ <= log.errBytes(Bytes.fromU32Be(4278255361))
   _ <= log.errBytes(\"\".bytes())
   _ <= log.errBytes(\"|\".bytes())
-  _ <= log.err(\"line\")
+  log.error(\"line\")
   print(\"after\")
 ";
     let native = same(&build("errbytes", source), &[]);

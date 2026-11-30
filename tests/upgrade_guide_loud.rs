@@ -653,7 +653,7 @@ fn the_guard_refuses_an_entry_without_its_loud_line() {
     assert!(problems(&guide(no_test), &root)[0].contains("has no test `no_such_test`"));
     let file_only = "1. `x` changed.\n   Loud: an error (`tests/upgrade_guide_loud.rs`).\n";
     assert!(problems(&guide(file_only), &root)[0].contains("names no tests/errors"));
-    let accepted = "1. `x` changed.\n   Not loud: ☑️ nothing can tell (the lead, Nov 5).\n";
+    let accepted = "1. `x` changed.\n   Not loud: ☑️ nothing can tell (the maintainers, Nov 5).\n";
     assert!(problems(&guide(accepted), &root).is_empty());
     let unaccepted = "1. `x` changed.\n   Not loud: nothing can tell.\n";
     assert!(problems(&guide(unaccepted), &root)[0].contains("no ☑️ or ✅ call"));

@@ -47,7 +47,7 @@ fn a_narrower_pattern_is_a_check_error_at_its_closure() {
 /// not the hidden `$arg<line>_<col>` the parser gives it.
 #[test]
 fn an_uninferred_pattern_parameter_is_named_as_written() {
-    let (ok, said) = check("uninferred", "fn main[log]():\n  f = ((k, v)) => k\n  _ <= log.out(1)\n");
+    let (ok, said) = check("uninferred", "fn main[log]():\n  f = ((k, v)) => k\n  log(1)\n");
     assert!(!ok, "{said}");
     assert!(said.contains("cannot infer the type of closure parameter `(k, v)`"), "{said}");
     assert!(!said.contains("$arg"), "{said}");

@@ -134,16 +134,16 @@ fn shown(data: Bytes) -> str:
   f'${hash.sha256(data).finish().hex()} ${pieces(data)}'
 
 fn main[log]():
-  _ <= log.out(shown(\"abc\".bytes()))
-  _ <= log.out(shown(\"\".bytes()))
-  _ <= log.out(shown(\"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq\".bytes()))
-  _ <= log.out(shown(\"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu\".bytes()))
+  log(shown(\"abc\".bytes()))
+  log(shown(\"\".bytes()))
+  log(shown(\"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq\".bytes()))
+  log(shown(\"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu\".bytes()))
   mut million = Bytes.withCapacity(1000000)
   let i = 0
   while i < 1000000:
     now million.push(uint8(97))
     now i = i.add(1, saturate)
-  _ <= log.out(shown(million))
+  log(shown(million))
 ";
 
 /// FIPS 180-4's (and its examples') SHA-256 digests of `VECTORS`'
@@ -189,7 +189,7 @@ fn main[args, log]():
     n = int.parse(word)
     if n is int:
       data = message(n)
-      _ <= log.out(f'${n} ${hash.sha256(data).finish().hex()} ${pieces(data)}')
+      log(f'${n} ${hash.sha256(data).finish().hex()} ${pieces(data)}')
 ";
 
 /// `LENGTHS`' `message(n)`.
@@ -382,7 +382,7 @@ const SPEED: &str = "fn main[args, log, clock]():
     took = clock.monoNs().sub(start, saturate) / 1000
     if took < best: now best = took
     now k = k.add(1, saturate)
-  _ <= log.out(f'${digest} ${best}')
+  log(f'${digest} ${best}')
 ";
 
 /// Item 4's program that parks: `SPEED` after a `clock.sleepMs(1)`. It was
@@ -405,7 +405,7 @@ const SCHEDULED: &str = "fn main[args, log, clock]():
     took = clock.monoNs().sub(start, saturate) / 1000
     if took < best: now best = took
     now k = k.add(1, saturate)
-  _ <= log.out(f'${digest} ${best}')
+  log(f'${digest} ${best}')
 ";
 
 /// SHA-256 of `SPEED`'s 64 MiB, and of its 16 MiB (`ARM64_SPEED_BYTES`).
@@ -657,5 +657,5 @@ const PLAIN: &str = "fn main[log]():
   while k < 3:
     now digest = hash.sha256(data).finish().hex()
     now k = k.add(1, saturate)
-  _ <= log.out(digest)
+  log(digest)
 ";

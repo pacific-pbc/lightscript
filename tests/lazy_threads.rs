@@ -35,12 +35,12 @@ fn main[task, clock, log]():
   until = clock.monoMs() + 200
   handles = [task spin(until), task spin(until), task spin(until), task spin(until)]
   counts <= handles
-  _ <= log.out(f'spun: ${counts.length()}')
+  log(f'spun: ${counts.length()}')
   key = crypto.x25519PublicKey(Bytes(size: 32, fill: uint8(9)))
   if key is crypto.CryptoError:
-    _ <= log.out(f'key failed: ${key.message}')
+    log(f'key failed: ${key.message}')
   else:
-    _ <= log.out(f'key: ${key.length()} bytes')
+    log(f'key: ${key.length()} bytes')
 ";
 
 /// A program that spawns no task and makes no call that needs an I/O
@@ -49,11 +49,11 @@ fn main[task, clock, log]():
 const EMPTY_SOURCE: &str = "fn main[fs, log]():
   text <= fs.readTextStrict(\"/proc/self/status\")
   if text is IoError:
-    _ <= log.out(f'no status: ${text.message}')
+    log(f'no status: ${text.message}')
   else:
     for line in text.split(\"\\n\"):
       if line.startsWith(\"Threads:\"):
-        _ <= log.out(line)
+        log(line)
 ";
 
 /// A task that wants a second worker and, at once, a call that wants an
@@ -79,12 +79,12 @@ fn main[task, clock, fs, log]():
   _ <= g
   text <= fs.readTextStrict(\"/proc/self/status\")
   if text is IoError:
-    _ <= log.out(f'no status: ${text.message}')
+    log(f'no status: ${text.message}')
   else:
-    _ <= log.out(f'key: ${key is Bytes}')
+    log(f'key: ${key is Bytes}')
     for line in text.split(\"\\n\"):
       if line.startsWith(\"Threads:\"):
-        _ <= log.out(line)
+        log(line)
 ";
 
 /// Long tasks that never wait: `main` spawns as many as its first argument
@@ -124,7 +124,7 @@ fn main[task, fs, clock, log, args]():
   for h in handles:
     _ <= h
   seen <= threadCount()
-  _ <= log.out(f'Threads: ${seen}')
+  log(f'Threads: ${seen}')
 ";
 
 /// Two tasks that give way within their first millisecond, spawned
@@ -171,7 +171,7 @@ fn main[task, fs, clock, log]():
   b = task busy(100, to_a, to_b)
   x <= a
   y <= b
-  _ <= log.out(
+  log(
     if x == -2 or y == -2: \"never met\" elif x == y: \"one worker\" else: \"two workers\"
   )
 ";
@@ -290,7 +290,7 @@ fn a_worker_and_an_io_request_together_start_one_io_thread() {
     }
 }
 
-/// The lead's ruling (Nov 14): 16 tasks that never wait, on a pool of 16
+/// The maintainers' ruling (Nov 14): 16 tasks that never wait, on a pool of 16
 /// workers, each get a worker of their own, as on the eager pool: the main
 /// thread, 16 workers and the I/O thread that starts before the second worker,
 /// 18 threads. Before a later change, a

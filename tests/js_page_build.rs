@@ -972,7 +972,7 @@ fn a_page_leaves_out_each_librarys_main() {
     let dir = workspace(
         "mains",
         &[
-            ("a.lsc", "pub fn one() -> int:\n  1\n\nfn main[log]():\n  _ <= log.out(\"a main ran\")\n"),
+            ("a.lsc", "pub fn one() -> int:\n  1\n\nfn main[log]():\n  log(\"a main ran\")\n"),
             ("b.lsc", "pub fn run() -> int:\n  main()\n  2\n\nfn main():\n  x = 1\n"),
         ],
     );

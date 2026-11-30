@@ -51,19 +51,19 @@ const BEFORE: &str = "fn main[log]():
   mut xs = [\"a\", \"b\"]
   mut m = Map<str, int>()
   st = Set([\"a\"])
-  _ <= log.out(n.toString() + b.toString() + big.toString())
-  _ <= log.out(s.toUpperCase() + s.toLower() + s.toUpper() + s.toLowerCase())
-  _ <= log.out(name?.toUpperCase() ?: \"\")
-  _ <= log.out(s.replaceAll(\"l\", \"L\"))
-  _ <= log.out(s.strip() + \"|\" + s.lstrip() + \"|\" + s.rstrip() + \"|\")
-  _ <= log.out((s.trim().startswith(\"He\") and s.trim().endswith(\"lo\") and s.includes(\"ell\")).text())
-  _ <= log.out((xs.includes(\"a\") and st.contains(\"a\")).text())
+  log(n.toString() + b.toString() + big.toString())
+  log(s.toUpperCase() + s.toLower() + s.toUpper() + s.toLowerCase())
+  log(name?.toUpperCase() ?: \"\")
+  log(s.replaceAll(\"l\", \"L\"))
+  log(s.strip() + \"|\" + s.lstrip() + \"|\" + s.rstrip() + \"|\")
+  log((s.trim().startswith(\"He\") and s.trim().endswith(\"lo\") and s.includes(\"ell\")).text())
+  log((xs.includes(\"a\") and st.contains(\"a\")).text())
   xs.append(\"c\")
   m.set(\"k\", xs.size())
   m.set(\"j\", 2,)
-  _ <= log.out((m.containsKey(\"k\") and m.containsKey(\"j\")).text())
-  _ <= log.out((xs.len() + st.size() + st.len() + m.size() + m.len()).text())
-  _ <= log.out(s.trim().take(3) + \"|\" + \"héllo\".take(2))
+  log((m.containsKey(\"k\") and m.containsKey(\"j\")).text())
+  log((xs.len() + st.size() + st.len() + m.size() + m.len()).text())
+  log(s.trim().take(3) + \"|\" + \"héllo\".take(2))
 ";
 
 const AFTER: &str = "fn main[log]():
@@ -75,19 +75,19 @@ const AFTER: &str = "fn main[log]():
   mut xs = [\"a\", \"b\"]
   mut m = Map<str, int>()
   st = Set([\"a\"])
-  _ <= log.out(n.text() + b.text() + big.text())
-  _ <= log.out(s.upper() + s.lower() + s.upper() + s.lower())
-  _ <= log.out(name?.upper() ?: \"\")
-  _ <= log.out(s.replace(\"l\", \"L\"))
-  _ <= log.out(s.trim() + \"|\" + s.trimStart() + \"|\" + s.trimEnd() + \"|\")
-  _ <= log.out((s.trim().startsWith(\"He\") and s.trim().endsWith(\"lo\") and s.contains(\"ell\")).text())
-  _ <= log.out((xs.contains(\"a\") and st.has(\"a\")).text())
+  log(n.text() + b.text() + big.text())
+  log(s.upper() + s.lower() + s.upper() + s.lower())
+  log(name?.upper() ?: \"\")
+  log(s.replace(\"l\", \"L\"))
+  log(s.trim() + \"|\" + s.trimStart() + \"|\" + s.trimEnd() + \"|\")
+  log((s.trim().startsWith(\"He\") and s.trim().endsWith(\"lo\") and s.contains(\"ell\")).text())
+  log((xs.contains(\"a\") and st.has(\"a\")).text())
   now xs.push(\"c\")
   now m[\"k\"] = xs.length()
   now m[\"j\"] = 2
-  _ <= log.out((m.has(\"k\") and m.has(\"j\")).text())
-  _ <= log.out((xs.length() + st.length() + st.length() + m.length() + m.length()).text())
-  _ <= log.out(s.trim().takeChars(3) + \"|\" + \"héllo\".takeChars(2))
+  log((m.has(\"k\") and m.has(\"j\")).text())
+  log((xs.length() + st.length() + st.length() + m.length() + m.length()).text())
+  log(s.trim().takeChars(3) + \"|\" + \"héllo\".takeChars(2))
 ";
 
 /// Every row of the table, a `?.` call, an `int128`, and both statements
@@ -119,9 +119,9 @@ fn lsc_fix_writes_each_foreign_method_name() {
 #[test]
 fn lsc_fix_leaves_calls_it_does_not_know() {
     for (name, line) in [
-        ("substring", "  _ <= log.out(\"abc\".substring(0, 1))"),
+        ("substring", "  log(\"abc\".substring(0, 1))"),
         ("set-append", "  st = Set([\"a\"])\n  st.append(\"b\")"),
-        ("set-in-expression", "  mut m = Map<str, int>()\n  _ <= log.out(m.set(\"k\", 1).text())"),
+        ("set-in-expression", "  mut m = Map<str, int>()\n  log(m.set(\"k\", 1).text())"),
     ] {
         let source = format!("fn main[log]():\n{line}\n");
         let dir = workspace(name, &source);
@@ -149,14 +149,14 @@ fn lsc_fix_leaves_calls_it_does_not_know() {
 fn lsc_fix_writes_a_statement_only_where_the_call_is_one() {
     let shapes = [
         ("list-item", "  ys = [\n    m.set(\"k\", 1)\n  ]\n  _ = ys"),
-        ("call-argument", "  _ <= log.out(\n    xs.append(\"c\")\n  )"),
+        ("call-argument", "  log(\n    xs.append(\"c\")\n  )"),
         ("lines", "  m.set(\n    \"k\",\n    1\n  )"),
         ("closes-later", "  xs.append(\"b\".repeat(\n    1\n  ))"),
         ("field", "  mut box = Box(m: Map<str, int>())\n  box.m.set(\"k\", 1)"),
     ];
     for (name, body) in shapes {
         let source = format!(
-            "struct Box:\n  m: Map<str, int>\n\nfn main[log]():\n  n = 1\n  mut m = Map<str, int>()\n  mut xs = [\"a\"]\n{body}\n  _ <= log.out(n.toString())\n"
+            "struct Box:\n  m: Map<str, int>\n\nfn main[log]():\n  n = 1\n  mut m = Map<str, int>()\n  mut xs = [\"a\"]\n{body}\n  log(n.toString())\n"
         );
         let dir = workspace(name, &source);
         // The check promises no edit the fix does not make.
@@ -192,7 +192,7 @@ fn shout() -> str:
 
 fn main[log]():
   n = 4
-  _ <= log.out(n.toString())
+  log(n.toString())
 ";
     let dir = workspace("union", source);
     let check = lsc(&dir, &["check", "main.lsc"]);
@@ -270,7 +270,7 @@ struct Box:
 fn main[log]():
   doc = json.parse(\"{}\") catch return
   box = Box(d: doc)
-  _ <= log.out(box.d.isObject(0).text())
+  log(box.d.isObject(0).text())
 ";
     let dir = workspace("doc-field", source);
     let check = lsc(&dir, &["check", "main.lsc"]);
@@ -297,8 +297,8 @@ fn lsc_fix_writes_a_streams_read_all() {
 fn main[stdio, log]() -> int in 0..255 | IoError:
   n = firstLine()
   data <= stdio.input.readAll()
-  _ <= log.out(data!.length())
-  _ <= log.out(n)
+  log(data!.length())
+  log(n)
   0
 ";
     let dir = workspace("read-all", source);
@@ -322,7 +322,7 @@ fn main[stdio, log]() -> int in 0..255 | IoError:
 fn lsc_fix_writes_a_first_reader_in_a_file_and_a_folder() {
     let source = "fn main[stdio, log]() -> int in 0..255 | IoError:
   data <= stdio.input.readAll()
-  _ <= log.out(data!.length())
+  log(data!.length())
   0
 ";
     let fixed = source.replace("stdio.input.readAll()", "stdio.input.reader().readAll()");
@@ -413,23 +413,23 @@ import lsc/regex
 
 fn main[stdio, log]() -> int in 0..255 | IoError | json.JsonError | regex.RegexError:
   line = "a  b\tc"
-  _ <= log.out(line.splitByWhitespace().join("|"))
-  _ <= log.out(line.splitWhitespace().length().text())
-  _ <= log.out("hi".bytes().base64url())
+  log(line.splitByWhitespace().join("|"))
+  log(line.splitWhitespace().length().text())
+  log("hi".bytes().base64url())
   re = regex.compile("[0-9]+")!
-  _ <= log.out(re.findIter("a1b22").length().text())
+  log(re.findIter("a1b22").length().text())
   doc = json.parse("\{\"a\": 1, \"b\": [2]}")!
   root = doc.root()
-  _ <= log.out(doc.memberNames(root).join(","))
-  _ <= log.out(doc.raw(root))
+  log(doc.memberNames(root).join(","))
+  log(doc.raw(root))
   first = doc.get(root, "a") ?: root
-  _ <= log.out(doc.integer(first)!.text())
-  _ <= log.out(doc.entries(root).length().text())
+  log(doc.integer(first)!.text())
+  log(doc.entries(root).length().text())
   x: float64 = 2.5
-  _ <= log.out(x.truncate().text())
-  _ <= log.out(x.toString())
+  log(x.truncate().text())
+  log(x.toString())
   names = Set(["b", "a"])
-  _ <= log.out(names.values().sorted().join(""))
+  log(names.values().sorted().join(""))
   _ <= stdio.output.writeBytes("w\n".bytes())!
   0
 "#;
@@ -482,9 +482,9 @@ fn lsc_fix_writes_reverse_as_a_value_or_a_reassignment() {
   let xs = [1, 2, 3]
   xs.reverse()
   ys = xs.reverse()
-  _ <= log.out(xs.map(x => x.text()).join(\",\"))
-  _ <= log.out(ys.map(x => x.text()).join(\",\"))
-  _ <= log.out([\"a\", \"b\"].reverse().join(\"\"))
+  log(xs.map(x => x.text()).join(\",\"))
+  log(ys.map(x => x.text()).join(\",\"))
+  log([\"a\", \"b\"].reverse().join(\"\"))
 ";
     let dir = workspace("reverse", source);
     let check = lsc(&dir, &["check", "main.lsc"]);
@@ -500,9 +500,9 @@ fn lsc_fix_writes_reverse_as_a_value_or_a_reassignment() {
   let xs = [1, 2, 3]
   now xs = xs.reversed()
   ys = xs.reversed()
-  _ <= log.out(xs.map(x => x.text()).join(\",\"))
-  _ <= log.out(ys.map(x => x.text()).join(\",\"))
-  _ <= log.out([\"a\", \"b\"].reversed().join(\"\"))
+  log(xs.map(x => x.text()).join(\",\"))
+  log(ys.map(x => x.text()).join(\",\"))
+  log([\"a\", \"b\"].reversed().join(\"\"))
 "
     );
     assert_eq!(ran(&dir), "3,2,1\n1,2,3\nba\n");
@@ -522,7 +522,7 @@ fn lsc_fix_leaves_a_reverse_statement_it_cannot_reassign() {
         ("inline", "  let xs = [1, 2, 3]\n  if xs.length() > 1: xs.reverse()\n"),
     ] {
         let source = format!(
-            "struct Box:\n  xs: List<int>\n\nfn flip(xs: List<int>):\n  xs.reverse()\n\nfn main[log]():\n{body}  _ <= log.out(\"done\")\n"
+            "struct Box:\n  xs: List<int>\n\nfn flip(xs: List<int>):\n  xs.reverse()\n\nfn main[log]():\n{body}  log(\"done\")\n"
         );
         let source = if name == "param" {
             source
@@ -549,16 +549,16 @@ fn lsc_fix_leaves_a_reverse_statement_it_cannot_reassign() {
 fn lsc_fix_drops_a_call_that_gives_the_receiver_and_writes_equal_secret_on_bytes() {
     let source = "fn main[log]():
   xs = [\"a\", \"b\"].map(s => s.upper()).collect()
-  _ <= log.out(xs.join(\"\"))
-  _ <= log.out(\"hi\".bytes().bytes().length().text())
+  log(xs.join(\"\"))
+  log(\"hi\".bytes().bytes().length().text())
   a = \"abc\"
   b = \"abd\"
-  _ <= log.out(a.equalSecret(a).text())
-  _ <= log.out(a.equalSecret(b).text())
-  _ <= log.out(a.equalSecret(\"ab\" + \"c\").text())
-  _ <= log.out(a.equalSecret(\"abc\").text())
+  log(a.equalSecret(a).text())
+  log(a.equalSecret(b).text())
+  log(a.equalSecret(\"ab\" + \"c\").text())
+  log(a.equalSecret(\"abc\").text())
   zs: List<int | str> = [1, \"a\"]
-  _ <= log.out(zs.collect().length().text())
+  log(zs.collect().length().text())
 ";
     let dir = workspace("drop-secret", source);
     let check = lsc(&dir, &["check", "main.lsc"]);
@@ -571,16 +571,16 @@ fn lsc_fix_drops_a_call_that_gives_the_receiver_and_writes_equal_secret_on_bytes
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
         "fn main[log]():
   xs = [\"a\", \"b\"].map(s => s.upper())
-  _ <= log.out(xs.join(\"\"))
-  _ <= log.out(\"hi\".bytes().length().text())
+  log(xs.join(\"\"))
+  log(\"hi\".bytes().length().text())
   a = \"abc\"
   b = \"abd\"
-  _ <= log.out(a.bytes().equalSecret(a.bytes()).text())
-  _ <= log.out(a.bytes().equalSecret(b.bytes()).text())
-  _ <= log.out(a.bytes().equalSecret((\"ab\" + \"c\").bytes()).text())
-  _ <= log.out(a.bytes().equalSecret(\"abc\".bytes()).text())
+  log(a.bytes().equalSecret(a.bytes()).text())
+  log(a.bytes().equalSecret(b.bytes()).text())
+  log(a.bytes().equalSecret((\"ab\" + \"c\").bytes()).text())
+  log(a.bytes().equalSecret(\"abc\".bytes()).text())
   zs: List<int | str> = [1, \"a\"]
-  _ <= log.out(zs.length().text())
+  log(zs.length().text())
 "
     );
     assert_eq!(ran(&dir), "AB\n2\ntrue\nfalse\ntrue\ntrue\n2\n");
@@ -592,15 +592,15 @@ fn lsc_fix_drops_a_call_that_gives_the_receiver_and_writes_equal_secret_on_bytes
 #[test]
 fn lsc_fix_leaves_the_new_names_on_another_receiver() {
     for (name, body) in [
-        ("fields-on-bytes", "  _ <= log.out(\"a b\".bytes().splitWhitespace().text())"),
-        ("base64url-on-str", "  _ <= log.out(\"ab\".base64url())"),
-        ("collect-on-set", "  _ <= log.out(Set([\"a\"]).collect().text())"),
-        ("bytes-on-list", "  _ <= log.out(\"a\".chars().bytes().text())"),
-        ("reverse-on-str", "  _ <= log.out(\"ab\".reverse())"),
-        ("reverse-on-set", "  _ <= log.out(Set([\"a\"]).reverse().text())"),
-        ("truncate-on-int", "  n = 3\n  _ <= log.out(n.truncate().text())"),
-        ("equal-secret-on-int", "  n = 3\n  _ <= log.out(n.equalSecret(n).text())"),
-        ("union", "  s: str | null = \"a b\"\n  _ <= log.out(s.splitWhitespace().text())"),
+        ("fields-on-bytes", "  log(\"a b\".bytes().splitWhitespace().text())"),
+        ("base64url-on-str", "  log(\"ab\".base64url())"),
+        ("collect-on-set", "  log(Set([\"a\"]).collect().text())"),
+        ("bytes-on-list", "  log(\"a\".chars().bytes().text())"),
+        ("reverse-on-str", "  log(\"ab\".reverse())"),
+        ("reverse-on-set", "  log(Set([\"a\"]).reverse().text())"),
+        ("truncate-on-int", "  n = 3\n  log(n.truncate().text())"),
+        ("equal-secret-on-int", "  n = 3\n  log(n.equalSecret(n).text())"),
+        ("union", "  s: str | null = \"a b\"\n  log(s.splitWhitespace().text())"),
     ] {
         let source = format!("fn main[log]():\n{body}\n");
         let dir = workspace(name, &source);
@@ -629,46 +629,41 @@ fn lsc_fix_renames_a_reverse_only_where_its_result_is_used() {
         (
             "binding",
             "",
-            "  let xs = [1, 2, 3]\n  ys = xs.reverse()\n  _ <= log.out(ys.map(x => x.text()).join(\",\"))\n",
+            "  let xs = [1, 2, 3]\n  ys = xs.reverse()\n  log(ys.map(x => x.text()).join(\",\"))\n",
             "3,2,1\n",
         ),
-        ("return", flip, "  _ <= log.out(flip([1, 2, 3]).map(x => x.text()).join(\",\"))\n", "3,2,1\n"),
+        ("return", flip, "  log(flip([1, 2, 3]).map(x => x.text()).join(\",\"))\n", "3,2,1\n"),
         (
             "arg",
             helper,
-            "  let xs = [1, 2, 3]\n  ys = same(xs.reverse())\n  _ <= log.out(ys.map(x => x.text()).join(\",\"))\n",
+            "  let xs = [1, 2, 3]\n  ys = same(xs.reverse())\n  log(ys.map(x => x.text()).join(\",\"))\n",
             "3,2,1\n",
         ),
         (
             "arg-lines",
             helper,
-            "  let xs = [1, 2, 3]\n  ys = same(\n    xs.reverse()\n  )\n  _ <= log.out(ys.map(x => x.text()).join(\",\"))\n",
+            "  let xs = [1, 2, 3]\n  ys = same(\n    xs.reverse()\n  )\n  log(ys.map(x => x.text()).join(\",\"))\n",
             "3,2,1\n",
         ),
         (
             "list-item",
             "",
-            "  let xs = [1, 2, 3]\n  ys = [\n    xs.reverse()\n  ]\n  _ <= log.out(ys.length().text())\n",
+            "  let xs = [1, 2, 3]\n  ys = [\n    xs.reverse()\n  ]\n  log(ys.length().text())\n",
             "1\n",
         ),
         (
             "closure",
             "",
-            "  rows = [[1, 2], [3, 4]]\n  out = rows.map(r => r.reverse())\n  _ <= log.out(out.map(r => r.map(x => x.text()).join(\"\")).join(\",\"))\n",
+            "  rows = [[1, 2], [3, 4]]\n  out = rows.map(r => r.reverse())\n  log(out.map(r => r.map(x => x.text()).join(\"\")).join(\",\"))\n",
             "21,43\n",
         ),
         (
             "if-head",
             "",
-            "  let xs = [1, 2]\n  ys = [2, 1]\n  if xs.reverse() == ys:\n    _ <= log.out(\"same\")\n",
+            "  let xs = [1, 2]\n  ys = [2, 1]\n  if xs.reverse() == ys:\n    log(\"same\")\n",
             "same\n",
         ),
-        (
-            "labelled",
-            helper,
-            "  let xs = [1, 2, 3]\n  _ <= log.out(count(items: xs.reverse()).text())\n",
-            "3\n",
-        ),
+        ("labelled", helper, "  let xs = [1, 2, 3]\n  log(count(items: xs.reverse()).text())\n", "3\n"),
     ] {
         let source = format!("{head}fn main[log]():\n{body}");
         let dir = workspace(name, &source);
@@ -704,10 +699,10 @@ fn lsc_fix_leaves_a_reverse_statement_after_now_or_a_head() {
             "block-arrow",
             "  let order = [1, 2, 3]\n  let rounds = [1, 2]\n  rounds.each(): r => order.reverse()\n",
         ),
-        ("wrapped", "  let xs = [1, 2, 3]\n  _ <= log.out(xs\n    .reverse().length().text())\n"),
+        ("wrapped", "  let xs = [1, 2, 3]\n  log(xs\n    .reverse().length().text())\n"),
         ("after-and", "  let xs = [1, 2, 3]\n  ok = true and xs.reverse().length() > 0\n"),
     ] {
-        let source = format!("fn main[log]():\n{body}  _ <= log.out(\"done\")\n");
+        let source = format!("fn main[log]():\n{body}  log(\"done\")\n");
         let dir = workspace(name, &source);
         let check = lsc(&dir, &["check", "main.lsc"]);
         let said = text(&check.stderr) + &text(&check.stdout);
@@ -732,11 +727,11 @@ fn lsc_fix_leaves_a_reverse_that_ends_its_block() {
     for (name, source) in [
         (
             "function-last",
-            "fn flip(v: List<int>) -> List<int>:\n  let xs = v\n  xs.reverse()\n\nfn main[log]():\n  _ <= log.out(flip([1, 2]).length().text())\n",
+            "fn flip(v: List<int>) -> List<int>:\n  let xs = v\n  xs.reverse()\n\nfn main[log]():\n  log(flip([1, 2]).length().text())\n",
         ),
         (
             "if-branch",
-            "fn main[log]():\n  let xs = [1, 2, 3]\n  ys = if xs.length() > 1:\n    xs.reverse()\n  else:\n    xs\n  _ <= log.out(ys.length().text())\n",
+            "fn main[log]():\n  let xs = [1, 2, 3]\n  ys = if xs.length() > 1:\n    xs.reverse()\n  else:\n    xs\n  log(ys.length().text())\n",
         ),
     ] {
         let dir = workspace(name, source);
@@ -753,7 +748,7 @@ fn lsc_fix_leaves_a_reverse_that_ends_its_block() {
             text(&fix.stderr)
         );
     }
-    let mid = "fn flip(v: List<int>) -> List<int>:\n  let xs = v\n  xs.reverse()\n  xs\n\nfn main[log]():\n  _ <= log.out(flip([1, 2]).map(x => x.text()).join(\",\"))\n";
+    let mid = "fn flip(v: List<int>) -> List<int>:\n  let xs = v\n  xs.reverse()\n  xs\n\nfn main[log]():\n  log(flip([1, 2]).map(x => x.text()).join(\",\"))\n";
     let dir = workspace("mid-block", mid);
     let check = lsc(&dir, &["check", "main.lsc"]);
     assert!(text(&check.stderr).contains("`lsc fix <file>` makes this edit"), "{}", text(&check.stderr));
@@ -784,18 +779,18 @@ fn main[log]():
   digits = \"123\"
   mixed = \"ab1\"
   ok = empty.isAlpha()
-  _ <= log.out(f'${allLetters(word).text()} ${allLetters(mixed).text()} ${ok.text()}')
+  log(f'${allLetters(word).text()} ${allLetters(mixed).text()} ${ok.text()}')
   if digits.isDigit():
-    _ <= log.out(\"digits\")
+    log(\"digits\")
   if not empty.isDigit():
-    _ <= log.out(\"empty is not digits\")
+    log(\"empty is not digits\")
   if empty.isDecimalDigit():
-    _ <= log.out(\"empty is decimal\")
+    log(\"empty is decimal\")
   elif digits.isDecimalDigit():
-    _ <= log.out(\"digits are decimal\")
+    log(\"digits are decimal\")
   for cp in \"a1\".chars():
-    _ <= log.out(cp.isLetter().text())
-  _ <= log.out((mixed.isDigit() or digits.isAlpha()).text())
+    log(cp.isLetter().text())
+  log((mixed.isDigit() or digits.isAlpha()).text())
 ";
     let dir = workspace("code-points", source);
     let check = lsc(&dir, &["check", "main.lsc"]);
@@ -826,18 +821,18 @@ fn main[log]():
   digits = \"123\"
   mixed = \"ab1\"
   ok = {empty_alpha}
-  _ <= log.out(f'${{allLetters(word).text()}} ${{allLetters(mixed).text()}} ${{ok.text()}}')
+  log(f'${{allLetters(word).text()}} ${{allLetters(mixed).text()}} ${{ok.text()}}')
   if {digits_digit}:
-    _ <= log.out(\"digits\")
+    log(\"digits\")
   if not ({empty_digit}):
-    _ <= log.out(\"empty is not digits\")
+    log(\"empty is not digits\")
   if {empty_decimal}:
-    _ <= log.out(\"empty is decimal\")
+    log(\"empty is decimal\")
   elif {digits_decimal}:
-    _ <= log.out(\"digits are decimal\")
+    log(\"digits are decimal\")
   for cp in \"a1\".chars():
-    _ <= log.out(({cp_letter}).text())
-  _ <= log.out((({mixed_digit}) or ({digits_alpha})).text())
+    log(({cp_letter}).text())
+  log((({mixed_digit}) or ({digits_alpha})).text())
 ",
         w = all("w", "isLetter", 2),
         empty_alpha = all("empty", "isLetter", 3),
@@ -877,16 +872,16 @@ fn lsc_fix_writes_a_strings_is_whitespace_beside_the_other_character_tests() {
 
 fn main[log]():
   for c in \"a1 \\t!\".chars():
-    _ <= log.out(kind(c))
+    log(kind(c))
   blank = \"\"
   nbsp = \"\\u{a0}\"
   sep = \"\\u{1f}\"
   if blank.isWhitespace():
-    _ <= log.out(\"empty is space\")
+    log(\"empty is space\")
   if nbsp.isWhitespace():
-    _ <= log.out(\"no-break space is space\")
+    log(\"no-break space is space\")
   if not sep.isWhitespace():
-    _ <= log.out(\"unit separator is not space\")
+    log(\"unit separator is not space\")
 ";
     let dir = workspace("is-whitespace", source);
     let check = lsc(&dir, &["check", "main.lsc"]);
@@ -916,16 +911,16 @@ fn main[log]():
 
 fn main[log]():
   for c in \"a1 \\t!\".chars():
-    _ <= log.out(kind(c))
+    log(kind(c))
   blank = \"\"
   nbsp = \"\\u{{a0}}\"
   sep = \"\\u{{1f}}\"
   if {blank}:
-    _ <= log.out(\"empty is space\")
+    log(\"empty is space\")
   if {nbsp}:
-    _ <= log.out(\"no-break space is space\")
+    log(\"no-break space is space\")
   if not ({sep}):
-    _ <= log.out(\"unit separator is not space\")
+    log(\"unit separator is not space\")
 ",
         letter = all("c", "isLetter", 1),
         digit = all("c", "isDigit", 2),
@@ -961,14 +956,14 @@ fn main[log]():
   neg = -5
   empty = \"\"
   c = Clock(cents: 9)
-  _ <= log.out(f'1.${cents.text().padStart(2, \"0\")}')
-  _ <= log.out(f'[${label.padLeft(3)}]')
-  _ <= log.out(f'${c.cents.text().padStart(3, \"x\")}')
-  _ <= log.out(two(-5))
-  _ <= log.out(label.padStart(1, \"0\"))
-  _ <= log.out(neg.text().padStart(4, \"0\"))
-  _ <= log.out(label.padStart(0, \"0\"))
-  _ <= log.out(empty.padStart(2, \"0\"))
+  log(f'1.${cents.text().padStart(2, \"0\")}')
+  log(f'[${label.padLeft(3)}]')
+  log(f'${c.cents.text().padStart(3, \"x\")}')
+  log(two(-5))
+  log(label.padStart(1, \"0\"))
+  log(neg.text().padStart(4, \"0\"))
+  log(label.padStart(0, \"0\"))
+  log(empty.padStart(2, \"0\"))
 ";
     let dir = workspace("pad", source);
     let check = lsc(&dir, &["check", "main.lsc"]);
@@ -996,14 +991,14 @@ fn main[log]():
   neg = -5
   empty = \"\"
   c = Clock(cents: 9)
-  _ <= log.out(f'1.${(\"0\".repeat(2 - cents.text().utf16Count()) + cents.text())}')
-  _ <= log.out(f'[${(\" \".repeat(3 - label.utf16Count()) + label)}]')
-  _ <= log.out(f'${(\"x\".repeat(3 - c.cents.text().utf16Count()) + c.cents.text())}')
-  _ <= log.out(two(-5))
-  _ <= log.out((\"0\".repeat(1 - label.utf16Count()) + label))
-  _ <= log.out((\"0\".repeat(4 - neg.text().utf16Count()) + neg.text()))
-  _ <= log.out((\"0\".repeat(0 - label.utf16Count()) + label))
-  _ <= log.out((\"0\".repeat(2 - empty.utf16Count()) + empty))
+  log(f'1.${(\"0\".repeat(2 - cents.text().utf16Count()) + cents.text())}')
+  log(f'[${(\" \".repeat(3 - label.utf16Count()) + label)}]')
+  log(f'${(\"x\".repeat(3 - c.cents.text().utf16Count()) + c.cents.text())}')
+  log(two(-5))
+  log((\"0\".repeat(1 - label.utf16Count()) + label))
+  log((\"0\".repeat(4 - neg.text().utf16Count()) + neg.text()))
+  log((\"0\".repeat(0 - label.utf16Count()) + label))
+  log((\"0\".repeat(2 - empty.utf16Count()) + empty))
 ";
     assert_eq!(std::fs::read_to_string(dir.join("main.lsc")).unwrap(), expected);
     assert_eq!(ran(&dir), "1.05\n[  7]\nxx9\n-5\n7\n00-5\n7\n00\n");
@@ -1021,72 +1016,47 @@ fn main[log]():
 #[test]
 fn lsc_fix_leaves_the_string_shapes_it_cannot_write() {
     for (name, method, head, body) in [
-        ("statement", "isLetter", "", "  w = \"ab\"\n  w.isLetter()\n  _ <= log.out(\"x\")\n"),
-        (
-            "inline-body",
-            "isDigit",
-            "",
-            "  w = \"ab\"\n  if w.length() > 1: w.isDigit()\n  _ <= log.out(\"x\")\n",
-        ),
+        ("statement", "isLetter", "", "  w = \"ab\"\n  w.isLetter()\n  log(\"x\")\n"),
+        ("inline-body", "isDigit", "", "  w = \"ab\"\n  if w.length() > 1: w.isDigit()\n  log(\"x\")\n"),
         (
             "block-last",
             "isAlpha",
             "fn last(w: str) -> bool:\n  w.isAlpha()\n\n",
-            "  _ <= log.out(last(\"a\").text())\n",
+            "  log(last(\"a\").text())\n",
         ),
-        ("pad-statement", "padStart", "", "  w = \"ab\"\n  w.padStart(3, \"0\")\n  _ <= log.out(\"x\")\n"),
-        (
-            "call-receiver",
-            "isLetter",
-            "fn word() -> str:\n  \"ab\"\n\n",
-            "  _ <= log.out(word().isLetter().text())\n",
-        ),
-        ("trim-receiver", "isLetter", "", "  w = \"ab\"\n  _ <= log.out(w.trim().isLetter().text())\n"),
-        ("literal-receiver", "padStart", "", "  _ <= log.out(\"ab\".padStart(3, \"0\"))\n"),
-        ("width-name", "padStart", "", "  w = \"ab\"\n  n = 3\n  _ <= log.out(w.padStart(n, \"0\"))\n"),
-        ("fill-two", "padStart", "", "  w = \"ab\"\n  _ <= log.out(w.padStart(5, \"01\"))\n"),
-        ("fill-astral", "padStart", "", "  w = \"a\"\n  _ <= log.out(w.padStart(3, \"😀\"))\n"),
-        (
-            "block-arrow",
-            "isDigit",
-            "",
-            "  w = \"1\"\n  [1, 2].each(): r => w.isDigit()\n  _ <= log.out(\"x\")\n",
-        ),
-        ("fill-name", "padStart", "", "  w = \"ab\"\n  f = \"0\"\n  _ <= log.out(w.padStart(5, f))\n"),
-        ("three-arguments", "padStart", "", "  w = \"ab\"\n  _ <= log.out(w.padStart(5, \"0\", 1))\n"),
-        (
-            "whitespace-statement",
-            "isWhitespace",
-            "",
-            "  w = \" \"\n  w.isWhitespace()\n  _ <= log.out(\"x\")\n",
-        ),
+        ("pad-statement", "padStart", "", "  w = \"ab\"\n  w.padStart(3, \"0\")\n  log(\"x\")\n"),
+        ("call-receiver", "isLetter", "fn word() -> str:\n  \"ab\"\n\n", "  log(word().isLetter().text())\n"),
+        ("trim-receiver", "isLetter", "", "  w = \"ab\"\n  log(w.trim().isLetter().text())\n"),
+        ("literal-receiver", "padStart", "", "  log(\"ab\".padStart(3, \"0\"))\n"),
+        ("width-name", "padStart", "", "  w = \"ab\"\n  n = 3\n  log(w.padStart(n, \"0\"))\n"),
+        ("fill-two", "padStart", "", "  w = \"ab\"\n  log(w.padStart(5, \"01\"))\n"),
+        ("fill-astral", "padStart", "", "  w = \"a\"\n  log(w.padStart(3, \"😀\"))\n"),
+        ("block-arrow", "isDigit", "", "  w = \"1\"\n  [1, 2].each(): r => w.isDigit()\n  log(\"x\")\n"),
+        ("fill-name", "padStart", "", "  w = \"ab\"\n  f = \"0\"\n  log(w.padStart(5, f))\n"),
+        ("three-arguments", "padStart", "", "  w = \"ab\"\n  log(w.padStart(5, \"0\", 1))\n"),
+        ("whitespace-statement", "isWhitespace", "", "  w = \" \"\n  w.isWhitespace()\n  log(\"x\")\n"),
         (
             "whitespace-call-receiver",
             "isWhitespace",
             "",
-            "  w = \" \"\n  _ <= log.out(w.trim().isWhitespace().text())\n",
+            "  w = \" \"\n  log(w.trim().isWhitespace().text())\n",
         ),
         (
             "whitespace-after-optional",
             "isWhitespace",
             "",
-            "  w: str | null = \" \"\n  _ <= log.out((w?.isWhitespace() == true).text())\n",
+            "  w: str | null = \" \"\n  log((w?.isWhitespace() == true).text())\n",
         ),
-        (
-            "decimal-statement",
-            "isDecimalDigit",
-            "",
-            "  w = \"1\"\n  w.isDecimalDigit()\n  _ <= log.out(\"x\")\n",
-        ),
+        ("decimal-statement", "isDecimalDigit", "", "  w = \"1\"\n  w.isDecimalDigit()\n  log(\"x\")\n"),
         (
             "decimal-after-optional",
             "isDecimalDigit",
             "",
-            "  w: str | null = \"1\"\n  _ <= log.out((w?.isDecimalDigit() == true).text())\n",
+            "  w: str | null = \"1\"\n  log((w?.isDecimalDigit() == true).text())\n",
         ),
-        ("union", "isLetter", "", "  w: str | null = \"ab\"\n  _ <= log.out(w.isLetter().text())\n"),
-        ("list", "isLetter", "", "  w = [\"ab\"]\n  _ <= log.out(w.isLetter().text())\n"),
-        ("bytes", "isDigit", "", "  w = \"ab\".bytes()\n  _ <= log.out(w.isDigit().text())\n"),
+        ("union", "isLetter", "", "  w: str | null = \"ab\"\n  log(w.isLetter().text())\n"),
+        ("list", "isLetter", "", "  w = [\"ab\"]\n  log(w.isLetter().text())\n"),
+        ("bytes", "isDigit", "", "  w = \"ab\".bytes()\n  log(w.isDigit().text())\n"),
     ] {
         let source = format!("{head}fn main[log]():\n{body}");
         let dir = workspace(name, &source);
@@ -1111,8 +1081,7 @@ fn lsc_fix_leaves_the_string_shapes_it_cannot_write() {
 #[test]
 fn lsc_check_says_a_strings_is_digit_is_a_decimal_digit() {
     for method in ["isDigit", "isDecimalDigit"] {
-        let source =
-            format!("fn main[log]():\n  w = \"1\"\n  ok = w.{method}()\n  _ <= log.out(ok.text())\n");
+        let source = format!("fn main[log]():\n  w = \"1\"\n  ok = w.{method}()\n  log(ok.text())\n");
         let dir = workspace(method, &source);
         let check = lsc(&dir, &["check", "main.lsc"]);
         let said = text(&check.stderr);
@@ -1141,19 +1110,16 @@ fn lsc_fix_writes_the_character_tests_in_each_place_a_result_is_used() {
         (
             "closure",
             "",
-            "  ok = \"123\".chars().all(c => c.isDigit())\n  _ <= log.out(ok.text())\n",
-            format!(
-                "  ok = \"123\".chars().all(c => ({}))\n  _ <= log.out(ok.text())\n",
-                all("c", "isDigit", "cp")
-            ),
+            "  ok = \"123\".chars().all(c => c.isDigit())\n  log(ok.text())\n",
+            format!("  ok = \"123\".chars().all(c => ({}))\n  log(ok.text())\n", all("c", "isDigit", "cp")),
             "true\n",
         ),
         (
             "while",
             "",
-            "  let w = \"1\"\n  while w.isDigit():\n    _ <= log.out(\"loop\")\n    now w = \"x\"\n",
+            "  let w = \"1\"\n  while w.isDigit():\n    log(\"loop\")\n    now w = \"x\"\n",
             format!(
-                "  let w = \"1\"\n  while {}:\n    _ <= log.out(\"loop\")\n    now w = \"x\"\n",
+                "  let w = \"1\"\n  while {}:\n    log(\"loop\")\n    now w = \"x\"\n",
                 all("w", "isDigit", "cp")
             ),
             "loop\n",
@@ -1161,9 +1127,9 @@ fn lsc_fix_writes_the_character_tests_in_each_place_a_result_is_used() {
         (
             "elif",
             "",
-            "  w = \"1\"\n  if w.isLetter():\n    _ <= log.out(\"letter\")\n  elif w.isDigit():\n    _ <= log.out(\"digit\")\n",
+            "  w = \"1\"\n  if w.isLetter():\n    log(\"letter\")\n  elif w.isDigit():\n    log(\"digit\")\n",
             format!(
-                "  w = \"1\"\n  if {}:\n    _ <= log.out(\"letter\")\n  elif {}:\n    _ <= log.out(\"digit\")\n",
+                "  w = \"1\"\n  if {}:\n    log(\"letter\")\n  elif {}:\n    log(\"digit\")\n",
                 all("w", "isLetter", "cp"),
                 all("w", "isDigit", "cp2")
             ),
@@ -1172,9 +1138,9 @@ fn lsc_fix_writes_the_character_tests_in_each_place_a_result_is_used() {
         (
             "equal",
             "",
-            "  w = \"1\"\n  a = true == w.isDigit()\n  b = false != w.isDigit()\n  _ <= log.out(f'${a.text()} ${b.text()}')\n",
+            "  w = \"1\"\n  a = true == w.isDigit()\n  b = false != w.isDigit()\n  log(f'${a.text()} ${b.text()}')\n",
             format!(
-                "  w = \"1\"\n  a = true == ({})\n  b = false != ({})\n  _ <= log.out(f'${{a.text()}} ${{b.text()}}')\n",
+                "  w = \"1\"\n  a = true == ({})\n  b = false != ({})\n  log(f'${{a.text()}} ${{b.text()}}')\n",
                 all("w", "isDigit", "cp"),
                 all("w", "isDigit", "cp2")
             ),
@@ -1183,9 +1149,9 @@ fn lsc_fix_writes_the_character_tests_in_each_place_a_result_is_used() {
         (
             "and",
             "",
-            "  w = \"1\"\n  n = 3\n  ok = n > 0 and w.isDigit()\n  _ <= log.out(ok.text())\n",
+            "  w = \"1\"\n  n = 3\n  ok = n > 0 and w.isDigit()\n  log(ok.text())\n",
             format!(
-                "  w = \"1\"\n  n = 3\n  ok = n > 0 and ({})\n  _ <= log.out(ok.text())\n",
+                "  w = \"1\"\n  n = 3\n  ok = n > 0 and ({})\n  log(ok.text())\n",
                 all("w", "isDigit", "cp")
             ),
             "true\n",
@@ -1193,9 +1159,9 @@ fn lsc_fix_writes_the_character_tests_in_each_place_a_result_is_used() {
         (
             "list-items",
             "",
-            "  w = \"1\"\n  xs = [w.isDigit(), w.isLetter()]\n  _ <= log.out(xs.map(x => x.text()).join(\",\"))\n",
+            "  w = \"1\"\n  xs = [w.isDigit(), w.isLetter()]\n  log(xs.map(x => x.text()).join(\",\"))\n",
             format!(
-                "  w = \"1\"\n  xs = [({}), ({})]\n  _ <= log.out(xs.map(x => x.text()).join(\",\"))\n",
+                "  w = \"1\"\n  xs = [({}), ({})]\n  log(xs.map(x => x.text()).join(\",\"))\n",
                 all("w", "isDigit", "cp"),
                 all("w", "isLetter", "cp2")
             ),
@@ -1204,8 +1170,8 @@ fn lsc_fix_writes_the_character_tests_in_each_place_a_result_is_used() {
         (
             "named-argument",
             show,
-            "  w = \"1\"\n  _ <= log.out(show(flag: w.isDigit()))\n",
-            format!("  w = \"1\"\n  _ <= log.out(show(flag: ({})))\n", all("w", "isDigit", "cp")),
+            "  w = \"1\"\n  log(show(flag: w.isDigit()))\n",
+            format!("  w = \"1\"\n  log(show(flag: ({})))\n", all("w", "isDigit", "cp")),
             "true\n",
         ),
     ] {

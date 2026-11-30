@@ -52,7 +52,7 @@ const BEFORE: &str = "fn main[log]():
   first = \"x\"
   firsts = ps.map(p => p.0 + first)
   (top, _) = names.get(0) ?: (\"\", 0)
-  _ <= log.out(top + counts.length().text() + (firsts.get(0) ?: \"\"))
+  log(top + counts.length().text() + (firsts.get(0) ?: \"\"))
 ";
 
 const AFTER: &str = "fn main[log]():
@@ -62,7 +62,7 @@ const AFTER: &str = "fn main[log]():
   first = \"x\"
   firsts = ps.map(((first_p2, _)) => first_p2 + first)
   (top, _) = names.get(0) ?: (\"\", 0)
-  _ <= log.out(top + counts.length().text() + (firsts.get(0) ?: \"\"))
+  log(top + counts.length().text() + (firsts.get(0) ?: \"\"))
 ";
 
 /// `p => p.0`, `(p) => p.1`, and a file that binds `first` on line 5:
@@ -89,7 +89,7 @@ fn lsc_fix_takes_a_closures_tuple_parts_in_its_parameter() {
 /// error: `lsc fix` writes nothing there.
 #[test]
 fn lsc_fix_leaves_a_closure_that_reads_its_parameter_whole() {
-    let source = "fn main[log]():\n  ps = [(\"b\", 2)]\n  same = ps.map(p => if p.0 == \"b\": p else: p)\n  _ <= log.out(same.length().text())\n";
+    let source = "fn main[log]():\n  ps = [(\"b\", 2)]\n  same = ps.map(p => if p.0 == \"b\": p else: p)\n  log(same.length().text())\n";
     let dir = workspace("whole", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(!fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
@@ -101,14 +101,14 @@ fn lsc_fix_leaves_a_closure_that_reads_its_parameter_whole() {
 /// writes the pattern.
 #[test]
 fn lsc_fix_takes_parts_read_inside_a_bracket_of_the_body() {
-    let source = "fn fmt(s: str) -> str: s + \"!\"\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  shown = ps.map(p => fmt(p.0))\n  counts = ps.map(p => (p.1).text())\n  _ <= log.out((shown.get(0) ?: \"\") + (counts.get(1) ?: \"\"))\n";
+    let source = "fn fmt(s: str) -> str: s + \"!\"\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  shown = ps.map(p => fmt(p.0))\n  counts = ps.map(p => (p.1).text())\n  log((shown.get(0) ?: \"\") + (counts.get(1) ?: \"\"))\n";
     let dir = workspace("bracket", source);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
     assert!(fix.status.success(), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn fmt(s: str) -> str: s + \"!\"\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  shown = ps.map(((first, _)) => fmt(first))\n  counts = ps.map(((_, second)) => (second).text())\n  _ <= log.out((shown.get(0) ?: \"\") + (counts.get(1) ?: \"\"))\n"
+        "fn fmt(s: str) -> str: s + \"!\"\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  shown = ps.map(((first, _)) => fmt(first))\n  counts = ps.map(((_, second)) => (second).text())\n  log((shown.get(0) ?: \"\") + (counts.get(1) ?: \"\"))\n"
     );
     assert_eq!(ran(&dir), "b!1\n");
 }
@@ -171,7 +171,7 @@ fn lsc_fix_takes_the_parts_of_each_parameter_across_lines() {
   total = ps.fold(0, (sum, p) => sum.add(p.1, saturate))
   (top, _) = by_count.get(0) ?: (\"\", 0)
   (best, _) = ranked.get(1) ?: (\"\", 0)
-  _ <= log.out(top + best + total.text() + first_a)
+  log(top + best + total.text() + first_a)
 ",
         "fn main[log]():
   ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]
@@ -184,7 +184,7 @@ fn lsc_fix_takes_the_parts_of_each_parameter_across_lines() {
   total = ps.fold(0, (sum, (_, second_p)) => sum.add(second_p, saturate))
   (top, _) = by_count.get(0) ?: (\"\", 0)
   (best, _) = ranked.get(1) ?: (\"\", 0)
-  _ <= log.out(top + best + total.text() + first_a)
+  log(top + best + total.text() + first_a)
 ",
         "ca9!\n",
     );
@@ -198,11 +198,11 @@ fn lsc_fix_takes_the_parts_of_each_parameter_across_lines() {
 fn lsc_fix_leaves_closures_it_cannot_prove() {
     leaves(
         "whole-and-parts",
-        "fn main[log]():\n  ps = [(\"b\", 2)]\n  best = ps.fold((\"\", 0), (top, p) => if p.1 > top.1: p else: top)\n  _ <= log.out(best.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2)]\n  best = ps.fold((\"\", 0), (top, p) => if p.1 > top.1: p else: top)\n  log(best.length().text())\n",
     );
     leaves(
         "dedented-body",
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ranked = ps.sortedWith((a, b) =>\n    if a.1 != b.1: b.1.compare(a.1)\n  else: a.0.compare(b.0))\n  _ <= log.out(ranked.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ranked = ps.sortedWith((a, b) =>\n    if a.1 != b.1: b.1.compare(a.1)\n  else: a.0.compare(b.0))\n  log(ranked.length().text())\n",
     );
 }
 
@@ -216,19 +216,19 @@ fn lsc_fix_leaves_closures_past_its_shapes() {
         "closure-eof",
         "closure-tuple-parts",
         "fn main[log]():\n  ps = [(\"b\", 2)]\n  ys = ps.map((p) =>\n    p.0\n",
-        "fn main[log]():\n  ps = [(\"b\", 2)]\n  ys = ps.map((p) =>\n    p.0\n  )\n  _ <= log.out(ys.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2)]\n  ys = ps.map((p) =>\n    p.0\n  )\n  log(ys.length().text())\n",
     );
     refuses(
         "closure-pattern-param",
         "closure-tuple-parts",
-        "fn main[log]():\n  qs = [((\"a\", 1), 2)]\n  ys = qs.map(((k, v)) => k.0)\n  _ <= log.out(ys.length().text())\n",
-        "fn main[log]():\n  qs = [((\"a\", 1), 2)]\n  ys = qs.map((k) => k.0)\n  _ <= log.out(ys.length().text())\n",
+        "fn main[log]():\n  qs = [((\"a\", 1), 2)]\n  ys = qs.map(((k, v)) => k.0)\n  log(ys.length().text())\n",
+        "fn main[log]():\n  qs = [((\"a\", 1), 2)]\n  ys = qs.map((k) => k.0)\n  log(ys.length().text())\n",
     );
     refuses(
         "closure-past-eighth",
         "closure-tuple-parts",
-        "fn main[log]():\n  ps = [(\"b\", 2)]\n  ys = ps.map(p => p.8)\n  _ <= log.out(ys.length().text())\n",
-        "fn main[log]():\n  ps = [(\"b\", 2)]\n  ys = ps.map(p => p.0)\n  _ <= log.out(ys.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2)]\n  ys = ps.map(p => p.8)\n  log(ys.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2)]\n  ys = ps.map(p => p.0)\n  log(ys.length().text())\n",
     );
 }
 
@@ -240,8 +240,8 @@ fn lsc_fix_takes_the_type_and_then_the_parts_of_a_closure_parameter() {
     fixes(
         "closure-typed-param",
         "closure-tuple-parts",
-        "fn main[log]():\n  ps = [(\"b\", 2)]\n  ys = ps.map((p: (str, int)) => p.1)\n  _ <= log.out(ys.length().text())\n",
-        "fn main[log]():\n  ps = [(\"b\", 2)]\n  ys = ps.map(((_, second)) => second)\n  _ <= log.out(ys.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2)]\n  ys = ps.map((p: (str, int)) => p.1)\n  log(ys.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2)]\n  ys = ps.map(((_, second)) => second)\n  log(ys.length().text())\n",
         "1\n",
     );
 }
@@ -273,7 +273,7 @@ fn main[log]() -> null | ParseError:
   s = result.1
   let v = split(\"b\").0
   x = parse(\"7\")!.1
-  _ <= log.out(n + r + q + s + v + x.text())
+  log(n + r + q + s + v + x.text())
   null
 ",
         "fn split(s: str) -> (str, str):
@@ -291,7 +291,7 @@ fn main[log]() -> null | ParseError:
   (_, s) = result
   (v, _) = split(\"b\")
   (_, x) = parse(\"7\")!
-  _ <= log.out(n + r + q + s + v + x.text())
+  log(n + r + q + s + v + x.text())
   null
 ",
         "aa!aa!b2\n",
@@ -307,8 +307,8 @@ fn lsc_fix_leaves_a_typed_bind_of_one_part() {
     refuses(
         "typed-bind",
         "tuple-part-binds",
-        "fn main[log]():\n  r = (\"a\", 1)\n  n: str = r.0\n  kept = [r]\n  _ <= log.out(n)\n",
-        "fn main[log]():\n  r = (\"a\", 1)\n  n = r.0\n  kept = [r]\n  _ <= log.out(n)\n",
+        "fn main[log]():\n  r = (\"a\", 1)\n  n: str = r.0\n  kept = [r]\n  log(n)\n",
+        "fn main[log]():\n  r = (\"a\", 1)\n  n = r.0\n  kept = [r]\n  log(n)\n",
     );
 }
 
@@ -318,11 +318,11 @@ fn lsc_fix_leaves_a_typed_bind_of_one_part() {
 fn lsc_fix_leaves_binds_it_cannot_destructure() {
     leaves(
         "let-now",
-        "fn main[log]():\n  result = (\"a\", 1)\n  kept = [result]\n  let w = result.0\n  now w = \"z\"\n  _ <= log.out(w)\n",
+        "fn main[log]():\n  result = (\"a\", 1)\n  kept = [result]\n  let w = result.0\n  now w = \"z\"\n  log(w)\n",
     );
     leaves(
         "not-whole",
-        "fn main[log]():\n  result = (\"a\", 1)\n  kept = [result]\n  w = \"x\" + result.0\n  _ <= log.out(w)\n",
+        "fn main[log]():\n  result = (\"a\", 1)\n  kept = [result]\n  w = \"x\" + result.0\n  log(w)\n",
     );
 }
 
@@ -343,7 +343,7 @@ fn main[log]():
   ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]
   s = ps.sortedWith((x, y) => cmp(x, y))
   (top, _) = s.get(1) ?: (\"\", 0)
-  _ <= log.out(top)
+  log(top)
 ",
         "fn cmp(a: (str, int), b: (str, int)) -> Ordering:
   (first_a, second_a) = a
@@ -356,7 +356,7 @@ fn main[log]():
   ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]
   s = ps.sortedWith((x, y) => cmp(x, y))
   (top, _) = s.get(1) ?: (\"\", 0)
-  _ <= log.out(top)
+  log(top)
 ",
         "a\n",
     );
@@ -371,8 +371,8 @@ fn lsc_fix_destructures_a_tuple_parameter_past_a_local_of_its_name() {
     fixes(
         "param-local-clash",
         "tuple-param-parts",
-        "fn cmp(a: (str, int), b: (str, int)) -> Ordering:\n  first_a = \"!\"\n  second_b = 0\n  if a.1 != b.1 and second_b == 0:\n    return b.1.compare(a.1)\n  (a.0 + first_a).compare(b.0 + first_a)\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  s = ps.sortedWith((x, y) => cmp(x, y))\n  (top, _) = s.get(1) ?: (\"\", 0)\n  _ <= log.out(top)\n",
-        "fn cmp(a: (str, int), b: (str, int)) -> Ordering:\n  (first_a2, second_a) = a\n  (first_b, second_b2) = b\n  first_a = \"!\"\n  second_b = 0\n  if second_a != second_b2 and second_b == 0:\n    return second_b2.compare(second_a)\n  (first_a2 + first_a).compare(first_b + first_a)\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  s = ps.sortedWith((x, y) => cmp(x, y))\n  (top, _) = s.get(1) ?: (\"\", 0)\n  _ <= log.out(top)\n",
+        "fn cmp(a: (str, int), b: (str, int)) -> Ordering:\n  first_a = \"!\"\n  second_b = 0\n  if a.1 != b.1 and second_b == 0:\n    return b.1.compare(a.1)\n  (a.0 + first_a).compare(b.0 + first_a)\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  s = ps.sortedWith((x, y) => cmp(x, y))\n  (top, _) = s.get(1) ?: (\"\", 0)\n  log(top)\n",
+        "fn cmp(a: (str, int), b: (str, int)) -> Ordering:\n  (first_a2, second_a) = a\n  (first_b, second_b2) = b\n  first_a = \"!\"\n  second_b = 0\n  if second_a != second_b2 and second_b == 0:\n    return second_b2.compare(second_a)\n  (first_a2 + first_a).compare(first_b + first_a)\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  s = ps.sortedWith((x, y) => cmp(x, y))\n  (top, _) = s.get(1) ?: (\"\", 0)\n  log(top)\n",
         "a\n",
     );
 }
@@ -386,8 +386,8 @@ fn lsc_fix_destructures_a_tuple_parameter_past_a_parameter_of_its_name() {
     fixes(
         "param-param-clash",
         "tuple-param-parts",
-        "fn pick(a: (str, int), first_a: str) -> str:\n  if a.1 > 0: return a.0 + first_a\n  first_a\n\nfn main[log]():\n  _ <= log.out(pick((\"x\", 1), \"?\"))\n",
-        "fn pick(a: (str, int), first_a: str) -> str:\n  (first_a2, second_a) = a\n  if second_a > 0: return first_a2 + first_a\n  first_a\n\nfn main[log]():\n  _ <= log.out(pick((\"x\", 1), \"?\"))\n",
+        "fn pick(a: (str, int), first_a: str) -> str:\n  if a.1 > 0: return a.0 + first_a\n  first_a\n\nfn main[log]():\n  log(pick((\"x\", 1), \"?\"))\n",
+        "fn pick(a: (str, int), first_a: str) -> str:\n  (first_a2, second_a) = a\n  if second_a > 0: return first_a2 + first_a\n  first_a\n\nfn main[log]():\n  log(pick((\"x\", 1), \"?\"))\n",
         "x?\n",
     );
 }
@@ -402,20 +402,20 @@ fn lsc_fix_leaves_tuple_parameters_past_its_shapes() {
     refuses(
         "param-nullable",
         "tuple-param-parts",
-        "fn show(a: (str, int) | null) -> str:\n  a.0\n\nfn main[log]():\n  _ <= log.out(show((\"a\", 1)))\n",
-        "fn show(a: (str, int)) -> str:\n  a.0\n\nfn main[log]():\n  _ <= log.out(show((\"a\", 1)))\n",
+        "fn show(a: (str, int) | null) -> str:\n  a.0\n\nfn main[log]():\n  log(show((\"a\", 1)))\n",
+        "fn show(a: (str, int)) -> str:\n  a.0\n\nfn main[log]():\n  log(show((\"a\", 1)))\n",
     );
     refuses(
         "param-past-type",
         "tuple-param-parts",
-        "fn show(a: (str, int)) -> str:\n  a.2\n\nfn main[log]():\n  _ <= log.out(show((\"a\", 1)))\n",
-        "fn show(a: (str, int)) -> str:\n  a.0\n\nfn main[log]():\n  _ <= log.out(show((\"a\", 1)))\n",
+        "fn show(a: (str, int)) -> str:\n  a.2\n\nfn main[log]():\n  log(show((\"a\", 1)))\n",
+        "fn show(a: (str, int)) -> str:\n  a.0\n\nfn main[log]():\n  log(show((\"a\", 1)))\n",
     );
     refuses(
         "param-one-line",
         "tuple-param-parts",
-        "fn show(a: (str, int)) -> str: a.0\n\nfn main[log]():\n  _ <= log.out(show((\"a\", 1)))\n",
-        "fn show(a: (str, int)) -> str:\n  a.0\n\nfn main[log]():\n  _ <= log.out(show((\"a\", 1)))\n",
+        "fn show(a: (str, int)) -> str: a.0\n\nfn main[log]():\n  log(show((\"a\", 1)))\n",
+        "fn show(a: (str, int)) -> str:\n  a.0\n\nfn main[log]():\n  log(show((\"a\", 1)))\n",
     );
 }
 
@@ -424,7 +424,7 @@ fn lsc_fix_leaves_tuple_parameters_past_its_shapes() {
 fn lsc_fix_leaves_a_tuple_parameter_read_whole() {
     leaves(
         "param-whole",
-        "fn keep(a: (str, int)) -> (str, int):\n  if a.0 == \"\": return (\"none\", 0)\n  a\n\nfn main[log]():\n  (name, _) = keep((\"a\", 1))\n  _ <= log.out(name)\n",
+        "fn keep(a: (str, int)) -> (str, int):\n  if a.0 == \"\": return (\"none\", 0)\n  a\n\nfn main[log]():\n  (name, _) = keep((\"a\", 1))\n  log(name)\n",
     );
 }
 
@@ -467,10 +467,10 @@ fn lsc_fix_takes_a_closures_part_past_a_sibling_files_item() {
     module_fixes(
         "module-closure-one",
         "closure-tuple-parts",
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(l => l.0)\n  _ <= log.out(shout(names.join(\",\")))\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(l => l.0)\n  log(shout(names.join(\",\")))\n",
         "names.lsc",
         "fn first() -> str: \"!\"\n\nfn shout(s: str) -> str: s + first()\n",
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(((first_l, _)) => first_l)\n  _ <= log.out(shout(names.join(\",\")))\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(((first_l, _)) => first_l)\n  log(shout(names.join(\",\")))\n",
         "b,a!\n",
     );
 }
@@ -482,10 +482,10 @@ fn lsc_fix_takes_two_parameters_parts_past_a_sibling_files_item() {
     module_fixes(
         "module-closure-two",
         "closure-tuple-parts",
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  ranked = ps.sortedWith((a, b) => b.1.compare(a.1))\n  (top, _) = ranked.get(0) ?: (\"\", 0)\n  _ <= log.out(top + tagged())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  ranked = ps.sortedWith((a, b) => b.1.compare(a.1))\n  (top, _) = ranked.get(0) ?: (\"\", 0)\n  log(top + tagged())\n",
         "consts.lsc",
         "const second_a = 7\n\nfn tagged() -> str: second_a.text()\n",
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  ranked = ps.sortedWith(((_, second_a2), (_, second_b)) => second_b.compare(second_a2))\n  (top, _) = ranked.get(0) ?: (\"\", 0)\n  _ <= log.out(top + tagged())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  ranked = ps.sortedWith(((_, second_a2), (_, second_b)) => second_b.compare(second_a2))\n  (top, _) = ranked.get(0) ?: (\"\", 0)\n  log(top + tagged())\n",
         "c7\n",
     );
 }
@@ -497,10 +497,10 @@ fn lsc_fix_destructures_a_tuple_parameter_past_a_sibling_files_item() {
     module_fixes(
         "module-param",
         "tuple-param-parts",
-        "fn cmp(a: (str, int), b: (str, int)) -> Ordering:\n  if a.1 != b.1:\n    return b.1.compare(a.1)\n  a.0.compare(b.0)\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  s = ps.sortedWith((x, y) => cmp(x, y))\n  (top, _) = s.get(1) ?: (\"\", 0)\n  _ <= log.out(top + mark())\n",
+        "fn cmp(a: (str, int), b: (str, int)) -> Ordering:\n  if a.1 != b.1:\n    return b.1.compare(a.1)\n  a.0.compare(b.0)\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  s = ps.sortedWith((x, y) => cmp(x, y))\n  (top, _) = s.get(1) ?: (\"\", 0)\n  log(top + mark())\n",
         "consts.lsc",
         "const first_a = \"?\"\n\nfn mark() -> str: first_a\n",
-        "fn cmp(a: (str, int), b: (str, int)) -> Ordering:\n  (first_a2, second_a) = a\n  (first_b, second_b) = b\n  if second_a != second_b:\n    return second_b.compare(second_a)\n  first_a2.compare(first_b)\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  s = ps.sortedWith((x, y) => cmp(x, y))\n  (top, _) = s.get(1) ?: (\"\", 0)\n  _ <= log.out(top + mark())\n",
+        "fn cmp(a: (str, int), b: (str, int)) -> Ordering:\n  (first_a2, second_a) = a\n  (first_b, second_b) = b\n  if second_a != second_b:\n    return second_b.compare(second_a)\n  first_a2.compare(first_b)\n\nfn main[log]():\n  ps = [(\"b\", 2), (\"a\", 2), (\"c\", 5)]\n  s = ps.sortedWith((x, y) => cmp(x, y))\n  (top, _) = s.get(1) ?: (\"\", 0)\n  log(top + mark())\n",
         "a?\n",
     );
 }
@@ -513,7 +513,7 @@ fn lsc_fix_destructures_a_tuple_parameter_past_a_sibling_files_item() {
 /// stays, and `lsc fix` exits 1.
 #[test]
 fn lsc_fix_takes_a_closures_part_past_a_sibling_files_item_past_a_stop() {
-    let before = "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(l => l.0)\n  _ <= log.out(shout(names.join(\",\")))\n";
+    let before = "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(l => l.0)\n  log(shout(names.join(\",\")))\n";
     let sibling =
         "struct A:\n  b: Nope\n\nfn first() -> str: \"!\"\n\nfn shout(s: str) -> str: s + first()\n";
     let dir = workspace("module-past-stop", before);
@@ -525,7 +525,7 @@ fn lsc_fix_takes_a_closures_part_past_a_sibling_files_item_past_a_stop() {
     assert!(said.contains("closure-tuple-parts"), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(((first_l, _)) => first_l)\n  _ <= log.out(shout(names.join(\",\")))\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(((first_l, _)) => first_l)\n  log(shout(names.join(\",\")))\n",
         "{said}"
     );
     assert_eq!(std::fs::read_to_string(dir.join("names.lsc")).unwrap(), sibling, "{said}");
@@ -537,8 +537,8 @@ fn lsc_fix_takes_a_closures_part_past_a_sibling_files_item_past_a_stop() {
 /// failures, and no target-marked file is rewritten.
 #[test]
 fn lsc_fix_past_stop_uses_only_native_variant_collision_context() {
-    let before = "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(l => l.0)\n  _ <= log.out(names.join(\",\"))\n";
-    let after = "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(((first_l, _)) => first_l)\n  _ <= log.out(names.join(\",\"))\n";
+    let before = "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(l => l.0)\n  log(names.join(\",\"))\n";
+    let after = "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(((first_l, _)) => first_l)\n  log(names.join(\",\"))\n";
     for (name, variants) in [
         (
             "module-past-stop-target-names",
@@ -585,7 +585,7 @@ fn lsc_fix_past_stop_uses_only_native_variant_collision_context() {
 /// other routes, and takes `first_l`.
 #[test]
 fn lsc_fix_takes_a_closures_part_past_a_sibling_files_item_in_an_unreached_module() {
-    let main = "fn main[log]():\n  _ <= log.out(\"hi\")\n";
+    let main = "fn main[log]():\n  log(\"hi\")\n";
     let dir = workspace("module-unreached", main);
     std::fs::write(
         dir.join("package.lsc"),
@@ -620,7 +620,7 @@ fn lsc_fix_takes_a_closures_part_past_a_sibling_files_item_in_an_unreached_modul
 /// line with status 2 (front.lsc, `asideIsError`).
 #[test]
 fn lsc_fix_leaves_a_closures_parts_beside_a_sibling_that_does_not_lex() {
-    let before = "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(l => l.0)\n  _ <= log.out(shout(names.join(\",\")))\n";
+    let before = "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  names = ps.map(l => l.0)\n  log(shout(names.join(\",\")))\n";
     let sibling = "fn first() -> str: \"!\n\nfn shout(s: str) -> str: s + first()\n";
     let dir = workspace("module-sibling-unlexed", before);
     std::fs::write(dir.join("names.lsc"), sibling).unwrap();
@@ -646,14 +646,14 @@ fn lsc_fix_destructures_a_variable_read_only_by_parts() {
         "fn main[log]():
   pairs = [(\"a\", 1), (\"b\", 2)]
   for t in pairs:
-    if t.1 > 1: _ <= log.out(t.0)
-    _ <= log.out(f'${t.0} ${t.1}')
+    if t.1 > 1: log(t.0)
+    log(f'${t.0} ${t.1}')
 ",
         "fn main[log]():
   pairs = [(\"a\", 1), (\"b\", 2)]
   for (first_t, second_t) in pairs:
-    if second_t > 1: _ <= log.out(first_t)
-    _ <= log.out(f'${first_t} ${second_t}')
+    if second_t > 1: log(first_t)
+    log(f'${first_t} ${second_t}')
 ",
         "a 1\nb\nb 2\n",
     );
@@ -668,7 +668,7 @@ fn main[log]():
   d1 = date()
   days = total(d1.0, d1.1, d1.2)
   let d2 = date()
-  _ <= log.out(f'${days} ${d2.2}')
+  log(f'${days} ${d2.2}')
 ",
         "fn date() -> (int, int, int): (2026, 11, 26)
 
@@ -678,7 +678,7 @@ fn main[log]():
   (first_d1, second_d1, third_d1) = date()
   days = total(first_d1, second_d1, third_d1)
   (_, _, third_d2) = date()
-  _ <= log.out(f'${days} ${third_d2}')
+  log(f'${days} ${third_d2}')
 ",
         "2063 26\n",
     );
@@ -691,7 +691,7 @@ fn main[log]():
   mut count = 0
   result = step(count)
   now count = result.0
-  _ <= log.out(f'${count} ${result.1}')
+  log(f'${count} ${result.1}')
 ",
         "fn step(n: int) -> (int, str): (n.add(1, saturate), \"s\")
 
@@ -699,7 +699,7 @@ fn main[log]():
   let count = 0
   (first_result, second_result) = step(count)
   now count = first_result
-  _ <= log.out(f'${count} ${second_result}')
+  log(f'${count} ${second_result}')
 ",
         "1 s\n",
     );
@@ -716,22 +716,22 @@ fn lsc_fix_gives_a_bound_tuple_literal_its_parts() {
     fixes(
         "var-literal",
         "tuple-var-parts",
-        "fn main[log]():\n  t = (\"a\", 1, true)\n  _ <= log.out(t.0)\n",
-        "fn main[log]():\n  (first_t, _, _) = (\"a\", 1, true)\n  _ <= log.out(first_t)\n",
+        "fn main[log]():\n  t = (\"a\", 1, true)\n  log(t.0)\n",
+        "fn main[log]():\n  (first_t, _, _) = (\"a\", 1, true)\n  log(first_t)\n",
         "a\n",
     );
     fixes(
         "var-call-wider",
         "tuple-var-parts",
-        "fn triple() -> (str, int, bool): (\"a\", 1, true)\n\nfn main[log]():\n  t = triple()\n  _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn triple() -> (str, int, bool): (\"a\", 1, true)\n\nfn main[log]():\n  (first_t, second_t, _) = triple()\n  _ <= log.out(f'${first_t} ${second_t}')\n",
+        "fn triple() -> (str, int, bool): (\"a\", 1, true)\n\nfn main[log]():\n  t = triple()\n  log(f'${t.0} ${t.1}')\n",
+        "fn triple() -> (str, int, bool): (\"a\", 1, true)\n\nfn main[log]():\n  (first_t, second_t, _) = triple()\n  log(f'${first_t} ${second_t}')\n",
         "a 1\n",
     );
     fixes(
         "var-list-typed-wider",
         "tuple-var-parts",
-        "fn main[log]():\n  rows: List<(str, int, bool)> = [(\"a\", 1, true)]\n  for t in rows:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  rows: List<(str, int, bool)> = [(\"a\", 1, true)]\n  for (first_t, second_t, _) in rows:\n    _ <= log.out(f'${first_t} ${second_t}')\n",
+        "fn main[log]():\n  rows: List<(str, int, bool)> = [(\"a\", 1, true)]\n  for t in rows:\n    log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  rows: List<(str, int, bool)> = [(\"a\", 1, true)]\n  for (first_t, second_t, _) in rows:\n    log(f'${first_t} ${second_t}')\n",
         "a 1\n",
     );
 }
@@ -750,35 +750,35 @@ fn lsc_fix_leaves_a_tuple_whose_size_the_file_does_not_show() {
     refuses(
         "var-size-unknown",
         "tuple-var-parts",
-        "fn rows() -> List<(str, int, bool)>: [(\"a\", 1, true)]\n\nfn main[log]():\n  for t in rows():\n    _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  rows = [(\"a\", 1, true)]\n  for t in rows:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
+        "fn rows() -> List<(str, int, bool)>: [(\"a\", 1, true)]\n\nfn main[log]():\n  for t in rows():\n    log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  rows = [(\"a\", 1, true)]\n  for t in rows:\n    log(f'${t.0} ${t.1}')\n",
     );
     // Here `main` declares `rows: List<(str, int)>`, and another function
     // declares a `rows` in each way that shows no size (`fxNameSizes`):
     // the declarations of `main` alone show the size. (Before this branch
     // every declaration of the name in the file counted, and each of these
     // kept the error; the same function's two declarations still do, below.)
-    let main = "fn main[log]():\n  rows: List<(str, int)> = [(\"a\", 1)]\n  for t in rows:\n    _ <= log.out(t.0)\n\n";
+    let main = "fn main[log]():\n  rows: List<(str, int)> = [(\"a\", 1)]\n  for t in rows:\n    log(t.0)\n\n";
     for (name, other) in [
         (
             "decl-for-two-names",
-            "fn other[log](m: Map<str, List<(str, int, bool)>>):\n  for k, rows in m:\n    _ <= log.out(k)\n",
+            "fn other[log](m: Map<str, List<(str, int, bool)>>):\n  for k, rows in m:\n    log(k)\n",
         ),
         (
             "decl-for-name",
-            "fn other[log](g: List<List<(str, int, bool)>>):\n  for rows in g:\n    _ <= log.out(\"x\")\n",
+            "fn other[log](g: List<List<(str, int, bool)>>):\n  for rows in g:\n    log(\"x\")\n",
         ),
         (
             "decl-for-pattern",
-            "fn other[log](g: List<(int, List<(str, int, bool)>)>):\n  for (n, rows) in g:\n    _ <= log.out(\"x\")\n",
+            "fn other[log](g: List<(int, List<(str, int, bool)>)>):\n  for (n, rows) in g:\n    log(\"x\")\n",
         ),
         (
             "decl-walrus",
-            "fn load() -> List<(str, int, bool)>: [(\"a\", 1, true)]\n\nfn other[log]():\n  if (rows := load()) and true:\n    _ <= log.out(\"x\")\n",
+            "fn load() -> List<(str, int, bool)>: [(\"a\", 1, true)]\n\nfn other[log]():\n  if (rows := load()) and true:\n    log(\"x\")\n",
         ),
         (
             "decl-receive",
-            "fn other[log](ch: Channel<List<(str, int, bool)>>):\n  if rows <:= ch.receive():\n    _ <= log.out(\"x\")\n",
+            "fn other[log](ch: Channel<List<(str, int, bool)>>):\n  if rows <:= ch.receive():\n    log(\"x\")\n",
         ),
         (
             "decl-closure-param",
@@ -826,27 +826,27 @@ fn lsc_fix_leaves_a_tuple_whose_size_the_file_does_not_show() {
         &format!("{main}const rows: List<(str, int, bool)> = [(\"a\", 1, true)]\n"),
         &format!("{main}const rs: List<(str, int, bool)> = [(\"a\", 1, true)]\n"),
     );
-    // The language lead's two conditions on the per-function reading: the
+    // The maintainers' two conditions on the per-function reading: the
     // function's own declarations of two sizes (bindings in two branches)
     // refuse, rather than pick one; and where the function declares none,
     // the file's declarations of more than one size refuse too.
     refuses(
         "var-size-two-branches",
         "tuple-var-parts",
-        "fn main[log]():\n  if true:\n    rows = [(\"a\", 1)]\n    for t in rows:\n      _ <= log.out(t.0)\n  else:\n    rows = [(\"b\", 2, true)]\n    _ <= log.out(rows.length().text())\n",
-        "fn main[log]():\n  if true:\n    rows = [(\"a\", 1)]\n    for t in rows:\n      _ <= log.out(t.0)\n  else:\n    rows = [(\"b\", 2)]\n    _ <= log.out(rows.length().text())\n",
+        "fn main[log]():\n  if true:\n    rows = [(\"a\", 1)]\n    for t in rows:\n      log(t.0)\n  else:\n    rows = [(\"b\", 2, true)]\n    log(rows.length().text())\n",
+        "fn main[log]():\n  if true:\n    rows = [(\"a\", 1)]\n    for t in rows:\n      log(t.0)\n  else:\n    rows = [(\"b\", 2)]\n    log(rows.length().text())\n",
     );
     refuses(
         "var-size-file-two-sizes",
         "tuple-var-parts",
-        "const rows: List<(str, int)> = [(\"a\", 1)]\n\nfn other[log]():\n  rows: List<(str, int, bool)> = [(\"b\", 2, true)]\n  _ <= log.out(rows.length().text())\n\nfn main[log]():\n  for t in rows:\n    _ <= log.out(t.0)\n",
-        "const rows: List<(str, int)> = [(\"a\", 1)]\n\nfn other[log]():\n  rows: List<(str, int)> = [(\"b\", 2)]\n  _ <= log.out(rows.length().text())\n\nfn main[log]():\n  for t in rows:\n    _ <= log.out(t.0)\n",
+        "const rows: List<(str, int)> = [(\"a\", 1)]\n\nfn other[log]():\n  rows: List<(str, int, bool)> = [(\"b\", 2, true)]\n  log(rows.length().text())\n\nfn main[log]():\n  for t in rows:\n    log(t.0)\n",
+        "const rows: List<(str, int)> = [(\"a\", 1)]\n\nfn other[log]():\n  rows: List<(str, int)> = [(\"b\", 2)]\n  log(rows.length().text())\n\nfn main[log]():\n  for t in rows:\n    log(t.0)\n",
     );
     refuses(
         "var-size-binding-without-one",
         "tuple-var-parts",
-        "fn load() -> List<(str, int)>: [(\"a\", 1)]\nfn main[log]():\n  rows: List<(str, int)> = [(\"a\", 1)]\n  now rows = load()\n  for t in rows:\n    _ <= log.out(t.0)\n",
-        "fn load() -> List<(str, int)>: [(\"a\", 1)]\nfn main[log]():\n  rows: List<(str, int)> = [(\"a\", 1)]\n  now rows = rows.reversed()\n  for t in rows:\n    _ <= log.out(t.0)\n",
+        "fn load() -> List<(str, int)>: [(\"a\", 1)]\nfn main[log]():\n  rows: List<(str, int)> = [(\"a\", 1)]\n  now rows = load()\n  for t in rows:\n    log(t.0)\n",
+        "fn load() -> List<(str, int)>: [(\"a\", 1)]\nfn main[log]():\n  rows: List<(str, int)> = [(\"a\", 1)]\n  now rows = rows.reversed()\n  for t in rows:\n    log(t.0)\n",
     );
 }
 
@@ -874,10 +874,10 @@ fn lsc_fix_reads_a_calls_label_as_no_declaration() {
             name,
             "tuple-var-parts",
             &format!(
-                "{head}{body}{call}  for t in rows:\n    _ <= log.out(f'${{t.0}} ${{n}}')\n  _ <= log.out(r.rows.length().text())\n"
+                "{head}{body}{call}  for t in rows:\n    log(f'${{t.0}} ${{n}}')\n  log(r.rows.length().text())\n"
             ),
             &format!(
-                "{head}{body}{call}  for (first_t, _) in rows:\n    _ <= log.out(f'${{first_t}} ${{n}}')\n  _ <= log.out(r.rows.length().text())\n"
+                "{head}{body}{call}  for (first_t, _) in rows:\n    log(f'${{first_t}} ${{n}}')\n  log(r.rows.length().text())\n"
             ),
             "a 2\nb 2\n2\n",
         );
@@ -887,9 +887,8 @@ fn lsc_fix_reads_a_calls_label_as_no_declaration() {
     // of the name beside it. (Another function's parameter of the name no
     // longer counts: sizes are read in the loop's own function first.)
     let count = "fn count(rows: List<(str, int, bool)>) -> int: rows.length()\n\n";
-    let body = "  n = count(rows: rows)\n  for t in rows:\n    _ <= log.out(f'${t.0} ${n}')\n\n";
-    let fixed =
-        "  n = count(rows: rows)\n  for (first_t, _, _) in rows:\n    _ <= log.out(f'${first_t} ${n}')\n\n";
+    let body = "  n = count(rows: rows)\n  for t in rows:\n    log(f'${t.0} ${n}')\n\n";
+    let fixed = "  n = count(rows: rows)\n  for (first_t, _, _) in rows:\n    log(f'${first_t} ${n}')\n\n";
     for (name, sig, call) in [
         ("param", "fn show[log](rows: List<(str, int, bool)>):\n", "show([(\"a\", 1, true)])"),
         (
@@ -923,8 +922,8 @@ fn lsc_fix_keeps_a_scope_over_a_multiline_strings_expressions() {
     fixes(
         "scope-multiline-string",
         "tuple-var-parts",
-        "fn main[log]():\n  for n in [1, 2]:\n    t = (\"a\", n)\n    _ <= log.out(f'\nx ${t.0}\n${t.1.text()}\n')\n",
-        "fn main[log]():\n  for n in [1, 2]:\n    (first_t, second_t) = (\"a\", n)\n    _ <= log.out(f'\nx ${first_t}\n${second_t.text()}\n')\n",
+        "fn main[log]():\n  for n in [1, 2]:\n    t = (\"a\", n)\n    log(f'\nx ${t.0}\n${t.1.text()}\n')\n",
+        "fn main[log]():\n  for n in [1, 2]:\n    (first_t, second_t) = (\"a\", n)\n    log(f'\nx ${first_t}\n${second_t.text()}\n')\n",
         "x a\n1\nx a\n2\n",
     );
 }
@@ -941,8 +940,8 @@ fn lsc_fix_does_not_take_a_name_in_a_multiline_strings_expression_for_a_line_sta
     fixes(
         "starts-line-multiline-string",
         "tuple-var-parts",
-        "fn main[log]():\n  xs = [(\"a\", 1), (\"b\", 2)]\n  ys = [(\"a\", 1)]\n  _ <= log.out(f'\nsame ${xs == ys}\n')\n  for t in xs:\n    _ <= log.out(t.0)\n",
-        "fn main[log]():\n  xs = [(\"a\", 1), (\"b\", 2)]\n  ys = [(\"a\", 1)]\n  _ <= log.out(f'\nsame ${xs == ys}\n')\n  for (first_t, _) in xs:\n    _ <= log.out(first_t)\n",
+        "fn main[log]():\n  xs = [(\"a\", 1), (\"b\", 2)]\n  ys = [(\"a\", 1)]\n  log(f'\nsame ${xs == ys}\n')\n  for t in xs:\n    log(t.0)\n",
+        "fn main[log]():\n  xs = [(\"a\", 1), (\"b\", 2)]\n  ys = [(\"a\", 1)]\n  log(f'\nsame ${xs == ys}\n')\n  for (first_t, _) in xs:\n    log(first_t)\n",
         "same false\na\nb\n",
     );
 }
@@ -961,10 +960,10 @@ fn lsc_fix_scopes_a_variable_to_its_loop_or_block() {
   for t in pairs:
     now kept.push(t)
   for t in pairs:
-    _ <= log.out(t.0)
+    log(t.0)
   for t in pairs:
-    _ <= log.out(t.1.text())
-  _ <= log.out(kept.length().text())
+    log(t.1.text())
+  log(kept.length().text())
 ",
         "fn main[log]():
   pairs = [(\"a\", 1), (\"b\", 2)]
@@ -972,10 +971,10 @@ fn lsc_fix_scopes_a_variable_to_its_loop_or_block() {
   for t in pairs:
     now kept.push(t)
   for (first_t, _) in pairs:
-    _ <= log.out(first_t)
+    log(first_t)
   for (_, second_t) in pairs:
-    _ <= log.out(second_t.text())
-  _ <= log.out(kept.length().text())
+    log(second_t.text())
+  log(kept.length().text())
 ",
         "a\nb\n1\n2\n2\n",
     );
@@ -992,116 +991,116 @@ fn lsc_fix_scopes_a_variable_to_its_loop_or_block() {
 /// `>` outside its inner brackets.
 #[test]
 fn lsc_fix_leaves_variables_it_cannot_prove_read_only_by_parts() {
-    let control = "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    _ <= log.out(t.0)\n";
+    let control = "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    log(t.0)\n";
     refuses(
         "var-whole",
         "tuple-var-parts",
-        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  mut kept: List<(str, int)> = []\n  for t in pairs:\n    _ <= log.out(t.0)\n    now kept.push(t)\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  mut kept: List<(str, int)> = []\n  for t in pairs:\n    log(t.0)\n    now kept.push(t)\n",
         control,
     );
     refuses(
         "var-compared",
         "tuple-var-parts",
-        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    if t == (\"a\", 1): _ <= log.out(t.0)\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    if t == (\"a\", 1): log(t.0)\n",
         control,
     );
     refuses(
         "var-reassigned",
         "tuple-var-parts",
-        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  let t = pair()\n  now t = (\"b\", 2)\n  _ <= log.out(t.0)\n",
-        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  let t = pair()\n  _ <= log.out(t.0)\n",
+        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  let t = pair()\n  now t = (\"b\", 2)\n  log(t.0)\n",
+        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  let t = pair()\n  log(t.0)\n",
     );
     refuses(
         "var-captured",
         "tuple-var-parts",
-        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    shown = [1].map(n => (t, n))\n    _ <= log.out(t.0)\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    shown = [1].map(n => (t, n))\n    log(t.0)\n",
         control,
     );
     refuses(
         "var-mut-binding",
         "tuple-var-parts",
-        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  mut t = pair()\n  _ <= log.out(t.0)\n",
-        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  _ <= log.out(t.0)\n",
+        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  mut t = pair()\n  log(t.0)\n",
+        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  log(t.0)\n",
     );
     refuses(
         "var-typed-binding",
         "tuple-var-parts",
-        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t: (str, int) = pair()\n  _ <= log.out(t.0)\n",
-        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  _ <= log.out(t.0)\n",
+        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t: (str, int) = pair()\n  log(t.0)\n",
+        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  log(t.0)\n",
     );
     refuses(
         "var-closure-param-of-its-name",
         "tuple-var-parts",
-        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  ns = [1].map(t => t + 1)\n  _ <= log.out(t.0)\n",
-        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  ns = [1].map(n => n + 1)\n  _ <= log.out(t.0)\n",
+        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  ns = [1].map(t => t + 1)\n  log(t.0)\n",
+        "fn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  ns = [1].map(n => n + 1)\n  log(t.0)\n",
     );
     refuses(
         "var-label",
         "tuple-var-parts",
-        "struct Box:\n  t: int\n\nfn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  b = Box(t: 1)\n  _ <= log.out(t.0)\n",
-        "struct Box:\n  n: int\n\nfn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  b = Box(n: 1)\n  _ <= log.out(t.0)\n",
+        "struct Box:\n  t: int\n\nfn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  b = Box(t: 1)\n  log(t.0)\n",
+        "struct Box:\n  n: int\n\nfn pair() -> (str, int): (\"a\", 1)\n\nfn main[log]():\n  t = pair()\n  b = Box(n: 1)\n  log(t.0)\n",
     );
     refuses(
         "var-optional-read",
         "tuple-var-parts",
-        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    _ <= log.out(t.0)\n    _ <= log.out(t?.1.text())\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    log(t.0)\n    log(t?.1.text())\n",
         control,
     );
     refuses(
         "var-part-of-part",
         "tuple-var-parts",
-        "fn main[log]():\n  pairs = [((\"a\", 1), 2)]\n  for t in pairs:\n    _ <= log.out(t.0.0)\n",
+        "fn main[log]():\n  pairs = [((\"a\", 1), 2)]\n  for t in pairs:\n    log(t.0.0)\n",
         control,
     );
     refuses(
         "var-whole-in-fstring",
         "tuple-var-parts",
-        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    _ <= log.out(f'${t} ${t.0}')\n",
-        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    _ <= log.out(f'${t.1} ${t.0}')\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    log(f'${t} ${t.0}')\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  for t in pairs:\n    log(f'${t.1} ${t.0}')\n",
     );
     refuses(
         "var-for-not-starting-its-line",
         "tuple-var-parts",
-        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  if true: for t in pairs: _ <= log.out(t.0)\n",
-        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  if true:\n    for t in pairs: _ <= log.out(t.0)\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  if true: for t in pairs: log(t.0)\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1)]\n  if true:\n    for t in pairs: log(t.0)\n",
     );
     refuses(
         "var-for-two-names",
         "tuple-var-parts",
-        "fn main[log]():\n  m: Map<str, (str, int)> = Map()\n  for k, v in m:\n    _ <= log.out(v.0)\n",
-        "fn main[log]():\n  m: List<(str, int)> = []\n  for v in m:\n    _ <= log.out(v.0)\n",
+        "fn main[log]():\n  m: Map<str, (str, int)> = Map()\n  for k, v in m:\n    log(v.0)\n",
+        "fn main[log]():\n  m: List<(str, int)> = []\n  for v in m:\n    log(v.0)\n",
     );
     refuses(
         "var-receive-bind",
         "tuple-var-parts",
-        "fn main[log]():\n  ch = Channel<(str, int)>(capacity: 1)\n  if t <:= ch.receive():\n    _ <= log.out(t.0)\n",
-        "fn main[log]():\n  t = (\"a\", 1)\n  if true:\n    _ <= log.out(t.0)\n",
+        "fn main[log]():\n  ch = Channel<(str, int)>(capacity: 1)\n  if t <:= ch.receive():\n    log(t.0)\n",
+        "fn main[log]():\n  t = (\"a\", 1)\n  if true:\n    log(t.0)\n",
     );
     refuses(
         "var-part-past-the-eighth",
         "tuple-var-parts",
-        "fn eight() -> (int, int, int, int, int, int, int, int): (1, 2, 3, 4, 5, 6, 7, 8)\n\nfn main[log]():\n  t = eight()\n  _ <= log.out(f'${t.0} ${t.8}')\n",
-        "fn eight() -> (int, int, int, int, int, int, int, int): (1, 2, 3, 4, 5, 6, 7, 8)\n\nfn main[log]():\n  t = eight()\n  _ <= log.out(f'${t.0} ${t.7}')\n",
+        "fn eight() -> (int, int, int, int, int, int, int, int): (1, 2, 3, 4, 5, 6, 7, 8)\n\nfn main[log]():\n  t = eight()\n  log(f'${t.0} ${t.8}')\n",
+        "fn eight() -> (int, int, int, int, int, int, int, int): (1, 2, 3, 4, 5, 6, 7, 8)\n\nfn main[log]():\n  t = eight()\n  log(f'${t.0} ${t.7}')\n",
     );
     refuses(
         "var-literal-fewer-parts",
         "tuple-var-parts",
-        "fn main[log]():\n  t = (\"a\", 1)\n  _ <= log.out(f'${t.0} ${t.2}')\n",
-        "fn main[log]():\n  t = (\"a\", 1)\n  _ <= log.out(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  t = (\"a\", 1)\n  log(f'${t.0} ${t.2}')\n",
+        "fn main[log]():\n  t = (\"a\", 1)\n  log(f'${t.0} ${t.1}')\n",
     );
     // A `<` or `>` in a bound literal may be a comparison or a type's
     // arguments, so its commas do not show the size (`fxValueSize`).
     refuses(
         "var-literal-comparison",
         "tuple-var-parts",
-        "fn main[log]():\n  n = 2\n  t = (n < 3, n)\n  _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  n = 2\n  t = (n == 3, n)\n  _ <= log.out(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  n = 2\n  t = (n < 3, n)\n  log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  n = 2\n  t = (n == 3, n)\n  log(f'${t.0} ${t.1}')\n",
     );
     refuses(
         "var-literal-comparisons",
         "tuple-var-parts",
-        "fn main[log]():\n  n = 2\n  t = (n < 3, n > 1, n)\n  _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  n = 2\n  t = (n == 3, n != 1, n)\n  _ <= log.out(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  n = 2\n  t = (n < 3, n > 1, n)\n  log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  n = 2\n  t = (n == 3, n != 1, n)\n  log(f'${t.0} ${t.1}')\n",
     );
 }
 
@@ -1118,57 +1117,57 @@ fn lsc_fix_reads_a_tuples_size_through_list_methods_and_methods_of_the_files_typ
     fixes(
         "size-keeps-rebind",
         "tuple-var-parts",
-        "fn main[log]():\n  mut pairs: List<(str, int, bool)> = []\n  now pairs.push((\"a\", 1, true))\n  now pairs.push((\"b\", 2, false))\n  rev = pairs.reversed()\n  for t in rev:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  mut pairs: List<(str, int, bool)> = []\n  now pairs.push((\"a\", 1, true))\n  now pairs.push((\"b\", 2, false))\n  rev = pairs.reversed()\n  for (first_t, second_t, _) in rev:\n    _ <= log.out(f'${first_t} ${second_t}')\n",
+        "fn main[log]():\n  mut pairs: List<(str, int, bool)> = []\n  now pairs.push((\"a\", 1, true))\n  now pairs.push((\"b\", 2, false))\n  rev = pairs.reversed()\n  for t in rev:\n    log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  mut pairs: List<(str, int, bool)> = []\n  now pairs.push((\"a\", 1, true))\n  now pairs.push((\"b\", 2, false))\n  rev = pairs.reversed()\n  for (first_t, second_t, _) in rev:\n    log(f'${first_t} ${second_t}')\n",
         "b 2\na 1\n",
     );
     fixes(
         "size-keeps-head-chain",
         "tuple-var-parts",
-        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false), (\"c\", 3, true)]\n  for t in pairs.reversed().take(2):\n    _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false), (\"c\", 3, true)]\n  for (first_t, second_t, _) in pairs.reversed().take(2):\n    _ <= log.out(f'${first_t} ${second_t}')\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false), (\"c\", 3, true)]\n  for t in pairs.reversed().take(2):\n    log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false), (\"c\", 3, true)]\n  for (first_t, second_t, _) in pairs.reversed().take(2):\n    log(f'${first_t} ${second_t}')\n",
         "c 3\nb 2\n",
     );
     fixes(
         "size-keeps-self-rebind",
         "tuple-var-parts",
-        "fn main[log]():\n  let mut out: List<(int, str, bool)> = [(1, \"a\", true), (2, \"b\", false)]\n  now out = out.reversed()\n  for t in out:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  let mut out: List<(int, str, bool)> = [(1, \"a\", true), (2, \"b\", false)]\n  now out = out.reversed()\n  for (first_t, second_t, _) in out:\n    _ <= log.out(f'${first_t} ${second_t}')\n",
+        "fn main[log]():\n  let mut out: List<(int, str, bool)> = [(1, \"a\", true), (2, \"b\", false)]\n  now out = out.reversed()\n  for t in out:\n    log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  let mut out: List<(int, str, bool)> = [(1, \"a\", true), (2, \"b\", false)]\n  now out = out.reversed()\n  for (first_t, second_t, _) in out:\n    log(f'${first_t} ${second_t}')\n",
         "2 b\n1 a\n",
     );
     fixes(
         "size-keeps-slice-or-empty",
         "tuple-var-parts",
-        "fn main[log]():\n  let mut rows: List<(int, str, bool)> = [(1, \"a\", true), (2, \"b\", false)]\n  now rows = rows.slice(0, 1) ?: []\n  for t in rows:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  let mut rows: List<(int, str, bool)> = [(1, \"a\", true), (2, \"b\", false)]\n  now rows = rows.slice(0, 1) ?: []\n  for (first_t, second_t, _) in rows:\n    _ <= log.out(f'${first_t} ${second_t}')\n",
+        "fn main[log]():\n  let mut rows: List<(int, str, bool)> = [(1, \"a\", true), (2, \"b\", false)]\n  now rows = rows.slice(0, 1) ?: []\n  for t in rows:\n    log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  let mut rows: List<(int, str, bool)> = [(1, \"a\", true), (2, \"b\", false)]\n  now rows = rows.slice(0, 1) ?: []\n  for (first_t, second_t, _) in rows:\n    log(f'${first_t} ${second_t}')\n",
         "1 a\n",
     );
     fixes(
         "size-map-literal-head",
         "tuple-var-parts",
-        "fn main[log]():\n  words = [\"b\", \"a\"]\n  for t in words.map(w => (w, w.length())).reversed():\n    _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  words = [\"b\", \"a\"]\n  for (first_t, second_t) in words.map(w => (w, w.length())).reversed():\n    _ <= log.out(f'${first_t} ${second_t}')\n",
+        "fn main[log]():\n  words = [\"b\", \"a\"]\n  for t in words.map(w => (w, w.length())).reversed():\n    log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  words = [\"b\", \"a\"]\n  for (first_t, second_t) in words.map(w => (w, w.length())).reversed():\n    log(f'${first_t} ${second_t}')\n",
         "a 1\nb 1\n",
     );
     fixes(
         "size-map-literal-is-the-closures-size",
         "tuple-var-parts",
-        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  wide = pairs.map(p => (p, 1))\n  for t in wide:\n    _ <= log.out(f'${t.1}')\n",
-        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  wide = pairs.map(p => (p, 1))\n  for (_, second_t) in wide:\n    _ <= log.out(f'${second_t}')\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  wide = pairs.map(p => (p, 1))\n  for t in wide:\n    log(f'${t.1}')\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  wide = pairs.map(p => (p, 1))\n  for (_, second_t) in wide:\n    log(f'${second_t}')\n",
         "1\n1\n",
     );
     fixes(
         "size-method-of-own-type",
         "tuple-var-parts",
-        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\n  fn first(self) -> str:\n    p = self.pair()\n    p.0\n\nfn main[log]():\n  s = Scanner.new(\"x\")\n  t = s.pair()\n  _ <= log.out(f'${t.0} ${t.1}')\n",
-        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\n  fn first(self) -> str:\n    (first_p, _, _) = self.pair()\n    first_p\n\nfn main[log]():\n  s = Scanner.new(\"x\")\n  (first_t, second_t, _) = s.pair()\n  _ <= log.out(f'${first_t} ${second_t}')\n",
+        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\n  fn first(self) -> str:\n    p = self.pair()\n    p.0\n\nfn main[log]():\n  s = Scanner.new(\"x\")\n  t = s.pair()\n  log(f'${t.0} ${t.1}')\n",
+        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\n  fn first(self) -> str:\n    (first_p, _, _) = self.pair()\n    first_p\n\nfn main[log]():\n  s = Scanner.new(\"x\")\n  (first_t, second_t, _) = s.pair()\n  log(f'${first_t} ${second_t}')\n",
         "x 1\n",
     );
     fixes(
         "size-cut-or-return",
         "tuple-var-parts",
-        "fn main[log]():\n  t = \"k=v\".cut(\"=\") ?: return\n  _ <= log.out(f'${t.1}${t.0}')\n",
-        "fn main[log]():\n  (first_t, second_t) = \"k=v\".cut(\"=\") ?: return\n  _ <= log.out(f'${second_t}${first_t}')\n",
+        "fn main[log]():\n  t = \"k=v\".cut(\"=\") ?: return\n  log(f'${t.1}${t.0}')\n",
+        "fn main[log]():\n  (first_t, second_t) = \"k=v\".cut(\"=\") ?: return\n  log(f'${second_t}${first_t}')\n",
         "vk\n",
     );
 }
@@ -1186,76 +1185,76 @@ fn lsc_fix_leaves_a_tuple_size_it_can_only_guess_through_a_chain_or_a_method() {
     refuses(
         "size-map-not-a-literal",
         "tuple-var-parts",
-        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  same = pairs.map(p => p)\n  for t in same:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  same = pairs.reversed()\n  for t in same:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  same = pairs.map(p => p)\n  for t in same:\n    log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  same = pairs.reversed()\n  for t in same:\n    log(f'${t.0} ${t.1}')\n",
     );
     refuses(
         "size-method-element-changing",
         "tuple-var-parts",
-        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  numbered = pairs.chunks(2)\n  for t in numbered:\n    _ <= log.out(f'${t.0}')\n",
-        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  numbered = pairs.reversed()\n  for t in numbered:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  numbered = pairs.chunks(2)\n  for t in numbered:\n    log(f'${t.0}')\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1, true), (\"b\", 2, false)]\n  numbered = pairs.reversed()\n  for t in numbered:\n    log(f'${t.0} ${t.1}')\n",
     );
     refuses(
         "size-unknown-receiver-list",
         "tuple-var-parts",
-        "fn load() -> List<(str, int, bool)>: [(\"a\", 1, true)]\n\nfn main[log]():\n  pairs = load()\n  rev = pairs.reversed()\n  for t in rev:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  pairs = [(\"a\", 1, true)]\n  rev = pairs.reversed()\n  for t in rev:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
+        "fn load() -> List<(str, int, bool)>: [(\"a\", 1, true)]\n\nfn main[log]():\n  pairs = load()\n  rev = pairs.reversed()\n  for t in rev:\n    log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  pairs = [(\"a\", 1, true)]\n  rev = pairs.reversed()\n  for t in rev:\n    log(f'${t.0} ${t.1}')\n",
     );
     refuses(
         "size-chain-cycle",
         "tuple-var-parts",
-        "fn main[log]():\n  let mut b: List<(int, str, bool)> = [(1, \"a\", true)]\n  a = b.reversed()\n  now b = a.reversed()\n  for t in a:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn main[log]():\n  let mut b: List<(int, str, bool)> = [(1, \"a\", true)]\n  a = b.reversed()\n  for t in a:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  let mut b: List<(int, str, bool)> = [(1, \"a\", true)]\n  a = b.reversed()\n  now b = a.reversed()\n  for t in a:\n    log(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  let mut b: List<(int, str, bool)> = [(1, \"a\", true)]\n  a = b.reversed()\n  for t in a:\n    log(f'${t.0} ${t.1}')\n",
     );
     refuses(
         "size-chain-own-function-named-like-the-method",
         "tuple-var-parts",
-        "fn filter(n: int) -> int: n\n\nfn main[log]():\n  pairs = [(\"a\", 1, true)]\n  kept = pairs.filter(p => true)\n  for t in kept:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
-        "fn keep(n: int) -> int: n\n\nfn main[log]():\n  pairs = [(\"a\", 1, true)]\n  kept = pairs.filter(p => true)\n  for t in kept:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
+        "fn filter(n: int) -> int: n\n\nfn main[log]():\n  pairs = [(\"a\", 1, true)]\n  kept = pairs.filter(p => true)\n  for t in kept:\n    log(f'${t.0} ${t.1}')\n",
+        "fn keep(n: int) -> int: n\n\nfn main[log]():\n  pairs = [(\"a\", 1, true)]\n  kept = pairs.filter(p => true)\n  for t in kept:\n    log(f'${t.0} ${t.1}')\n",
     );
     refuses(
         "size-method-of-two-types",
         "tuple-var-parts",
-        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\nstruct Other:\n  n: int\n\n  fn pair(self) -> (str, int):\n    (\"o\", self.n)\n\nfn main[log]():\n  s = Scanner.new(\"x\")\n  t = s.pair()\n  _ <= log.out(f'${t.0} ${t.1}')\n",
-        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\nstruct Other:\n  n: int\n\n  fn pairOf(self) -> (str, int):\n    (\"o\", self.n)\n\nfn main[log]():\n  s = Scanner.new(\"x\")\n  t = s.pair()\n  _ <= log.out(f'${t.0} ${t.1}')\n",
+        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\nstruct Other:\n  n: int\n\n  fn pair(self) -> (str, int):\n    (\"o\", self.n)\n\nfn main[log]():\n  s = Scanner.new(\"x\")\n  t = s.pair()\n  log(f'${t.0} ${t.1}')\n",
+        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\nstruct Other:\n  n: int\n\n  fn pairOf(self) -> (str, int):\n    (\"o\", self.n)\n\nfn main[log]():\n  s = Scanner.new(\"x\")\n  t = s.pair()\n  log(f'${t.0} ${t.1}')\n",
     );
     refuses(
         "size-method-receiver-not-of-the-files-types",
         "tuple-var-parts",
-        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\nfn make() -> Scanner: Scanner.new(\"x\")\n\nfn main[log]():\n  s = make()\n  t = s.pair()\n  _ <= log.out(f'${t.0} ${t.1}')\n",
-        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\nfn make() -> Scanner: Scanner.new(\"x\")\n\nfn main[log]():\n  s = Scanner.new(\"x\")\n  t = s.pair()\n  _ <= log.out(f'${t.0} ${t.1}')\n",
+        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\nfn make() -> Scanner: Scanner.new(\"x\")\n\nfn main[log]():\n  s = make()\n  t = s.pair()\n  log(f'${t.0} ${t.1}')\n",
+        "struct Scanner:\n  text: str\n\n  fn new(text: str) -> Scanner: Self(text: text)\n\n  fn pair(self) -> (str, int, bool): (self.text, 1, true)\n\nfn make() -> Scanner: Scanner.new(\"x\")\n\nfn main[log]():\n  s = Scanner.new(\"x\")\n  t = s.pair()\n  log(f'${t.0} ${t.1}')\n",
     );
     refuses(
         "size-method-name-of-a-library-method",
         "tuple-var-parts",
-        "struct Table:\n  n: int\n\n  fn split(self) -> (str, int, bool): (\"o\", self.n, true)\n\nfn main[log]():\n  line = \"a,b\"\n  t = line.split(\",\")\n  _ <= log.out(f'${t.0} ${t.1}')\n",
-        "struct Table:\n  n: int\n\n  fn split(self) -> (str, int, bool): (\"o\", self.n, true)\n\nfn main[log]():\n  line = Table(n: 1)\n  t = line.split()\n  _ <= log.out(f'${t.0} ${t.1}')\n",
+        "struct Table:\n  n: int\n\n  fn split(self) -> (str, int, bool): (\"o\", self.n, true)\n\nfn main[log]():\n  line = \"a,b\"\n  t = line.split(\",\")\n  log(f'${t.0} ${t.1}')\n",
+        "struct Table:\n  n: int\n\n  fn split(self) -> (str, int, bool): (\"o\", self.n, true)\n\nfn main[log]():\n  line = Table(n: 1)\n  t = line.split()\n  log(f'${t.0} ${t.1}')\n",
     );
     // A value that only starts with a struct literal or a call of the
     // file's `-> T` function is another value.
     refuses(
         "size-method-receiver-field-of-own-type",
         "tuple-var-parts",
-        "struct Table:\n  label: str\n\n  fn split(self) -> (str, int, bool): (\"o\", 1, true)\n\nfn main[log]():\n  line = Table(label: \"a,b\").label\n  t = line.split(\",\")\n  _ <= log.out(f'${t.0} ${t.1}')\n",
-        "struct Table:\n  label: str\n\n  fn split(self) -> (str, int, bool): (\"o\", 1, true)\n\nfn main[log]():\n  line = Table(label: \"a,b\")\n  t = line.split()\n  _ <= log.out(f'${t.0} ${t.1}')\n",
+        "struct Table:\n  label: str\n\n  fn split(self) -> (str, int, bool): (\"o\", 1, true)\n\nfn main[log]():\n  line = Table(label: \"a,b\").label\n  t = line.split(\",\")\n  log(f'${t.0} ${t.1}')\n",
+        "struct Table:\n  label: str\n\n  fn split(self) -> (str, int, bool): (\"o\", 1, true)\n\nfn main[log]():\n  line = Table(label: \"a,b\")\n  t = line.split()\n  log(f'${t.0} ${t.1}')\n",
     );
     refuses(
         "size-method-receiver-after-constructor-call",
         "tuple-var-parts",
-        "struct Parser:\n  text: str\n\n  fn new(x: str) -> Parser: Parser(text: x)\n\n  fn split(self) -> (str, int, bool): (\"o\", 1, true)\n\nfn main[log]():\n  p = Parser.new(\"a,b\").text\n  t = p.split(\",\")\n  _ <= log.out(f'${t.0} ${t.1}')\n",
-        "struct Parser:\n  text: str\n\n  fn new(x: str) -> Parser: Parser(text: x)\n\n  fn split(self) -> (str, int, bool): (\"o\", 1, true)\n\nfn main[log]():\n  p = Parser.new(\"a,b\")\n  t = p.split()\n  _ <= log.out(f'${t.0} ${t.1}')\n",
+        "struct Parser:\n  text: str\n\n  fn new(x: str) -> Parser: Parser(text: x)\n\n  fn split(self) -> (str, int, bool): (\"o\", 1, true)\n\nfn main[log]():\n  p = Parser.new(\"a,b\").text\n  t = p.split(\",\")\n  log(f'${t.0} ${t.1}')\n",
+        "struct Parser:\n  text: str\n\n  fn new(x: str) -> Parser: Parser(text: x)\n\n  fn split(self) -> (str, int, bool): (\"o\", 1, true)\n\nfn main[log]():\n  p = Parser.new(\"a,b\")\n  t = p.split()\n  log(f'${t.0} ${t.1}')\n",
     );
     refuses(
         "size-cut-own-function",
         "tuple-var-parts",
-        "fn cut(s: str) -> int: 1\n\nfn main[log]():\n  t = \"k=v\".cut(\"=\") ?: return\n  _ <= log.out(f'${t.1}${t.0}')\n",
-        "fn cutter(s: str) -> int: 1\n\nfn main[log]():\n  t = \"k=v\".cut(\"=\") ?: return\n  _ <= log.out(f'${t.1}${t.0}')\n",
+        "fn cut(s: str) -> int: 1\n\nfn main[log]():\n  t = \"k=v\".cut(\"=\") ?: return\n  log(f'${t.1}${t.0}')\n",
+        "fn cutter(s: str) -> int: 1\n\nfn main[log]():\n  t = \"k=v\".cut(\"=\") ?: return\n  log(f'${t.1}${t.0}')\n",
     );
     refuses(
         "size-cut-of-a-name",
         "tuple-var-parts",
-        "fn main[log]():\n  s = \"k=v\"\n  t = s.cut(\"=\") ?: return\n  _ <= log.out(f'${t.1}${t.0}')\n",
-        "fn main[log]():\n  t = \"k=v\".cut(\"=\") ?: return\n  _ <= log.out(f'${t.1}${t.0}')\n",
+        "fn main[log]():\n  s = \"k=v\"\n  t = s.cut(\"=\") ?: return\n  log(f'${t.1}${t.0}')\n",
+        "fn main[log]():\n  t = \"k=v\".cut(\"=\") ?: return\n  log(f'${t.1}${t.0}')\n",
     );
 }
 
@@ -1283,7 +1282,7 @@ fn lsc_fix_writes_a_cut_with_a_bang_and_a_constructor_typed_list() {
 
     let dir = workspace(
         "size-constructor-typed",
-        "fn main[log]():\n  mut pairs = List<(str, int, bool)>()\n  now pairs.push((\"a\", 1, true))\n  now pairs.push((\"b\", 2, false))\n  rev = pairs.reversed()\n  for t in rev:\n    _ <= log.out(f'${t.0} ${t.1}')\n",
+        "fn main[log]():\n  mut pairs = List<(str, int, bool)>()\n  now pairs.push((\"a\", 1, true))\n  now pairs.push((\"b\", 2, false))\n  rev = pairs.reversed()\n  for t in rev:\n    log(f'${t.0} ${t.1}')\n",
     );
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -1308,13 +1307,13 @@ fn lsc_fix_gives_a_closure_the_full_width_of_its_receivers_tuples() {
   pairs: List<(str, int, bool)> = [(\"b\", 2, true), (\"a\", 1, false)]
   sorted = pairs.sortedWith((x, y) => x.0.compare(y.0))
   for t in sorted:
-    _ <= log.out(f'${t.0} ${t.1}')
+    log(f'${t.0} ${t.1}')
 ",
         "fn main[log]():
   pairs: List<(str, int, bool)> = [(\"b\", 2, true), (\"a\", 1, false)]
   sorted = pairs.sortedWith(((first_x, _, _), (first_y, _, _)) => first_x.compare(first_y))
   for (first_t, second_t, _) in sorted:
-    _ <= log.out(f'${first_t} ${second_t}')
+    log(f'${first_t} ${second_t}')
 ",
         "a 1\nb 2\n",
     );
@@ -1327,7 +1326,7 @@ fn lsc_fix_gives_a_closure_the_full_width_of_its_receivers_tuples() {
   kept = rows.filter(r => r.1 > 1).length()
   total = rows.fold(0, (sum, r) => sum.add(r.1, saturate))
   top = rows.sortedBy(r => r.0).reversed().map(r => r.0)
-  _ <= log.out(names.join(\"\") + kept.text() + total.text() + top.join(\"\"))
+  log(names.join(\"\") + kept.text() + total.text() + top.join(\"\"))
 ",
         "fn main[log]():
   rows = [(\"b\", 2, true), (\"a\", 1, false)]
@@ -1335,7 +1334,7 @@ fn lsc_fix_gives_a_closure_the_full_width_of_its_receivers_tuples() {
   kept = rows.filter(((_, second, _)) => second > 1).length()
   total = rows.fold(0, (sum, (_, second_r, _)) => sum.add(second_r, saturate))
   top = rows.sortedBy(((first_r, _, _)) => first_r).reversed().map(((first_r2, _, _)) => first_r2)
-  _ <= log.out(names.join(\"\") + kept.text() + total.text() + top.join(\"\"))
+  log(names.join(\"\") + kept.text() + total.text() + top.join(\"\"))
 ",
         "ba13ba\n",
     );
@@ -1349,49 +1348,49 @@ fn lsc_fix_gives_a_closure_the_full_width_of_its_receivers_tuples() {
 /// a List method has no receiver.
 #[test]
 fn lsc_fix_leaves_a_closure_whose_tuple_size_the_file_does_not_show() {
-    let control = "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ys = ps.sortedWith((a, b) => a.0.compare(b.0))\n  _ <= log.out(ys.length().text())\n";
+    let control = "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ys = ps.sortedWith((a, b) => a.0.compare(b.0))\n  log(ys.length().text())\n";
     refuses(
         "size-call-result",
         "closure-tuple-parts",
-        "fn load() -> List<(str, int, bool)>: [(\"b\", 2, true)]\n\nfn main[log]():\n  ys = load().sortedWith((a, b) => a.0.compare(b.0))\n  _ <= log.out(ys.length().text())\n",
+        "fn load() -> List<(str, int, bool)>: [(\"b\", 2, true)]\n\nfn main[log]():\n  ys = load().sortedWith((a, b) => a.0.compare(b.0))\n  log(ys.length().text())\n",
         control,
     );
     refuses(
         "size-unknown-param",
         "closure-tuple-parts",
-        "fn order(ps: List<Row>) -> List<Row>: ps.sortedWith((a, b) => a.0.compare(b.0))\n\nfn main[log]():\n  _ <= log.out(\"x\")\n",
-        "fn order(ps: List<(str, int)>) -> List<(str, int)>: ps.sortedWith((a, b) => a.0.compare(b.0))\n\nfn main[log]():\n  _ <= log.out(\"x\")\n",
+        "fn order(ps: List<Row>) -> List<Row>: ps.sortedWith((a, b) => a.0.compare(b.0))\n\nfn main[log]():\n  log(\"x\")\n",
+        "fn order(ps: List<(str, int)>) -> List<(str, int)>: ps.sortedWith((a, b) => a.0.compare(b.0))\n\nfn main[log]():\n  log(\"x\")\n",
     );
     refuses(
         "size-disagreeing-declarations",
         "closure-tuple-parts",
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ps = [(\"c\", 3, true)]\n  ys = ps.sortedWith((a, b) => a.0.compare(b.0))\n  _ <= log.out(ys.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ps = [(\"c\", 3, true)]\n  ys = ps.sortedWith((a, b) => a.0.compare(b.0))\n  log(ys.length().text())\n",
         control,
     );
     refuses(
         "size-map-unknown",
         "closure-tuple-parts",
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ws = ps.map(p => p)\n  ys = ws.map(w => w.0)\n  _ <= log.out(ys.length().text())\n",
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ws = ps.map(p => (p, 1, 2))\n  ys = ws.map(w => w.0)\n  _ <= log.out(ys.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ws = ps.map(p => p)\n  ys = ws.map(w => w.0)\n  log(ys.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ws = ps.map(p => (p, 1, 2))\n  ys = ws.map(w => w.0)\n  log(ys.length().text())\n",
     );
     refuses(
         "size-fold-total",
         "closure-tuple-parts",
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  best = ps.fold((\"\", 0), (top, p) => if p.1 > 0: (p.0, p.1) else: (top.0, top.1))\n  _ <= log.out(best.0)\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  best = ps.fold((\"\", 0), (top, p) => if p.1 > 0: (p.0, p.1) else: (top.0, top.1))\n  log(best.0)\n",
         control,
     );
     refuses(
         "size-no-receiver",
         "closure-tuple-parts",
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  key = p => p.0\n  ys = ps.map(key)\n  _ <= log.out(ys.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  key = p => p.0\n  ys = ps.map(key)\n  log(ys.length().text())\n",
         control,
     );
     // A size smaller than the part read is no size to write.
     refuses(
         "size-too-small",
         "closure-tuple-parts",
-        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ys = ps.map(p => p.2)\n  _ <= log.out(ys.length().text())\n",
-        "fn main[log]():\n  ps = [(\"b\", 2, true), (\"a\", 1, true)]\n  ys = ps.map(p => p.2)\n  _ <= log.out(ys.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2), (\"a\", 1)]\n  ys = ps.map(p => p.2)\n  log(ys.length().text())\n",
+        "fn main[log]():\n  ps = [(\"b\", 2, true), (\"a\", 1, true)]\n  ys = ps.map(p => p.2)\n  log(ys.length().text())\n",
     );
 }
 
@@ -1413,7 +1412,7 @@ fn main[log]():
   n = result.0
   c = result.2
   let v = split(\"b\").1
-  _ <= log.out(n + v + c.text())
+  log(n + v + c.text())
 ",
         "fn split(s: str) -> (str, str, int):
   (s, s + \"!\", 3)
@@ -1422,15 +1421,15 @@ fn main[log]():
   result = split(\"a\")
   (n, _, c) = result
   (_, v, _) = split(\"b\")
-  _ <= log.out(n + v + c.text())
+  log(n + v + c.text())
 ",
         "ab!3\n",
     );
     refuses(
         "bind-size-unknown",
         "tuple-part-binds",
-        "fn load() -> (str, int, bool):\n  (\"a\", 1, true)\n\nfn main[log]():\n  r = load()\n  kept = [r]\n  n = kept.get(0)!.0\n  _ <= log.out(n)\n",
-        "fn load() -> (str, int):\n  (\"a\", 1)\n\nfn main[log]():\n  r = load()\n  kept = [r]\n  n = r.0\n  _ <= log.out(n)\n",
+        "fn load() -> (str, int, bool):\n  (\"a\", 1, true)\n\nfn main[log]():\n  r = load()\n  kept = [r]\n  n = kept.get(0)!.0\n  log(n)\n",
+        "fn load() -> (str, int):\n  (\"a\", 1)\n\nfn main[log]():\n  r = load()\n  kept = [r]\n  n = r.0\n  log(n)\n",
     );
 }
 
@@ -1473,7 +1472,7 @@ fn main[log]():
   ns = [3, 4]
   both = [\"x\", \"y\"].zip(ns).map(z => z.1)
   (top, _) = ranked.get(0) ?: (\"\", 0)
-  _ <= log.out(shown + top + both.length().text())
+  log(shown + top + both.length().text())
 ",
         "struct People:
   ages: Map<str, int>
@@ -1489,7 +1488,7 @@ fn main[log]():
   ns = [3, 4]
   both = [\"x\", \"y\"].zip(ns).map(((_, second_z)) => second_z)
   (top, _) = ranked.get(0) ?: (\"\", 0)
-  _ <= log.out(shown + top + both.length().text())
+  log(shown + top + both.length().text())
 ",
         "b=2,a=1a2\n",
     );
@@ -1500,8 +1499,8 @@ fn main[log]():
     refuses(
         "entries-user-method",
         "closure-tuple-parts",
-        "struct S:\n  n: int\n\n  fn entries(self) -> List<(str, int, bool)>: [(\"a\", self.n, true)]\n\nfn main[log]():\n  s = S(n: 1)\n  ys = s.entries().map(e => e.0)\n  _ <= log.out(ys.length().text())\n",
-        "fn main[log]():\n  ages = Map<str, int>()\n  ys = ages.entries().map(e => e.0)\n  _ <= log.out(ys.length().text())\n",
+        "struct S:\n  n: int\n\n  fn entries(self) -> List<(str, int, bool)>: [(\"a\", self.n, true)]\n\nfn main[log]():\n  s = S(n: 1)\n  ys = s.entries().map(e => e.0)\n  log(ys.length().text())\n",
+        "fn main[log]():\n  ages = Map<str, int>()\n  ys = ages.entries().map(e => e.0)\n  log(ys.length().text())\n",
     );
 }
 
@@ -1522,14 +1521,14 @@ fn lsc_fix_reads_the_size_of_an_empty_list_from_its_pushes() {
     now result.push((word, n, true))
   ranked = result.sortedWith((a, b) => a.0.compare(b.0))
   (top, _, _) = ranked.get(0) ?: (\"\", 0, false)
-  _ <= log.out(top)
+  log(top)
 ",
         &["sortedWith(((first_a, _, _), (first_b, _, _)) => first_a.compare(first_b))"],
         "a\n",
     );
     let before = |pushes: &str| {
         format!(
-            "fn main[log]():\n  result = []\n{pushes}  ranked = result.sortedWith((a, b) => a.0.compare(b.0))\n  _ <= log.out(ranked.length().text())\n"
+            "fn main[log]():\n  result = []\n{pushes}  ranked = result.sortedWith((a, b) => a.0.compare(b.0))\n  log(ranked.length().text())\n"
         )
     };
     refuses(
@@ -1562,10 +1561,10 @@ fn lsc_fix_reads_a_tuples_size_from_the_list_it_is_an_element_of() {
     pair = rows[i]
     name = pair.0
     n = rows[i].1
-    _ <= log.out(name + n.text())
+    log(name + n.text())
   for i, row in rows.enumerate():
     shown = row.0
-    _ <= log.out(shown + i.text())
+    log(shown + i.text())
 ",
         "fn main[log]():
   mut rows: List<(str, int, bool)> = []
@@ -1575,18 +1574,18 @@ fn lsc_fix_reads_a_tuples_size_from_the_list_it_is_an_element_of() {
     pair = rows[i]
     (name, _, _) = pair
     (_, n, _) = rows[i]
-    _ <= log.out(name + n.text())
+    log(name + n.text())
   for i, row in rows.enumerate():
     (shown, _, _) = row
-    _ <= log.out(shown + i.text())
+    log(shown + i.text())
 ",
         "b2\na1\nb0\na1\n",
     );
     refuses(
         "element-map-get",
         "tuple-part-binds",
-        "fn main[log]():\n  m = Map<str, (int, int, int)>()\n  n = m.get(\"a\")!.1\n  _ <= log.out(n.text())\n",
-        "fn main[log]():\n  ps: List<(int, int)> = [(1, 2)]\n  n = ps.get(0)!.1\n  _ <= log.out(n.text())\n",
+        "fn main[log]():\n  m = Map<str, (int, int, int)>()\n  n = m.get(\"a\")!.1\n  log(n.text())\n",
+        "fn main[log]():\n  ps: List<(int, int)> = [(1, 2)]\n  n = ps.get(0)!.1\n  log(n.text())\n",
     );
 }
 
@@ -1597,7 +1596,7 @@ fn lsc_fix_reads_a_tuples_size_from_the_list_it_is_an_element_of() {
 fn lsc_fix_sizes_a_comparator_of_an_unknown_method_named_sort() {
     let dir = workspace(
         "sort",
-        "fn main[log]():\n  mut rows: List<(str, int, bool)> = []\n  now rows.sort((a, b) => a.0.compare(b.0))\n  _ <= log.out(rows.length().text())\n",
+        "fn main[log]():\n  mut rows: List<(str, int, bool)> = []\n  now rows.sort((a, b) => a.0.compare(b.0))\n  log(rows.length().text())\n",
     );
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -1613,7 +1612,7 @@ fn lsc_fix_sizes_a_comparator_of_an_unknown_method_named_sort() {
 fn lsc_fix_reads_the_size_of_a_list_that_grows_by_a_sum() {
     let dir = workspace(
         "sum",
-        "fn main[log]():\n  items: List<(str, int)> = []\n  now items = items + [(\"a\", 1)]\n  now items = items.sortedBy(p => p.0)\n  _ <= log.out(items.length().text())\n",
+        "fn main[log]():\n  items: List<(str, int)> = []\n  now items = items + [(\"a\", 1)]\n  now items = items.sortedBy(p => p.0)\n  log(items.length().text())\n",
     );
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -1628,7 +1627,7 @@ fn lsc_fix_reads_the_size_of_a_list_that_grows_by_a_sum() {
 fn lsc_fix_reads_a_tuples_size_from_a_lists_get_and_last() {
     let dir = workspace(
         "get-last",
-        "fn main[log]():\n  rows: List<(str, int, bool)> = [(\"a\", 1, true)]\n  n = rows.last()!.1\n  m = rows.get(0)!.1\n  _ <= log.out(n.text() + m.text())\n",
+        "fn main[log]():\n  rows: List<(str, int, bool)> = [(\"a\", 1, true)]\n  n = rows.last()!.1\n  m = rows.get(0)!.1\n  log(n.text() + m.text())\n",
     );
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -1662,7 +1661,7 @@ fn main[log]():
   ys = items.sortedBy(p => p.0)
   (top, _) = ys.get(0) ?: (\"\", 0)
   (first, _, _) = sorted().get(0) ?: (\"\", 0, false)
-  _ <= log.out(top + first + count(1).text())
+  log(top + first + count(1).text())
 ",
         &[
             "result.sortedWith(((first_a, _, _), (first_b, _, _)) => first_a.compare(first_b))",
@@ -1672,7 +1671,7 @@ fn main[log]():
     );
     leaves(
         "scoped-two-sizes",
-        "fn main[log]():\n  items: List<(str, int)> = [(\"b\", 2)]\n  other = [(\"a\", 1, true)]\n  items = other\n  ys = items.sortedBy(p => p.0)\n  _ <= log.out(ys.length().text())\n",
+        "fn main[log]():\n  items: List<(str, int)> = [(\"b\", 2)]\n  other = [(\"a\", 1, true)]\n  items = other\n  ys = items.sortedBy(p => p.0)\n  log(ys.length().text())\n",
     );
 }
 
@@ -1686,7 +1685,7 @@ fn lsc_fix_reads_a_tuples_size_through_an_alias_of_a_narrowed_union() {
   if parsed is ParseError: return parsed
   pair = parsed
   name = pair.0
-  _ <= log.out(name)
+  log(name)
   null
 ";
     fixes(
@@ -1712,7 +1711,8 @@ fn lsc_fix_reads_a_tuples_size_through_an_alias_of_a_narrowed_union() {
 /// method name); renamed, the same closure over the typed list is fixed.
 #[test]
 fn lsc_fix_leaves_a_closure_of_a_method_the_file_declares() {
-    let main = "  rows: List<(str, int)> = [(\"a\", 1)]\n  ys = rows.map(r => r.0)\n  _ <= log.out(ys.length().text())\n";
+    let main =
+        "  rows: List<(str, int)> = [(\"a\", 1)]\n  ys = rows.map(r => r.0)\n  log(ys.length().text())\n";
     refuses(
         "declared-map",
         "closure-tuple-parts",
@@ -1751,7 +1751,7 @@ fn lsc_fix_gives_a_bind_of_a_typed_tuple_its_typed_width() {
 fn main[log]():
   u: (str, int, bool) = (\"b\", 2, true)
   n = u.1
-  _ <= log.out(show((\"a\", 1, true)) + n.text())
+  log(show((\"a\", 1, true)) + n.text())
 ",
         "fn show(t: (str, int, bool)) -> str:
   (name, _, _) = t
@@ -1760,7 +1760,7 @@ fn main[log]():
 fn main[log]():
   u: (str, int, bool) = (\"b\", 2, true)
   (_, n, _) = u
-  _ <= log.out(show((\"a\", 1, true)) + n.text())
+  log(show((\"a\", 1, true)) + n.text())
 ",
         "a2\n",
     );
@@ -1772,7 +1772,7 @@ fn main[log]():
 fn lsc_fix_scopes_a_name_to_a_pub_function() {
     let dir = workspace(
         "pub-fn",
-        "pub fn show[log]():\n  rows: List<(str, int)> = [(\"a\", 1)]\n  for t in rows:\n    _ <= log.out(t.0)\n\npub fn other(rows: List<(str, int, bool)>) -> int: rows.length()\n",
+        "pub fn show[log]():\n  rows: List<(str, int)> = [(\"a\", 1)]\n  for t in rows:\n    log(t.0)\n\npub fn other(rows: List<(str, int, bool)>) -> int: rows.length()\n",
     );
     lsc(&dir, &["fix", "main.lsc"]);
     let after = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
@@ -1802,7 +1802,7 @@ fn three() -> List<(str, int, bool)>:
 fn main[log]():
   (x, _) = two().get(0) ?: (\"\", 0)
   (y, _, _) = three().get(0) ?: (\"\", 0, false)
-  _ <= log.out(x + y)
+  log(x + y)
 ",
         &[
             "result.sortedWith(((first_a, _), (first_b, _)) => first_a.compare(first_b))",
@@ -1815,7 +1815,7 @@ fn main[log]():
     let other = "fn other() -> List<(str, int)>:\n  result = []\n  now result.push((\"a\", 1))\n  result.reversed()\n\n";
     let main = |lines: &str| {
         format!(
-            "{other}fn main[log]():\n  rows: List<(str, int)> = [(\"a\", 1)]\n  result = []\n{lines}  ys = result.sortedWith((a, b) => a.0.compare(b.0))\n  _ <= log.out(ys.length().text() + rows.length().text())\n"
+            "{other}fn main[log]():\n  rows: List<(str, int)> = [(\"a\", 1)]\n  result = []\n{lines}  ys = result.sortedWith((a, b) => a.0.compare(b.0))\n  log(ys.length().text() + rows.length().text())\n"
         )
     };
     refuses(

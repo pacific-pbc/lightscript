@@ -6,8 +6,8 @@ pr: 34001
 
 # A page's `storage` lives in IndexedDB, with room past 1 Mi
 
-From a design decision (☑️;
-docs/j1-js-backend.md, "The app loop", item 8).
+From a design decision
+(docs/j1-js-backend.md, "The app loop", item 8).
 
 1. What changed. `storage.get`, `set` and `remove` keep their names,
    types and waits, and now keep values in the origin's IndexedDB

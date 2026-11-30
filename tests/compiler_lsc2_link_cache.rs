@@ -572,8 +572,8 @@ const MAIN: &str = "import early
 import late
 
 fn main[log]():
-  _ <= log.out(early.greet())
-  _ <= log.out(late.show())
+  log(early.greet())
+  log(late.show())
 ";
 
 const SHAPES: &str = "pub struct Point:
@@ -785,11 +785,8 @@ fn a_kept_codec_value_request_replays() {
 #[test]
 fn a_line_moved_to_the_next_file_misses_its_module() {
     let directory = scratch_dir("file-boundary");
-    std::fs::write(
-        directory.join("main.lsc"),
-        "import spot\n\nfn main[log]():\n  _ <= log.out(spot.there())\n",
-    )
-    .unwrap();
+    std::fs::write(directory.join("main.lsc"), "import spot\n\nfn main[log]():\n  log(spot.there())\n")
+        .unwrap();
     std::fs::create_dir_all(directory.join("spot")).unwrap();
     let moved = "pub fn there() -> str: place()\n";
     std::fs::write(
@@ -825,11 +822,8 @@ fn an_absolute_dep_s_caller_location_is_its_name_and_the_flag_is_keyed_apart() {
     let directory = scratch_dir("absolute-dep-place");
     let spot = directory.join("elsewhere").join("spot");
     std::fs::create_dir_all(&spot).unwrap();
-    std::fs::write(
-        directory.join("main.lsc"),
-        "import spot\n\nfn main[log]():\n  _ <= log.out(spot.there())\n",
-    )
-    .unwrap();
+    std::fs::write(directory.join("main.lsc"), "import spot\n\nfn main[log]():\n  log(spot.there())\n")
+        .unwrap();
     std::fs::write(
         spot.join("a.lsc"),
         "pub fn place() -> str:\n  callerLocation()\n\npub fn there() -> str: place()\n",
@@ -1220,8 +1214,8 @@ struct AckAsk:
 fn main[log, clock, net]():
   c = web.Client(host: \"127.0.0.1\", port: 8490, token: \"\")
   got <= web.call<AckAsk>(c, AckAsk(lane: \"x\"), timeout_ms: 1000)
-  if got is Acked: _ <= log.out(got.acked)
-  _ <= log.out(early.greet())
+  if got is Acked: log(got.acked)
+  log(early.greet())
 ";
 
 /// A program with a typed route (`@route`, `web.call`) keeps the json
@@ -1267,7 +1261,7 @@ fn a_program_with_a_typed_route_keeps_its_codecs() {
         &directory,
         "main.lsc",
         "fn main[log, clock, net]():\n",
-        "@route(post: \"/v1/nack\", reply: Acked)\nstruct NackAsk:\n  lane: str\n\nfn main[log, clock, net]():\n  d = web.Client(host: \"127.0.0.1\", port: 8491, token: \"\")\n  other <= web.call<NackAsk>(d, NackAsk(lane: \"y\"), timeout_ms: 1000)\n  if other is Acked: _ <= log.out(other.acked)\n",
+        "@route(post: \"/v1/nack\", reply: Acked)\nstruct NackAsk:\n  lane: str\n\nfn main[log, clock, net]():\n  d = web.Client(host: \"127.0.0.1\", port: 8491, token: \"\")\n  other <= web.call<NackAsk>(d, NackAsk(lane: \"y\"), timeout_ms: 1000)\n  if other is Acked: log(other.acked)\n",
     );
     let (bytes, built) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
@@ -1594,4 +1588,52 @@ fn every_codec_request_field_is_in_the_link_cache() {
         }
     }
     assert!(missing.is_empty(), "CodecRequest's {missing:?} are not kept by the link cache");
+}
+
+/// A root-module function named like each free function of lsc/json's typed
+/// support (the names the generated codecs call bare) does not reach the
+/// codecs: their walk resolves such a name in lsc/json (its own scope), and
+/// a bare name that lsc/json lacks but the root has is refused as a root
+/// leak, never bound. So changing those root functions keeps the kept codecs,
+/// with a fresh build's bytes and `LSC_LINK_CODECS=verify` clean.
+#[test]
+fn root_items_named_like_codec_helpers_do_not_reach_the_codecs() {
+    let directory = scratch_dir("codecs-root-names");
+    program(&directory);
+    let typed =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/json/typed.lsc")).unwrap();
+    let mut names: Vec<String> = Vec::new();
+    for line in typed.lines() {
+        let rest = line.strip_prefix("pub fn ").or_else(|| line.strip_prefix("fn "));
+        if let Some(rest) = rest {
+            let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    assert!(names.len() > 20, "lsc/json's typed support names its functions");
+    let mut root = String::from(MAIN);
+    for name in &names {
+        root.push_str(&format!("\nfn {name}() -> int:\n  1\n"));
+    }
+    std::fs::write(directory.join("main.lsc"), &root).unwrap();
+    let (cold_bytes, cold) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&cold).as_deref(), Some("linked"), "{}", text(&cold.stderr));
+    codecs_equal_fresh(&directory, &cold_bytes, "cold");
+
+    // Each of those root functions changed, warm.
+    let changed = root.replace("() -> int:\n  1\n", "() -> int:\n  2\n");
+    std::fs::write(directory.join("main.lsc"), changed).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "root items changed");
+
+    // And one more of those names added by the edit.
+    let mut more = std::fs::read_to_string(directory.join("main.lsc")).unwrap();
+    more.push_str("\nfn typedBadExtra() -> int:\n  3\n");
+    std::fs::write(directory.join("main.lsc"), more).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "a root item added");
 }

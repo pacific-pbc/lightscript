@@ -210,7 +210,7 @@ fn main[fs, net, listen, task, proc, log]() -> null | IoError:
   wrote <= client.write("x".bytes())
   byte <= reader
   _ <= fs.removeTree(dir!)
-  _ <= log.out(f'ran ${ran} wrote ${wrote is null} byte ${byte}')
+  log(f'ran ${ran} wrote ${wrote is null} byte ${byte}')
   null
 "#;
 

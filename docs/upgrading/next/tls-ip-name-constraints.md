@@ -35,6 +35,6 @@ iPAddress SAN is not 4 or 16 bytes is now refused as malformed (42) in
 every chain.
 
 Not loud: the constraints and SANs come from peer certificates at runtime,
-so a compile error cannot identify affected callers. ☑️ The language lead's
+so a compile error cannot identify affected callers. ☑️ The maintainers'
 Nov 26, 2026 TLS follow-up explicitly requests this RFC 5280 behaviour;
 this entry records the runtime change without adding a source migration.

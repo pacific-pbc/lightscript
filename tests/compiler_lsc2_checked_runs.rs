@@ -83,7 +83,7 @@ fn target_tmpdir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")))
 }
 
-/// The seeds of `--checked-heap=widen:<seed>` for part 1 ☑️: a seed fixes
+/// The seeds of `--checked-heap=widen:<seed>` for part 1: a seed fixes
 /// which releases spin and for how long, not the interleaving, so three
 /// fixed seeds give three different sets of windows on every run, and a
 /// failure names the seed that found it. Each costs one more build and
@@ -160,7 +160,7 @@ const PROGRAMS_SHARDS: usize = 72;
 const OFFSET_LIBRARIES: [&str; 3] = ["lib/json", "lib/jsonpath", "lib/ot"];
 
 /// Part 4's bound on a library's tests built with `--text-offset`: at most
-/// this many times its plain build's run's CPU time ☑️, plus
+/// this many times its plain build's run's CPU time, plus
 /// `OFFSET_SLACK`. CPU time, not the clock, which the tests beside it
 /// stretch (tests/cpu_limit/mod.rs, `run_timed`). The offset itself costs
 /// a shift and an add per read (lib/ot's 9.9 s took 11.9 s, a build host,

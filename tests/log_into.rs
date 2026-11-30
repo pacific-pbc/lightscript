@@ -91,7 +91,7 @@ fn drain[log](label: str, ch: Channel<str>):
   while true:
     v <= ch.tryReceive()
     if v is str:
-      _ <= log.out(f'${label}: ${v}')
+      log(f'${label}: ${v}')
     else:
       return
 "#;
@@ -120,13 +120,13 @@ fn main[log, task]() -> null | IoError:
   err = Channel<str>(capacity: 16)
   r <= note[log.into(out, err), task]("eve")
   r!
-  _ <= log.out("-- real")
+  log("-- real")
   await drain("out", out)
   await drain("err", err)
   both = Channel<str>(capacity: 16)
   m <= note[log.into(both, both), task]("ada")
   m!
-  _ <= log.out("-- merged")
+  log("-- merged")
   await drain("both", both)
   null
 "#;
@@ -174,12 +174,12 @@ fn secret[log]() -> str:
 fn main[log]():
   small = Channel<str>(capacity: 1)
   big = Channel<str>(capacity: 4)
-  _ <= log.out(f'full: ${two[log.into(small, big)]().await}')
+  log(f'full: ${two[log.into(small, big)]().await}')
   let closed = Channel<str>(capacity: 4)
   now closed.close()
-  _ <= log.out(f'closed: ${two[log.into(closed, big)]().await}')
-  _ <= log.out(f'bytes: ${bad[log.into(big, big)]().await}')
-  _ <= log.out(f'secret: ${secret[log.into(big, big)]().await}')
+  log(f'closed: ${two[log.into(closed, big)]().await}')
+  log(f'bytes: ${bad[log.into(big, big)]().await}')
+  log(f'secret: ${secret[log.into(big, big)]().await}')
   await drain("small", small)
   await drain("big", big)
 "#;
@@ -208,10 +208,10 @@ fn a_write_that_cannot_send_gives_its_error_on_node() {
 
 const NESTED: &str = r#"
 fn leaf[log]():
-  _ <= log.out("leaf")
+  log("leaf")
 
 fn middle[log](inner: Channel<str>):
-  _ <= log.out("middle")
+  log("middle")
   await leaf[log.into(inner, inner)]()
 
 fn main[log]():
@@ -280,20 +280,20 @@ fn viaInterface[log](s: Speaker) -> null | IoError:
 fn counted[log](n: int in 0..10) -> Seq<int>:
   let i = 0
   while i < n:
-    _ <= log.out(f'gen ${i}')
+    log(f'gen ${i}')
     yield i
     now i = i + 1
 
 fn gen[log]():
   for n in counted(2):
-    _ <= log.out(f'got ${n}')
+    log(f'got ${n}')
 
 fn say[log](x: str):
-  _ <= log.out(f'block ${x}')
+  log(f'block ${x}')
 
 fn eachLine[log](xs: List<str>, body: (str) -> unit):
   for x in xs:
-    _ <= log.err(f'each ${x}')
+    log.error(f'each ${x}')
     body(x)
 
 fn blocked[log]():
@@ -305,7 +305,7 @@ fn main[log]():
   _ = viaInterface[log.into(out, err)](Loud(prefix: "iface") as Speaker)
   await gen[log.into(out, err)]()
   await blocked[log.into(out, err)]()
-  _ <= log.out("-- real")
+  log("-- real")
   await drain("out", out)
   await drain("err", err)
 "#;
@@ -331,10 +331,10 @@ fn an_interface_a_generator_and_a_block_call_write_to_the_channels_on_node() {
 
 const LEAVES: &str = r#"
 fn quiet[log.stderr](who: str):
-  _ <= log.err(f'only err ${who}')
+  log.error(f'only err ${who}')
 
 fn loud[log.stdout](who: str):
-  _ <= log.out(f'only out ${who}')
+  log(f'only out ${who}')
 
 fn main[log]():
   out = Channel<str>(capacity: 8)
@@ -367,14 +367,14 @@ fn a_leaf_callee_writes_to_its_channel_on_node() {
 fn a_program_without_log_into_writes_as_before_on_node() {
     let (out, err) = ran_node(
         "plain-node",
-        "fn say[log](x: str):\n  _ <= log.out(x)\n  _ <= log.err(x)\n\nfn main[log]():\n  await say[log](\"hi\")\n",
+        "fn say[log](x: str):\n  log(x)\n  log.error(x)\n\nfn main[log]():\n  await say[log](\"hi\")\n",
     );
     assert_eq!((out.as_str(), err.as_str()), ("hi\n", "hi\n"));
 }
 
 const SPLIT_CLOSURE: &str = r#"
 fn shout[log](x: str):
-  _ <= log.out(f'[${x}]')
+  log(f'[${x}]')
 
 fn each[log](xs: List<str>):
   say = x => shout(x).await
@@ -415,13 +415,13 @@ fn ended(name: &str, source: &str, node: bool) -> (Option<i32>, String, String) 
 
 const LOST_AT_EXIT: &str = r#"
 fn note[log](who: str):
-  _ <= log.err(f'note ${who}')
+  log.error(f'note ${who}')
 
 fn main[stdio, log]() -> int in 0..255:
   err = Channel<str>(capacity: 4)
   await note[log.into(err, err)]("eve")
   v <= err.tryReceive()
-  if v is str: _ <= log.err(f'captured: ${v}')
+  if v is str: log.error(f'captured: ${v}')
   s = stdio.output
   w = s.writer()
   _ <= w.writeLine("lost")
@@ -455,7 +455,7 @@ fn the_exit_flush_of_a_log_into_program_writes_its_note_on_node() {
 
 const WITH_A_WRITER: &str = r#"
 fn note[log](who: str):
-  _ <= log.err(f'note ${who}')
+  log.error(f'note ${who}')
 
 fn main[stdio, log]() -> null | IoError:
   w = stdio.output.writer()

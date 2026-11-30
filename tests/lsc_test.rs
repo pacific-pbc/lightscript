@@ -94,7 +94,7 @@ fn expect(ok: bool, message: str) -> null | TestFailure:
   null
 
 fn main[log]() -> null | TestFailure:
-  _ <= log.out(\"checking\")
+  log(\"checking\")
   expect(1 + 1 == 3, \"one and one make three\")!
 ";
 
@@ -177,7 +177,7 @@ fn output_and_error_lines_keep_their_order() {
     write(
         &dir,
         "test_order.lsc",
-        "fn main[log, log.stderr]() -> int in 0..255:\n  _ <= log.out(\"one\")\n  _ <= log.err(\"two\")\n  _ <= log.out(\"three\")\n  1\n",
+        "fn main[log, log.stderr]() -> int in 0..255:\n  log(\"one\")\n  log.error(\"two\")\n  log(\"three\")\n  1\n",
     );
     let out = lsc_test(&dir, &[]);
     let stdout = text(&out.stdout);

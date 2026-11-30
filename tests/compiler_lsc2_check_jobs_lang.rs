@@ -413,9 +413,9 @@ fn pieces_program(dir: &Path, five: &str, early_task: bool) {
     std::fs::create_dir_all(dir.join("m")).unwrap();
     // `f2` waits on its task where it starts one, so the root waits for it.
     let main = if early_task {
-        "import m\n\nfn main[log, task]():\n  two <= m.f2()\n  _ <= log.out(m.f1() + two + m.f3() + m.f4() + m.f5() + m.f6() + m.f7() + m.f8())\n"
+        "import m\n\nfn main[log, task]():\n  two <= m.f2()\n  log(m.f1() + two + m.f3() + m.f4() + m.f5() + m.f6() + m.f7() + m.f8())\n"
     } else {
-        "import m\n\nfn main[log]():\n  _ <= log.out(m.f1() + m.f2() + m.f3() + m.f4() + m.f5() + m.f6() + m.f7() + m.f8())\n"
+        "import m\n\nfn main[log]():\n  log(m.f1() + m.f2() + m.f3() + m.f4() + m.f5() + m.f6() + m.f7() + m.f8())\n"
     };
     std::fs::write(dir.join("main.lsc"), main).unwrap();
     let mut module = String::new();
@@ -532,12 +532,12 @@ fn a_check_that_fails_after_the_loop_logs_the_loops_counts() {
         (
             "last-function",
             "pub fn c() -> str:\n  \"c\"\n\npub fn d() -> str:\n  4\n",
-            "import m\nimport n\n\nfn main[log]():\n  _ <= log.out(m.a() + m.b() + n.c() + n.d() + tail())\n\nfn tail() -> str:\n  \"t\"\n",
+            "import m\nimport n\n\nfn main[log]():\n  log(m.a() + m.b() + n.c() + n.d() + tail())\n\nfn tail() -> str:\n  \"t\"\n",
         ),
         (
             "check-end",
             "pub fn c() -> str:\n  \"c\"\n\npub fn d() -> str:\n  \"d\"\n",
-            "import m\nimport n\n\nfn work() -> int:\n  1\n\nfn main[log, task]():\n  h = task work()\n  _ <= log.out(m.a() + m.b() + n.c() + n.d())\n",
+            "import m\nimport n\n\nfn work() -> int:\n  1\n\nfn main[log, task]():\n  h = task work()\n  log(m.a() + m.b() + n.c() + n.d())\n",
         ),
     ];
     for (name, n_source, main_source) in cases {
@@ -601,7 +601,7 @@ fn verify_hook_program(dir: &Path, tag: &str) {
         .unwrap();
     std::fs::write(
         dir.join("main.lsc"),
-        format!("import m\nimport n\n\nfn main[log]():\n  _ <= log.out(m.a() + m.b() + n.c() + n.d() + \"{tag}\")\n"),
+        format!("import m\nimport n\n\nfn main[log]():\n  log(m.a() + m.b() + n.c() + n.d() + \"{tag}\")\n"),
     )
     .unwrap();
 }

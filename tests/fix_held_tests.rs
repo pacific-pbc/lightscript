@@ -40,7 +40,7 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-const NOTE: &str = "fn note[log](s: str) -> bool:\n  _ <= log.out(s)\n  true\n\n";
+const NOTE: &str = "fn note[log](s: str) -> bool:\n  log(s)\n  true\n\n";
 
 const HELP: &str = "help: list it in the test's own list, after its name: `it \"...\" [log]:`, or `[..., log]` where it has one";
 
@@ -48,7 +48,7 @@ const HELP: &str = "help: list it in the test's own list, after its name: `it \"
 /// through an interface, and `notes.test.lsc` calls `ready` and the
 /// method itself, as another tool's tests call `ready`
 /// and `Inbox.reply` on a build host.
-const FOLDER_MAIN: &str = "interface Inbox:\n  fn send[log](self, to: str) -> bool\n\nstruct Box impl Inbox:\n  n: int\n\n  fn send[log](self, to: str) -> bool:\n    _ <= log.out(to)\n    true\n\nfn ready(i: Inbox) -> bool:\n  sent <= i.send(\"x\")\n  sent\n\nfn main[log]():\n  ok <= ready(Box(n: 1) as Inbox)\n  print(ok)\n";
+const FOLDER_MAIN: &str = "interface Inbox:\n  fn send[log](self, to: str) -> bool\n\nstruct Box impl Inbox:\n  n: int\n\n  fn send[log](self, to: str) -> bool:\n    log(to)\n    true\n\nfn ready(i: Inbox) -> bool:\n  sent <= i.send(\"x\")\n  sent\n\nfn main[log]():\n  ok <= ready(Box(n: 1) as Inbox)\n  print(ok)\n";
 const FOLDER_TEST: &str = "it \"readies\":\n  ok <= ready(Box(n: 1) as Inbox)\n  _ = ok\n\nit \"sends\" [clock]:\n  b = Box(n: 2)\n  ok <= b.send(\"y\")\n  _ = ok\n";
 
 struct Case {
@@ -183,7 +183,7 @@ fn lsc_fix_says_each_round_from_the_third() {
 /// `lsc fix` at the next parse.
 #[test]
 fn lsc_fix_lists_a_capability_after_a_trailing_comma() {
-    let source = "fn tick[clock, log]():\n  _ <= log.out(clock.nowMs().text())\n\nfn mid[clock,]():\n  await tick()\n\nfn main[clock, log]():\n  await mid()\n";
+    let source = "fn tick[clock, log]():\n  log(clock.nowMs().text())\n\nfn mid[clock,]():\n  await tick()\n\nfn main[clock, log]():\n  await mid()\n";
     let dir = workspace("trailing-comma", &[("main.lsc", source)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
@@ -201,7 +201,7 @@ fn lsc_fix_lists_a_capability_after_a_trailing_comma() {
 fn lsc_fix_lists_a_capability_in_a_pub_package_fn() {
     for mark in ["pub", "pub(package)"] {
         let source = format!(
-            "fn tick[clock, log]():\n  _ <= log.out(clock.nowMs().text())\n\n{mark} fn mid():\n  await tick()\n\nfn main[clock, log]():\n  await mid()\n"
+            "fn tick[clock, log]():\n  log(clock.nowMs().text())\n\n{mark} fn mid():\n  await tick()\n\nfn main[clock, log]():\n  await mid()\n"
         );
         let dir = workspace("pub-package", &[("main.lsc", &source)]);
         let fix = lsc(&dir, &["fix", "main.lsc"]);

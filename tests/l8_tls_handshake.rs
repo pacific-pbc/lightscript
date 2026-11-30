@@ -2,7 +2,7 @@
 //! part 4).
 //!
 //! The package's public API never turns the certificate checks off (the
-//! lead's ruling 3), so the first test builds an internal entry:
+//! maintainers' ruling 3), so the first test builds an internal entry:
 //! lib/tls_client's own files as one program, `pub` dropped, with
 //! lib/tls_client/harness/handshake/servercert.lsc and signature.lsc in place
 //! of the two hooks (lsc/tls's `serverKey` and `verifyCertificateVerify`),
@@ -385,8 +385,8 @@ fn main[log, net, listen, task, args, random, clock]() -> int in 0..255:
   h1 = task olderServer(c1)
   r1 <= tls_client.connect(s1, "Example.COM", cfg)
   seen1 <= h1
-  _ <= log.out("a TLS 1.2 server: " + describe(r1))
-  _ <= log.out("its side: " + seen1)
+  log("a TLS 1.2 server: " + describe(r1))
+  log("its side: " + seen1)
 
   s2 <= net.unix(path)
   if s2 is IoError: return 4
@@ -395,8 +395,8 @@ fn main[log, net, listen, task, args, random, clock]() -> int in 0..255:
   h2 = task silentServer(c2)
   r2 <= tls_client.connect(s2, "127.0.0.1", cfg)
   seen2 <= h2
-  _ <= log.out("an IP address host: " + describe(r2))
-  _ <= log.out("its side: " + seen2)
+  log("an IP address host: " + describe(r2))
+  log("its side: " + seen2)
   now listener.close()
   0
 "#,

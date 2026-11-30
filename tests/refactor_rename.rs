@@ -99,8 +99,8 @@ fn renames_a_function_in_every_module_and_prints_each_edit() {
     assert_eq!(
         stdout(&out),
         "main.lsc: renamed
-main.lsc:6: `_ <= log.out(geometry.dot(p, p))` -> `_ <= log.out(geometry.dotProduct(p, p))`
-main.lsc:9: `_ <= log.out(f'${p.x} and ${geometry.dot(p, p)}')` -> `_ <= log.out(f'${p.x} and ${geometry.dotProduct(p, p)}')`
+main.lsc:6: `log(geometry.dot(p, p))` -> `log(geometry.dotProduct(p, p))`
+main.lsc:9: `log(f'${p.x} and ${geometry.dot(p, p)}')` -> `log(f'${p.x} and ${geometry.dotProduct(p, p)}')`
 geometry/point.lsc: renamed
 geometry/point.lsc:10: `pub fn dot(a: Point, b: Point) -> int:` -> `pub fn dotProduct(a: Point, b: Point) -> int:`
 note: geometry/point.lsc:9: its doc still says `dot`
@@ -118,10 +118,10 @@ lsc refactor: renamed function `geometry.dot` to `geometry.dotProduct`: made 3 e
 #[test]
 fn renames_an_imported_name_with_its_import_by_place() {
     let w = geometry("import");
-    let out = w.rename(&["main.lsc:7:17", "areaOf"]);
+    let out = w.rename(&["main.lsc:7:8", "areaOf"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("main.lsc:2: `import geometry.{area}` -> `import geometry.{areaOf}`\n"));
-    assert!(stdout(&out).contains("main.lsc:7: `_ <= log.out(area(4))` -> `_ <= log.out(areaOf(4))`\n"));
+    assert!(stdout(&out).contains("main.lsc:7: `log(area(4))` -> `log(areaOf(4))`\n"));
     w.runs(".", OUTPUT);
 }
 
@@ -132,7 +132,7 @@ fn renames_a_field_but_not_a_spread_or_another_types_field() {
     assert!(out.status.success(), "{}", stderr(&out));
     let main = w.read("main.lsc");
     assert!(main.contains("geometry.Point(px: 2, y: 3)"));
-    assert!(main.contains("log.out(p.px)"));
+    assert!(main.contains("log(p.px)"));
     assert!(main.contains("f'${p.px} and"));
     assert!(main.contains("geometry.Point(...p, y: 9)"));
     assert!(main.contains("now q.px = 4"));
@@ -154,7 +154,7 @@ fn renames_a_type_and_a_method() {
     w.runs(".", OUTPUT);
     let out = w.rename(&["geometry.Vec2.sum", "total"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(w.read("main.lsc").contains("log.out(q.total())"));
+    assert!(w.read("main.lsc").contains("log(q.total())"));
     assert!(w.read("geometry/point.lsc").contains("  fn total(self) -> int:"));
     assert!(w.read("geometry/point.lsc").contains(".add(a.total(), saturate)"));
     w.runs(".", OUTPUT);
@@ -175,7 +175,7 @@ fn check_writes_nothing_and_json_gives_byte_ranges() {
     // `dot` on line 6: its byte range in main.lsc as read.
     let start = MAIN.find("geometry.dot(p, p))\n").unwrap() + "geometry.".len();
     let edit = format!(
-        "{{\"line\": 6, \"column\": 25, \"start\": {start}, \"end\": {}, \"old\": \"dot\", \"new\": \"dotProduct\", \"before\": \"  _ <= log.out(geometry.dot(p, p))\", \"after\": \"  _ <= log.out(geometry.dotProduct(p, p))\"}}",
+        "{{\"line\": 6, \"column\": 16, \"start\": {start}, \"end\": {}, \"old\": \"dot\", \"new\": \"dotProduct\", \"before\": \"  log(geometry.dot(p, p))\", \"after\": \"  log(geometry.dotProduct(p, p))\"}}",
         start + 3
     );
     assert!(json.contains(&edit), "{json}");
@@ -193,7 +193,7 @@ fn a_lone_file_renames_a_local_function_but_not_a_local_closure_of_its_name() {
     let out = w.rename(&["twice", "doubled", "main.lsc"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(w.read("main.lsc").starts_with("fn doubled(n: int in 0..10) -> int: n * 2\n"));
-    assert!(w.read("main.lsc").contains("log.out(doubled(3))"));
+    assert!(w.read("main.lsc").contains("log(doubled(3))"));
     w.runs("main.lsc", "6\n2\n");
 }
 
@@ -207,7 +207,7 @@ fn renames_one_structs_field_and_not_anothers_of_the_same_name() {
     assert!(text.contains("struct A:\n  count: int in 0..10"));
     assert!(text.contains("struct B:\n  n: int in 0..10"));
     assert!(text.contains("a = A(count: 1)\n  b = B(n: 2)"));
-    assert!(text.contains("log.out(a.count + b.n)"));
+    assert!(text.contains("log(a.count + b.n)"));
     w.runs("main.lsc", "3\n");
 }
 
@@ -217,7 +217,7 @@ fn renames_one_structs_field_and_not_anothers_of_the_same_name() {
 /// same name.
 #[test]
 fn renames_a_field_and_a_method_in_an_accessor() {
-    let source = "struct User:\n  name: str\n\nfn shout(self: User) -> str: self.name + \"!\"\n\nstruct Pet:\n  name: str\n\nfn main[log]():\n  users = [User(name: \"a\")]\n  pets = [Pet(name: \"b\")]\n  _ <= log.out((users.map(.name).get(0) ?: \"\") + (pets.map(.name).get(0) ?: \"\"))\n  _ <= log.out(users.map(.shout()).get(0) ?: \"\")\n";
+    let source = "struct User:\n  name: str\n\nfn shout(self: User) -> str: self.name + \"!\"\n\nstruct Pet:\n  name: str\n\nfn main[log]():\n  users = [User(name: \"a\")]\n  pets = [Pet(name: \"b\")]\n  log((users.map(.name).get(0) ?: \"\") + (pets.map(.name).get(0) ?: \"\"))\n  log(users.map(.shout()).get(0) ?: \"\")\n";
     let w = Workspace::new("accessor", &[("main.lsc", source)]);
     w.runs("main.lsc", "ab\na!\n");
     let out = w.rename(&["User.name", "full_name", "main.lsc"]);
@@ -277,7 +277,7 @@ fn renames_a_type_of_cases_and_a_union_with_cases() {
     let text = w.read("main.lsc");
     assert!(text.contains("type Sample = Level | .none | .broken"));
     assert!(text.contains("fn shown(r: Sample) -> str:"));
-    assert!(text.contains("log.out(shown(Sample.none))"));
+    assert!(text.contains("log(shown(Sample.none))"));
     w.runs("main.lsc", "two\nnone\n3\n");
 }
 
@@ -298,7 +298,7 @@ fn renames_in_a_folders_test_files_and_takes_several_sources() {
     // Several sources: the files named, joined as `lsc build` joins them.
     let out = w.rename(&["label", "named", "main.lsc", "codes.lsc", "codes.test.lsc"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(w.read("main.lsc").contains("log.out(named(.one))"));
+    assert!(w.read("main.lsc").contains("log(named(.one))"));
     assert!(w.read("codes.lsc").contains("fn named(c: Kind) -> str:"));
     assert!(w.read("codes.test.lsc").contains("expectEqual(named(c), \"two\")!"));
     w.runs(".", "one\n");
@@ -451,7 +451,7 @@ fn refuses_to_overwrite_a_file_changed_since_it_was_read() {
     let json = stdout(&out);
     let digest = json.split("\"sha256\": \"").nth(1).unwrap().split('"').next().unwrap().to_string();
     assert_eq!(digest.len(), 64);
-    std::fs::write(w.0.join("main.lsc"), MAIN.replace("log.out(area(4))", "log.out(area(5))")).unwrap();
+    std::fs::write(w.0.join("main.lsc"), MAIN.replace("log(area(4))", "log(area(5))")).unwrap();
     let out = w.rename(&["--json", "--check", "geometry.dot", "dotProduct"]);
     let changed = stdout(&out).split("\"sha256\": \"").nth(1).unwrap().split('"').next().unwrap().to_string();
     assert_ne!(digest, changed);
@@ -685,7 +685,7 @@ fn renames_a_case_across_a_folder_and_its_test_file() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(w.read("codes.lsc").contains("type Code = .first | .two"), "{}", w.read("codes.lsc"));
     assert!(w.read("codes.lsc").contains("if c == .first:"), "{}", w.read("codes.lsc"));
-    assert!(w.read("main.lsc").contains("log.out(label(.first))"), "{}", w.read("main.lsc"));
+    assert!(w.read("main.lsc").contains("log(label(.first))"), "{}", w.read("main.lsc"));
     assert!(stdout(&out).contains("a case's name is its text"), "{}", stdout(&out));
     w.runs(".", "one\n");
     let out = w.rename(&["Code.two", "second", "."]);
@@ -711,8 +711,8 @@ fn refuses_a_case_that_json_writes() {
 #[test]
 fn refuses_a_case_that_json_encode_raw_writes() {
     let source = CASES_JSON.replace(
-        "  text = json.encode<Doc>(Doc(code: .one))\n  if text is str: _ <= log.out(text)\n",
-        "  raw = json.encodeRaw<Doc>(Doc(code: .one))\n  _ <= log.out(raw.text())\n",
+        "  text = json.encode<Doc>(Doc(code: .one))\n  if text is str: log(text)\n",
+        "  raw = json.encodeRaw<Doc>(Doc(code: .one))\n  log(raw.text())\n",
     );
     assert!(source.contains("encodeRaw"), "the fixture changed: {source}");
     let w = Workspace::new("case-json-raw", &[("main.lsc", source.as_str())]);
@@ -737,7 +737,7 @@ fn renames_a_constant_and_every_read_of_it() {
         assert!(
             text.starts_with("const cap = 3\nconst twice_limit = cap * 2\n")
                 && text.contains("n < cap")
-                && text.contains("log.out(cap)")
+                && text.contains("log(cap)")
                 && !text.contains("limit\n")
                 && !text.contains("< limit"),
             "{target}:\n{text}"
@@ -749,7 +749,7 @@ fn renames_a_constant_and_every_read_of_it() {
     w.runs(".", "4\ntrue\n");
     let out = w.rename(&["util/util.lsc:1:11", "span", "."]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(w.read("main.lsc").contains("log.out(util.span)"), "{}", w.read("main.lsc"));
+    assert!(w.read("main.lsc").contains("log(util.span)"), "{}", w.read("main.lsc"));
     assert!(w.read("util/util.lsc").starts_with("pub const span = 4\n"), "{}", w.read("util/util.lsc"));
     assert!(w.read("util/util.lsc").contains("n > span"), "{}", w.read("util/util.lsc"));
     w.runs(".", "4\ntrue\n");
@@ -874,7 +874,7 @@ fn renames_a_bare_test_lsc_files_declaration_in_the_tests_program() {
     let out = w.rename(&["triple", "thrice", "."]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(w.read(".test.lsc").contains("pub fn thrice(n: int)"), "{}", w.read(".test.lsc"));
-    assert!(w.read("tests/main.lsc").contains("log.out(pk.thrice(2))"), "{}", w.read("tests/main.lsc"));
+    assert!(w.read("tests/main.lsc").contains("log(pk.thrice(2))"), "{}", w.read("tests/main.lsc"));
     w.runs("tests", "6\n");
 }
 
@@ -890,7 +890,7 @@ fn renames_a_constant_through_each_import_and_not_a_local_of_its_name() {
     let out = w.rename(&["util/util.lsc:1:11", "span", "."]);
     assert!(out.status.success(), "{}", stderr(&out));
     let main = w.read("main.lsc");
-    for wanted in ["import util.{span}", "const triple = u.span * 3", "log.out(span)", "log.out(u.span)"] {
+    for wanted in ["import util.{span}", "const triple = u.span * 3", "log(span)", "log(u.span)"] {
         assert!(main.contains(wanted), "{wanted}:\n{main}");
     }
     assert!(w.read("util/util.lsc").contains("double_width = span * 2"), "{}", w.read("util/util.lsc"));
@@ -901,7 +901,7 @@ fn renames_a_constant_through_each_import_and_not_a_local_of_its_name() {
     let main = w.read("main.lsc");
     assert!(
         main.contains("const cap = 2")
-            && main.contains("log.out(cap)")
+            && main.contains("log(cap)")
             && main.contains("fn shadowed(limit: int in 0..10) -> int: limit"),
         "{main}"
     );
@@ -940,7 +940,7 @@ fn a_braced_import_binds_no_module_name() {
     w.runs(".", "1\n3\n");
     let out = w.rename(&["b/util/util.lsc:1:11", "z", "."]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(w.read("main.lsc").contains("log.out(util.z)"), "{}", w.read("main.lsc"));
+    assert!(w.read("main.lsc").contains("log(util.z)"), "{}", w.read("main.lsc"));
     assert!(w.read("a/util/util.lsc").contains("pub const y = 2"), "{}", w.read("a/util/util.lsc"));
     w.runs(".", "1\n3\n");
 }
@@ -972,10 +972,7 @@ fn renames_another_modules_type_argument() {
 #[test]
 fn a_later_sources_stand_aside_names_that_source() {
     use std::os::unix::ffi::OsStrExt;
-    let files = [
-        ("main.lsc", "fn main[log]():\n  _ <= log.out(more())\n"),
-        ("sub/more.lsc", "fn more() -> int: 1\n"),
-    ];
+    let files = [("main.lsc", "fn main[log]():\n  log(more())\n"), ("sub/more.lsc", "fn more() -> int: 1\n")];
     let w = Workspace::new("later-aside", &files);
     std::fs::write(w.0.join("sub").join(std::ffi::OsStr::from_bytes(b"\xff.lsc")), "fn x() -> int: 2\n")
         .unwrap();
@@ -1015,7 +1012,7 @@ fn renames_in_a_packages_own_tests_program() {
         assert!(out.status.success(), "{target}: {}", stderr(&out));
         assert!(w.read("pk.lsc").contains("twice(twice(n))"), "{target}: {}", w.read("pk.lsc"));
         assert!(
-            w.read("tests/main.lsc").contains("log.out(pk.twice(3))"),
+            w.read("tests/main.lsc").contains("log(pk.twice(3))"),
             "{target}: {}",
             w.read("tests/main.lsc")
         );
@@ -1086,11 +1083,7 @@ fn a_dot_slash_source_counts_each_file_once() {
     let out = w.rename(&["double", "twice", "./pkg"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("made 4 edits in 3 files"), "{}", stdout(&out));
-    assert!(
-        w.read("pkg/tests/main.lsc").contains("log.out(pk.twice(3))"),
-        "{}",
-        w.read("pkg/tests/main.lsc")
-    );
+    assert!(w.read("pkg/tests/main.lsc").contains("log(pk.twice(3))"), "{}", w.read("pkg/tests/main.lsc"));
     assert_eq!(stdout(&out).matches("pkg/pk.lsc: renamed").count(), 1, "{}", stdout(&out));
     assert_eq!(stdout(&out).matches("is `pub`").count(), 1, "{}", stdout(&out));
 }
@@ -1148,11 +1141,7 @@ fn a_package_submodules_symbol_reaches_the_tests_program_that_imports_it() {
         assert!(out.status.success(), "{reached}: {}", stderr(&out));
         assert!(w.read("pk.lsc").contains("sub.extra(5)"), "{reached}: {}", w.read("pk.lsc"));
         if reached {
-            assert!(
-                w.read("tests/main.lsc").contains("log.out(sub.extra(5))"),
-                "{}",
-                w.read("tests/main.lsc")
-            );
+            assert!(w.read("tests/main.lsc").contains("log(sub.extra(5))"), "{}", w.read("tests/main.lsc"));
             w.runs("tests", "6\n");
         } else {
             assert_eq!(w.read("tests/main.lsc"), main);
@@ -1195,8 +1184,8 @@ fn other() -> int:
   total
 
 fn main[log]():
-  _ <= log.out(scaled(3, 2))
-  _ <= log.out(other())
+  log(scaled(3, 2))
+  log(other())
 ";
 
 #[test]
@@ -1238,8 +1227,8 @@ fn renames_a_local_a_parameter_and_a_loop_name_by_place() {
 const SHADOWED: &str = "fn main[log]():
   total = 5
   parts = [1, 2].map(x => x.add(total, saturate))
-  _ <= log.out(parts.get(0) ?: 0)
-  _ <= log.out(total)
+  log(parts.get(0) ?: 0)
+  log(total)
 ";
 
 #[test]
@@ -1269,8 +1258,8 @@ const PATTERNS: &str = "fn first(xs: List<int in 0..10>) -> int:
 
 fn main[log]():
   for (a, b) in [(1, 2), (3, 4)]:
-    _ <= log.out(f'${a} ${b}')
-  _ <= log.out(first([7]))
+    log(f'${a} ${b}')
+  log(first([7]))
 ";
 
 #[test]
@@ -1284,13 +1273,10 @@ fn renames_a_pattern_name_and_a_loops_second_name_in_an_interpolation() {
         "{}",
         w.read("main.lsc")
     );
-    let out = w.rename(&["main.lsc:8:27", "second", "main.lsc"]);
+    let out = w.rename(&["main.lsc:8:18", "second", "main.lsc"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let text = w.read("main.lsc");
-    assert!(
-        text.contains("  for (a, second) in [(1, 2), (3, 4)]:\n    _ <= log.out(f'${a} ${second}')\n"),
-        "{text}"
-    );
+    assert!(text.contains("  for (a, second) in [(1, 2), (3, 4)]:\n    log(f'${a} ${second}')\n"), "{text}");
     w.runs("main.lsc", "1 2\n3 4\n7\n");
 }
 
@@ -1302,7 +1288,7 @@ fn renames_a_pattern_name_and_a_loops_second_name_in_an_interpolation() {
 const UNCALLED_LOCAL: &str = "fn main[log]():
   total = 5
   later = () => total.add(1, saturate)
-  _ <= log.out(total)
+  log(total)
 ";
 
 #[test]
@@ -1311,10 +1297,7 @@ fn renames_a_local_read_in_a_closure_that_nothing_calls() {
     let out = w.rename(&["main.lsc:2:3", "sum", "main.lsc"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let text = w.read("main.lsc");
-    assert!(
-        text.contains("  sum = 5\n  later = () => sum.add(1, saturate)\n  _ <= log.out(sum)\n"),
-        "{text}"
-    );
+    assert!(text.contains("  sum = 5\n  later = () => sum.add(1, saturate)\n  log(sum)\n"), "{text}");
     w.runs("main.lsc", "5\n");
 }
 
@@ -1322,7 +1305,7 @@ fn renames_a_local_read_in_a_closure_that_nothing_calls() {
 /// (`n`, which the warning's words hold) is not read as a new warning.
 const WARNED: &str = "fn shown[log, clock](n: int in 0..10):
   m = n + 1
-  _ <= log.out(m)
+  log(m)
 
 fn main[log, clock]():
   await shown(2)
@@ -1359,7 +1342,7 @@ fn refuses_a_service_field_named_at_a_use_in_its_method() {
 /// is part of a word in that warning (`us`, in "uses") maps only the
 /// whole name, so the warning is not read as new.
 const WARNED_ITEM: &str = "fn us[log, clock]():
-  _ <= log.out(1)
+  log(1)
 
 fn main[log, clock]():
   await us()
@@ -1383,7 +1366,7 @@ fn renames_a_short_function_name_in_a_program_with_a_warning() {
 /// warning is not read as new and the rename goes ahead.
 const WARNED_IT: &str = "fn shown[log, clock](n: int in 0..10):
   it = n + 1
-  _ <= log.out(it)
+  log(it)
 
 fn main[log, clock]():
   await shown(2)
@@ -1396,7 +1379,7 @@ fn renames_a_local_named_as_a_word_of_a_warnings_prose() {
     assert!(stderr(&checked).contains("never uses it"), "the program has the warning: {}", stderr(&checked));
     let out = w.rename(&["main.lsc:2:3", "k", "main.lsc"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(w.read("main.lsc").contains("  k = n + 1\n  _ <= log.out(k)\n"), "{}", w.read("main.lsc"));
+    assert!(w.read("main.lsc").contains("  k = n + 1\n  log(k)\n"), "{}", w.read("main.lsc"));
     w.runs("main.lsc", "3\n");
 }
 
@@ -1406,14 +1389,14 @@ fn renames_a_local_named_as_a_word_of_a_warnings_prose() {
 /// rename doesn't edit, so it keeps the function's name and the local
 /// renames. Mapped on every line, it read as new and refused the rename.
 const WARNED_SAME_NAME: &str = "fn shown[log, clock]():
-  _ <= log.out(1)
+  log(1)
 
 fn other() -> int:
   shown = 2
   shown
 
 fn main[log, clock]():
-  _ <= log.out(other())
+  log(other())
   await shown()
 ";
 
@@ -1441,7 +1424,7 @@ fn make() -> Point:
 
 fn main[log]():
   p = make() ?: make()
-  _ <= log.out(p.x)
+  log(p.x)
 ";
 
 #[test]
@@ -1467,7 +1450,7 @@ fn renames_a_struct_whose_value_has_a_needless_coalesce() {
 const NAMING_OFF: &str = "// allow: naming
 fn main[log]():
   x = 2
-  _ <= log.out(x)
+  log(x)
 ";
 
 #[test]
@@ -1475,11 +1458,7 @@ fn renames_to_a_name_the_naming_lint_would_warn_of_where_it_is_off() {
     let w = Workspace::new("naming-off", &[("main.lsc", NAMING_OFF)]);
     let out = w.rename(&["main.lsc:3:3", "myValue", "main.lsc"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(
-        w.read("main.lsc").contains("  myValue = 2\n  _ <= log.out(myValue)\n"),
-        "{}",
-        w.read("main.lsc")
-    );
+    assert!(w.read("main.lsc").contains("  myValue = 2\n  log(myValue)\n"), "{}", w.read("main.lsc"));
     let checked = w.lsc(&["check", "main.lsc"]);
     assert!(checked.status.success(), "{}", stderr(&checked));
     assert!(!stderr(&checked).contains("snake_case"), "the lint is off here: {}", stderr(&checked));
@@ -1493,11 +1472,7 @@ fn renames_where_the_naming_lint_is_off_with_a_dot_slash_source() {
     let w = Workspace::new("naming-off-dot", &[("main.lsc", NAMING_OFF)]);
     let out = w.rename(&["./main.lsc:3:3", "myValue", "./main.lsc"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(
-        w.read("main.lsc").contains("  myValue = 2\n  _ <= log.out(myValue)\n"),
-        "{}",
-        w.read("main.lsc")
-    );
+    assert!(w.read("main.lsc").contains("  myValue = 2\n  log(myValue)\n"), "{}", w.read("main.lsc"));
     w.runs("main.lsc", "2\n");
 }
 
@@ -1511,7 +1486,7 @@ const READER: &str = "fn label(x: str | End | IoError | Utf8Error) -> str:
 fn main[stdio, log]():
   r = stdio.input.reader()
   first <= r.readLine()
-  _ <= log.out(label(first))
+  log(label(first))
 ";
 
 /// A program that asks with `stdio.prompt`, which reads its line through
@@ -1523,7 +1498,7 @@ const PROMPT: &str = "fn label(x: str | End | IoError | Utf8Error) -> str:
 
 fn main[stdio, log]():
   name <= stdio.prompt(\"Name? \")
-  _ <= log.out(label(name))
+  log(label(name))
 ";
 
 /// A program with a Reader and one with `stdio.prompt`, the two ways into
@@ -1542,7 +1517,7 @@ fn renames_in_a_program_with_a_reader_or_a_prompt() {
         assert!(stdout(&out).ends_with("made 2 edits in 1 file\n"), "{name}: {}", stdout(&out));
         let main = w.read("main.lsc");
         assert!(main.starts_with("fn shown(x: str"), "{name}: {main}");
-        assert!(main.contains("log.out(shown("), "{name}: {main}");
+        assert!(main.contains("log(shown("), "{name}: {main}");
         w.runs("main.lsc", &stdout(&before));
     }
 }

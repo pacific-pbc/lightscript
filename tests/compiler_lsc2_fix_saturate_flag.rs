@@ -63,10 +63,10 @@ fn counter_note(name: &str, k: &str) -> String {
 }
 
 /// A counter that steps by 3 and resets: plain `lsc fix` leaves it.
-const STEPS: &str = "fn main[log]():\n  let fails = 0\n  let going = true\n  while going:\n    now fails = fails + 3\n    if fails > 7: now fails = 0\n    now going = fails != 6\n  _ <= log.out(fails)\n";
+const STEPS: &str = "fn main[log]():\n  let fails = 0\n  let going = true\n  while going:\n    now fails = fails + 3\n    if fails > 7: now fails = 0\n    now going = fails != 6\n  log(fails)\n";
 
 /// A deadline from a timeout passed in, and one from a local reading.
-const DEADLINE: &str = "fn due[clock](timeout_ms: int) -> int:\n  clock.monoMs() + timeout_ms\n\nfn later[clock](wait: int) -> int:\n  started = clock.nowMs()\n  deadline = wait + started\n  deadline\n\nfn main[clock, log]():\n  _ <= log.out(due(5) > 0)\n  _ <= log.out(later(5) > 0)\n";
+const DEADLINE: &str = "fn due[clock](timeout_ms: int) -> int:\n  clock.monoMs() + timeout_ms\n\nfn later[clock](wait: int) -> int:\n  started = clock.nowMs()\n  deadline = wait + started\n  deadline\n\nfn main[clock, log]():\n  log(due(5) > 0)\n  log(later(5) > 0)\n";
 
 /// The survey's test check.
 const TEST_CHECK: &str = "import lsc/testing.{expectEqual}\n\nstruct Load:\n  shrunk: int\n  gate_held: int\n\nfn load(a: int, b: int) -> Load:\n  Load(shrunk: a, gate_held: b)\n\ndescribe \"load\":\n  it \"sums\":\n    ld = load(3, 4)\n    expectEqual(ld.shrunk + ld.gate_held, 7)!\n";
@@ -90,7 +90,7 @@ fn a_counter_that_steps_by_three_and_resets_is_written_with_todays_note() {
 
 #[test]
 fn a_plain_counter_gets_the_plain_rule_under_the_flag_too() {
-    let main = "fn main[log]():\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  _ <= log.out(runs)\n";
+    let main = "fn main[log]():\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  log(runs)\n";
     let dir = workspace("plain-counter", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "--saturate", "main.lsc"]);
     let err = text(&fixed.stderr);
@@ -149,7 +149,7 @@ fn a_test_check_is_written_only_in_a_test_file() {
 fn one_run_settles_a_chain_across_shapes() {
     // A widened counter feeds a deadline: both are written in one run, and
     // a second run finds nothing.
-    let main = "fn wait[clock]() -> int:\n  let tries = 0\n  let going = true\n  while going:\n    now tries = tries + 2\n    now going = tries < 10\n  deadline = clock.monoMs() + tries\n  deadline\n\nfn main[clock, log]():\n  _ <= log.out(wait() > 0)\n";
+    let main = "fn wait[clock]() -> int:\n  let tries = 0\n  let going = true\n  while going:\n    now tries = tries + 2\n    now going = tries < 10\n  deadline = clock.monoMs() + tries\n  deadline\n\nfn main[clock, log]():\n  log(wait() > 0)\n";
     let dir = workspace("chain", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "--saturate", "main.lsc"]);
     let err = text(&fixed.stderr);
@@ -251,20 +251,20 @@ fn variableStep(k: int in 0..10) -> int:
   n
 
 fn main[clock, log]():
-  _ <= log.out(byNine())
-  _ <= log.out(field())
-  _ <= log.out(twoReadings() > 0)
-  _ <= log.out(readingLessReading() > 0)
-  _ <= log.out(readingTimes(2) > 0)
-  _ <= log.out(rebound(1) > 0)
-  _ <= log.out(throughParameter(1, 2))
-  _ <= log.out(elapsedSinceParameter(1) > 0)
-  _ <= log.out(elapsedSinceLocal(1) > 0)
-  _ <= log.out(index(\"abcd\", 0))
-  _ <= log.out(clockParameter(Fake(t: 1), 2))
-  _ <= log.out(clockLocal(1, 2))
-  _ <= log.out(resetToInput(1))
-  _ <= log.out(variableStep(1))
+  log(byNine())
+  log(field())
+  log(twoReadings() > 0)
+  log(readingLessReading() > 0)
+  log(readingTimes(2) > 0)
+  log(rebound(1) > 0)
+  log(throughParameter(1, 2))
+  log(elapsedSinceParameter(1) > 0)
+  log(elapsedSinceLocal(1) > 0)
+  log(index(\"abcd\", 0))
+  log(clockParameter(Fake(t: 1), 2))
+  log(clockLocal(1, 2))
+  log(resetToInput(1))
+  log(variableStep(1))
 ";
 
 const NEAR_MISS_LINES: [(u32, &str); 13] = [
@@ -347,7 +347,7 @@ fn every_near_miss_keeps_its_error_under_the_flag() {
 #[test]
 fn a_test_check_outside_a_test_file_keeps_its_error() {
     // The same `expectEqual` in a plain source is code, not a test.
-    let main = "import lsc/testing\n\nfn sum(a: int, b: int) -> null | testing.NotEqual:\n  testing.expectEqual(a + b, 7)\n\nfn main[log]():\n  _ <= log.out(sum(3, 4) is null)\n";
+    let main = "import lsc/testing\n\nfn sum(a: int, b: int) -> null | testing.NotEqual:\n  testing.expectEqual(a + b, 7)\n\nfn main[log]():\n  log(sum(3, 4) is null)\n";
     let dir = workspace("not-a-test", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "--saturate", "main.lsc"]);
     let err = text(&fixed.stderr);
@@ -391,7 +391,7 @@ fn plain_fix_and_migrate_never_make_the_new_shapes() {
 fn a_program_that_compiles_is_not_changed() {
     // Sites the checker proves: a bounded counter, a reading less a
     // literal, a guarded sum in a test.
-    let main = "fn main[clock, log]():\n  let i = 0\n  while i < 10:\n    now i = i + 2\n  ago = clock.nowMs() - 5000\n  _ <= log.out(i)\n  _ <= log.out(ago < clock.nowMs())\n";
+    let main = "fn main[clock, log]():\n  let i = 0\n  while i < 10:\n    now i = i + 2\n  ago = clock.nowMs() - 5000\n  log(i)\n  log(ago < clock.nowMs())\n";
     let dir = workspace("compiles", &[("main.lsc", main)]);
     let check = lsc(&dir, &["check", "main.lsc"]);
     assert!(check.status.success(), "{}", text(&check.stderr));
@@ -492,7 +492,7 @@ const COUNTS: &str = "pub fn count() -> int:\n  let n = 0\n  let going = true\n 
 
 #[test]
 fn an_edit_in_a_second_file_keeps_that_files_line() {
-    let main = "import counts\n\nfn main[log]():\n  _ <= log.out(counts.count())\n";
+    let main = "import counts\n\nfn main[log]():\n  log(counts.count())\n";
     let dir = workspace("second-file", &[("main.lsc", main), ("counts/value.lsc", COUNTS)]);
     let fixed = lsc(&dir, &["fix", "--saturate", "main.lsc"]);
     let err = text(&fixed.stderr);
@@ -513,7 +513,7 @@ fn a_program_whose_second_file_needs_another_fix_is_refused_unwritten() {
     // The imported module's function holds `fs.read` and never uses it,
     // which plain `lsc fix` removes.
     let counts = COUNTS.replace("pub fn count() -> int:", "pub fn count[fs.read]() -> int:");
-    let main = "import counts\n\nfn main[fs.read, log]():\n  _ <= log.out(counts.count())\n";
+    let main = "import counts\n\nfn main[fs.read, log]():\n  log(counts.count())\n";
     let dir = workspace("second-file-refused", &[("main.lsc", main), ("counts/value.lsc", &counts)]);
     let out = lsc(&dir, &["fix", "--saturate", "main.lsc"]);
     let err = text(&out.stderr);
@@ -532,7 +532,7 @@ fn a_program_whose_second_file_needs_another_fix_is_refused_unwritten() {
 
 #[test]
 fn a_dependency_folders_edit_is_shown_not_written_and_not_recorded() {
-    let main = "import counts\n\nfn total() -> int:\n  let k = 0\n  let going = true\n  while going:\n    now k = k + 2\n    now going = k < 9\n  k\n\nfn main[log]():\n  _ <= log.out(total() + counts.count())\n";
+    let main = "import counts\n\nfn total() -> int:\n  let k = 0\n  let going = true\n  while going:\n    now k = k + 2\n    now going = k < 9\n  k\n\nfn main[log]():\n  log(total() + counts.count())\n";
     let main = main.replace("total() + counts.count()", "total().add(counts.count(), saturate)");
     let dir = workspace("dep", &[("main.lsc", &main), ("dep/value.lsc", COUNTS)]);
     let out = lsc(&dir, &["fix", "--saturate", "--dep", "counts=dep", "main.lsc"]);
@@ -574,7 +574,7 @@ fn a_bare_name_rewrite_is_refused_and_records_nothing() {
 
 #[test]
 fn a_run_left_with_no_overflow_error_does_not_ask_for_saturate() {
-    let main = "fn main[log]():\n  x: int = \"text\"\n  _ <= log.out(x)\n";
+    let main = "fn main[log]():\n  x: int = \"text\"\n  log(x)\n";
     let dir = workspace("type-error", &[("main.lsc", main)]);
     let out = lsc(&dir, &["fix", "--saturate", "main.lsc"]);
     let err = text(&out.stderr);

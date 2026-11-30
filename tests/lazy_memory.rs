@@ -198,7 +198,7 @@ fn main[log, mem, task, clock]() -> null | IoError:
     now peak = peak.max(p!)
   await churn(peak)!
   after <= mem.resident()
-  _ <= log.out(f'peak ${peak} after ${after!.bytes} wrong ${ring(20000, 2)}')
+  log(f'peak ${peak} after ${after!.bytes} wrong ${ring(20000, 2)}')
   null
 "#
     } else {
@@ -208,7 +208,7 @@ fn main[log, mem, clock]() -> null | IoError:
   peak = made!
   await churn(peak)!
   after <= mem.resident()
-  _ <= log.out(f'peak ${peak} after ${after!.bytes} wrong ${ring(20000, 2)}')
+  log(f'peak ${peak} after ${after!.bytes} wrong ${ring(20000, 2)}')
   null
 "#
     };
@@ -362,7 +362,7 @@ fn main[log, mem, clock]() -> null | IoError:
   peak = made!
   await churn(peak)!
   after <= mem.resident()
-  _ <= log.out(f'peak ${peak} after ${after!.bytes} wrong ${ring(20000, 2)}')
+  log(f'peak ${peak} after ${after!.bytes} wrong ${ring(20000, 2)}')
   null
 "#
     )
@@ -416,7 +416,7 @@ fn main[log, mem, clock]() -> null | IoError:
   peak = made!
   await tenth(peak)!
   after <= mem.resident()
-  _ <= log.out(f'peak ${peak} after ${after!.bytes} wrong ${ring(20000, 2)}')
+  log(f'peak ${peak} after ${after!.bytes} wrong ${ring(20000, 2)}')
   null
 "#
     )
@@ -495,7 +495,7 @@ fn main[log, mem, clock]() -> null | IoError:
     r <= mem.resident()
     now line = line + f' ${r!.bytes}'
     now round = round + 1
-  _ <= log.out(line)
+  log(line)
   null
 "#
     .to_string()
@@ -575,7 +575,7 @@ fn main[log, clock]():
     if clock.monoMs() - start > 20: now slow = slow.add(1, saturate)
     await clock.sleepMs(500)
     now i = i + 1
-  _ <= log.out(f'kept ${kept.length()} slow ${slow} wrong ${ring(20000, 2)}')
+  log(f'kept ${kept.length()} slow ${slow} wrong ${ring(20000, 2)}')
 "#
     )
 }
@@ -656,7 +656,7 @@ fn main[log, clock, fs]():
   after <= ticks()
   first = middle.sub(before, saturate)
   second = after.sub(middle, saturate)
-  _ <= log.out(f'kept ${kept.length()} ticks ${first} ${second}')
+  log(f'kept ${kept.length()} ticks ${first} ${second}')
 "#
     )
 }
@@ -920,7 +920,7 @@ fn main[log, mem, clock]() -> null | IoError:
   let times = ""
   for t in took:
     now times = f'${times}${t},'
-  _ <= log.out(
+  log(
     f'kept ${kept.length()} before ${before} peak ${peak} fell ${fell} after ${after!.bytes} fastest ${fastest} slow ${slow} quiet ${bslow} wrong ${ring(20000, 2)} times ${times}'
   )
   null
@@ -1045,7 +1045,7 @@ fn main[log, mem, clock]() -> null | IoError:
     r <= mem.resident()
     now after = r!.bytes
   took = clock.monoMs() - start
-  _ <= log.out(f'peak ${peak} after ${after} seconds ${took / 1000} wrong ${ring(20000, 2)}')
+  log(f'peak ${peak} after ${after} seconds ${took / 1000} wrong ${ring(20000, 2)}')
   null
 "#
     )
@@ -1094,7 +1094,7 @@ fn main[log, clock]():
   while clock.monoMs() - start < 12000:
     s = sized(200000, rounds)
     if s.length() == 200000: now rounds = rounds.add(1, saturate)
-  _ <= log.out(f'rounds ${rounds > 0}')
+  log(f'rounds ${rounds > 0}')
 "#;
 
 /// The minor page faults of a run of `executable`, from /usr/bin/time, with
@@ -1176,7 +1176,7 @@ fn main[log, mem, clock]():
     if r % 28 == 0:
       await clock.sleepMs(10500)
       if r == 28: now base = mem.taken()
-  _ <= log.out(f'grown ${mem.taken().sub(base, saturate)}')
+  log(f'grown ${mem.taken().sub(base, saturate)}')
 "#
     .to_string()
 }
@@ -1244,7 +1244,7 @@ fn main[log, mem, clock]() -> null | IoError:
   before <= mem.resident()
   await clock.sleepMs(12000)
   after <= mem.resident()
-  _ <= log.out(f'round ${before!.bytes} slept ${after!.bytes}')
+  log(f'round ${before!.bytes} slept ${after!.bytes}')
   null
 "#
     .to_string()
@@ -1383,7 +1383,7 @@ fn fronts[mem](
 
 fn main[log, mem]():
   got = fronts(200000, 300000, 1000, 30)
-  _ <= log.out(f'taken ${got.taken} wrong ${got.pool_wrong.add(got.wrong, saturate)}')
+  log(f'taken ${got.taken} wrong ${got.pool_wrong.add(got.wrong, saturate)}')
 "#
     .to_string()
 }

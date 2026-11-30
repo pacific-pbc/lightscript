@@ -112,8 +112,7 @@ fn every_length_to_300_bytes_hashes_as_lsc_pkg_does_on_node() {
 /// checks the module lsc writes, so it needs no node.
 #[test]
 fn hmac_verify_compares_with_equal_secret_on_node() {
-    let source =
-        "fn main[log]():\n  k = \"k\".bytes()\n  _ <= log.out(hmac.verify(k, k, hmac.sha256(k, k)))\n";
+    let source = "fn main[log]():\n  k = \"k\".bytes()\n  log(hmac.verify(k, k, hmac.sha256(k, k)))\n";
     let dir = workspace("verify", &[("main.lsc", source)]);
     let built = lsc(&dir, &["build", "--target", "node", "--main", "main.lsc", "-o", "main.mjs"]);
     assert!(built.status.success(), "build:\n{}", text(&built.stderr));
@@ -130,7 +129,7 @@ fn hmac_verify_compares_with_equal_secret_on_node() {
 /// none of the namespaces' code, as before S2-16.
 #[test]
 fn a_local_of_a_namespaces_name_adds_no_code_on_node() {
-    let source = "fn main[log]():\n  hash = \"abc\"\n  uuid = 3\n  _ <= log.out(hash + uuid.text())\n";
+    let source = "fn main[log]():\n  hash = \"abc\"\n  uuid = 3\n  log(hash + uuid.text())\n";
     let dir = workspace("local", &[("main.lsc", source)]);
     let built = lsc(&dir, &["build", "--target", "node", "--main", "main.lsc", "-o", "main.mjs"]);
     assert!(built.status.success(), "build:\n{}", text(&built.stderr));

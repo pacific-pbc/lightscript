@@ -323,7 +323,7 @@ belongs to no compile request.
       (``` `.await` needs a value before it ```).
 4. lsc records codes on every command it logs. lsc2 records them on
    `check` and `build`; its `fix`, `migrate` and `schema` records carry
-   none yet (☑️, a follow-up).
+   none yet (a follow-up).
 
 ## Where the log lives
 

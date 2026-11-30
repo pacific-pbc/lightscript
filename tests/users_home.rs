@@ -225,11 +225,11 @@ fn the_runtime_refuses_another_uids_folder_and_library() {
 const PROBE: &str = "fn attempt[fs.write, log](path: str) -> null:
   wrote <= fs.writeText(path, \"planted\")
   if wrote is PermissionError:
-    _ <= log.out(\"refused\")
+    log(\"refused\")
   elif wrote is IoError:
-    _ <= log.out(\"other: \" + wrote.message)
+    log(\"other: \" + wrote.message)
   else:
-    _ <= log.out(\"wrote\")
+    log(\"wrote\")
   null
 
 fn main[proc, args, fs.write, stdio, log]() -> null | IoError:
@@ -243,7 +243,7 @@ fn main[proc, args, fs.write, stdio, log]() -> null | IoError:
   now grants.keep_out_starter = true
   started <= proc.start(first, args: [\"child\", target], terminal: true, confine: grants)
   if started is IoError:
-    _ <= log.out(\"start failed: \" + started.message)
+    log(\"start failed: \" + started.message)
   else:
     _ <= started.wait()
   null

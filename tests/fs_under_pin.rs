@@ -93,7 +93,7 @@ fn main[fs, task, args, log]() -> int in 0..255:
   root = args.list().get(0) ?: return 2
   d = root + "/d/root"
   wrote <= both[fs.write.under(d), task](d + "/ready", d + "/f")
-  _ <= log.out(wrote > 0)
+  log(wrote > 0)
   0
 "#;
 
@@ -175,9 +175,9 @@ fn main[fs, task, clock, args, log]() -> int in 0..255:
   made <= fs.makeDirs(d)
   shown <= held
   if made is IoError: return 3
-  _ <= log.out("made before its folder: " + shown)
+  log("made before its folder: " + shown)
   again <= put[fs.write.under(d)](d + "/g")
-  _ <= log.out("made again: " + again)
+  log("made again: " + again)
   0
 "#;
 
@@ -212,13 +212,13 @@ fn main[fs, args, log]() -> int in 0..255:
   root = args.list().get(0) ?: return 2
   dir = root + "/dir"
   through <= reg[fs.write.under(dir + "/lnk")](dir + "/lnk/f")
-  _ <= log.out("through the link: " + through)
+  log("through the link: " + through)
   current <= reg[fs.write.under(dir + "/real")](dir + "/real/current")
-  _ <= log.out("last-name link: " + current)
+  log("last-name link: " + current)
   build <= reg[fs.write.under(dir + "/real")](dir + "/real/build/out")
-  _ <= log.out("folder not made yet: " + build)
+  log("folder not made yet: " + build)
   middle <= reg[fs.write.under(dir + "/real")](dir + "/real/mid/keep")
-  _ <= log.out("middle link: " + middle)
+  log("middle link: " + middle)
   0
 "#;
 
@@ -290,7 +290,7 @@ const SEARCH_ONLY: &str = r#"fn readIn[fs.read](path: str) -> str:
 fn main[fs, args, log]() -> int in 0..255:
   root = args.list().get(0) ?: return 2
   got <= readIn[fs.read.under(root + "/lnk")](root + "/lnk/f")
-  _ <= log.out("through a link to a search-only folder: " + got)
+  log("through a link to a search-only folder: " + got)
   0
 "#;
 
@@ -343,7 +343,7 @@ fn main[fs, args, log]() -> int in 0..255:
   for name in ["none", "search", "read"]:
     d = root + "/" + name
     shown <= infoOf[fs.read.under(d)](d)
-    _ <= log.out(name + ": " + shown)
+    log(name + ": " + shown)
   0
 "#;
 

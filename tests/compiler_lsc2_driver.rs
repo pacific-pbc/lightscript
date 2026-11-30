@@ -101,11 +101,11 @@ fn version_and_help() {
 #[test]
 fn build_refuses_bad_command_lines_as_lsc_does() {
     let directory = scratch("refusals");
-    std::fs::write(directory.join("a.lsc"), "fn main[log]():\n  _ <= log.out(\"a\")\n").unwrap();
+    std::fs::write(directory.join("a.lsc"), "fn main[log]():\n  log(\"a\")\n").unwrap();
     std::fs::write(directory.join("b.lsc"), "fn helper() -> int:\n  1\n").unwrap();
     std::fs::create_dir_all(directory.join("dep")).unwrap();
     std::fs::create_dir_all(directory.join("d")).unwrap();
-    std::fs::write(directory.join("d/a.lsc"), "fn main[log]():\n  _ <= log.out(\"a\")\n").unwrap();
+    std::fs::write(directory.join("d/a.lsc"), "fn main[log]():\n  log(\"a\")\n").unwrap();
     let cases: &[&[&str]] = &[
         &["build", "a.lsc", "--memory"],
         &["build", "a.lsc", "--memory", "0"],
@@ -153,7 +153,7 @@ fn build_refuses_bad_command_lines_as_lsc_does() {
 #[test]
 fn build_names_its_output_after_its_one_file() {
     let directory = scratch("default-out");
-    let main = "import util\n\nfn main[log]():\n  _ <= log.out(f'${util.one()}')\n";
+    let main = "import util\n\nfn main[log]():\n  log(f'${util.one()}')\n";
     std::fs::write(directory.join("main.lsc"), main).unwrap();
     std::fs::create_dir_all(directory.join("util")).unwrap();
     std::fs::write(directory.join("util/u.lsc"), "pub fn one() -> int:\n  1\n").unwrap();
@@ -162,17 +162,14 @@ fn build_names_its_output_after_its_one_file() {
     std::fs::write(directory.join("app/util/u.lsc"), "pub fn one() -> int:\n  1\n").unwrap();
     std::fs::write(
         directory.join("carried.lsc"),
-        "import lsc/path\n\nfn main[log]():\n  _ <= log.out(path.clean(\"a//b\"))\n",
+        "import lsc/path\n\nfn main[log]():\n  log(path.clean(\"a//b\"))\n",
     )
     .unwrap();
     // An import that names nothing brings no file: the build goes on to
     // its error.
-    std::fs::write(
-        directory.join("nothing.lsc"),
-        "import nowhere\n\nfn main[log]():\n  _ <= log.out(\"x\")\n",
-    )
-    .unwrap();
-    std::fs::write(directory.join("bad.lsc"), "fn main[log]():\n  _ <= log.out(1 + \"x\")\n").unwrap();
+    std::fs::write(directory.join("nothing.lsc"), "import nowhere\n\nfn main[log]():\n  log(\"x\")\n")
+        .unwrap();
+    std::fs::write(directory.join("bad.lsc"), "fn main[log]():\n  log(1 + \"x\")\n").unwrap();
     for args in [
         &["build", "main.lsc"][..],
         &["build", "app"][..],
@@ -190,7 +187,7 @@ fn build_names_its_output_after_its_one_file() {
     for name in ["main", "app/main", "carried", "nothing", "bad", "missing", "main.mjs"] {
         assert!(!directory.join(name).exists(), "a build wrote {name}");
     }
-    std::fs::write(directory.join("alone.lsc"), "fn main[log]():\n  _ <= log.out(\"alone\")\n").unwrap();
+    std::fs::write(directory.join("alone.lsc"), "fn main[log]():\n  log(\"alone\")\n").unwrap();
     let got = lsc2_in(&directory, &["build", "alone.lsc"]);
     assert!(got.status.success(), "{}", text(&got.stderr));
     if runs_here() {
@@ -249,7 +246,7 @@ fn mixed_sources_share_lscs_root() {
     std::fs::create_dir_all(directory.join("src/util")).unwrap();
     std::fs::write(
         directory.join("src/a.lsc"),
-        "import util\n\nfn main[log]():\n  _ <= log.out(f'${util.one()} ${two()}')\n",
+        "import util\n\nfn main[log]():\n  log(f'${util.one()} ${two()}')\n",
     )
     .unwrap();
     std::fs::write(directory.join("src/b.lsc"), "fn two() -> int:\n  2\n").unwrap();
@@ -270,7 +267,7 @@ fn an_unused_optional_task_is_warned_of() {
     let directory = scratch("unused-task-optional");
     std::fs::write(
         directory.join("u.lsc"),
-        "fn g[task?, log]():\n  _ <= log.out(\"x\")\n\nfn main[log, task]():\n  await g()\n",
+        "fn g[task?, log]():\n  log(\"x\")\n\nfn main[log, task]():\n  await g()\n",
     )
     .unwrap();
     let got = lsc2_in(&directory, &["check", "u.lsc"]);
@@ -294,11 +291,8 @@ fn an_unused_optional_task_is_warned_of() {
 fn a_modules_test_file_named_with_its_files_is_the_modules() {
     let directory = scratch("folded-test-file");
     std::fs::create_dir_all(directory.join("shapes")).unwrap();
-    std::fs::write(
-        directory.join("main.lsc"),
-        "import shapes\n\nfn main[log]():\n  _ <= log.out(shapes.label())\n",
-    )
-    .unwrap();
+    std::fs::write(directory.join("main.lsc"), "import shapes\n\nfn main[log]():\n  log(shapes.label())\n")
+        .unwrap();
     std::fs::write(directory.join("shapes/label.lsc"), "pub fn label() -> str:\n  \"l\"\n").unwrap();
     std::fs::write(directory.join("shapes/point.lsc"), "pub fn point() -> int:\n  1\n").unwrap();
     std::fs::write(
@@ -357,14 +351,14 @@ fn build_prints_its_warnings_as_lsc_does() {
     let directory = scratch("warnings");
     std::fs::write(
         directory.join("w.lsc"),
-        "fn read_value() -> int:\n  someValue = 3.bitAnd(1)\n  someValue\n\nfn tick[clock, log]():\n  _ <= log.out(\"t\")\n\nfn main[log]():\n  _ <= log.out(f'${read_value()}')\n",
+        "fn read_value() -> int:\n  someValue = 3.bitAnd(1)\n  someValue\n\nfn tick[clock, log]():\n  log(\"t\")\n\nfn main[log]():\n  log(f'${read_value()}')\n",
     )
     .unwrap();
     std::fs::create_dir_all(directory.join("app")).unwrap();
     std::fs::create_dir_all(directory.join("dep/data_mod")).unwrap();
     std::fs::write(
         directory.join("app/main.lsc"),
-        "import dep_pkg/data_mod as data\n\nfn main[log]():\n  _ <= log.out(f'${data.read_value()}')\n",
+        "import dep_pkg/data_mod as data\n\nfn main[log]():\n  log(f'${data.read_value()}')\n",
     )
     .unwrap();
     std::fs::write(directory.join("dep/data_mod/a.lsc"), "pub fn alreadyCamel() -> int: 1\n").unwrap();
@@ -375,7 +369,7 @@ fn build_prints_its_warnings_as_lsc_does() {
     .unwrap();
     std::fs::write(
         directory.join("lib.lsc"),
-        "pub fn read_value() -> int:\n  1\n\nfn tick[clock, log]():\n  _ <= log.out(\"t\")\n",
+        "pub fn read_value() -> int:\n  1\n\nfn tick[clock, log]():\n  log(\"t\")\n",
     )
     .unwrap();
     for (args, out) in [
@@ -422,7 +416,7 @@ fn node_build_takes_dependencies() {
     std::fs::create_dir_all(directory.join("dep/data_mod")).unwrap();
     std::fs::write(
         directory.join("app/main.lsc"),
-        "import dep_pkg/data_mod as data\n\nfn main[log]():\n  _ <= log.out(f'${data.readValue()}')\n",
+        "import dep_pkg/data_mod as data\n\nfn main[log]():\n  log(f'${data.readValue()}')\n",
     )
     .unwrap();
     std::fs::write(
@@ -477,11 +471,11 @@ fn node_build_takes_dependencies() {
 #[test]
 fn build_never_writes_over_a_source() {
     let directory = scratch("over");
-    let source = "fn main[log]():\n  _ <= log.out(\"a\")\n";
+    let source = "fn main[log]():\n  log(\"a\")\n";
     std::fs::write(directory.join("a.lsc"), source).unwrap();
     std::os::unix::fs::symlink("a.lsc", directory.join("link.lsc")).unwrap();
     std::fs::hard_link(directory.join("a.lsc"), directory.join("hard")).unwrap();
-    let main = "import util\n\nfn main[log]():\n  _ <= log.out(f'${util.one()}')\n";
+    let main = "import util\n\nfn main[log]():\n  log(f'${util.one()}')\n";
     let util = "pub fn one() -> int:\n  1\n";
     std::fs::create_dir_all(directory.join("app/util")).unwrap();
     std::fs::write(directory.join("app/main.lsc"), main).unwrap();
@@ -491,7 +485,7 @@ fn build_never_writes_over_a_source() {
     std::fs::write(directory.join("util/u.lsc"), util).unwrap();
     std::fs::write(directory.join("extra.lsc"), "fn helper() -> int:\n  1\n").unwrap();
     // A source with a warning: lsc prints it, then refuses.
-    let warned = "fn read_value() -> int:\n  1\n\nfn main[log]():\n  _ <= log.out(f'${read_value()}')\n";
+    let warned = "fn read_value() -> int:\n  1\n\nfn main[log]():\n  log(f'${read_value()}')\n";
     std::fs::write(directory.join("w.lsc"), warned).unwrap();
     std::fs::hard_link(directory.join("w.lsc"), directory.join("w-out.ll")).unwrap();
     // A node build writes `<out>.mjs`, and a library's `<out>.d.mts`.
@@ -586,9 +580,9 @@ fn a_build_over_a_running_program_replaces_it() {
     }
     let directory = scratch("running");
     // It says it runs, then waits for its standard input to end.
-    let held = "fn main[stdio, log]():\n  _ <= log.out(\"running\")\n  while chunk <:= stdio.input.read(max: 65536):\n    if chunk is IoError: return\n";
+    let held = "fn main[stdio, log]():\n  log(\"running\")\n  while chunk <:= stdio.input.read(max: 65536):\n    if chunk is IoError: return\n";
     std::fs::write(directory.join("held.lsc"), held).unwrap();
-    std::fs::write(directory.join("next.lsc"), "fn main[log]():\n  _ <= log.out(\"next\")\n").unwrap();
+    std::fs::write(directory.join("next.lsc"), "fn main[log]():\n  log(\"next\")\n").unwrap();
     for (out, args) in
         [("own", &["next.lsc", "-o", "own"][..]), ("built", &["build", "next.lsc", "-o", "built"][..])]
     {
@@ -638,8 +632,8 @@ fn the_own_form_writes_its_output_as_build_does() {
         return;
     }
     let directory = scratch("own-output");
-    std::fs::write(directory.join("next.lsc"), "fn main[log]():\n  _ <= log.out(\"next\")\n").unwrap();
-    std::fs::write(directory.join("broken.lsc"), "fn main[log]():\n  _ <= log.out(missing)\n").unwrap();
+    std::fs::write(directory.join("next.lsc"), "fn main[log]():\n  log(\"next\")\n").unwrap();
+    std::fs::write(directory.join("broken.lsc"), "fn main[log]():\n  log(missing)\n").unwrap();
     let names = |dir: &Path| -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
@@ -697,7 +691,7 @@ fn the_own_form_creates_its_temporary_new_and_refuses_a_non_regular_output() {
         return;
     }
     let directory = scratch("own-temporary");
-    std::fs::write(directory.join("next.lsc"), "fn main[log]():\n  _ <= log.out(\"next\")\n").unwrap();
+    std::fs::write(directory.join("next.lsc"), "fn main[log]():\n  log(\"next\")\n").unwrap();
     std::fs::write(directory.join("victim"), "keep\n").unwrap();
     let clashed = Command::new("sh")
         .current_dir(&directory)
@@ -790,7 +784,7 @@ fn the_own_form_creates_its_temporary_new_and_refuses_a_non_regular_output() {
 fn js_build_and_its_refusals_match_lsc() {
     let directory = scratch("js-target");
     std::fs::write(directory.join("lib.lsc"), "pub fn greet(name: str) -> str:\n  \"hi \" + name\n").unwrap();
-    std::fs::write(directory.join("app.lsc"), "fn main[log]():\n  _ <= log.out(\"a\")\n").unwrap();
+    std::fs::write(directory.join("app.lsc"), "fn main[log]():\n  log(\"a\")\n").unwrap();
     let got = lsc2_in(&directory, &["build", "--target", "js", "lib.lsc", "-o", "lsc2-js"]);
     assert!(got.status.success(), "lsc2: {}", text(&got.stderr));
     for extension in ["mjs", "mjs.map", "d.mts"] {
@@ -862,7 +856,7 @@ fn build_refuses_what_it_cannot_do_yet() {
 #[test]
 fn build_refuses_opt_level() {
     let directory = scratch("opt-level");
-    std::fs::write(directory.join("a.lsc"), "fn main[log]():\n  _ <= log.out(\"a\")\n").unwrap();
+    std::fs::write(directory.join("a.lsc"), "fn main[log]():\n  log(\"a\")\n").unwrap();
     for args in [&["build", "--opt-level", "0", "a.lsc"][..], &["build", "--opt-level=2", "a.lsc"][..]] {
         let got = lsc2_in(&directory, args);
         assert_eq!(got.status.code(), Some(1), "{args:?}");
@@ -883,7 +877,7 @@ fn build_refuses_opt_level() {
 #[test]
 fn msl_says_to_use_the_last_rust_release() {
     let directory = scratch("msl");
-    std::fs::write(directory.join("a.lsc"), "fn main[log]():\n  _ <= log.out(\"a\")\n").unwrap();
+    std::fs::write(directory.join("a.lsc"), "fn main[log]():\n  log(\"a\")\n").unwrap();
     let cases: [&[&str]; 5] = [
         &["msl"],
         &["msl", "a.lsc"],
@@ -924,13 +918,13 @@ fn build_is_prod_unless_dev() {
 #[test]
 fn build_takes_several_sources() {
     let directory = scratch("several");
-    std::fs::write(directory.join("main.lsc"), "fn main[log]():\n  _ <= log.out(f'${twice(21)}')\n").unwrap();
+    std::fs::write(directory.join("main.lsc"), "fn main[log]():\n  log(f'${twice(21)}')\n").unwrap();
     std::fs::write(directory.join("twice.lsc"), "fn twice(n: int) -> int:\n  n.mul(2, saturate)\n").unwrap();
     std::fs::create_dir_all(directory.join("app")).unwrap();
     std::fs::copy(directory.join("main.lsc"), directory.join("app/main.lsc")).unwrap();
     std::fs::copy(directory.join("twice.lsc"), directory.join("app/twice.lsc")).unwrap();
     std::fs::create_dir_all(directory.join("one")).unwrap();
-    std::fs::write(directory.join("one/hello.lsc"), "fn main[log]():\n  _ <= log.out(\"hello\")\n").unwrap();
+    std::fs::write(directory.join("one/hello.lsc"), "fn main[log]():\n  log(\"hello\")\n").unwrap();
     let builds: &[(&[&str], &str, &str)] = &[
         (&["build", "main.lsc", "twice.lsc", "-o", "several"], "several", "42\n"),
         (&["build", "app", "-o", "from-dir"], "from-dir", "42\n"),
@@ -1002,7 +996,7 @@ fn build_takes_several_sources() {
 #[test]
 fn check_takes_several_sources() {
     let directory = scratch("check-several");
-    std::fs::write(directory.join("main.lsc"), "fn main[log]():\n  _ <= log.out(f'${twice(21)}')\n").unwrap();
+    std::fs::write(directory.join("main.lsc"), "fn main[log]():\n  log(f'${twice(21)}')\n").unwrap();
     std::fs::write(directory.join("twice.lsc"), "fn twice(n: int) -> int:\n  n.mul(2, saturate)\n").unwrap();
     std::fs::write(directory.join("bad.lsc"), "fn twice(n: int) -> int:\n  n + \"x\"\n").unwrap();
     for (args, code) in
@@ -1021,7 +1015,7 @@ fn env_platform_and_machine_name_the_target() {
     let directory = scratch("env-platform");
     std::fs::write(
         directory.join("p.lsc"),
-        "fn main[log]():\n  _ <= log.out(env.platform)\n  _ <= log.out(env.machine)\n  _ <= log.out(f'${env.platform == \"linux\"}')\n",
+        "fn main[log]():\n  log(env.platform)\n  log(env.machine)\n  log(f'${env.platform == \"linux\"}')\n",
     )
     .unwrap();
     let got = lsc2_in(&directory, &["build", "p.lsc", "-o", "lsc2-p"]);
@@ -1039,8 +1033,8 @@ fn env_platform_and_machine_name_the_target() {
 #[test]
 fn build_is_logged_as_lsc_logs_it() {
     let directory = scratch("logged");
-    std::fs::write(directory.join("a.lsc"), "fn main[log]():\n  _ <= log.out(\"a\")\n").unwrap();
-    std::fs::write(directory.join("bad.lsc"), "fn main[log]():\n  _ <= log.out(1 + \"x\")\n").unwrap();
+    std::fs::write(directory.join("a.lsc"), "fn main[log]():\n  log(\"a\")\n").unwrap();
+    std::fs::write(directory.join("bad.lsc"), "fn main[log]():\n  log(1 + \"x\")\n").unwrap();
     // The log's directory must be private (0700), which the log makes.
     let log = directory.join("lsc2-log/d.jsonl");
     for args in [&["build", "a.lsc", "-o", "a"][..], &["build", "bad.lsc", "-o", "bad"][..]] {
@@ -1154,7 +1148,7 @@ fn build_takes_a_lone_secret_read_for_arm64_macos() {
     let directory = scratch("secret-macos");
     std::fs::write(
         directory.join("secret.lsc"),
-        "fn main[log, stdio]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is str: _ <= log.out(s.length().text())\n  if s is IoError: _ <= log.out(s.message)\n",
+        "fn main[log, stdio]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is str: log(s.length().text())\n  if s is IoError: log(s.message)\n",
     )
     .unwrap();
     let built = lsc2_in(&directory, &["build", "--target", "arm64-macos", "secret.lsc", "-o", "secret"]);
@@ -1262,7 +1256,7 @@ fn build_refuses_gpu_host_as_lsc_does() {
 fn macos_camera_flag_as_lsc_takes_it() {
     let directory = scratch("macos-camera-flag");
     let flag = "--unstable-macos-camera";
-    std::fs::write(directory.join("plain.lsc"), "fn main[log]():\n  _ <= log.out(\"plain\")\n").unwrap();
+    std::fs::write(directory.join("plain.lsc"), "fn main[log]():\n  log(\"plain\")\n").unwrap();
     for (name, source) in CAMERA_USES {
         std::fs::write(directory.join(format!("{name}.lsc")), source).unwrap();
     }
@@ -1387,7 +1381,7 @@ fn build_takes_regalloc() {
             "  total\n",
             "\n",
             "fn main[log]():\n",
-            "  _ <= log.out(f'${squares(10)}')\n",
+            "  log(f'${squares(10)}')\n",
         ),
     )
     .unwrap();
@@ -1504,7 +1498,7 @@ fn build_takes_frame_region() {
             "  total\n",
             "\n",
             "fn main[log]():\n",
-            "  _ <= log.out(f'${squares(10)}')\n",
+            "  log(f'${squares(10)}')\n",
         ),
     )
     .unwrap();
@@ -1731,7 +1725,7 @@ fn signed_identifier(bytes: &[u8]) -> String {
 #[test]
 fn a_macos_program_is_signed_under_its_file_name() {
     let directory = scratch("signed-name");
-    std::fs::write(directory.join("hello.lsc"), "fn main[log]():\n  _ <= log.out(\"hi\")\n").unwrap();
+    std::fs::write(directory.join("hello.lsc"), "fn main[log]():\n  log(\"hi\")\n").unwrap();
     std::fs::create_dir_all(directory.join("out")).unwrap();
     std::fs::create_dir_all(directory.join("fresh")).unwrap();
     let cache = directory.join("cache");
@@ -1806,7 +1800,7 @@ fn a_macos_program_is_signed_under_its_file_name() {
 #[test]
 fn a_program_has_the_same_bytes_from_any_folder_under_one_name() {
     let directory = scratch("same-bytes");
-    let program = "import util\n\nfn main[log]():\n  _ <= log.out(util.greeting())\n";
+    let program = "import util\n\nfn main[log]():\n  log(util.greeting())\n";
     let module = "pub fn greeting() -> str:\n  \"hi\\n\"\n";
     let near = directory.join("a");
     let far = directory.join("a-checkout-at-a-much-longer-path").join("deeper");
@@ -1846,7 +1840,7 @@ fn a_program_has_the_same_bytes_from_any_folder_under_one_name() {
 #[test]
 fn reached_only_is_given_once_and_only_to_a_native_build() {
     let directory = scratch("reached-only");
-    std::fs::write(directory.join("p.lsc"), "fn main[log]():\n  _ <= log.out(\"ok\")\n").unwrap();
+    std::fs::write(directory.join("p.lsc"), "fn main[log]():\n  log(\"ok\")\n").unwrap();
     let refusals: &[(&[&str], &str)] = &[
         (
             &["build", "--reached-only", "p.lsc", "--reached-only", "-o", "twice"],
@@ -1903,9 +1897,9 @@ fn a_reached_check_that_skips_only_a_hidden_modules_bodies_keeps_interface_tests
         pub struct Rect impl Shape:\n  w: int\n  h: int\n\n  fn area(self) -> int:\n    self.w.mul(self.h, saturate)\n\n";
     let main = concat!(
         "import shapes\n\nfn main[log]():\n",
-        "  _ <= log.out(shapes.describe(shapes.Sq(side: 3) as shapes.Shape))\n",
-        "  _ <= log.out(shapes.describe(shapes.Rect(w: 2, h: 3) as shapes.Shape))\n",
-        "  _ <= log.out(hash.sha256(\"abc\".bytes()).finish().hex())\n",
+        "  log(shapes.describe(shapes.Sq(side: 3) as shapes.Shape))\n",
+        "  log(shapes.describe(shapes.Rect(w: 2, h: 3) as shapes.Shape))\n",
+        "  log(hash.sha256(\"abc\".bytes()).finish().hex())\n",
     );
     let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     let cases = [
@@ -1972,7 +1966,7 @@ fn reached_only_off_beats_the_flag() {
     let directory = scratch("reached-only-off");
     std::fs::write(
         directory.join("gap.lsc"),
-        "fn unreached() -> float64:\n  0.to(int128, wrap).to(float64)\n\nfn main[log]():\n  _ <= log.out(\"reached\")\n",
+        "fn unreached() -> float64:\n  0.to(int128, wrap).to(float64)\n\nfn main[log]():\n  log(\"reached\")\n",
     )
     .unwrap();
     let cut = Command::new(lsc2())
@@ -2016,7 +2010,7 @@ fn alloc_report_prints_on_a_build_the_cache_holds() {
         directory.join("spin.lsc"),
         // `spin` calls itself, so it is no leaf, which the inliner would
         // copy into `main` (codegen/inline.lsc, `isLeaf`).
-        "fn spin(n: int in 0..1000) -> int:\n  let i = 0\n  let total = 0\n  while i < n:\n    now total = total.add(i, saturate)\n    now i = i.add(1, saturate)\n  if n > 500: return spin(n - 500)\n  total\n\nfn main[log]():\n  _ <= log.out(spin(40))\n",
+        "fn spin(n: int in 0..1000) -> int:\n  let i = 0\n  let total = 0\n  while i < n:\n    now total = total.add(i, saturate)\n    now i = i.add(1, saturate)\n  if n > 500: return spin(n - 500)\n  total\n\nfn main[log]():\n  log(spin(40))\n",
     )
     .unwrap();
     let cache = directory.join("cache");

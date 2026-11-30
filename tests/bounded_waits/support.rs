@@ -176,7 +176,7 @@ const HOLDER: &str = "fn main[args, listen, stdio, log]() -> null | IoError:
   if parsed is ParseError or parsed < 0 or parsed > 65535: return null
   started <= listen.tcp(Port(parsed), backlog: 1)
   held = started!
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   while true:
     got <= stdio.input.read(max: 1)
     if got is null or got is IoError: break
@@ -268,16 +268,16 @@ const UNIX_HOLDER: &str = "fn main[listen, net, stdio, log]() -> null | IoError:
       now refused = s.message
       break
     now held.push(s)
-  _ <= log.out(f'full ${held.length()}: ${refused}')
+  log(f'full ${held.length()}: ${refused}')
   while true:
     got <= stdio.input.read(max: 1)
     if got is null or got is IoError: break
     a <= listener.accept(timeout_ms: 5000)
     if a is Stream:
       now held.push(a)
-      _ <= log.out(\"accepted\")
+      log(\"accepted\")
     else:
-      _ <= log.out(\"no connection\")
+      log(\"no connection\")
   now listener.close()
   null
 ";

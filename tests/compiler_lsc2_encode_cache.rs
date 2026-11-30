@@ -254,12 +254,12 @@ fn verified(log: &str) -> usize {
 const MAIN: &str = "import util
 
 fn main[log]():
-  _ <= log.out(util.greeting())
-  _ <= log.out(util.twice(3))
-  _ <= log.out(util.firstOf([\"a\", \"b\"]) ?: \"\")
-  _ <= log.out(util.counted(40))
+  log(util.greeting())
+  log(util.twice(3))
+  log(util.firstOf([\"a\", \"b\"]) ?: \"\")
+  log(util.counted(40))
   total = util.summed([1, 2, 3])
-  _ <= log.out(total)
+  log(total)
 ";
 
 const UTIL: &str = "pub fn greeting() -> str:
@@ -336,7 +336,7 @@ fn an_edit_keeps_units_and_gives_the_bytes_of_a_build_without_the_cache() {
         assert!(encoded <= 3, "{name}: {encoded} of {units} units encoded again: {warm}");
         assert!(bytes == fresh(&directory), "{name}: the encode cache gave other bytes");
         // Under verify, each kept unit is encoded again and compared.
-        edit(&directory, "main.lsc", "_ <= log.out(total)", "_ <= log.out(total.add(1, saturate))");
+        edit(&directory, "main.lsc", "log(total)", "log(total.add(1, saturate))");
         let (bytes, verify) = outcome(&directory, &[("LSC_ENCODE_CACHE", "verify")]);
         assert!(
             verify.lines().any(|line| line == "lsc build: cache lookup skipped: LSC_ENCODE_CACHE=verify"),

@@ -33,7 +33,7 @@ fn read(dir: &Path, file: &str) -> String {
     std::fs::read_to_string(dir.join(file)).unwrap()
 }
 
-const NEW_JOIN: &str = "fn join(xs: List<str>, sep: str) -> str: sep\nfn main[log]():\n  words = [\"a\"]\n  _ <= log.out(join(words, \",\"))\n";
+const NEW_JOIN: &str = "fn join(xs: List<str>, sep: str) -> str: sep\nfn main[log]():\n  words = [\"a\"]\n  log(join(words, \",\"))\n";
 
 #[test]
 fn record_marks_every_migration_done_and_keeps_ids_it_does_not_know() {

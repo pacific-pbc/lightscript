@@ -269,7 +269,7 @@ fn a_name_that_is_not_utf8_fails_a_dir_handle_list() {
 #[test]
 fn the_build_cache_prunes_past_a_name_that_is_not_utf8() {
     let dir = fresh("prune");
-    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  _ <= log.out(\"hi\")\n").unwrap();
+    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  log(\"hi\")\n").unwrap();
     let cache = dir.join("cache");
     let build = |args: &[&str], limit: &str| {
         let out = Command::new(lsc_test_compiler::path())

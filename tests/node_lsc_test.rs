@@ -101,7 +101,7 @@ fn node_runs_the_tests_native_runs_with_the_same_verdicts() {
     write(
         &dir,
         "test_fail.lsc",
-        "error struct TestFailure:\n  message: str\n\nfn main[log]() -> null | TestFailure:\n  _ <= log.out(\"checking\")\n  TestFailure(message: \"one and one make three\")\n",
+        "error struct TestFailure:\n  message: str\n\nfn main[log]() -> null | TestFailure:\n  log(\"checking\")\n  TestFailure(message: \"one and one make three\")\n",
     );
     write(&dir, "sub/test_exit.lsc", "fn main() -> int in 0..255:\n  print(\"exiting 3\")\n  3\n");
     write(&dir, "pkg/tests/main.lsc", "fn main():\n  print(helper())\n");

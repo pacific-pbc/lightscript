@@ -47,11 +47,8 @@ fn util(greeting: &str, extra: &str) -> String {
 }
 
 fn program(directory: &Path) {
-    std::fs::write(
-        directory.join("main.lsc"),
-        "import util\n\nfn main[log]():\n  _ <= log.out(util.greeting())\n",
-    )
-    .unwrap();
+    std::fs::write(directory.join("main.lsc"), "import util\n\nfn main[log]():\n  log(util.greeting())\n")
+        .unwrap();
     std::fs::create_dir_all(directory.join("util")).unwrap();
     std::fs::write(directory.join("util/util.lsc"), util("hello", "")).unwrap();
 }

@@ -329,7 +329,7 @@ text one.
    wrapper's override: with `alias t='t --color'`, `t --no-color` is
    refused as repeated, where Go, argparse and Node's `parseArgs` let the
    last win. A per-flag opt-in, or last-wins for bools, is an open
-   question for the lead.
+   question for the maintainers.
 7. A subcommand is chosen by a word while no positional has come before
    it. Its flags join its parents', so `clip -v run` and `clip run -v`
    both read `-v` (every flag is persistent, cobra's term). A word that

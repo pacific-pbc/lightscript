@@ -38,10 +38,10 @@ const MAIN: &str = "import util
 fn main[log]():
   s = util.each(1): (v) =>
     for (a, b, c) in [(v, 1, 2)]:
-      _ <= log.out(f'block item ${a.add(b, wrap).add(c, wrap)}')
+      log(f'block item ${a.add(b, wrap).add(c, wrap)}')
     q = [(v, 3)].map(((x, y)) => x.mul(y, wrap))
     v.add(q.get(0) ?: 0, wrap)
-  _ <= log.out(f'each ${s}')
+  log(f'each ${s}')
   let sum = 0
   for g in util.gen(2):
     let inner = 0
@@ -50,7 +50,7 @@ fn main[log]():
       now inner = inner.add(a, wrap).add(b, wrap).add(c, wrap)
     q = [(g, 3)].map(((x, y)) => x.mul(y, wrap))
     now sum = sum.add(inner, wrap).add(q.get(0) ?: 0, wrap)
-  _ <= log.out(f'gen ${sum}')
+  log(f'gen ${sum}')
 ";
 
 const UTIL: &str = "pub fn each(n: int, body: (int) -> int) -> int:

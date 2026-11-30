@@ -41,4 +41,4 @@ repository's root, where it named the absolute path.
 
 Not loud: ☑️ a trace's text is what a program prints at run time, which
 no compile error can reach; the change makes a program's bytes the same
-however its path is written (the language team lead, Nov 25 2026).
+however its path is written (the maintainers, Nov 25 2026).

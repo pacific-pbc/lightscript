@@ -150,7 +150,7 @@ fn tests_builds_take_a_folders_test_files() {
 fn a_tests_build_counts_the_test_files_for_its_output() {
     let scratch = fresh("default_out");
     let tree = scratch.0.join("tree");
-    write(&tree, "one/main.lsc", "fn main[log]():\n  _ <= log.out(\"x\")\n");
+    write(&tree, "one/main.lsc", "fn main[log]():\n  log(\"x\")\n");
     write(&tree, "one/main.test.lsc", "it \"passes\":\n  pass\n");
     let words = "building several files needs `-o <out>`";
     let out = run_in(&tree, lsc2(), &["build", "--tests", "one"], &scratch.0);
@@ -168,7 +168,7 @@ fn a_tests_build_counts_the_test_files_for_its_output() {
 fn a_tests_check_is_a_dev_build() {
     let scratch = fresh("printing");
     let tree = scratch.0.join("tree");
-    write(&tree, "printing/main.lsc", "fn main[log]():\n  _ <= log.out(\"x\")\n");
+    write(&tree, "printing/main.lsc", "fn main[log]():\n  log(\"x\")\n");
     write(&tree, "printing/main.test.lsc", "it \"prints\":\n  print(\"hi\")\n");
     for words in [&["check", "--tests", "printing"][..], &["test", "printing"][..]] {
         let out = run_in(&tree, lsc2(), words, &scratch.0);
@@ -243,7 +243,7 @@ fn write(tree: &Path, path: &str, source: &str) {
 fn an_imported_folder_brings_no_tests() {
     let scratch = fresh("linked");
     let tree = scratch.0.join("tree");
-    write(&tree, "linked/main.lsc", "import util\n\nfn main[log]():\n  _ <= log.out(util.twice(2).text())\n");
+    write(&tree, "linked/main.lsc", "import util\n\nfn main[log]():\n  log(util.twice(2).text())\n");
     write(&tree, "linked/main.test.lsc", "import util\n\nit \"twice\":\n  n = util.twice(2)\n  missing()\n");
     write(&tree, "linked/util/u.lsc", "pub fn twice(n: int in 0..100) -> int:\n  n * 2\n");
     write(&tree, "linked/util/u.test.lsc", "it \"broken\" pass\n");
@@ -431,7 +431,7 @@ fn a_packages_tests_need_no_capability_for_the_runner_lsc_writes() {
     );
 
     // A test that names `log`, which the package does not declare.
-    write(&tree, "bare/text.test.lsc", "it \"says\" [log]:\n  _ <= log.out(\"hi\")\n");
+    write(&tree, "bare/text.test.lsc", "it \"says\" [log]:\n  log(\"hi\")\n");
     let out = run_in(&tree, lsc2(), &["check", "--tests", "bare"], &scratch.0);
     let all = text(&out.stdout) + &text(&out.stderr);
     let first = error_line(&out).unwrap_or_default();
@@ -510,7 +510,7 @@ fn a_tests_build_takes_no_grant_in_any_form() {
 fn a_test_block_in_an_imported_folder_is_refused() {
     let scratch = fresh("imported_block");
     let tree = scratch.0.join("tree");
-    write(&tree, "app/main.lsc", "import util\n\nfn main[log]():\n  _ <= log.out(util.twice(2).text())\n");
+    write(&tree, "app/main.lsc", "import util\n\nfn main[log]():\n  log(util.twice(2).text())\n");
     write(&tree, "app/util/u.lsc", "fn twice(n: int in 0..100) -> int:\n  n * 2\n\nit \"inside\": pass\n");
     let expected = "app/util/u.lsc:4:1: error: a `describe` or `it` block goes in a test file";
     for args in [&["check", "--dev", "app"][..], &["check", "--dev", "--tests", "app"][..]] {

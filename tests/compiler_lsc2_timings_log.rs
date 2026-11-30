@@ -92,7 +92,7 @@ fn number(json: &Json, name: &str) -> u64 {
     }
 }
 
-const HELLO: &str = "fn main[log]():\n  _ <= log.out(\"hi\")\n";
+const HELLO: &str = "fn main[log]():\n  log(\"hi\")\n";
 
 #[test]
 fn fmt_writes_one_record_of_counts_with_the_repo_and_no_path_or_secret() {
@@ -177,7 +177,7 @@ fn off_writes_nothing_and_a_path_moves_the_log() {
 #[test]
 fn a_failed_check_records_its_exit_status_and_its_output_is_unchanged() {
     let dir = workspace("check");
-    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  _ <= log.out(nope)\n").unwrap();
+    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  log(nope)\n").unwrap();
     let logged = lsc(&dir, &["check", "main.lsc"]);
     let quiet = command(&dir, &["check", "main.lsc"]).env("LSC_TIMINGS_LOG", "off").checked_output();
     assert_eq!(logged.status.code(), quiet.status.code());
@@ -204,7 +204,7 @@ fn check_each_writes_one_record_with_its_childrens_counts_summed() {
     for (front, failing) in [(false, false), (true, false), (false, true), (true, true)] {
         let dir = workspace(&format!("each-{front}-{failing}"));
         std::fs::write(dir.join("a.lsc"), HELLO).unwrap();
-        let b = if failing { "fn main[log]():\n  _ <= log.out(nope)\n" } else { HELLO };
+        let b = if failing { "fn main[log]():\n  log(nope)\n" } else { HELLO };
         std::fs::write(dir.join("b.lsc"), b).unwrap();
         let args = ["check", "--each", "a.lsc", "b.lsc"];
         let output = if front { front_door(&dir, &args) } else { lsc(&dir, &args) };
@@ -234,7 +234,7 @@ fn check_each_counts_a_fixed_program_once() {
     let dir = workspace("each-fixed");
     std::fs::write(
         dir.join("a.lsc"),
-        "fn main[log]() -> int in 0..255:\n  x = 1\n  x = 2\n  _ <= log.out(f'x is ${x}')\n  3\n",
+        "fn main[log]() -> int in 0..255:\n  x = 1\n  x = 2\n  log(f'x is ${x}')\n  3\n",
     )
     .unwrap();
     std::fs::write(dir.join("b.lsc"), HELLO).unwrap();
@@ -397,7 +397,7 @@ fn through_the_front_door_each_command_writes_one_record() {
 #[test]
 fn a_write_that_fails_leaves_the_output_and_status_as_they_were() {
     let dir = workspace("failed-write");
-    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  _ <= log.out(nope)\n").unwrap();
+    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  log(nope)\n").unwrap();
     std::fs::write(dir.join("a-file"), "").unwrap();
     let quiet = command(&dir, &["check", "main.lsc"]).env("LSC_TIMINGS_LOG", "off").checked_output();
     // The log's folder is a file, so nothing can be written.
@@ -622,7 +622,7 @@ fn a_run_with_its_cache_off_and_a_failed_build_record_their_cache_answer() {
     std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
     let output = command(&dir, &["run", "main.lsc"]).env("LSC_RUN_CACHE", "off").checked_output();
     assert!(output.status.success(), "{output:?}");
-    std::fs::write(dir.join("bad.lsc"), "fn main[log]():\n  _ <= log.out(nope)\n").unwrap();
+    std::fs::write(dir.join("bad.lsc"), "fn main[log]():\n  log(nope)\n").unwrap();
     let failed = lsc(&dir, &["build", "bad.lsc", "-o", "bad"]);
     assert!(!failed.status.success());
     let records = records(&log_path(&dir));
@@ -636,7 +636,7 @@ fn a_run_with_its_cache_off_and_a_failed_build_record_their_cache_answer() {
 fn a_last_line_with_no_line_break_counts_and_unread_files_do_not() {
     use std::os::unix::fs::PermissionsExt;
     let dir = workspace("unterminated");
-    let bare = "fn main[log]():\n  _ <= log.out(\"hi\")";
+    let bare = "fn main[log]():\n  log(\"hi\")";
     std::fs::write(dir.join("main.lsc"), bare).unwrap();
     std::fs::create_dir_all(dir.join("two")).unwrap();
     std::fs::write(dir.join("two/a.lsc"), bare).unwrap();
@@ -669,8 +669,7 @@ fn check_and_build_count_a_program_of_modules_alike() {
     let dir = workspace("modules");
     std::fs::create_dir_all(dir.join("util")).unwrap();
     std::fs::write(dir.join("util/util.lsc"), "pub fn greeting() -> str:\n  \"hi\"\n").unwrap();
-    std::fs::write(dir.join("main.lsc"), "import util\n\nfn main[log]():\n  _ <= log.out(util.greeting())\n")
-        .unwrap();
+    std::fs::write(dir.join("main.lsc"), "import util\n\nfn main[log]():\n  log(util.greeting())\n").unwrap();
     assert!(lsc(&dir, &["check", "main.lsc"]).status.success());
     assert!(lsc(&dir, &["build", "main.lsc", "-o", "main"]).status.success());
     let mut more = String::from("pub fn greeting() -> str:\n  \"hi\"\n");
@@ -792,7 +791,7 @@ fn a_build_hit_that_copies_its_program_and_one_from_the_run_cache_are_recorded()
     std::fs::remove_file(dir.join("main")).unwrap();
     assert!(lsc(&dir, &["build", "main.lsc", "-o", "main"]).status.success());
     // A build of what `lsc run` kept.
-    std::fs::write(dir.join("other.lsc"), "fn main[log]():\n  _ <= log.out(\"other\")\n").unwrap();
+    std::fs::write(dir.join("other.lsc"), "fn main[log]():\n  log(\"other\")\n").unwrap();
     assert!(lsc(&dir, &["run", "other.lsc"]).status.success());
     assert!(lsc(&dir, &["build", "other.lsc", "-o", "other"]).status.success());
     let records = records(&log_path(&dir));

@@ -325,8 +325,8 @@ pinned commit reachable: only two designated maintainers
 may push, a push must fast-forward, and the branch cannot be deleted.
 On Oct 11, deleting a scratch `pin/probe-20261011` was refused
 ("protected from deletion"); force-push is off in the rule as
-The forge lead set it. Retire a pin branch by asking
-the forge lead, once no pin names it.
+the forge's administrators set it. Retire a pin branch by asking
+them, once no pin names it.
 
 ## What must be on the machine
 

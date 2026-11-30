@@ -171,30 +171,30 @@ fn main[proc.read, proc.signal, log, args]():
   mode = words.get(1) ?: \"\"
   got <= proc.attach(pid, identity: null)
   if got is IoError:
-    _ <= log.out(\"attach=\" + shown(got))
-    _ <= log.out(\"message=\" + got.message)
+    log(\"attach=\" + shown(got))
+    log(\"message=\" + got.message)
     return
   let mut h = got
-  _ <= log.out(\"attach=ok\")
-  _ <= log.out(f'pid=${{h.pid}}')
-  _ <= log.out(\"identity=\" + h.identity)
+  log(\"attach=ok\")
+  log(f'pid=${{h.pid}}')
+  log(\"identity=\" + h.identity)
   again <= proc.attach(pid, identity: h.identity)
-  _ <= log.out(\"again=\" + (if again is IoError: shown(again) else: \"ok\"))
+  log(\"again=\" + (if again is IoError: shown(again) else: \"ok\"))
   other <= proc.attach(pid, identity: \"linux:00000000-0000-0000-0000-000000000000:1\")
   if other is IoError:
-    _ <= log.out(\"other=\" + shown(other))
-    _ <= log.out(\"otherMessage=\" + other.message)
+    log(\"other=\" + shown(other))
+    log(\"otherMessage=\" + other.message)
   bad <= proc.attach(pid, identity: \"nope\")
-  _ <= log.out(\"bad=\" + (if bad is IoError: shown(bad) else: \"ok\"))
+  log(\"bad=\" + (if bad is IoError: shown(bad) else: \"ok\"))
   info <= proc.info(h)
-  _ <= log.out(\"info=\" + (if info is IoError: shown(info) else: f'${{info.pid}}'))
+  log(\"info=\" + (if info is IoError: shown(info) else: f'${{info.pid}}'))
   if mode == \"signal\":
     early <= h.wait(timeout_ms: 300)
-    _ <= log.out(\"early=\" + (if early is IoError: shown(early) else: \"ended\"))
+    log(\"early=\" + (if early is IoError: shown(early) else: \"ended\"))
     sent = proc.sendSignal(h, \"term\")
-    _ <= log.out(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
+    log(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
     late <= h.wait(timeout_ms: 20000)
-    _ <= log.out(\"late=\" + (if late is IoError: shown(late) else: \"ended\"))
+    log(\"late=\" + (if late is IoError: shown(late) else: \"ended\"))
   now h.close()
 "
     )
@@ -251,14 +251,14 @@ fn main[proc.read, proc.signal, clock, log, args]():
   mode = words.get(1) ?: \"\"
   got <= proc.attach(pid, identity: null)
   if got is IoError:
-    _ <= log.out(\"attach=\" + shown(got))
-    _ <= log.out(\"message=\" + got.message)
+    log(\"attach=\" + shown(got))
+    log(\"message=\" + got.message)
     return
   let mut h = got
-  _ <= log.out(\"attach=ok\")
+  log(\"attach=ok\")
   if mode == \"reaped\":
     ended <= h.wait(timeout_ms: 20000)
-    _ <= log.out(\"ended=\" + (if ended is IoError: shown(ended) else: \"ok\"))
+    log(\"ended=\" + (if ended is IoError: shown(ended) else: \"ok\"))
     let tries = 0
     let gone = false
     while not gone and tries < 500:
@@ -268,10 +268,10 @@ fn main[proc.read, proc.signal, clock, log, args]():
       else:
         await clock.sleepMs(20)
         now tries = tries + 1
-    _ <= log.out(\"reaped=\" + (if gone: \"yes\" else: \"no\"))
+    log(\"reaped=\" + (if gone: \"yes\" else: \"no\"))
   sent = proc.sendSignal(h, \"term\", group: true)
-  _ <= log.out(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
-  if sent is IoError: _ <= log.out(\"signalMessage=\" + sent.message)
+  log(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
+  if sent is IoError: log(\"signalMessage=\" + sent.message)
   now h.close()
 "
     )
@@ -468,15 +468,15 @@ fn main[proc.read, proc.signal, log, args]():
   mode = words.get(1) ?: \"\"
   got <= proc.attach(pid, identity: null)
   if got is IoError:
-    _ <= log.out(\"attach=\" + shown(got))
-    _ <= log.out(\"message=\" + got.message)
+    log(\"attach=\" + shown(got))
+    log(\"message=\" + got.message)
     return
   let mut h = got
-  _ <= log.out(\"attach=ok\")
+  log(\"attach=ok\")
   let sent: null | IoError = null
   if mode == \"stop\": now sent = proc.sendSignal(h, \"stop\")
   if mode == \"cont\": now sent = proc.sendSignal(h, \"cont\")
-  _ <= log.out(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
+  log(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
   now h.close()
 "
     )
@@ -652,32 +652,32 @@ fn child_source() -> String {
 fn main[proc, log]():
   child <= proc.start(\"/bin/sleep\", args: [\"30\"])
   if child is IoError:
-    _ <= log.out(\"start=\" + shown(child))
+    log(\"start=\" + shown(child))
     return
   got <= proc.attach(child)
   if got is IoError:
-    _ <= log.out(\"child=\" + shown(got))
+    log(\"child=\" + shown(got))
     now child.kill(force: true)
     _ <= child.wait()
     return
   let mut h = got
-  _ <= log.out(\"child=ok\")
-  _ <= log.out(\"same=\" + (if h.pid == child.pid: \"yes\" else: \"no\"))
+  log(\"child=ok\")
+  log(\"same=\" + (if h.pid == child.pid: \"yes\" else: \"no\"))
   info <= proc.info(h)
-  _ <= log.out(\"info=\" + (if info is IoError: shown(info) else: \"ok\"))
+  log(\"info=\" + (if info is IoError: shown(info) else: \"ok\"))
   sent = proc.sendSignal(h, \"term\")
-  _ <= log.out(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
+  log(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
   ended <= h.wait(timeout_ms: 20000)
-  _ <= log.out(\"ended=\" + (if ended is IoError: shown(ended) else: \"yes\"))
+  log(\"ended=\" + (if ended is IoError: shown(ended) else: \"yes\"))
   _ <= child.wait()
   again <= proc.attach(child)
   if again is IoError:
-    _ <= log.out(\"reaped=\" + shown(again))
-    _ <= log.out(\"reapedMessage=\" + again.message)
+    log(\"reaped=\" + shown(again))
+    log(\"reapedMessage=\" + again.message)
   after <= proc.info(h)
-  _ <= log.out(\"afterReap=\" + (if after is IoError: shown(after) else: \"ok\"))
+  log(\"afterReap=\" + (if after is IoError: shown(after) else: \"ok\"))
   late = proc.sendSignal(h, \"term\")
-  _ <= log.out(\"lateSignal=\" + (if late is IoError: shown(late) else: \"ok\"))
+  log(\"lateSignal=\" + (if late is IoError: shown(late) else: \"ok\"))
   now h.close()
 "
     )
@@ -713,12 +713,12 @@ const HELD_STDIN: &str = "fn main[proc, log]():
   if child is IoError: return
   got <= proc.attach(child)
   if got is UnsupportedError:
-    _ <= log.out(\"stdin=unattached\")
+    log(\"stdin=unattached\")
   elif got is IoError:
-    _ <= log.out(\"stdin=attach failed: \" + got.message)
+    log(\"stdin=attach failed: \" + got.message)
   else:
     cat <= proc.start(\"/bin/cat\", args: [], stdin: got.held)
-    _ <= log.out(\"stdin=\" + (if cat is IoError: \"refused\" else: \"started\"))
+    log(\"stdin=\" + (if cat is IoError: \"refused\" else: \"started\"))
   now child.kill(force: true)
   _ <= child.wait()
 ";
@@ -747,28 +747,28 @@ fn narrowed_source() -> String {
         "{SHOWN}
 fn signalWith[proc.signal, log](label: str, h: proc.Handle):
   sent = proc.sendSignal(h, \"term\")
-  _ <= log.out(label + \"=\" + (if sent is IoError: shown(sent) else: \"ok\"))
+  log(label + \"=\" + (if sent is IoError: shown(sent) else: \"ok\"))
 
 fn starter[proc, log](h: proc.Handle):
   await signalWith(\"only\", h)
 
 fn attachWith[proc.read, log](label: str, pid: int):
   got <= proc.attach(pid, identity: null)
-  _ <= log.out(label + \"=\" + (if got is IoError: shown(got) else: \"ok\"))
+  log(label + \"=\" + (if got is IoError: shown(got) else: \"ok\"))
 
 fn main[proc, env, log]():
   name = env.userName() ?: \"\"
-  _ <= log.out(\"user=\" + name)
+  log(\"user=\" + name)
   child <= proc.start(\"/bin/sleep\", args: [\"30\"])
   if child is IoError: return
   got <= proc.attach(child.pid, identity: null)
   if got is IoError:
-    _ <= log.out(\"attach=\" + shown(got))
+    log(\"attach=\" + shown(got))
     now child.kill(force: true)
     _ <= child.wait()
     return
   let mut h = got
-  _ <= log.out(\"attach=ok\")
+  log(\"attach=ok\")
   await signalWith[proc.signal.user(\"lsc-no-such-user\"), log](\"nobody\", h)
   await starter[proc.only(\"/bin/true\"), log](h)
   await attachWith[proc.read.user(\"lsc-no-such-user\"), log](\"readNobody\", child.pid)
@@ -965,7 +965,7 @@ fn node_refuses_attaching() {
     let dir = fresh("node");
     let source = "fn main[proc, log]():
   h <= proc.attach(1, identity: null)
-  if h is IoError: _ <= log.out(h.message)
+  if h is IoError: log(h.message)
 ";
     std::fs::write(dir.join("main.lsc"), source).unwrap();
     let js = dir.join("main.js");
@@ -989,10 +989,10 @@ fn main[proc.read, proc.signal, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 1
   h <= proc.attach(pid, identity: null)
   if h is IoError:
-    _ <= log.out(\"signal=attach \" + shown(h))
+    log(\"signal=attach \" + shown(h))
     return
   sent = proc.sendSignal(h, \"term\")
-  _ <= log.out(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
+  log(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
 "
     )
 }
@@ -1036,19 +1036,19 @@ fn a_launch_grant_narrows_mains_proc_signal() {
 const SANDBOXED_READ: &str = "fn main[proc.read, fs.read, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 1
   h <= proc.attach(pid, identity: null)
-  if h is PermissionError: _ <= log.out(\"attach=refused\")
-  elif h is UnsupportedError: _ <= log.out(\"attach=unsupported \" + h.message)
-  elif h is IoError: _ <= log.out(\"attach=error: \" + h.message)
-  else: _ <= log.out(\"attach=held\")
+  if h is PermissionError: log(\"attach=refused\")
+  elif h is UnsupportedError: log(\"attach=unsupported \" + h.message)
+  elif h is IoError: log(\"attach=error: \" + h.message)
+  else: log(\"attach=held\")
 ";
 
 const SANDBOXED: &str = "fn main[proc.read, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 1
   h <= proc.attach(pid, identity: null)
-  if h is PermissionError: _ <= log.out(\"attach=refused\")
-  elif h is UnsupportedError: _ <= log.out(\"attach=unsupported \" + h.message)
-  elif h is IoError: _ <= log.out(\"attach=error: \" + h.message)
-  else: _ <= log.out(\"attach=held\")
+  if h is PermissionError: log(\"attach=refused\")
+  elif h is UnsupportedError: log(\"attach=unsupported \" + h.message)
+  elif h is IoError: log(\"attach=error: \" + h.message)
+  else: log(\"attach=held\")
 ";
 
 #[test]
@@ -1142,40 +1142,40 @@ fn reads_source() -> String {
         "{SHOWN}
 fn inspectWith[proc.inspect, log](label: str, h: proc.Handle):
   got <= proc.args(h)
-  _ <= log.out(label + \"=\" + (if got is IoError: shown(got) else: \"ok\"))
+  log(label + \"=\" + (if got is IoError: shown(got) else: \"ok\"))
 
 fn main[proc.read, proc.inspect, env, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 1
   other = int.parse(args.list().get(1) ?: \"\") catch 1
   got <= proc.attach(pid, identity: null)
   if got is IoError:
-    _ <= log.out(\"attach=\" + shown(got))
+    log(\"attach=\" + shown(got))
     return
   let mut h = got
-  _ <= log.out(\"attach=ok\")
+  log(\"attach=ok\")
   words <= proc.args(h)
-  _ <= log.out(\"args=\" + (if words is IoError: shown(words) else: words.join(\" \")))
+  log(\"args=\" + (if words is IoError: shown(words) else: words.join(\" \")))
   folder <= proc.cwd(h)
-  _ <= log.out(\"cwd=\" + (if folder is IoError: shown(folder) else: folder))
+  log(\"cwd=\" + (if folder is IoError: shown(folder) else: folder))
   open <= proc.files(h)
-  _ <= log.out(\"files=\" + (if open is IoError: shown(open) else: (if open.length() > 0: \"some\" else: \"none\")))
+  log(\"files=\" + (if open is IoError: shown(open) else: (if open.length() > 0: \"some\" else: \"none\")))
   name = env.userName() ?: \"\"
   await inspectWith[proc.inspect.user(\"lsc-no-such-user\"), log](\"inspectNobody\", h)
   if name != \"\":
     await inspectWith[proc.inspect.user(name), log](\"inspectMine\", h)
   moved = proc.Handle(...h, pid: other)
   movedInfo <= proc.info(moved)
-  _ <= log.out(\"movedInfo=\" + (if movedInfo is IoError: shown(movedInfo) else: f'${{movedInfo.pid}}'))
+  log(\"movedInfo=\" + (if movedInfo is IoError: shown(movedInfo) else: f'${{movedInfo.pid}}'))
   movedArgs <= proc.args(moved)
-  _ <= log.out(\"movedArgs=\" + (if movedArgs is IoError: shown(movedArgs) else: \"ok\"))
+  log(\"movedArgs=\" + (if movedArgs is IoError: shown(movedArgs) else: \"ok\"))
   renamed = proc.Handle(...h, identity: \"linux:00000000-0000-0000-0000-000000000000:1\")
   renamedInfo <= proc.info(renamed)
-  _ <= log.out(\"renamedInfo=\" + (if renamedInfo is IoError: shown(renamedInfo) else: \"ok\"))
+  log(\"renamedInfo=\" + (if renamedInfo is IoError: shown(renamedInfo) else: \"ok\"))
   renamedFiles <= proc.files(renamed)
-  _ <= log.out(\"renamedFiles=\" + (if renamedFiles is IoError: shown(renamedFiles) else: \"ok\"))
+  log(\"renamedFiles=\" + (if renamedFiles is IoError: shown(renamedFiles) else: \"ok\"))
   now h.close()
   closed <= proc.info(h)
-  _ <= log.out(\"closed=\" + (if closed is IoError: \"error\" else: \"ok\"))
+  log(\"closed=\" + (if closed is IoError: \"error\" else: \"ok\"))
 "
     )
 }
@@ -1229,7 +1229,7 @@ fn main[proc, proc.signal, log]():
   if child is IoError: return
   h <= proc.attach(child)
   if h is IoError: return
-  _ <= log.out(f'${poke(h)}')
+  log(f'${poke(h)}')
 ";
     std::fs::write(dir.join("main.lsc"), source).unwrap();
     let js = dir.join("main.js");
@@ -1251,7 +1251,7 @@ fn main[proc, proc.signal, log]():
   child <= proc.start(\"/bin/sleep\", args: [\"1\"])
   if child is IoError: return
   h = proc.Handle(pid: child.pid, identity: \"x\", held: child.stdout)
-  _ <= log.out(f'${poke(h)}')
+  log(f'${poke(h)}')
 ";
     std::fs::write(dir.join("main.lsc"), only_signal).unwrap();
     let out = lsc(&dir, &["build", "--target", "node", "--main", "main.lsc", "-o", js.to_str().unwrap()]);
@@ -1266,7 +1266,7 @@ fn main[proc, proc.signal, log]():
   child <= proc.start(\"/bin/sleep\", args: [\"1\"])
   if child is IoError: return
   h <= proc.attach(child)
-  if h is IoError: _ <= log.out(h.message)
+  if h is IoError: log(h.message)
 ";
     std::fs::write(dir.join("main.lsc"), only_child).unwrap();
     let out = lsc(&dir, &["build", "--target", "node", "--main", "main.lsc", "-o", js.to_str().unwrap()]);
@@ -1296,26 +1296,26 @@ fn main[proc.read, proc.inspect, proc.signal, log, args]():
   pause = int.parse(words.get(1) ?: \"\") catch 1
   got <= proc.attach(pid, identity: null)
   if got is IoError:
-    _ <= log.out(\"attach=\" + shown(got))
-    _ <= log.out(\"message=\" + got.message)
+    log(\"attach=\" + shown(got))
+    log(\"message=\" + got.message)
     return
   let mut h = got
-  _ <= log.out(\"attach=ok\")
+  log(\"attach=ok\")
   timer <= proc.attach(pause, identity: null)
   if timer is IoError:
-    _ <= log.out(\"timer=\" + shown(timer))
+    log(\"timer=\" + shown(timer))
     return
-  _ <= log.out(\"barrier=ready\")
+  log(\"barrier=ready\")
   ended <= timer.wait(timeout_ms: 60000)
-  _ <= log.out(\"paused=\" + (if ended is IoError: shown(ended) else: \"yes\"))
+  log(\"paused=\" + (if ended is IoError: shown(ended) else: \"yes\"))
   info <= proc.info(h)
-  _ <= log.out(\"info=\" + (if info is IoError: shown(info) else: info.name))
+  log(\"info=\" + (if info is IoError: shown(info) else: info.name))
   words2 <= proc.args(h)
-  _ <= log.out(\"args=\" + (if words2 is IoError: shown(words2) else: words2.join(\" \")))
+  log(\"args=\" + (if words2 is IoError: shown(words2) else: words2.join(\" \")))
   sent = proc.sendSignal(h, \"kill\")
-  _ <= log.out(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
+  log(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
   again <= proc.attach(pid, identity: h.identity)
-  _ <= log.out(\"again=\" + (if again is IoError: shown(again) else: \"ok\"))
+  log(\"again=\" + (if again is IoError: shown(again) else: \"ok\"))
   now h.close()
 "
     )
@@ -1402,20 +1402,20 @@ fn main[proc.read, proc.signal, log, args]():
   pause = int.parse(words.get(1) ?: \"\") catch 1
   got <= proc.attach(pid, identity: null)
   if got is IoError:
-    _ <= log.out(\"attach=\" + shown(got))
-    _ <= log.out(\"message=\" + got.message)
+    log(\"attach=\" + shown(got))
+    log(\"message=\" + got.message)
     return
   let mut h = got
-  _ <= log.out(\"attach=ok\")
+  log(\"attach=ok\")
   timer <= proc.attach(pause, identity: null)
   if timer is IoError:
-    _ <= log.out(\"timer=\" + shown(timer))
+    log(\"timer=\" + shown(timer))
     return
-  _ <= log.out(\"barrier=ready\")
+  log(\"barrier=ready\")
   ended <= timer.wait(timeout_ms: 60000)
-  _ <= log.out(\"paused=\" + (if ended is IoError: shown(ended) else: \"yes\"))
+  log(\"paused=\" + (if ended is IoError: shown(ended) else: \"yes\"))
   sent = proc.sendSignal(h, \"term\", group: true)
-  _ <= log.out(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
+  log(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
   now h.close()
 "
     )
@@ -1500,26 +1500,26 @@ fn main[proc, log, args]():
   pause = int.parse(words.get(0) ?: \"\") catch 1
   child <= proc.start(\"/bin/sleep\", args: [\"30\"])
   if child is IoError:
-    _ <= log.out(\"start=\" + shown(child))
+    log(\"start=\" + shown(child))
     return
-  _ <= log.out(f'childPid=${{child.pid}}')
+  log(f'childPid=${{child.pid}}')
   now child.kill(force: true)
   _ <= child.wait()
-  _ <= log.out(\"reaped=yes\")
+  log(\"reaped=yes\")
   timer <= proc.attach(pause, identity: null)
   if timer is IoError:
-    _ <= log.out(\"timer=\" + shown(timer))
+    log(\"timer=\" + shown(timer))
     return
-  _ <= log.out(\"barrier=ready\")
+  log(\"barrier=ready\")
   ended <= timer.wait(timeout_ms: 60000)
-  _ <= log.out(\"paused=\" + (if ended is IoError: shown(ended) else: \"yes\"))
+  log(\"paused=\" + (if ended is IoError: shown(ended) else: \"yes\"))
   got <= proc.attach(child)
   if got is IoError:
-    _ <= log.out(\"child=\" + shown(got))
-    _ <= log.out(\"childMessage=\" + got.message)
+    log(\"child=\" + shown(got))
+    log(\"childMessage=\" + got.message)
     return
   let mut h = got
-  _ <= log.out(\"child=ok\")
+  log(\"child=ok\")
   now h.close()
 "
     )
@@ -1595,9 +1595,9 @@ fn main[proc.read, log, args]():
   pid = int.parse(words.get(0) ?: \"\") catch 1
   got <= proc.attach(pid, identity: words.get(1) ?: \"\")
   if got is IoError:
-    _ <= log.out(\"read=\" + shown(got))
+    log(\"read=\" + shown(got))
     return
-  _ <= log.out(\"read=ok\")
+  log(\"read=ok\")
   let mut h = got
   now h.close()
 "
@@ -1707,12 +1707,12 @@ const ZOMBIE: &str = "fn main[proc.read, proc.inspect, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 1
   got <= proc.attach(pid, identity: null)
   if got is IoError:
-    _ <= log.out(\"state=attach \" + got.message)
+    log(\"state=attach \" + got.message)
     return
   info <= proc.info(got)
-  _ <= log.out(\"state=\" + (if info is IoError: \"error \" + info.message else: info.state))
+  log(\"state=\" + (if info is IoError: \"error \" + info.message else: info.state))
   words <= proc.args(got)
-  _ <= log.out(\"args=\" + (if words is IoError: \"error \" + words.message else: f'${words.length()}'))
+  log(\"args=\" + (if words is IoError: \"error \" + words.message else: f'${words.length()}'))
   let mut h = got
   now h.close()
 ";
@@ -1757,17 +1757,17 @@ fn race_source() -> String {
 fn main[proc, log]():
   child <= proc.start(\"/bin/sleep\", args: [\"30\"])
   if child is IoError:
-    _ <= log.out(\"start=\" + shown(child))
+    log(\"start=\" + shown(child))
     return
   got <= proc.attach(child)
   if got is IoError:
-    _ <= log.out(\"attach=\" + shown(got))
+    log(\"attach=\" + shown(got))
   else:
     let mut h = got
-    _ <= log.out(\"attach=ok\")
-    _ <= log.out(\"same=\" + (if h.pid == child.pid: \"yes\" else: \"no\"))
+    log(\"attach=ok\")
+    log(\"same=\" + (if h.pid == child.pid: \"yes\" else: \"no\"))
     ended <= h.wait(timeout_ms: 300)
-    _ <= log.out(\"ended=\" + (if ended is IoError: shown(ended) else: \"yes\"))
+    log(\"ended=\" + (if ended is IoError: shown(ended) else: \"yes\"))
     now h.close()
   now child.kill(force: true)
   _ <= child.wait()
@@ -1847,22 +1847,22 @@ fn reap_source() -> String {
 fn main[proc, log]():
   child <= proc.start(\"/bin/sleep\", args: [\"30\"])
   if child is IoError:
-    _ <= log.out(\"start=\" + shown(child))
+    log(\"start=\" + shown(child))
     return
   got <= proc.attach(child)
   if got is IoError:
-    _ <= log.out(\"attach=\" + shown(got))
+    log(\"attach=\" + shown(got))
   else:
     let mut h = got
-    _ <= log.out(\"attach=ok\")
+    log(\"attach=ok\")
     info <= proc.info(h)
-    _ <= log.out(\"read=\" + (if info is IoError: shown(info) else: \"ok\"))
+    log(\"read=\" + (if info is IoError: shown(info) else: \"ok\"))
     ended <= h.wait(timeout_ms: 2000)
-    _ <= log.out(\"ended=\" + (if ended is IoError: shown(ended) else: \"yes\"))
+    log(\"ended=\" + (if ended is IoError: shown(ended) else: \"yes\"))
     now h.close()
   now child.kill(force: true)
   status <= child.wait()
-  _ <= log.out(\"status=\" + (if status is IoError: shown(status) else: \"ok\"))
+  log(\"status=\" + (if status is IoError: shown(status) else: \"ok\"))
 "
     )
 }
@@ -1925,48 +1925,48 @@ fn read_race_source() -> String {
         "{SHOWN}
 fn signalWith[proc.signal, log](h: proc.Handle):
   sent = proc.sendSignal(h, \"term\")
-  _ <= log.out(\"read=\" + (if sent is IoError: shown(sent) else: \"ok\"))
+  log(\"read=\" + (if sent is IoError: shown(sent) else: \"ok\"))
 
 fn main[proc, env, log, args]():
   mode = args.list().get(0) ?: \"\"
   name = env.userName() ?: \"\"
   child <= proc.start(\"/bin/sleep\", args: [\"30\"])
   if child is IoError:
-    _ <= log.out(\"start=\" + shown(child))
+    log(\"start=\" + shown(child))
     return
   if mode == \"pid\":
     held <= proc.attach(child.pid, identity: null)
     if held is IoError:
-      _ <= log.out(\"read=\" + shown(held))
+      log(\"read=\" + shown(held))
     else:
       let mut k = held
-      _ <= log.out(\"read=ok\")
+      log(\"read=ok\")
       now k.close()
   else:
     got <= proc.attach(child)
     if got is IoError:
-      _ <= log.out(\"attach=\" + shown(got))
+      log(\"attach=\" + shown(got))
     else:
       let mut h = got
-      _ <= log.out(\"attach=ok\")
+      log(\"attach=ok\")
       if mode == \"info\":
         info <= proc.info(h)
-        _ <= log.out(\"read=\" + (if info is IoError: shown(info) else: \"ok\"))
+        log(\"read=\" + (if info is IoError: shown(info) else: \"ok\"))
       elif mode == \"args\":
         words <= proc.args(h)
-        _ <= log.out(\"read=\" + (if words is IoError: shown(words) else: \"ok\"))
+        log(\"read=\" + (if words is IoError: shown(words) else: \"ok\"))
       elif mode == \"cwd\":
         folder <= proc.cwd(h)
-        _ <= log.out(\"read=\" + (if folder is IoError: shown(folder) else: \"ok\"))
+        log(\"read=\" + (if folder is IoError: shown(folder) else: \"ok\"))
       elif mode == \"files\":
         fds <= proc.files(h)
-        _ <= log.out(\"read=\" + (if fds is IoError: shown(fds) else: \"ok\"))
+        log(\"read=\" + (if fds is IoError: shown(fds) else: \"ok\"))
       elif mode == \"send\" and name != \"\":
         await signalWith[proc.signal.user(name), log](h)
       now h.close()
   now child.kill(force: true)
   status <= child.wait()
-  _ <= log.out(\"status=\" + (if status is IoError: shown(status) else: \"ok\"))
+  log(\"status=\" + (if status is IoError: shown(status) else: \"ok\"))
 "
     )
 }
@@ -2025,7 +2025,7 @@ fn a_handles_wait_takes_its_label_and_its_close_takes_now() {
   got <= proc.attach(1, identity: null)
   if got is IoError: return
   ended <= got.wait(100)
-  if ended is IoError: _ <= log.out(ended.message)
+  if ended is IoError: log(ended.message)
 ",
         "`wait` takes its deadline with the `timeout_ms:` label",
     );
@@ -2048,7 +2048,7 @@ fn a_handles_wait_takes_its_label_and_its_close_takes_now() {
   if got is IoError: return
   let mut h = got
   ended <= h.wait(timeout_ms: 100)
-  if ended is IoError: _ <= log.out(ended.message)
+  if ended is IoError: log(ended.message)
   now h.close()
 ",
     )
@@ -2096,10 +2096,10 @@ fn main[proc.read, log, args]():
   pid = int.parse(words.get(0) ?: \"\") catch 1
   got <= proc.attach(pid, identity: words.get(1))
   if got is IoError:
-    _ <= log.out(\"again=\" + shown(got))
+    log(\"again=\" + shown(got))
     return
   let mut h = got
-  _ <= log.out(\"identity=\" + h.identity)
+  log(\"identity=\" + h.identity)
   now h.close()
 ";
 
@@ -2219,35 +2219,35 @@ fn missing_source() -> String {
         "{SHOWN}
 fn signalWith[proc.signal, log](label: str, h: proc.Handle):
   sent = proc.sendSignal(h, \"term\")
-  _ <= log.out(label + \"=\" + (if sent is IoError: shown(sent) else: \"ok\"))
+  log(label + \"=\" + (if sent is IoError: shown(sent) else: \"ok\"))
 
 fn viaChild[proc.read, log](child: Process):
   kid <= proc.attach(child)
   if kid is IoError:
-    _ <= log.out(\"child=\" + shown(kid))
+    log(\"child=\" + shown(kid))
     return
   let mut k = kid
-  _ <= log.out(\"child=ok\")
+  log(\"child=ok\")
   info <= proc.info(k)
-  _ <= log.out(\"childRead=\" + (if info is IoError: shown(info) else: \"ok\"))
+  log(\"childRead=\" + (if info is IoError: shown(info) else: \"ok\"))
   now k.close()
 
 fn main[proc, env, log]():
   name = env.userName() ?: \"\"
-  _ <= log.out(\"user=\" + name)
+  log(\"user=\" + name)
   child <= proc.start(\"/bin/sleep\", args: [\"30\"])
   if child is IoError: return
   await viaChild[proc.read, log](child)
   got <= proc.attach(child.pid, identity: null)
   if got is IoError:
-    _ <= log.out(\"attach=\" + shown(got))
+    log(\"attach=\" + shown(got))
     now child.kill(force: true)
     _ <= child.wait()
     return
   let mut h = got
-  _ <= log.out(\"attach=ok\")
+  log(\"attach=ok\")
   info <= proc.info(h)
-  _ <= log.out(\"read=\" + (if info is IoError: shown(info) else: \"ok\"))
+  log(\"read=\" + (if info is IoError: shown(info) else: \"ok\"))
   if name != \"\":
     await signalWith[proc.signal.user(name), log](\"mine\", h)
   await signalWith[proc.signal, log](\"whole\", h)

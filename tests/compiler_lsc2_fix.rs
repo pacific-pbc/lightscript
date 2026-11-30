@@ -201,7 +201,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
             "test-setup-unreached",
             vec![
                 ("app/package.lsc", "Package(name: \"demo/app\", version: \"0.1.0\", capabilities: [log])\n"),
-                ("app/main.lsc", "fn main[log](): _ <= log.out(\"x\")\n"),
+                ("app/main.lsc", "fn main[log](): log(\"x\")\n"),
                 ("app/extra/extra.lsc", "pub fn count() -> int: 1\n"),
                 (
                     "app/extra/extra.test.lsc",
@@ -288,7 +288,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
         (
             "rename-after-map-pairs-on-its-line-in-a-later-file",
             vec![
-                ("main.lsc", "import m\n\nfn main[log](): _ <= log.out(m.two().text())\n"),
+                ("main.lsc", "import m\n\nfn main[log](): log(m.two().text())\n"),
                 ("m/a.lsc", "pub fn two() -> int:\n  x = 1\n  x + 1\n"),
                 ("m/b.lsc", "fn one() -> int { Map([(\"a\", 1)]).length() } fn uuid() -> int { 1 }\n"),
             ],
@@ -324,7 +324,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
             vec![
                 (
                     "main.lsc",
-                    "import m\n\nfn f(x: m.Watch<m.Writer>) -> int: x.v.n\n\nfn main[log](): _ <= log.out(f(m.Watch(v: m.Writer(n: 1))).text())\n",
+                    "import m\n\nfn f(x: m.Watch<m.Writer>) -> int: x.v.n\n\nfn main[log](): log(f(m.Watch(v: m.Writer(n: 1))).text())\n",
                 ),
                 ("m/m.lsc", "pub struct MyWatch<T>:\n  v: T\n\npub struct MyWriter:\n  n: int\n"),
             ],
@@ -338,7 +338,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
             "bare-type-argument",
             vec![
                 ("app/a.lsc", "struct MyWatch<T>:\n  v: T\n\nstruct MyWriter:\n  n: int\n"),
-                ("app/b.lsc", "fn f(x: Watch<Writer>) -> int: 1\n\nfn main[log](): _ <= log.out(\"hi\")\n"),
+                ("app/b.lsc", "fn f(x: Watch<Writer>) -> int: 1\n\nfn main[log](): log(\"hi\")\n"),
             ],
             vec!["app"],
             "bare built-in names beside items an earlier `lsc fix` may have renamed from them",
@@ -374,7 +374,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
         // Paths that start `././`, which lsc shows without either.
         (
             "dot-dot-prefix",
-            vec![("a.lsc", "fn main[log](): _ <= log.out(3.bit_and(1).text())\n"), ("b.lsc", "")],
+            vec![("a.lsc", "fn main[log](): log(3.bit_and(1).text())\n"), ("b.lsc", "")],
             vec!["--check", "././a.lsc", "././b.lsc"],
             "a path that starts `././` yet: ././a.lsc",
         ),
@@ -473,7 +473,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
         (
             "linked-renamed-builtin",
             vec![
-                ("main.lsc", "import util\nfn main[log](): _ <= log.out(util.answer().text())\n"),
+                ("main.lsc", "import util\nfn main[log](): log(util.answer().text())\n"),
                 ("util/a.lsc", "struct MyTimedOut:\n  n: int\n"),
                 ("util/b.lsc", "type DeadlineError = TimedOut\npub fn answer() -> int: 1.bit_or(2)\n"),
             ],
@@ -483,7 +483,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
         // A folder named `./.`, whose files lsc shows without `././`.
         (
             "dot-folder",
-            vec![("main.lsc", "fn old_name() -> int: 1\nfn main[log](): _ <= log.out(old_name().text())\n")],
+            vec![("main.lsc", "fn old_name() -> int: 1\nfn main[log](): log(old_name().text())\n")],
             vec!["--check", "./."],
             "a path that starts `././` yet: ",
         ),
@@ -502,7 +502,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
             "generator-mut-left",
             vec![(
                 "gen.lsc",
-                "fn grown(mut xs: List<int>) -> Seq<int>:\n  now xs.push(1)\n  sizes = [1].map(xs => xs + 1)\n  yield xs.length() + sizes.length()\n\nfn main[log]():\n  mut ys = [1]\n  for n in grown(mut ys):\n    _ <= log.out(n)\n",
+                "fn grown(mut xs: List<int>) -> Seq<int>:\n  now xs.push(1)\n  sizes = [1].map(xs => xs + 1)\n  yield xs.length() + sizes.length()\n\nfn main[log]():\n  mut ys = [1]\n  for n in grown(mut ys):\n    log(n)\n",
             )],
             vec!["gen.lsc"],
             "an error in a function that `lsc fix` cannot repair or set aside yet, so fix it by hand: gen.lsc:1:14: a generator cannot take a `mut` parameter: its writes to `xs` would not reach the caller",
@@ -536,7 +536,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
             vec![
                 (
                     "main.lsc",
-                    "import gen\n\nfn main[log]():\n  mut ys = [1]\n  for n in gen.grown(mut ys):\n    _ <= log.out(n)\n",
+                    "import gen\n\nfn main[log]():\n  mut ys = [1]\n  for n in gen.grown(mut ys):\n    log(n)\n",
                 ),
                 (
                     "vendor/gen.lsc",
@@ -552,7 +552,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
             "ui-receiver-blocks",
             vec![(
                 "view.lsc",
-                "import lsc/ui as h\n\nfn view() -> h.Node<int>:\n  h.div([h.id(\"a\")], [h.text(\"hi\")])\n\nfn main[log]():\n  _ <= log.out(\"x\")\n",
+                "import lsc/ui as h\n\nfn view() -> h.Node<int>:\n  h.div([h.id(\"a\")], [h.text(\"hi\")])\n\nfn main[log]():\n  log(\"x\")\n",
             )],
             vec!["view.lsc"],
             "a call of an lsc/ui element builder with an attribute List yet: view.lsc",
@@ -622,7 +622,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
             "io-bound",
             vec![(
                 "main.lsc",
-                "fn g<NotFoundError>(e: IoError, w: NotFoundError) -> bool:\n  e.kind == \"notFound\"\n\nfn main[log]():\n  _ <= log.out(g(OtherIoError(message: \"x\"), 1))\n",
+                "fn g<NotFoundError>(e: IoError, w: NotFoundError) -> bool:\n  e.kind == \"notFound\"\n\nfn main[log]():\n  log(g(OtherIoError(message: \"x\"), 1))\n",
             )],
             vec!["main.lsc"],
             "an `IoError` literal or kind test in a program that binds `NotFoundError`",
@@ -632,7 +632,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
             "io-select",
             vec![(
                 "main.lsc",
-                "fn f(e: IoError) -> bool:\n  e.kind == \"notFound\"\n\nfn main[task, log]():\n  ch = Channel<int>(capacity: 1)\n  now ch.close()\n  select:\n    NotFoundError <= ch.receive():\n      _ <= log.out(f(OtherIoError(message: \"x\")))\n",
+                "fn f(e: IoError) -> bool:\n  e.kind == \"notFound\"\n\nfn main[task, log]():\n  ch = Channel<int>(capacity: 1)\n  now ch.close()\n  select:\n    NotFoundError <= ch.receive():\n      log(f(OtherIoError(message: \"x\")))\n",
             )],
             vec!["main.lsc"],
             "an `IoError` literal or kind test in a program that binds `NotFoundError`",
@@ -650,7 +650,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
             "unused-nested-lists",
             vec![(
                 "nested.lsc",
-                "fn pick() -> str: \"/tmp\"\nfn show[log]():\n  _ <= log.out(1)\nfn main[fs, clock, log]():\n  _ <= fs.readTextStrict(\"/tmp/x\")\n  await clock.sleepMs(1)\n  await show[log, fs.under(pick[clock]()), clock]()\n",
+                "fn pick() -> str: \"/tmp\"\nfn show[log]():\n  log(1)\nfn main[fs, clock, log]():\n  _ <= fs.readTextStrict(\"/tmp/x\")\n  await clock.sleepMs(1)\n  await show[log, fs.under(pick[clock]()), clock]()\n",
             )],
             vec!["nested.lsc"],
             "capability lists inside each other that both lose an item, as `lsc fix` removes an unused capability",
@@ -781,8 +781,7 @@ fn lsc2_fix_stands_aside_where_it_does_not_rewrite_yet() {
 #[test]
 fn lsc2_fix_stands_aside_at_a_setuid_or_sticky_file_before_any_note() {
     use std::os::unix::fs::PermissionsExt;
-    let text =
-        "fn main[log]():\n  x = float64.parse(\"0\")\n  if x is ParseError: _ <= log.out(\"missing\")\n";
+    let text = "fn main[log]():\n  x = float64.parse(\"0\")\n  if x is ParseError: log(\"missing\")\n";
     let mut ran = Vec::new();
     for (label, mode) in [("setuid", 0o4755), ("sticky", 0o1755)] {
         let directory = scratch(&format!("aside-{label}-note"));
@@ -832,7 +831,7 @@ fn lsc2_fix_stands_aside_at_a_setuid_or_sticky_file_before_any_note() {
 #[test]
 fn lsc2_fix_writes_no_source_level_edit_in_a_setuid_or_sticky_file() {
     use std::os::unix::fs::PermissionsExt;
-    let text = "import lsc/json\n\nfn main[log]():\n  _ <= log.out('abc')\n  _ <= log.out(json.foo(1))\n";
+    let text = "import lsc/json\n\nfn main[log]():\n  log('abc')\n  log(json.foo(1))\n";
     let mut ran = Vec::new();
     for (label, mode) in [("setuid", 0o4755), ("sticky", 0o1755)] {
         let directory = scratch(&format!("past-stop-{label}"));
@@ -882,7 +881,7 @@ fn lsc2_fix_stands_aside_at_a_folder_it_cannot_read() {
     // `'abc'` is old syntax, so the source-level rewrites past the
     // stand-aside (fix_past_stop.lsc) meet the same folder and say so.
     let a = "fn old_name() -> int: 1\n\nfn quoted() -> str: 'abc'\n";
-    let b = "fn main[log](): _ <= log.out(old_name().text())\n";
+    let b = "fn main[log](): log(old_name().text())\n";
     project(&directory, &[("x/a.lsc", a.to_string()), ("x/b.lsc", b.to_string())]);
     let x = directory.join("x");
     std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o300)).unwrap();
@@ -975,7 +974,7 @@ fn lsc2_fix_stands_aside_at_a_log_folder_it_cannot_read() {
     // `'abc'` is old syntax, so the source-level rewrites past the
     // stand-aside (fix_past_stop.lsc) meet the same log folder and say so.
     let a = "fn old_name() -> int: 1\n\nfn quoted() -> str: 'abc'\n";
-    let b = "fn main[log](): _ <= log.out(old_name().text())\n";
+    let b = "fn main[log](): log(old_name().text())\n";
     project(
         &directory,
         &[
@@ -1021,7 +1020,11 @@ fn lsc2_fix_says_why_it_wrote_no_source_level_edit_where_the_write_fails() {
     use std::os::unix::fs::PermissionsExt;
     let directory = scratch("past-stop-unwritable-folder");
     let _readable = readable::Readable::new(&directory);
-    let a = "fn main[log]():\n  _ <= log.out('abc')\n";
+    // `log.info`, not a bare `log`: a bare `log(x)` links even a lone file
+    // (modules.lsc, `linksAlone`), so `lsc fix` would fix it as a program
+    // (fix.lsc, `fxFixedAlone`), which stands aside at the unwritable file
+    // rather than reach the lone file's lock admission.
+    let a = "fn main[log]():\n  log.info('abc')\n";
     project(&directory, &[("x/a.lsc", a.to_string())]);
     let x = directory.join("x");
     std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -1073,7 +1076,7 @@ fn lsc2_fix_root_only_refuses_a_program_named_inside_a_vendored_dependency() {
             ("vendor/foo/examples/words/words.lsc", "pub fn get_text() -> str: 3.bit_and(1).text()\n".into()),
             (
                 "vendor/foo/examples/x.lsc",
-                "import foo\n\nfn main[log](): _ <= log.out(foo.hello() + 3.bit_and(1).text())\n".into(),
+                "import foo\n\nfn main[log](): log(foo.hello() + 3.bit_and(1).text())\n".into(),
             ),
         ],
     );
@@ -1202,7 +1205,7 @@ fn lsc2_fix_writes_a_named_folder_linked_into_a_dependency() {
             ("vendor/foo/foo.lsc", foo.into()),
             (
                 "vendor/foo/examples/main.lsc",
-                "import foo\n\nfn main[log](): _ <= log.out(foo.hello() + 3.bit_and(1).text())\n".into(),
+                "import foo\n\nfn main[log](): log(foo.hello() + 3.bit_and(1).text())\n".into(),
             ),
         ],
     );
@@ -1222,7 +1225,7 @@ fn lsc2_fix_writes_a_named_folder_linked_into_a_dependency() {
 /// partial-repair writer, even when one repair precedes an untouched error.
 #[test]
 fn lsc2_fix_never_writes_partial_repairs_to_a_skipped_target() {
-    let source = "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  _ <= log.out(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n";
+    let source = "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  log(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n";
     for check in [true, false] {
         let directory = scratch(if check { "target-partial-check" } else { "target-partial-write" });
         project(&directory, &[("app/main.native.lsc", source.into())]);
@@ -1247,7 +1250,7 @@ fn lsc2_fix_never_writes_partial_repairs_to_a_skipped_target() {
 /// non-native variant is never parsed or rewritten. Check and write agree.
 #[test]
 fn lsc2_fix_skips_target_variants_and_fixes_the_folders_other_files() {
-    let ordinary = "fn main[log](): _ <= log.out(3.bit_and(1).text())\n";
+    let ordinary = "fn main[log](): log(3.bit_and(1).text())\n";
     let variants = [
         ("app/host.native.lsc", "fn selected() -> int:    1\n"),
         ("app/host.js.lsc", "fn broken( {\n"),
@@ -1296,8 +1299,7 @@ fn lsc2_fix_skips_target_variants_and_fixes_the_folders_other_files() {
 fn lsc2_fix_skips_target_variants_in_imports_and_writable_dependencies() {
     for dependency in [false, true] {
         let directory = scratch(if dependency { "target-deps" } else { "target-imports" });
-        let root =
-            "import words\n\nfn main[log](): _ <= log.out(words.value().text() + 3.bit_and(1).text())\n";
+        let root = "import words\n\nfn main[log](): log(words.value().text() + 3.bit_and(1).text())\n";
         let ordinary = "pub fn common() -> int: 3.bit_or(1)\n";
         let native = "pub fn value() -> int: 1\n";
         let broken = "fn broken( {\n";
@@ -1351,7 +1353,7 @@ fn lsc2_fix_skips_target_variants_in_imports_and_writable_dependencies() {
 #[test]
 fn lsc2_fix_keeps_coordinated_target_edits_atomic_and_makes_independent_source_edits() {
     let root = "fn main():\n  text = 'hello'\n  emit(text)\n";
-    let target = "fn emit(text: str):\n  _ <= log.out(text)\n";
+    let target = "fn emit(text: str):\n  log(text)\n";
     for check in [true, false] {
         let directory = scratch(if check { "target-atomic-check" } else { "target-atomic-write" });
         project(&directory, &[("app/main.lsc", root.into()), ("app/emit.native.lsc", target.into())]);
@@ -1412,8 +1414,7 @@ fn lsc2_fix_skips_a_named_target_file() {
 /// particular an imported target must not write a successful earlier rule.
 #[test]
 fn lsc2_fix_keeps_imported_targets_unchanged_after_a_partial_legacy_rewrite() {
-    let source =
-        "import value\nimport stdio\n\nfn main[log]():\n  _ <= log.out(\"hi\")\n  f = (x) => { x }\n";
+    let source = "import value\nimport stdio\n\nfn main[log]():\n  log(\"hi\")\n  f = (x) => { x }\n";
     for check in [true, false] {
         let directory =
             scratch(if check { "target-partial-legacy-check" } else { "target-partial-legacy-write" });
@@ -1491,7 +1492,7 @@ fn lsc2_fix_skips_targets_in_an_unreached_package_module() {
 #[test]
 fn lsc2_fix_reports_imported_targets_once_across_a_folder_retry() {
     let ready = "import words\n\nfn ready(i: Inbox):\n  i.send(words.value())\n";
-    let main = "interface Inbox:\n  fn send[log](self, s: str)\n\nstruct Po impl Inbox:\n  n: int\n\n  fn send[log](self, s: str):\n    _ <= log.out(s)\n\nfn main[log]():\n  ready(Po(n: 1) as Inbox)\n";
+    let main = "interface Inbox:\n  fn send[log](self, s: str)\n\nstruct Po impl Inbox:\n  n: int\n\n  fn send[log](self, s: str):\n    log(s)\n\nfn main[log]():\n  ready(Po(n: 1) as Inbox)\n";
     let native = "pub fn value() -> str: \"hi\"\n";
     for check in [true, false] {
         let directory = scratch(if check { "target-retry-check" } else { "target-retry-write" });
@@ -1617,7 +1618,7 @@ fn manifest_path_dependencies_are_reported_but_never_written_by_local_default() 
     let directory = scratch("manifest-path-readonly");
     project(&directory, &[
         ("app/package.lsc", "Package(name: \"demo/app\", version: \"0.1.0\", capabilities: [log], deps: [Dep(name: \"dep\", path: \"../dep\")])\n".to_string()),
-        ("app/main.lsc", "import dep\n\nfn main[log](): _ <= log.out(dep.get_text())\n".to_string()),
+        ("app/main.lsc", "import dep\n\nfn main[log](): log(dep.get_text())\n".to_string()),
         ("dep/package.lsc", "Package(name: \"demo/dep\", version: \"0.1.0\")\n".to_string()),
         ("dep/dep.lsc", "pub fn get_text() -> str: 1.bit_or(2).text()\n".to_string()),
     ]);
@@ -1637,8 +1638,7 @@ fn manifest_path_dependencies_are_reported_but_never_written_by_local_default() 
 #[test]
 fn declared_local_generator_sources_are_repaired_by_default() {
     let directory = scratch("generator-copy-local-default");
-    let main =
-        "import gen\n\nfn main[log]():\n  mut ys = [1]\n  for n in gen.grown(mut ys):\n    _ <= log.out(n)\n";
+    let main = "import gen\n\nfn main[log]():\n  mut ys = [1]\n  for n in gen.grown(mut ys):\n    log(n)\n";
     let generator = "pub fn grown(mut xs: List<int>) -> Seq<int>:\n  now xs.push(1)\n  yield xs.length()\n";
     project(&directory, &[("main.lsc", main.to_string()), ("vendor/gen.lsc", generator.to_string())]);
     let got = printed(shipped(), &directory, &["fix", "--dep", "gen=vendor", "main.lsc"].map(str::to_string));

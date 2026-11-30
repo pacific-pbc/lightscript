@@ -70,5 +70,5 @@ Not loud: ☑️ where `main`'s stack lives, which threads start, which
 environment variables a program reads, that a write to a closed pipe
 exits 141 rather than dying by SIGPIPE, and that a program whose budgets
 or first worker cannot be had stops at its start with exit status 1 are
-its doing at run time, which no compile error can flag (the lead, Nov 6;
-the last two added from a review).
+its doing at run time, which no compile error can flag (the maintainers,
+Nov 6; the last two added from a review).

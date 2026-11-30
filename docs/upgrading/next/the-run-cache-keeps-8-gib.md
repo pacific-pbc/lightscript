@@ -33,6 +33,6 @@ where it kept 1 GiB (next release; point 1 above).
 `LSC_RUN_CACHE_MAX_BYTES=1073741824` keeps the old limit.
 
 Not loud: ☑️ the limit is disk use at run time, which no compile error
-can see; that design (☑️ interim 8 GiB until lsc reads free disk,
+can see; that design (interim 8 GiB until lsc reads free disk,
 a review and its later rounds) took this trade for fewer
 rebuilds on shared hosts.

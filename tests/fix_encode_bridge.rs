@@ -188,7 +188,7 @@ fn the_bridge_leaves_values_computed_from_an_encode() {
 #[test]
 fn lsc_fix_asks_no_edit_of_lscs_own_libraries() {
     for package in ["flags", "jobs", "push", "store"] {
-        let main = format!("import lsc/{package}\n\nfn main[log]():\n  n = 3 * \"ab\"\n  _ <= log.out(n)\n");
+        let main = format!("import lsc/{package}\n\nfn main[log]():\n  n = 3 * \"ab\"\n  log(n)\n");
         let dir = workspace(&format!("lib-{package}"), &main);
         let fix = lsc(&dir, &["fix", "main.lsc"]);
         let said = text(&fix.stderr);
@@ -205,7 +205,7 @@ fn lsc_fix_asks_no_edit_of_lscs_own_libraries() {
 /// function aside (from lib/jobs/store.lsc's `encodeAll`).
 #[test]
 fn lsc_fix_takes_out_a_one_line_dead_test_whose_body_reads_the_error() {
-    let main = "import lsc/json\n\nstruct Change:\n  x: int\n\nfn encodeAll(changes: List<Change>) -> List<str> | IoError:\n  mut texts: List<str> = []\n  for c in changes:\n    text = json.encode<Change>(c)\n    if text is json.JsonError: return OtherIoError(message: \"encode: \" + text.message)\n    now texts.push(text)\n  texts\n\nfn main[log]():\n  r = encodeAll([Change(x: 1)])\n  if r is IoError: return\n  _ <= log.out(r.join(\",\"))\n";
+    let main = "import lsc/json\n\nstruct Change:\n  x: int\n\nfn encodeAll(changes: List<Change>) -> List<str> | IoError:\n  mut texts: List<str> = []\n  for c in changes:\n    text = json.encode<Change>(c)\n    if text is json.JsonError: return OtherIoError(message: \"encode: \" + text.message)\n    now texts.push(text)\n  texts\n\nfn main[log]():\n  r = encodeAll([Change(x: 1)])\n  if r is IoError: return\n  log(r.join(\",\"))\n";
     let dir = workspace("one-line-dead", main);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stderr);
@@ -247,7 +247,7 @@ fn lsc_fix_takes_a_dead_test_out_of_a_generic_function_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The stdlib lead's ask in phase 4 of the encode-bridge design: the
+/// The maintainers' ask in phase 4 of the encode-bridge design: the
 /// positive test of a sure encode's `str`, `is String` and `is str`, `is
 /// not String` and `is not str`, in an `if` head, an `if` expression and a
 /// bound local's test, warns once each, as the dead `is json.JsonError`

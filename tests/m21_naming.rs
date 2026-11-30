@@ -258,7 +258,7 @@ fn lsc_check_of_a_struct_test_on_another_modules_interface_passes_quietly() {
     std::fs::create_dir_all(dir.join("shapes")).unwrap();
     std::fs::write(
         dir.join("main.lsc"),
-        "import shapes\n\nfn main[log]():\n  x = shapes.make()\n  if x is shapes.Sq: _ <= log.out(x.n)\n",
+        "import shapes\n\nfn main[log]():\n  x = shapes.make()\n  if x is shapes.Sq: log(x.n)\n",
     )
     .unwrap();
     std::fs::write(
@@ -321,12 +321,12 @@ fn feed[task](s: Shape) -> int:
 fn main[log, task]():
   ch = Channel<int in 0..5>(capacity: 4)
   sent <= feed(IntPipe(ch: ch) as Shape)
-  _ <= log.out(sent)
+  log(sent)
   b: Box<int in 0..200> = Box(value: 100)
   held <= feed(b as Shape)
-  _ <= log.out(held)
+  log(held)
   if got <:= ch.receive():
-    _ <= log.out(got)
+    log(got)
 "#;
     std::fs::write(dir.join("fine.lsc"), fine).unwrap();
     let run = lsc(&["run", "--dev", "fine.lsc"]);

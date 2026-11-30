@@ -376,7 +376,7 @@ fn a_function_holds_256_block_builder_calls() {
             let program = format!(
                 "import ui\n\nstruct Open:\n  id: str\n\n\
                  fn many() -> ui.Node<Open>:\n  ui.div():\n{items}\n\
-                 fn main[log]():\n  _ <= log.out(f'${{many().children.length()}}')\n"
+                 fn main[log]():\n  log(f'${{many().children.length()}}')\n"
             );
             std::fs::write(directory.join("main.lsc"), program).unwrap();
             // Locking checks the program too, so it fails as `check` does.
@@ -436,7 +436,7 @@ fn a_void_tag_s_block_holds_no_items() {
         std::fs::write(directory.join("package.lsc"), manifest).unwrap();
         let program = format!(
             "import ui\n\nstruct Open:\n  id: str\n\nfn field() -> ui.Node<Open>:\n{view}\n\
-             fn main[log]():\n  _ <= log.out(f'${{field().children.length()}}')\n"
+             fn main[log]():\n  log(f'${{field().children.length()}}')\n"
         );
         std::fs::write(directory.join("main.lsc"), program).unwrap();
         // Locking checks the program too, so it fails as `check` does.

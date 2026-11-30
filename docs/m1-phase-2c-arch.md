@@ -31,7 +31,7 @@ in the files it touches.
 ## Takeaways
 
 1. 2c delivers the five interfaces that the OS's `specs/m2-boot.md`
-   section 4 asks of task 2130, in the shapes that the project lead accepted.
+   section 4 asks of task 2130, in the shapes that the maintainers accepted.
    Five PRs, about 2,000 lines with tests.
 2. Two new capabilities:
    1. `arch`: the machine. Registers, MMIO, the table switch, the image
@@ -922,7 +922,7 @@ word1)` (section 2.9 item 3.4); a program supplies it by defining `osCore`.
    replaces the stub's weak `lscbare_os_core`, a lone `ret`.
 4. A program without `osCore` links against that `ret`: its started cores
    come online and park, as in A5. The OS's multi-core spec ask 4 has the checker require
-   `osCore` once a program calls `startCore`; lsc does not (the project lead,
+   `osCore` once a program calls `startCore`; lsc does not (the maintainers,
    the A6 brief), and A5's tests start cores without one.
 5. When it runs, on the started core, after its entry's MMU, stack and
    vector steps (section 2.9 item 3):
@@ -1593,7 +1593,7 @@ write, and the device's ring writes before their reads.
 ## Ask 6: device memory (M4 ask 2)
 
 M4 ask 2 (the OS's `specs/m4-virtio.md` section 3.8 and
-section 4 item 2; the final shape is item 3 of the project lead's
+section 4 item 2; the final shape is item 3 of the maintainers'
 review). The virtio drivers need RAM that the device reaches by
 physical address. That RAM must never move, and must lie outside the heap,
 the stack arena and the device tree. The OS's stand-in,
@@ -2252,7 +2252,7 @@ Each step is one PR. Sizes are rough, in changed lines with tests.
 7. The console hand-over. The OS's `specs/image-format.md` section 4,
    item 3.2, says: "From M2: right after the parse, the OS hands the
    console of item 1 (base address and kind, PL011 or 8250) to the stub
-   through a task 2130 call; its name is the project lead's".
+   through a task 2130 call; its name is the maintainers'".
    `specs/m2-boot.md` section 2.1 item 3 repeats it. It is not one of the
    five asks of m2-boot section 4.
    1. On QEMU `virt` the call changes nothing: item 3.3 there keeps the M1

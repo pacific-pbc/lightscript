@@ -57,8 +57,8 @@ fn describe(service: str, task: Job) -> str:
 fn main[log]():
   error = Job(task: \"build\", error: \"none\")
   for type in [\"a\", \"b\"]:
-    _ <= log.out(type)
-  _ <= log.out(describe(\"ci\", error))
+    log(type)
+  log(describe(\"ci\", error))
 ";
 
 const AFTER: &str = "struct Job:
@@ -71,8 +71,8 @@ fn describe(server: str, job: Job) -> str:
 fn main[log]():
   failure = Job(task: \"build\", error: \"none\")
   for kind in [\"a\", \"b\"]:
-    _ <= log.out(kind)
-  _ <= log.out(describe(\"ci\", failure))
+    log(kind)
+  log(describe(\"ci\", failure))
 ";
 
 /// Keywords as a parameter, a binding and a loop variable: the parse
@@ -101,7 +101,7 @@ fn lsc_fix_renames_keywords_used_as_names() {
 /// `my` and its own name, so no binding is taken twice.
 #[test]
 fn lsc_fix_picks_a_name_the_file_does_not_write() {
-    let source = "fn count(job: int, task: int) -> int:\n  job.add(task, saturate)\n\nfn main[log]():\n  _ <= log.out(count(1, 2).text())\n";
+    let source = "fn count(job: int, task: int) -> int:\n  job.add(task, saturate)\n\nfn main[log]():\n  log(count(1, 2).text())\n";
     let dir = workspace("taken", &[("main.lsc", source)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
@@ -133,7 +133,7 @@ fn a_modules_own_function_named_like_a_built_in_method_takes_its_labels() {
             ),
             (
                 "main.lsc",
-                "import kg\nimport ledger\n\nfn main[log]():\n  _ <= log.out(kg.open(\"x\", floor: 1).text())\n  _ <= log.out(ledger.lock(\"ab\", 1, wait_ms: 2).text())\n",
+                "import kg\nimport ledger\n\nfn main[log]():\n  log(kg.open(\"x\", floor: 1).text())\n  log(ledger.lock(\"ab\", 1, wait_ms: 2).text())\n",
             ),
         ],
     );
@@ -152,7 +152,7 @@ fn a_modules_own_function_named_like_a_built_in_method_takes_its_labels() {
             ),
             (
                 "main.lsc",
-                "import ledger\n\nfn main[log]():\n  _ <= log.out(ledger.lock(\"ab\", shared: true).text())\n  _ <= log.out(ledger.wait(1, timeout_ms: 5).text())\n",
+                "import ledger\n\nfn main[log]():\n  log(ledger.lock(\"ab\", shared: true).text())\n  log(ledger.wait(1, timeout_ms: 5).text())\n",
             ),
         ],
     );
@@ -169,7 +169,7 @@ fn a_modules_own_function_named_like_a_built_in_method_takes_its_labels() {
             ),
             (
                 "main.lsc",
-                "import ledger\n\nfn main[log]():\n  n = ledger.lock(\n    \"abc\"\n    shared: true\n  )\n  _ <= log.out(n.text())\n",
+                "import ledger\n\nfn main[log]():\n  n = ledger.lock(\n    \"abc\"\n    shared: true\n  )\n  log(n.text())\n",
             ),
         ],
     );
@@ -179,7 +179,7 @@ fn a_modules_own_function_named_like_a_built_in_method_takes_its_labels() {
     // The formatter's layout of a module's own `wait`, whose label the
     // built-in table has first: written one a line, and as `lsc fmt
     // --write` lays out a call over 100 columns.
-    let long = "fn main[log]():\n  n = ledger.wait(1, timeout_ms: 5)\n  m = ledger.wait(ledger.wait(ledger.wait(ledger.wait(1, timeout_ms: 2), timeout_ms: 3), timeout_ms: 4), timeout_ms: 5)\n  _ <= log.out(n.add(m, saturate).text())\n";
+    let long = "fn main[log]():\n  n = ledger.wait(1, timeout_ms: 5)\n  m = ledger.wait(ledger.wait(ledger.wait(ledger.wait(1, timeout_ms: 2), timeout_ms: 3), timeout_ms: 4), timeout_ms: 5)\n  log(n.add(m, saturate).text())\n";
     let dir = workspace(
         "own-wait-lines",
         &[
@@ -217,7 +217,7 @@ fn a_modules_own_function_named_like_a_built_in_method_takes_its_labels() {
             ),
             (
                 "main.lsc",
-                "import ledger\n\nfn main[log]():\n  _ <= log.out(ledger.lock(\"ab\", 1, wiat_ms: 2).text())\n",
+                "import ledger\n\nfn main[log]():\n  log(ledger.lock(\"ab\", 1, wiat_ms: 2).text())\n",
             ),
         ],
     );
@@ -236,46 +236,46 @@ fn lsc_fix_renames_each_shape_the_whole_way() {
     let cases: [(&str, &str, &str, &str); 7] = [
         (
             "statement",
-            "fn main[log]():\n  service = \"a\"\n  _ <= log.out(service + \"!\")\n",
-            "fn main[log]():\n  server = \"a\"\n  _ <= log.out(server + \"!\")\n",
+            "fn main[log]():\n  service = \"a\"\n  log(service + \"!\")\n",
+            "fn main[log]():\n  server = \"a\"\n  log(server + \"!\")\n",
             "a!\n",
         ),
         (
             "header",
-            "fn describe(\n  task: str,\n  n: int,\n) -> str:\n  task + n.text()\n\nfn main[log]():\n  _ <= log.out(describe(\"t\", 1))\n",
-            "fn describe(\n  job: str,\n  n: int,\n) -> str:\n  job + n.text()\n\nfn main[log]():\n  _ <= log.out(describe(\"t\", 1))\n",
+            "fn describe(\n  task: str,\n  n: int,\n) -> str:\n  task + n.text()\n\nfn main[log]():\n  log(describe(\"t\", 1))\n",
+            "fn describe(\n  job: str,\n  n: int,\n) -> str:\n  job + n.text()\n\nfn main[log]():\n  log(describe(\"t\", 1))\n",
             "t1\n",
         ),
         (
             "wait-bind",
-            "fn pick[clock]() -> int:\n  await clock.sleepMs(0)\n  1\n\nfn main[clock, log]():\n  task <= pick()\n  _ <= log.out(task.text())\n",
-            "fn pick[clock]() -> int:\n  await clock.sleepMs(0)\n  1\n\nfn main[clock, log]():\n  job <= pick()\n  _ <= log.out(job.text())\n",
+            "fn pick[clock]() -> int:\n  await clock.sleepMs(0)\n  1\n\nfn main[clock, log]():\n  task <= pick()\n  log(task.text())\n",
+            "fn pick[clock]() -> int:\n  await clock.sleepMs(0)\n  1\n\nfn main[clock, log]():\n  job <= pick()\n  log(job.text())\n",
             "1\n",
         ),
         (
             "one-line",
-            "struct Job:\n  task: int\n\nfn mk(task: int) -> Job: Job(task: task)\n\nfn main[log]():\n  _ <= log.out(mk(3).task.text())\n",
-            "struct Job:\n  task: int\n\nfn mk(job: int) -> Job: Job(task: job)\n\nfn main[log]():\n  _ <= log.out(mk(3).task.text())\n",
+            "struct Job:\n  task: int\n\nfn mk(task: int) -> Job: Job(task: task)\n\nfn main[log]():\n  log(mk(3).task.text())\n",
+            "struct Job:\n  task: int\n\nfn mk(job: int) -> Job: Job(task: job)\n\nfn main[log]():\n  log(mk(3).task.text())\n",
             "3\n",
         ),
         // A header with a capability list, with type parameters, and with
         // both: each `(` follows `fn name` across them.
         (
             "header-capabilities",
-            "fn show[log](task: int):\n  _ <= log.out(task.text())\n\nfn main[log]():\n  await show(2)\n",
-            "fn show[log](job: int):\n  _ <= log.out(job.text())\n\nfn main[log]():\n  await show(2)\n",
+            "fn show[log](task: int):\n  log(task.text())\n\nfn main[log]():\n  await show(2)\n",
+            "fn show[log](job: int):\n  log(job.text())\n\nfn main[log]():\n  await show(2)\n",
             "2\n",
         ),
         (
             "header-type-parameters",
-            "fn same<T>(task: T) -> T: task\n\nfn main[log]():\n  _ <= log.out(same(4).text())\n",
-            "fn same<T>(job: T) -> T: job\n\nfn main[log]():\n  _ <= log.out(same(4).text())\n",
+            "fn same<T>(task: T) -> T: task\n\nfn main[log]():\n  log(same(4).text())\n",
+            "fn same<T>(job: T) -> T: job\n\nfn main[log]():\n  log(same(4).text())\n",
             "4\n",
         ),
         (
             "header-both",
-            "fn tell<T: Equal>[log](task: T, n: int):\n  _ <= log.out(n.text())\n\nfn main[log]():\n  await tell(1, 5)\n",
-            "fn tell<T: Equal>[log](job: T, n: int):\n  _ <= log.out(n.text())\n\nfn main[log]():\n  await tell(1, 5)\n",
+            "fn tell<T: Equal>[log](task: T, n: int):\n  log(n.text())\n\nfn main[log]():\n  await tell(1, 5)\n",
+            "fn tell<T: Equal>[log](job: T, n: int):\n  log(n.text())\n\nfn main[log]():\n  await tell(1, 5)\n",
             "5\n",
         ),
     ];
@@ -296,7 +296,7 @@ fn a_mistyped_label_on_a_built_in_value_names_its_labels() {
         "typo",
         &[(
             "main.lsc",
-            "fn main[log]():\n  xs = [1, 2]\n  ys = xs.parallelMap(x => x, limits: 2)\n  _ <= log.out(ys.length().text())\n",
+            "fn main[log]():\n  xs = [1, 2]\n  ys = xs.parallelMap(x => x, limits: 2)\n  log(ys.length().text())\n",
         )],
     );
     let said = text(&lsc(&dir, &["check", "main.lsc"]).stderr);
@@ -307,10 +307,7 @@ fn a_mistyped_label_on_a_built_in_value_names_its_labels() {
     );
     let dir = workspace(
         "namespace",
-        &[(
-            "main.lsc",
-            "fn main[net, log]():\n  c <= net.connect(\"h\", 1, timeout: 1)\n  _ <= log.out(\"x\")\n",
-        )],
+        &[("main.lsc", "fn main[net, log]():\n  c <= net.connect(\"h\", 1, timeout: 1)\n  log(\"x\")\n")],
     );
     let said = text(&lsc(&dir, &["check", "main.lsc"]).stderr);
     assert!(said.contains("unexpected argument label `timeout`"), "{said}");
@@ -344,7 +341,7 @@ fn built_in_values_refuse_a_label_they_do_not_take() {
         ),
         (
             "receive",
-            "fn main[log]():\n  ch = Channel<int>(capacity: 1)\n  v <= ch.receive(timeot_ms: 5)\n  _ <= log.out(\"x\")\n",
+            "fn main[log]():\n  ch = Channel<int>(capacity: 1)\n  v <= ch.receive(timeot_ms: 5)\n  log(\"x\")\n",
             &["unexpected argument label `timeot_ms`", "which takes `timeout_ms:`, not `timeot_ms:`"],
         ),
         (
@@ -408,7 +405,7 @@ fn a_built_in_call_with_a_block_if_argument_keeps_its_labels() {
 /// is as before, the program runs, and `lsc fmt` leaves the file as it is.
 #[test]
 fn a_module_call_with_its_own_labels_leaves_the_rest_of_the_block_alone() {
-    let main = "import ledger\n\nfn main[log]():\n  _ <= log.out(ledger.lock(\"ab\", 1, wait_ms: 2).text())\n  total = ledger.lock(\"c\", 1, wait_ms: 0)\n  for x in [1, 2]:\n    _ <= log.out(x.add(total, saturate).text())\n";
+    let main = "import ledger\n\nfn main[log]():\n  log(ledger.lock(\"ab\", 1, wait_ms: 2).text())\n  total = ledger.lock(\"c\", 1, wait_ms: 0)\n  for x in [1, 2]:\n    log(x.add(total, saturate).text())\n";
     let dir = workspace(
         "nested",
         &[
@@ -432,8 +429,8 @@ fn a_module_call_with_its_own_labels_leaves_the_rest_of_the_block_alone() {
 /// uses in the methods are renamed, and the file then checks.
 #[test]
 fn lsc_fix_renames_a_service_state_named_service() {
-    let before = "service A:\n  let n = 1\n\n  fn get() -> int:\n    n\n\nservice B:\n  let service = false\n\n  fn stop():\n    now service = true\n\n  fn on() -> bool:\n    service\n\nfn main[log]():\n  _ <= log.out(\"x\")\n";
-    let after = "service A:\n  let n = 1\n\n  fn get() -> int:\n    n\n\nservice B:\n  let server = false\n\n  fn stop():\n    now server = true\n\n  fn on() -> bool:\n    server\n\nfn main[log]():\n  _ <= log.out(\"x\")\n";
+    let before = "service A:\n  let n = 1\n\n  fn get() -> int:\n    n\n\nservice B:\n  let service = false\n\n  fn stop():\n    now service = true\n\n  fn on() -> bool:\n    service\n\nfn main[log]():\n  log(\"x\")\n";
+    let after = "service A:\n  let n = 1\n\n  fn get() -> int:\n    n\n\nservice B:\n  let server = false\n\n  fn stop():\n    now server = true\n\n  fn on() -> bool:\n    server\n\nfn main[log]():\n  log(\"x\")\n";
     let dir = workspace("service-state", &[("main.lsc", before)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
@@ -447,8 +444,8 @@ fn lsc_fix_renames_a_service_state_named_service() {
 /// renamed, and the file then checks.
 #[test]
 fn lsc_fix_takes_a_declaration_as_the_holder() {
-    let before = "struct Cfg:\n  service: str\n\npub fn run(xs: List<str>) -> str:\n  cfg = Cfg(\n    service: \"note\"\n  )\n  let last = cfg.service\n  for x in xs:\n    service = x + \"!\"\n    now last = service\n  last\n\nfn main[log]():\n  _ <= log.out(run([\"a\"]))\n";
-    let after = "struct Cfg:\n  service: str\n\npub fn run(xs: List<str>) -> str:\n  cfg = Cfg(\n    service: \"note\"\n  )\n  let last = cfg.service\n  for x in xs:\n    server = x + \"!\"\n    now last = server\n  last\n\nfn main[log]():\n  _ <= log.out(run([\"a\"]))\n";
+    let before = "struct Cfg:\n  service: str\n\npub fn run(xs: List<str>) -> str:\n  cfg = Cfg(\n    service: \"note\"\n  )\n  let last = cfg.service\n  for x in xs:\n    service = x + \"!\"\n    now last = service\n  last\n\nfn main[log]():\n  log(run([\"a\"]))\n";
+    let after = "struct Cfg:\n  service: str\n\npub fn run(xs: List<str>) -> str:\n  cfg = Cfg(\n    service: \"note\"\n  )\n  let last = cfg.service\n  for x in xs:\n    server = x + \"!\"\n    now last = server\n  last\n\nfn main[log]():\n  log(run([\"a\"]))\n";
     let dir = workspace("label", &[("main.lsc", before)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
@@ -463,8 +460,8 @@ fn lsc_fix_takes_a_declaration_as_the_holder() {
 /// `startsFunction`; outside runtime/ no annotation goes on that line.)
 #[test]
 fn lsc_fix_takes_a_gpu_function_as_the_holder() {
-    let before = "struct Job:\n  task: int\n\ngpu fn run(task: int) -> int:\n  task.add(1, saturate)\n\nfn main[log]():\n  j = Job(task: 1)\n  _ <= log.out(j.task.text())\n";
-    let after = "struct Job:\n  task: int\n\ngpu fn run(job: int) -> int:\n  job.add(1, saturate)\n\nfn main[log]():\n  j = Job(task: 1)\n  _ <= log.out(j.task.text())\n";
+    let before = "struct Job:\n  task: int\n\ngpu fn run(task: int) -> int:\n  task.add(1, saturate)\n\nfn main[log]():\n  j = Job(task: 1)\n  log(j.task.text())\n";
+    let after = "struct Job:\n  task: int\n\ngpu fn run(job: int) -> int:\n  job.add(1, saturate)\n\nfn main[log]():\n  j = Job(task: 1)\n  log(j.task.text())\n";
     let dir = workspace("gpu", &[("main.lsc", before)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
@@ -481,7 +478,7 @@ fn lsc_fix_takes_a_gpu_function_as_the_holder() {
 /// struct field and the field label `service:` as they are.
 #[test]
 fn lsc_fix_renames_a_keyword_bound_at_a_statements_start_and_read_later() {
-    let source = "struct Customer:\n  name: str\n  service: int\n\nfn main[log]():\n  service = int.parse(\"3\")\n  if service is ParseError:\n    return\n  if service < 1:\n    return\n  c = Customer(name: \"a\", service: service)\n  _ <= log.out(f'${c.service}')\n";
+    let source = "struct Customer:\n  name: str\n  service: int\n\nfn main[log]():\n  service = int.parse(\"3\")\n  if service is ParseError:\n    return\n  if service < 1:\n    return\n  c = Customer(name: \"a\", service: service)\n  log(f'${c.service}')\n";
     let dir = workspace("service-read", &[("main.lsc", source)]);
     let check = lsc(&dir, &["check", "main.lsc"]);
     let said = text(&check.stderr);
@@ -503,7 +500,7 @@ fn lsc_fix_renames_a_keyword_bound_at_a_statements_start_and_read_later() {
 /// renames both reads, in one function, in the same pass as the binding.
 #[test]
 fn lsc_fix_renames_a_keyword_read_before_catch_and_bang() {
-    let source = "fn pick() -> int | ParseError:\n  int.parse(\"7\")\n\nfn total() -> int | ParseError:\n  service = pick()\n  a = service catch 0\n  b = service!\n  a.add(b, saturate)\n\nfn main[log]():\n  _ <= log.out(f'${total() catch 0}')\n";
+    let source = "fn pick() -> int | ParseError:\n  int.parse(\"7\")\n\nfn total() -> int | ParseError:\n  service = pick()\n  a = service catch 0\n  b = service!\n  a.add(b, saturate)\n\nfn main[log]():\n  log(f'${total() catch 0}')\n";
     let dir = workspace("catch-bang", &[("main.lsc", source)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -549,7 +546,8 @@ fn lsc_fix_leaves_a_keyword_used_as_a_calls_label() {
     // A one-line function's body calls with a keyword label: a `fn` earlier on
     // the line does not make the call's list a header. The call keeps its text
     // and its error.
-    let one_line = "fn g(t: int) -> int: t\n\nfn f() -> int: g(type: 1)\n\nfn main[log]():\n  _ <= log.out(f().text())\n";
+    let one_line =
+        "fn g(t: int) -> int: t\n\nfn f() -> int: g(type: 1)\n\nfn main[log]():\n  log(f().text())\n";
     let dir = workspace("label-one-line", &[("main.lsc", one_line)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     let said = text(&fix.stdout) + &text(&fix.stderr);
@@ -560,7 +558,7 @@ fn lsc_fix_leaves_a_keyword_used_as_a_calls_label() {
         "label-and-local",
         &[(
             "main.lsc",
-            "fn f(kind: str) -> str: kind\n\nfn main[log]():\n  type = \"a\"\n  _ <= log.out(f(kind: type))\n",
+            "fn f(kind: str) -> str: kind\n\nfn main[log]():\n  type = \"a\"\n  log(f(kind: type))\n",
         )],
     );
     let fix = lsc(&dir, &["fix", "main.lsc"]);
@@ -568,7 +566,7 @@ fn lsc_fix_leaves_a_keyword_used_as_a_calls_label() {
     assert!(fix.status.success(), "{said}");
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn f(kind: str) -> str: kind\n\nfn main[log]():\n  myType = \"a\"\n  _ <= log.out(f(kind: myType))\n",
+        "fn f(kind: str) -> str: kind\n\nfn main[log]():\n  myType = \"a\"\n  log(f(kind: myType))\n",
         "{said}"
     );
     assert_eq!(ran(&dir), "a\n");

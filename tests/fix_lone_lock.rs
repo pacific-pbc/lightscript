@@ -156,7 +156,7 @@ fn clean_folder_keeps_target_skip_notices_and_explicit_timings() {
 fn lone_folder_retry_keeps_target_skip_notice() {
     for timing in [false, true] {
         let dir = workspace();
-        let main = "interface Inbox:\n  fn send[log](self, s: str)\n\nstruct Po impl Inbox:\n  n: int\n\n  fn send[log](self, s: str):\n    _ <= log.out(s)\n\nfn main[log]():\n  ready(Po(n: 1) as Inbox)\n";
+        let main = "interface Inbox:\n  fn send[log](self, s: str)\n\nstruct Po impl Inbox:\n  n: int\n\n  fn send[log](self, s: str):\n    log(s)\n\nfn main[log]():\n  ready(Po(n: 1) as Inbox)\n";
         let ready = "import words\n\nfn ready(i: Inbox):\n  i.send(words.value())\n";
         let target = "pub fn value() -> str: \"hi\"\n";
         std::fs::write(dir.join("app/main.lsc"), main).unwrap();

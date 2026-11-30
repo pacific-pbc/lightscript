@@ -43,4 +43,4 @@ no compile error can reach; the change turns one refusal into the lock the
 call asked for, and moves one other refusal, under a narrowing, from
 `PermissionError` to `SandboxError` with the same message
 (the Mac build lead, Nov 15; the member change from a reviewer's
-finding, accepted by the CI speed lead, Nov 19).
+finding, accepted by the maintainers, Nov 19).

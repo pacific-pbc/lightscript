@@ -154,7 +154,7 @@ fn the_errors_name_the_capabilities_topic() {
 fn the_documented_forms_check() {
     let dir = fresh("documented");
     for (i, source) in [
-        "fn main[env, log]():\n  dir = env.configDir()\n  if dir is IoError:\n    _ <= log.err(dir.message)\n    return\n  print(dir + \"/myapp\")\n",
+        "fn main[env, log]():\n  dir = env.configDir()\n  if dir is IoError:\n    log.error(dir.message)\n    return\n  print(dir + \"/myapp\")\n",
         "fn main[env, log]():\n  print(env.tempDir())\n",
         "fn f() -> bool:\n  env.platform == \"darwin\" and env.machine == \"arm64\"\nfn main(): pass\n",
         "fn f[env]() -> str | IoError:\n  env.cwd()\nfn main(): pass\n",

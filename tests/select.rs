@@ -417,33 +417,33 @@ fn main[args, fs, clock, task, signals, log]():
   dir = args.list().get(0) ?: \"\"
   w <= fs.watch(dir)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
   ch = Channel<int>(capacity: 1)
   t = task ping(ch)
   start = clock.monoMs()
   select:
     v <= ch.receive():
-      _ <= log.out(f'channel: ${v ?: -1}, prompt: ${clock.monoMs() - start < 2000}')
+      log(f'channel: ${v ?: -1}, prompt: ${clock.monoMs() - start < 2000}')
     sig <= signals.next():
-      _ <= log.out(\"a signal (not here)\")
+      log(\"a signal (not here)\")
     e <= w.next():
-      _ <= log.out(\"a change (not here)\")
+      log(\"a change (not here)\")
   await t
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   select:
     e <= w.next():
-      _ <= log.out(f'watch: ${if e is WatchEvent: e.path.endsWith(\"/made\") else: false}')
+      log(f'watch: ${if e is WatchEvent: e.path.endsWith(\"/made\") else: false}')
     sig <= signals.next():
-      _ <= log.out(\"a signal (not here)\")
+      log(\"a signal (not here)\")
     await clock.sleepMs(30000):
-      _ <= log.out(\"watch timed out\")
-  _ <= log.out(\"waiting for a signal\")
+      log(\"watch timed out\")
+  log(\"waiting for a signal\")
   select:
     sig <= signals.next():
-      _ <= log.out(f'signal: ${sig ?: \"null\"}')
+      log(f'signal: ${sig ?: \"null\"}')
     await clock.sleepMs(30000):
-      _ <= log.out(\"signal timed out\")
+      log(\"signal timed out\")
 ";
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]

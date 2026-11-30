@@ -38,5 +38,4 @@ loaded host.
 Not loud: ☑️ when a signal reaches the program is a matter of timing at
 run time, which no program's source names. The change fixes a race that
 let a CI host picker's carry check miss a SIGINT (Nov 21 2026),
-asked for in the runtime by the CI speed lead with the project lead's
-yes.
+asked for in the runtime by the maintainers.

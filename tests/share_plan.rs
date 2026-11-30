@@ -48,7 +48,7 @@ fn plan[log](room: int, shared: int, turn: int, waiting: List<int>):
       now unvisited = shareNextUnvisited(unvisited)
     now out = out + f'${idx.to(int, wrap)}:${moved.to(int, wrap)},'
     now k = k.add(1, wrap)
-  _ <= log.out(f'next=${shareNextTurn(turn.to(uint64, wrap)).to(int, wrap)} moves=${out}')
+  log(f'next=${shareNextTurn(turn.to(uint64, wrap)).to(int, wrap)} moves=${out}')
 
 // Each argument is one tick: `room shared turn w0,w1,...`.
 fn main[log, args]():

@@ -47,19 +47,19 @@ fn main[args, fs, log]():
   recursive = (args.list().get(1) ?: \"\") == \"-r\"
   w <= fs.watch(path, recursive: recursive)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   while true:
     e <= w.next()
     if e is null:
-      _ <= log.out(\"null\")
+      log(\"null\")
       return
     from = e.from
     if from is str:
-      _ <= log.out(e.kind + \" \" + from + \" \" + e.path)
+      log(e.kind + \" \" + from + \" \" + e.path)
     else:
-      _ <= log.out(e.kind + \" \" + e.path)
+      log(e.kind + \" \" + e.path)
 ";
 
 /// Watches its first argument and prints `ready`, waits while the test
@@ -116,9 +116,9 @@ fn main[args, fs, log, clock, task]():
   want = if parsed is int: parsed else: 0
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   waiting = clock.monoMs()
   while clock.monoMs() - waiting < 60000:
     found <= fs.exists(path + \".go\")
@@ -145,16 +145,16 @@ fn main[args, fs, log, clock, task]():
         now renamed = renamed.add(1, wrap)
       else:
         now other = true
-        _ <= log.out(counts(created, removed, renamed) + \", then \" + e.kind + \" \" + e.path)
+        log(counts(created, removed, renamed) + \", then \" + e.kind + \" \" + e.path)
     else:
       break
-  _ <= log.out(counts(created, removed, renamed))
+  log(counts(created, removed, renamed))
   sent <= stop.send(1)
   lines <= tk
   if lag:
     for line in lines:
-      _ <= log.out(line)
-    _ <= log.out(\"lags done\")
+      log(line)
+    log(\"lags done\")
     ending = clock.monoMs()
     while clock.monoMs() - ending < 60000:
       ended <= fs.exists(path + \".end\")
@@ -169,16 +169,16 @@ const CLOSER: &str = "\
 fn waiter[log](w: Watch) -> null:
   e <= w.next()
   if e is WatchEvent:
-    _ <= log.out(\"waiter \" + e.kind)
+    log(\"waiter \" + e.kind)
   else:
-    _ <= log.out(\"waiter null\")
+    log(\"waiter null\")
   null
 
 fn main[args, fs, log, clock, task]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
   t = task waiter(w)
   await clock.sleepMs(200)
@@ -186,9 +186,9 @@ fn main[args, fs, log, clock, task]():
   <= t
   again <= w.next()
   if again is WatchEvent:
-    _ <= log.out(\"after \" + again.kind)
+    log(\"after \" + again.kind)
   else:
-    _ <= log.out(\"after null\")
+    log(\"after null\")
 ";
 
 /// Watches its first argument and prints how many descriptors the process
@@ -200,17 +200,17 @@ fn main[args, fs, log]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
   names <= fs.list(\"/dev/fd\")
-  if names is List<str>: _ <= log.out(names.length().text())
+  if names is List<str>: log(names.length().text())
   e <= w.next(timeout_ms: 5000)
-  if e is WatchEvent: _ <= log.out(e.kind + \" \" + e.path)
+  if e is WatchEvent: log(e.kind + \" \" + e.path)
   text <= fs.readTextStrict(path + \"/f0000\")
-  _ <= log.out(f'a read works: ${text is str}')
+  log(f'a read works: ${text is str}')
   wrote <= fs.writeText(path + \"/sub/new\", \"x\")
   made <= w.next(timeout_ms: 5000)
-  if made is WatchEvent: _ <= log.out(made.kind + \" \" + made.path)
+  if made is WatchEvent: log(made.kind + \" \" + made.path)
 ";
 
 /// A writer task makes 1,500 files in its first argument, a millisecond
@@ -244,9 +244,9 @@ fn main[args, fs, log, clock, task]():
   n = 1500
   w <= fs.watch(dir)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   wr = task writer(dir, n)
   out = Channel<str>(capacity: 100000)
   mut seen = Map<str, int>()
@@ -276,7 +276,7 @@ fn main[args, fs, log, clock, task]():
   let twice = 0
   for k in seen.keys():
     if (seen.get(k) ?: 0) > 1: now twice = twice.add(1, wrap)
-  _ <= log.out(f'${made} made, ${seen.length()} created, ${twice} twice')
+  log(f'${made} made, ${seen.length()} created, ${twice} twice')
 ";
 
 /// Many tasks share one recursive watch of its first argument, made with
@@ -343,9 +343,9 @@ fn main[args, fs, log, clock, task]():
     now d = d.add(1, wrap)
   w <= fs.watch(root, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   out = Channel<str>(capacity: 1000000)
   stop = Channel<int>(capacity: 6)
   r1 = task reader(w, out)
@@ -386,7 +386,7 @@ fn main[args, fs, log, clock, task]():
   let twice = 0
   for k in seen.keys():
     if (seen.get(k) ?: 0) > 1: now twice = twice.add(1, wrap)
-  _ <= log.out(f'${made} made, ${seen.length()} created, ${twice} twice, ${overflow} overflow')
+  log(f'${made} made, ${seen.length()} created, ${twice} twice, ${overflow} overflow')
 ";
 
 /// Watches its first argument and prints `ready`; then, 40 times, makes a
@@ -412,9 +412,9 @@ fn main[args, fs, log, clock, task]():
   n = 40
   w <= fs.watch(dir)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   out = Channel<str>(capacity: 1000)
   mut seen = Map<str, int>()
   let i = 0
@@ -442,7 +442,7 @@ fn main[args, fs, log, clock, task]():
   let twice = 0
   for k in seen.keys():
     if (seen.get(k) ?: 0) > 1: now twice = twice.add(1, wrap)
-  _ <= log.out(f'${n} made, ${seen.length()} created, ${twice} twice')
+  log(f'${n} made, ${seen.length()} created, ${twice} twice')
 ";
 
 /// Watches its first argument, recursively, and prints `ready`; then takes
@@ -465,9 +465,9 @@ fn main[args, fs, log, clock, task]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   stop = Channel<int>(capacity: 1)
   tk = task ticker(stop)
   start = clock.monoNs()
@@ -480,8 +480,8 @@ fn main[args, fs, log, clock, task]():
       if e.kind == \"modified\": now modified = modified.add(1, wrap)
   sent <= stop.send(1)
   worst <= tk
-  _ <= log.out(f'${created} created, modified: ${modified > 0}')
-  _ <= log.out(f'lag ${worst}')
+  log(f'${created} created, modified: ${modified > 0}')
+  log(f'lag ${worst}')
 ";
 
 /// `STORM` whose main spins for 800 ms, from 700 ms in, so for that time
@@ -503,9 +503,9 @@ fn main[args, fs, log, clock, task]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   stop = Channel<int>(capacity: 1)
   tk = task ticker(stop)
   start = clock.monoNs()
@@ -524,8 +524,8 @@ fn main[args, fs, log, clock, task]():
       if e.kind == \"modified\": now modified = modified.add(1, wrap)
   sent <= stop.send(1)
   worst <= tk
-  _ <= log.out(f'${created} created, modified: ${modified > 0}')
-  _ <= log.out(f'lag ${worst}')
+  log(f'${created} created, modified: ${modified > 0}')
+  log(f'lag ${worst}')
   await quietEnd(w)
   let made = false
   let wrote = false
@@ -535,7 +535,7 @@ fn main[args, fs, log, clock, task]():
     if e is WatchEvent:
       if e.kind == \"created\" and e.path.endsWith(\"/after\"): now made = true
       if e.kind == \"modified\" and e.path.endsWith(\"/late\"): now wrote = true
-  _ <= log.out(f'after: created ${made}, modified ${wrote}')
+  log(f'after: created ${made}, modified ${wrote}')
 ";
 
 /// `STALLED`, whose end, after `quiet` and `go`, waits for `x/during` to
@@ -557,9 +557,9 @@ fn main[args, fs, log, clock, task]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   stop = Channel<int>(capacity: 1)
   tk = task ticker(stop)
   start = clock.monoNs()
@@ -578,10 +578,10 @@ fn main[args, fs, log, clock, task]():
       if e.kind == \"modified\": now modified = modified.add(1, wrap)
   sent <= stop.send(1)
   worst <= tk
-  _ <= log.out(f'${created} created, modified: ${modified > 0}')
-  _ <= log.out(f'lag ${worst}')
+  log(f'${created} created, modified: ${modified > 0}')
+  log(f'lag ${worst}')
   await quietEnd(w)
-  _ <= log.out(\"go\")
+  log(\"go\")
   let made = false
   let overflows = 0
   after = clock.monoNs()
@@ -590,7 +590,7 @@ fn main[args, fs, log, clock, task]():
     if e is WatchEvent:
       if e.kind == \"created\" and e.path.endsWith(\"/x/during\"): now made = true
       if e.kind == \"overflow\": now overflows = overflows.add(1, wrap)
-  _ <= log.out(\"then\")
+  log(\"then\")
   let later = false
   then = clock.monoNs()
   while not later and (clock.monoNs() - then) / 1000000 < 5000:
@@ -598,7 +598,7 @@ fn main[args, fs, log, clock, task]():
     if e is WatchEvent:
       if e.kind == \"created\" and e.path.endsWith(\"/x/later\"): now later = true
       if e.kind == \"overflow\": now overflows = overflows.add(1, wrap)
-  _ <= log.out(f'after: created ${made}, later ${later}, overflows ${overflows}')
+  log(f'after: created ${made}, later ${later}, overflows ${overflows}')
 ";
 
 /// A storm the program reads while a task of its own (`hog`) holds node's
@@ -621,9 +621,9 @@ fn main[args, fs, log, clock, task]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   h = task hog()
   start = clock.monoNs()
   let overflowed = false
@@ -644,12 +644,12 @@ fn main[args, fs, log, clock, task]():
             now k = if took > 2000: 5000 else: k.add(1, wrap)
           else:
             now k = 5000
-        _ <= log.out(\"listed\")
+        log(\"listed\")
         held = clock.monoNs()
         while (clock.monoNs() - held) / 1000000 < 1500:
           pass
   done <= h
-  _ <= log.out(f'between ${between}, overflowed ${overflowed}')
+  log(f'between ${between}, overflowed ${overflowed}')
 ";
 
 /// Watches its first argument, recursively, and prints `ready`; then takes
@@ -660,9 +660,9 @@ fn main[args, fs, log, clock]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   start = clock.monoNs()
   let seen = false
   let overflows = 0
@@ -671,7 +671,7 @@ fn main[args, fs, log, clock]():
     if e is WatchEvent:
       if e.kind == \"created\" and e.path.endsWith(\"/b/late\"): now seen = true
       if e.kind == \"overflow\": now overflows = overflows.add(1, wrap)
-  _ <= log.out(f'late ${seen}, overflows ${overflows}')
+  log(f'late ${seen}, overflows ${overflows}')
 ";
 
 /// Watches its first argument, recursively, and prints `ready`; then holds
@@ -683,9 +683,9 @@ fn main[args, fs, log, clock]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   spun = clock.monoNs()
   while (clock.monoNs() - spun) / 1000000 < 800:
     pass
@@ -697,7 +697,7 @@ fn main[args, fs, log, clock]():
     if e is WatchEvent:
       if e.kind == \"overflow\": now overflows = overflows.add(1, wrap)
       if e.kind == \"created\": now created = created.add(1, wrap)
-  _ <= log.out(f'overflows ${overflows}, created ${created}')
+  log(f'overflows ${overflows}, created ${created}')
 ";
 /// Watches its first argument, recursively, and prints `ready`; then takes
 /// events for up to 8 seconds, until `x/during` comes as "created", and
@@ -707,15 +707,15 @@ fn main[args, fs, log, clock]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   start = clock.monoNs()
   let seen = false
   while not seen and (clock.monoNs() - start) / 1000000 < 8000:
     e <= w.next(timeout_ms: 200)
     if e is WatchEvent and e.kind == \"created\" and e.path.endsWith(\"/x/during\"): now seen = true
-  _ <= log.out(f'during ${seen}')
+  log(f'during ${seen}')
 ";
 
 /// Watches its first argument, recursively, and prints `ready`; spins for
@@ -727,9 +727,9 @@ fn main[args, fs, log, clock]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   spun = clock.monoNs()
   while (clock.monoNs() - spun) / 1000000 < 1000:
     pass
@@ -738,7 +738,7 @@ fn main[args, fs, log, clock]():
   while not seen and (clock.monoNs() - start) / 1000000 < 8000:
     e <= w.next(timeout_ms: 200)
     if e is WatchEvent and e.kind == \"created\" and e.path.endsWith(\"/x/y/during\"): now seen = true
-  _ <= log.out(f'during ${seen}')
+  log(f'during ${seen}')
 ";
 
 /// `UNLISTED_UNDER` with two directories under `x`: takes events until
@@ -749,9 +749,9 @@ fn main[args, fs, log, clock]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   spun = clock.monoNs()
   while (clock.monoNs() - spun) / 1000000 < 1000:
     pass
@@ -763,7 +763,7 @@ fn main[args, fs, log, clock]():
     if e is WatchEvent and e.kind == \"created\":
       if e.path.endsWith(\"/x/y1/during\"): now one = true
       if e.path.endsWith(\"/x/y2/during\"): now two = true
-  _ <= log.out(f'during ${one} ${two}')
+  log(f'during ${one} ${two}')
 ";
 
 /// Watches its first argument, recursively, and prints `ready`; spins for
@@ -778,9 +778,9 @@ fn main[args, fs, log, clock]():
   wanted = if (args.list().get(1) ?: \"\") == \"1\": 1 else: 12
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   spun = clock.monoNs()
   while (clock.monoNs() - spun) / 1000000 < 1000:
     pass
@@ -792,9 +792,9 @@ fn main[args, fs, log, clock]():
     if e is WatchEvent and e.kind == \"created\" and e.path.endsWith(\"/during\"):
       if e.path.contains(\"/x1/y\"):
         now ys = ys.add(1, wrap)
-        if ys == wanted: _ <= log.out(f'ys ${ys}')
+        if ys == wanted: log(f'ys ${ys}')
       if e.path.endsWith(\"/z/during\"): now z = true
-  _ <= log.out(f'during ${ys} ${z}')
+  log(f'during ${ys} ${z}')
 ";
 
 /// The cost bench's program (`unlisted_directory_cost_per_attrib`): prints
@@ -805,9 +805,9 @@ fn main[args, fs, log, clock]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   let seen = false
   let n = 0
   while not seen:
@@ -815,14 +815,14 @@ fn main[args, fs, log, clock]():
     if e is WatchEvent:
       now n = n.add(1, wrap)
       if e.kind == \"created\" and e.path.endsWith(\"/end\"): now seen = true
-  _ <= log.out(f'end ${n}')
+  log(f'end ${n}')
 ";
 
 /// A ticker alone, the storm's control: prints `ready`, then for 4 seconds
 /// sleeps 10 ms at a time and prints the worst wake, as `STORM`'s ticker.
 const TICKER: &str = "\
 fn main[clock, log]():
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   let worst = 0
   start = clock.monoNs()
   while (clock.monoNs() - start) / 1000000 < 4000:
@@ -830,7 +830,7 @@ fn main[clock, log]():
     await clock.sleepMs(10)
     lag = (clock.monoNs() - a) / 1000000
     if lag > worst: now worst = lag
-  _ <= log.out(f'lag ${worst}')
+  log(f'lag ${worst}')
 ";
 
 /// The end both stalled programs share: events for 300 ms more are taken
@@ -840,7 +840,7 @@ fn quietEnd[clock, log](w: Watch):
   q = clock.monoNs()
   while (clock.monoNs() - q) / 1000000 < 300:
     _ <= w.next(timeout_ms: 50)
-  _ <= log.out(\"quiet\")
+  log(\"quiet\")
 ";
 
 /// A watch of one file whose main spins for 800 ms, from 700 ms in, while
@@ -852,9 +852,9 @@ fn main[args, fs, log, clock]():
   path = args.list().get(0) ?: \"\"
   w <= fs.watch(path)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   start = clock.monoNs()
   let modified = 0
   let stalled = false
@@ -866,14 +866,14 @@ fn main[args, fs, log, clock]():
         pass
     e <= w.next(timeout_ms: 200)
     if e is WatchEvent and e.kind == \"modified\": now modified = modified.add(1, wrap)
-  _ <= log.out(f'modified: ${modified > 0}')
+  log(f'modified: ${modified > 0}')
   await quietEnd(w)
   let wrote = false
   after = clock.monoNs()
   while not wrote and (clock.monoNs() - after) / 1000000 < 5000:
     e <= w.next(timeout_ms: 200)
     if e is WatchEvent and e.kind == \"modified\": now wrote = true
-  _ <= log.out(f'after: modified ${wrote}')
+  log(f'after: modified ${wrote}')
 ";
 
 /// Opens and drops 20 watches of its first argument and prints `ready`;
@@ -912,12 +912,12 @@ fn ten[fs, task](dir: str) -> int:
 fn main[args, fs, log, clock, task]():
   dir = args.list().get(0) ?: \".\"
   first <= some(dir, 20)
-  _ <= log.out(\"ready\")
+  log(\"ready\")
   tasks.all:
     a = task ten(dir)
     b = task ten(dir)
     c = task ten(dir)
-  _ <= log.out(\"dropped 3000\")
+  log(\"dropped 3000\")
   await clock.sleepMs(60000)
 ";
 
@@ -926,9 +926,9 @@ const NARROWED: &str = "\
 fn look[fs.read, log](path: str) -> null:
   w <= fs.watch(path, recursive: true)
   if w is IoError:
-    _ <= log.out(\"failed: \" + w.message)
+    log(\"failed: \" + w.message)
     return null
-  _ <= log.out(\"watching\")
+  log(\"watching\")
   now w.close()
   null
 
@@ -1151,7 +1151,7 @@ fn a_write_to_a_watched_file_is_modified() {
 }
 
 /// An append to SQLite's -wal file can come as NOTE_EXTEND alone on macOS
-/// (note-api-lead, for the Messages pickup).
+/// (seen by an application that reads the Messages database).
 #[test]
 fn an_append_and_a_truncate_are_each_modified() {
     each(watcher(), "append", a_file(""), |running, dir| {

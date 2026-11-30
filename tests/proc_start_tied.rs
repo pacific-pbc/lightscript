@@ -381,9 +381,9 @@ fn parent_program(rest_ms: u64, token: &str) -> String {
         r#"
 fn show[log](label: str, started: Process | IoError):
   if started is IoError:
-    _ <= log.out(label + " failed: " + started.message)
+    log(label + " failed: " + started.message)
     return
-  _ <= log.out(f'${{label}} ${{started.pid}}')
+  log(f'${{label}} ${{started.pid}}')
 
 fn main[proc, clock, log, stdio]():
   tied <= proc.start("/bin/sleep", args: ["300"], env: ["{tied}"], tied: true)
@@ -392,7 +392,7 @@ fn main[proc, clock, log, stdio]():
   await show("niced", niced)
   free <= proc.start("/bin/sleep", args: ["300"], env: ["{free}"], tied: false)
   await show("free", free)
-  _ <= log.out("ready")
+  log("ready")
   _ <= stdio.input.read(max: 16)
   await clock.sleepMs({rest_ms})
 "#,
@@ -558,7 +558,7 @@ fn stop_on_exit_program(marker: &Path, armed: &Path, prelude: &str, options: &st
 fn main[proc, clock, fs.read, log]():
 {prelude}  started <= proc.start("/bin/sh", args: ["-c", "trap 'echo term > {marker}; exit 0' TERM; echo armed > {armed}; while :; do /bin/sleep 0.05; done"], stdout: "/dev/null", tied: true{options})
   if started is IoError:
-    _ <= log.out("child failed: " + started.message)
+    log("child failed: " + started.message)
     return
   _ = started.stopOnExit()
   let waited = 0
@@ -567,8 +567,8 @@ fn main[proc, clock, fs.read, log]():
     if there is bool and there: break
     await clock.sleepMs(20)
     now waited = waited + 20
-  _ <= log.out(f'child ${{started.pid}}')
-  _ <= log.out("ready")
+  log(f'child ${{started.pid}}')
+  log("ready")
 "#,
         marker = marker.display(),
         armed = armed.display()
@@ -601,7 +601,7 @@ fn stop_on_exit_reaches(name: &str, prelude: &str, options: &str) {
 fn stop_on_exit_reaches_a_confined_tied_child_before_the_tie() {
     let prelude = r#"  grants = proc.grantsOf(["fs", "proc"], best_effort: true)
   if grants is IoError:
-    _ <= log.out("grants failed: " + grants.message)
+    log("grants failed: " + grants.message)
     return
 "#;
     stop_on_exit_reaches("stop-on-exit-confined", prelude, ", confine: grants");
@@ -619,9 +619,9 @@ fn concurrent_tied_starts_each_get_their_own_child() {
 fn startOne[proc, log](label: str):
   started <= proc.start("/bin/sleep", args: ["300"], env: ["LSC_TIED_TEST=@RUN@-" + label], tied: true)
   if started is IoError:
-    _ <= log.out(label + " failed: " + started.message)
+    log(label + " failed: " + started.message)
     return
-  _ <= log.out(f'${label} ${started.pid}')
+  log(f'${label} ${started.pid}')
 
 fn main[proc, clock, log, task]():
   tasks.all:
@@ -633,7 +633,7 @@ fn main[proc, clock, log, task]():
     task startOne("f")
     task startOne("g")
     task startOne("h")
-  _ <= log.out("ready")
+  log("ready")
   await clock.sleepMs(300000)
 "#
     .replace("@RUN@", &run);
@@ -714,24 +714,24 @@ fn the_family_pins_only_the_reported_live_children_once() {
 fn main[proc, clock, log]():
   gone <= proc.start("/bin/true", args: [], env: ["{gone}"], tied: true)
   if gone is IoError:
-    _ <= log.out("gone failed: " + gone.message)
+    log("gone failed: " + gone.message)
     return
   _ <= gone.wait()
   await clock.sleepMs(200)
-  _ <= log.out(f'gone ${{gone.pid}}')
-  _ <= log.out("stray {stray}")
+  log(f'gone ${{gone.pid}}')
+  log("stray {stray}")
   sib <= proc.start("/bin/sleep", args: ["300"], env: ["{sib}"], tied: true)
   if sib is IoError:
-    _ <= log.out("sib failed: " + sib.message)
+    log("sib failed: " + sib.message)
     return
-  _ <= log.out(f'sib ${{sib.pid}}')
+  log(f'sib ${{sib.pid}}')
   live <= proc.start("/bin/sleep", args: ["300"], env: ["{live}"], tied: true)
   if live is IoError:
-    _ <= log.out("live failed: " + live.message)
+    log("live failed: " + live.message)
     return
-  _ <= log.out(f'live ${{live.pid}}')
-  _ <= log.out(f'live ${{live.pid}}')
-  _ <= log.out("ready")
+  log(f'live ${{live.pid}}')
+  log(f'live ${{live.pid}}')
+  log("ready")
   await clock.sleepMs(300000)
 "#,
         gone = mark(&run, "gone"),
@@ -819,10 +819,10 @@ fn main[args, proc, log]():
   tied = (args.list().get(0) ?: "") == "tied"
   started <= proc.start("/bin/true", args: [], tied: tied)
   if started is IoError:
-    _ <= log.out("failed: " + started.message)
+    log("failed: " + started.message)
     return
   _ <= started.wait()
-  _ <= log.out("started")
+  log("started")
 "#;
     let program = built(&dir, source, &[]).unwrap();
     let lowest = |mode: &str| -> (u64, Vec<String>) {
@@ -1154,20 +1154,20 @@ fn member(e: IoError) -> str:
 fn tiedOnce[proc, log]():
   started <= proc.start("/bin/true", args: [], tied: true)
   if started is IoError:
-    _ <= log.out("failed: " + started.message + " [" + member(started) + "]")
+    log("failed: " + started.message + " [" + member(started) + "]")
     return
   _ <= started.wait()
-  _ <= log.out("started")
+  log("started")
 
 fn main[proc, log, stdio]():
   warm <= proc.start("/bin/true", args: [])
   if warm is Process: _ <= warm.wait()
   r = stdio.input.reader()
   _ <= r.readLine()
-  _ <= log.out("ready")
+  log("ready")
   _ <= r.readLine()
   await tiedOnce()
-  _ <= log.out("again?")
+  log("again?")
   _ <= r.readLine()
   await tiedOnce()
 "#;
@@ -1265,12 +1265,12 @@ fn macos_refuses_tied_and_starts_nothing() {
 fn main[proc, log]():
   started <= proc.start("/bin/sh", args: ["-c", "touch {}"], tied: true)
   if started is UnsupportedError:
-    _ <= log.out("unsupported: " + started.message)
+    log("unsupported: " + started.message)
   elif started is IoError:
-    _ <= log.out("other: " + started.message)
+    log("other: " + started.message)
   else:
     _ <= started.wait()
-    _ <= log.out("started")
+    log("started")
 "#,
         marker.display()
     );
@@ -1308,20 +1308,20 @@ fn a_confined_child_is_tied_too() {
         r#"
 fn show[log](label: str, started: Process | IoError):
   if started is IoError:
-    _ <= log.out(label + " failed: " + started.message)
+    log(label + " failed: " + started.message)
     return
-  _ <= log.out(f'${{label}} ${{started.pid}}')
+  log(f'${{label}} ${{started.pid}}')
 
 fn main[proc, clock, log, stdio]():
   grants = proc.grantsOf(["fs", "proc", "env"], best_effort: true)
   if grants is IoError:
-    _ <= log.out("grants failed: " + grants.message)
+    log("grants failed: " + grants.message)
     return
   tied <= proc.start("/bin/sleep", args: ["300"], env: ["{tied}"], confine: grants, tied: true)
   await show("tied", tied)
   free <= proc.start("/bin/sleep", args: ["300"], env: ["{free}"], confine: grants, tied: false)
   await show("free", free)
-  _ <= log.out("ready")
+  log("ready")
   _ <= stdio.input.read(max: 16)
   await clock.sleepMs(300000)
 "#,
@@ -1393,10 +1393,10 @@ fn the_tie_thread_sleeps_between_starts() {
 fn main[proc, clock, log]():
   started <= proc.start("/bin/true", args: [], tied: true)
   if started is IoError:
-    _ <= log.out("failed: " + started.message)
+    log("failed: " + started.message)
     return
   _ <= started.wait()
-  _ <= log.out("idle")
+  log("idle")
   await clock.sleepMs(3000)
 "#;
     let program = built(&dir, source, &[]).unwrap();

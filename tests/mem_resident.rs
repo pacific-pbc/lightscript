@@ -70,13 +70,13 @@ fn main[mem, fs, log]():
   first <= mem.resident()
   status <= fs.readTextStrict("/proc/self/status")
   _ <= show[log]("first", first)
-  if status is str: _ <= log.out(status)
+  if status is str: log(status)
   big = "x".repeat(67108864)
   grown <= mem.resident()
   _ <= show[log]("grown", grown)
   split <= whole[mem.split(1048576)]()
   _ <= show[log]("split", split)
-  _ <= log.out(f'length ${big.length()}')
+  log(f'length ${big.length()}')
 "#;
 
 /// The two numbers of the line that starts `label `, which must not be an
@@ -170,7 +170,7 @@ fn it_reads_task_info_on_macos() {
 #[test]
 fn it_reads_under_the_os_sandbox() {
     let dir = fresh("sandbox");
-    let source = "fn main[mem, log]():\n  r <= mem.resident()\n  if r is IoError:\n    _ <= log.out(f'error ${r.message}')\n    return\n  _ <= log.out(f'read ${r.bytes} ${r.peakBytes}')\n";
+    let source = "fn main[mem, log]():\n  r <= mem.resident()\n  if r is IoError:\n    log(f'error ${r.message}')\n    return\n  log(f'read ${r.bytes} ${r.peakBytes}')\n";
     std::fs::write(dir.join("main.lsc"), source).unwrap();
     let out = lsc(&dir, &["run", "--os-sandbox", "main.lsc"]);
     let stdout = text(&out.stdout);
@@ -182,8 +182,7 @@ fn it_reads_under_the_os_sandbox() {
 #[test]
 fn it_waits() {
     let dir = fresh("waits");
-    let source =
-        "fn main[mem, log]():\n  r = mem.resident()\n  if r is ResidentMemory: _ <= log.out(f'${r.bytes}')\n";
+    let source = "fn main[mem, log]():\n  r = mem.resident()\n  if r is ResidentMemory: log(f'${r.bytes}')\n";
     std::fs::write(dir.join("main.lsc"), source).unwrap();
     let out = lsc(&dir, &["check", "main.lsc"]);
     assert!(!out.status.success(), "the check passed");
@@ -207,7 +206,7 @@ fn node_reads_rss_and_max_rss() {
         return;
     }
     let dir = fresh("node");
-    let source = "fn whole[mem]() -> ResidentMemory | IoError:\n  r <= mem.resident()\n  r\n\nfn main[mem, log]():\n  r <= mem.resident()\n  s <= whole[mem.split(1048576)]()\n  if r is ResidentMemory and s is ResidentMemory:\n    _ <= log.out(f'read ${r.bytes} ${r.peakBytes}')\n    _ <= log.out(f'split ${s.bytes} ${s.peakBytes}')\n  else:\n    _ <= log.out(\"error\")\n";
+    let source = "fn whole[mem]() -> ResidentMemory | IoError:\n  r <= mem.resident()\n  r\n\nfn main[mem, log]():\n  r <= mem.resident()\n  s <= whole[mem.split(1048576)]()\n  if r is ResidentMemory and s is ResidentMemory:\n    log(f'read ${r.bytes} ${r.peakBytes}')\n    log(f'split ${s.bytes} ${s.peakBytes}')\n  else:\n    log(\"error\")\n";
     std::fs::write(dir.join("main.lsc"), source).unwrap();
     let out = lsc(&dir, &["build", "--target", "node", "--main", "main.lsc", "-o", "main.mjs"]);
     assert!(out.status.success(), "node build: {}", text(&out.stderr));
@@ -235,10 +234,10 @@ const EXHAUSTED: &str = r#"fn main[mem, fs, args, log]():
     now opened = opened.add(1, saturate)
   r <= mem.resident()
   if r is IoError:
-    _ <= log.out(f'error ${r.message}')
+    log(f'error ${r.message}')
   else:
-    _ <= log.out(f'read ${r.bytes}')
-  _ <= log.out(f'held ${held.length()}')
+    log(f'read ${r.bytes}')
+  log(f'held ${held.length()}')
 "#;
 
 /// `sh -c 'ulimit -n 64; exec "$@"'` around `program`.

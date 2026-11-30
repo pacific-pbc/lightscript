@@ -228,18 +228,18 @@ fn main[log]() -> null | ParseError:
   mut o = csv.options()
   now o.delimiter = \";\"
   rows = csv.parseWith(text, o)!
-  _ <= log.out(rows.length())
+  log(rows.length())
   for m in csv.parseMapsWith(text, o)!:
-    _ <= log.out((m.get(\"name\") ?: \"\") + \": \" + (m.get(\"note\") ?: \"\"))
+    log((m.get(\"name\") ?: \"\") + \": \" + (m.get(\"note\") ?: \"\"))
   now o.line_end = \"\\n\"
   back = csv.writeWith(rows, o)!
-  _ <= log.out(back)
-  _ <= log.out(csv.parseWith(back, o)! == rows)
+  log(back)
+  log(csv.parseWith(back, o)! == rows)
   bad = csv.parse(\"a,b\\n\\\"c\\n\")
-  if bad is ParseError: _ <= log.out(bad.at.text() + \": \" + bad.message)
+  if bad is ParseError: log(bad.at.text() + \": \" + bad.message)
   now o.delimiter = \"::\"
   wrong = csv.writeWith(rows, o)
-  if wrong is ParseError: _ <= log.out(wrong.message)
+  if wrong is ParseError: log(wrong.message)
   null
 ";
 

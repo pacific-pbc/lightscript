@@ -37,10 +37,10 @@ fn scratch(name: &str, files: &[(&str, &str)]) -> PathBuf {
     dir
 }
 
-const PASSES: &str = "fn main[log]():\n  _ <= log.out(\"hi\")\n";
-const FAILS: &str = "fn main[log]():\n  _ <= log.out(\"hi\".lenght())\n";
+const PASSES: &str = "fn main[log]():\n  log(\"hi\")\n";
+const FAILS: &str = "fn main[log]():\n  log(\"hi\".lenght())\n";
 // A naming warning: the program passes with it.
-const WARNS: &str = "fn main[log]():\n  badName = 1\n  _ <= log.out(badName)\n";
+const WARNS: &str = "fn main[log]():\n  badName = 1\n  log(badName)\n";
 
 #[test]
 fn each_source_is_a_program_of_its_own() {
@@ -172,7 +172,7 @@ fn a_stand_aside_relays_its_standard_output_and_exits_2() {
     // output, with status 2 (tests/compiler_lsc2_front.rs, `write_asides`).
     let dir = scratch("aside", &[("a.lsc", PASSES)]);
     std::fs::create_dir_all(dir.join("bad")).unwrap();
-    std::fs::write(dir.join("bad/main.lsc"), b"fn main[log]():\n  _ <= log.out(\"\xff\")\n").unwrap();
+    std::fs::write(dir.join("bad/main.lsc"), b"fn main[log]():\n  log(\"\xff\")\n").unwrap();
     let out = Command::new(lsc_test_compiler::path())
         .args(["check", "--each", "a.lsc", "bad"])
         .current_dir(&dir)
@@ -192,16 +192,12 @@ fn a_stand_aside_relays_its_standard_output_and_exits_2() {
 fn each_flag_reaches_each_program() {
     let dir = scratch(
         "forward",
-        &[
-            ("lib.lsc", "pub fn one() -> int:\n  1\n"),
-            ("reader.lsc", "fn main[log]():\n  _ <= log.out(\"x\")\n"),
-        ],
+        &[("lib.lsc", "pub fn one() -> int:\n  1\n"), ("reader.lsc", "fn main[log]():\n  log(\"x\")\n")],
     );
     // `app` imports `util`, a folder beside it, which only `--dep` names
     // (tests/dev_prod.rs).
     std::fs::create_dir_all(dir.join("app")).unwrap();
-    std::fs::write(dir.join("app/main.lsc"), "import util\n\nfn main[log]():\n  _ <= log.out(util.two())\n")
-        .unwrap();
+    std::fs::write(dir.join("app/main.lsc"), "import util\n\nfn main[log]():\n  log(util.two())\n").unwrap();
     std::fs::create_dir_all(dir.join("util")).unwrap();
     std::fs::write(dir.join("util/util.lsc"), "pub fn two() -> int:\n  2\n").unwrap();
     std::fs::create_dir_all(dir.join("suite")).unwrap();
@@ -213,7 +209,7 @@ fn each_flag_reaches_each_program() {
     // (`eachWords`) holds it.
     std::fs::write(
         dir.join("gapped.lsc"),
-        "fn pick(a: bool, b: bool, c: int) -> bool:\n  s = a and b and [c, 0.5] == [4, 0.5]\n  return s\n\nfn main[log]():\n  _ <= log.out(pick(true, true, 4))\n",
+        "fn pick(a: bool, b: bool, c: int) -> bool:\n  s = a and b and [c, 0.5] == [4, 0.5]\n  return s\n\nfn main[log]():\n  log(pick(true, true, 4))\n",
     )
     .unwrap();
     // Each pair: the words that fail without the flag, and pass with it, or
@@ -359,7 +355,7 @@ fn started(program: &Path, dir: &Path, args: &[&str], front: bool) -> Command {
 fn behind_the_front_door_each_stand_aside_is_an_error_in_its_place() {
     let dir = scratch("front", &[("b.lsc", FAILS)]);
     std::fs::create_dir_all(dir.join("bad")).unwrap();
-    std::fs::write(dir.join("bad/main.lsc"), b"fn main[log]():\n  _ <= log.out(\"\xff\")\n").unwrap();
+    std::fs::write(dir.join("bad/main.lsc"), b"fn main[log]():\n  log(\"\xff\")\n").unwrap();
     let lsc = as_lsc(&dir);
     let out = started(&lsc, &dir, &["check", "--each", "bad", "b.lsc"], true).output().unwrap();
     let stderr = text(&out.stderr);

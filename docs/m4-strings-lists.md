@@ -11,11 +11,11 @@ and `T | null` where M4 first had `Option[T]`.
 
 ## Open choices, built on the marked default
 
-1. ☑️ A method that changes its receiver is called with `now`:
+1. A method that changes its receiver is called with `now`:
    `now orders.push(order)`. `now` already marks every write,
    and the method declares `mut self`, so the mutation is marked at both
    ends. The alternative is `push(mut orders, order)`.
-2. ☑️ Native heaps grow on demand by default through stable OS mappings.
+2. Native heaps grow on demand by default through stable OS mappings.
    `lsc build --memory 64_mib` opts into one fixed arena and a 64 MiB cap.
    A size takes the source's units: `64_mib` is 64 x 2^20 bytes, and
    `64_mb` is 64,000,000.
@@ -48,7 +48,7 @@ and `T | null` where M4 first had `Option[T]`.
       can shorten the list (`now xs.pop()`, `now xs.remove(i)`, a `mut`
       argument) or a `now` on `i` ends the fact. `now xs[j] = v`,
       `now xs.push(x)` and `now xs.insert(j, x)` keep it: they never
-      shorten the list (the project lead, Oct 14 2026).
+      shorten the list (the maintainers, Oct 14 2026).
       A constant `n = xs.length()` stands for `xs.length()` in a condition
       and in `n - k`, until `xs` changes; a `let` binding does not. A copy, `mut out = xs` or `now out = xs`, keeps
       each fact on `xs` for `out`, until `out` or the index changes: the
@@ -498,7 +498,7 @@ and `T | null` where M4 first had `Option[T]`.
 
 ## Review verification, September 25, 2026
 
-Task 1060, owner the project lead. Measured on this arm64 Mac
+Task 1060, owner the maintainers. Measured on this arm64 Mac
 (Darwin 27, Apple clang 21, optimized native code):
 
 1. `tests/programs/many-pushes.lsc` pushes 1,000,000 integers and prints
@@ -524,7 +524,7 @@ Task 1060, owner the project lead. Measured on this arm64 Mac
 
 ## Re-review fixes, September 26, 2026
 
-Task 1060 remains owned by the project lead. The re-review
+Task 1060 remains owned by the maintainers. The re-review
 identified unsafe startup budgets, excess default residency, lost buffered
 output, immediate EAGAIN retries, and excess string capacity.
 

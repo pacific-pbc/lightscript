@@ -211,7 +211,7 @@ fn methodPush(n: int in 0..100000) -> int:
   p.nodes.length()
 
 fn main[log]():
-  _ <= log.out(f'${fieldPush(@N@)} ${methodPush(@N@)}')
+  log(f'${fieldPush(@N@)} ${methodPush(@N@)}')
 ";
 
 /// The definition `$listCopy` starts with in the generated module.
@@ -267,7 +267,7 @@ fn fieldPush() -> int:
   b.items.length()
 
 fn main[log]():
-  _ <= log.out(f'${example()} ${example()} ${example()} ${fieldPush()}')
+  log(f'${example()} ${example()} ${example()} ${fieldPush()}')
 ";
 
 /// The runtime's counter of owner tokens, as the module declares it.

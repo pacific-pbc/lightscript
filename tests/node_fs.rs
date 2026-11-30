@@ -1171,7 +1171,7 @@ fn main[stdio, fs, clock, args, log, task]():
         if back != text: now bad = bad.add(1, saturate)
     now i = i + 1
   t.await
-  _ <= log.err(\"bad \" + bad.text())
+  log.error(\"bad \" + bad.text())
 "
     );
     let b = build("stdout-reuse", &source);

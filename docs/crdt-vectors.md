@@ -2,7 +2,7 @@
 
 Test vectors for the `lsc/crdt` package: an LWW map, a sequence (Fugue or
 RGA), and the merge of an operation log. The package does not exist yet.
-The project lead picks Fugue or RGA against these vectors. A vision doc in a downstream project asks for this: data is a log of signed
+The maintainers pick Fugue or RGA against these vectors. A vision doc in a downstream project asks for this: data is a log of signed
 operations, merged by CRDTs, a map and a list first.
 
 1. The vectors: `lib/crdt/tests/vectors/*.json`, one file per case.

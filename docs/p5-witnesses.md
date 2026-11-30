@@ -2,7 +2,7 @@
 
 The design is the witness and log-key rotation decisions and the plan's P5
 in the packages design (the lock file and the registry).
-Status: plan approved by the project lead and a reviewer, with their conditions folded in; P5a and P5b built; P5c fork reports and the stale-witness alert built.
+Status: plan approved by the maintainers and a reviewer, with their conditions folded in; P5a and P5b built; P5c fork reports and the stale-witness alert built.
 
 ## Takeaways
 
@@ -30,12 +30,12 @@ Status: plan approved by the project lead and a reviewer, with their conditions 
       last one this witness cosigned (P3a's `extends`).
    3. With no last checkpoint in `<state>`, it refuses unless `--first` is
       given, so a witness whose state was lost never cosigns a forked
-      history on first use (project lead). `--first` is for a new
+      history on first use (the maintainers). `--first` is for a new
       witness only, never to recover a lost state.
    4. It signs a cosignature statement in the namespace
       `lightscript-witness`: `lightscript-cosignature v1`, the witness's
       fingerprint, the witness's Unix time, and the checkpoint's lines
-      (the project lead's freshness condition). It writes the file to
+      (the maintainers' freshness condition). It writes the file to
       `--out` and records the checkpoint in `<state>`.
    5. A checkpoint that does not extend the last one is a fork: the witness
       refuses, keeps both checkpoints in `<state>/fork`, and exits non-zero.
@@ -43,7 +43,7 @@ Status: plan approved by the project lead and a reviewer, with their conditions 
    the name is the first 32 hex digits of the SHA-256 of the witness's
    fingerprint. A publish runs the witnesses, then pushes the checkpoint
    and every cosignature in one `pages` push, so a client never reads a new
-   checkpoint beside an old cosignature (the project lead's race note).
+   checkpoint beside an old cosignature (the maintainers' race note).
 3. Format departure from C2SP tlog-witness: SSHSIG, not a signed-note
    cosignature, as the log's own checkpoint does (both reviewers accept it
    for now). The format sits behind `witness::statement`, `parse` and
@@ -105,7 +105,7 @@ Status: plan approved by the project lead and a reviewer, with their conditions 
 3. The P3 rule still holds: a client never accepts a checkpoint that does
    not extend the last one it verified.
 4. A registry pinned with quorum 0 behaves as in P3c.
-5. From the project lead's review (built in P5b): a cosignature
+5. From the maintainers' review (built in P5b): a cosignature
    dated more than 300 seconds in the future is refused, since it would
    read as fresh for longer than `max_age`; a witness pinned twice counts
    once; and `lsc pkg witness` holds `<state>/lock`, so two runs of one
@@ -136,7 +136,7 @@ Status: plan approved by the project lead and a reviewer, with their conditions 
    the chain ends at; a witness does the same. A rotation that is not
    signed by the key it replaces and by the new key, or that does not
    follow the rotation before it, is log misbehavior.
-5. From the project lead's review:
+5. From the maintainers' review:
    1. For a compiled root, the served `key.pub` is only a hint: the client
       starts from the compiled key and follows the rotations, so a shipped
       `lsc` keeps trusting its registry after a rotation.
@@ -164,7 +164,7 @@ Status: plan approved by the project lead and a reviewer, with their conditions 
 3. On a checkpoint that does not extend the last one, the witness writes a
    `lightscript-fork-report v1` to `<state>/fork`, or to `fork.2`, `fork.3`
    and so on. A later run never replaces the first report, which is the
-   evidence (project lead). The report holds:
+   evidence (the maintainers). The report holds:
    1. both signed checkpoints as received, each with the key that verified
       it (after a rotation the two keys differ);
    2. if the new checkpoint is larger, the new log's leaf hashes.
@@ -189,11 +189,11 @@ Status: plan approved by the project lead and a reviewer, with their conditions 
    key the log rotated to must be given with `--log-key`.
 7. The same fork seen again reuses its report instead of writing a new
    `fork.N`. A new report is linked into place only if its name is free, so
-   no run can overwrite one (project lead).
+   no run can overwrite one (the maintainers).
 8. Size: each leaf is 32 bytes, so a 10,000-entry log gives a 320 KB
    report. If reports grow past a few MB, an RFC 6962 consistency proof
-   replaces the leaves (project lead).
-9. The client keeps what it received too (project lead): each
+   replaces the leaves (the maintainers).
+9. The client keeps what it received too (the maintainers): each
    newer verified checkpoint goes to `received` in the registry's cache
    directory, in the witness's format (the verifying key, then the file's
    bytes), beside `checkpoint`. Many clients and few witnesses means a
@@ -212,7 +212,7 @@ Status: plan approved by the project lead and a reviewer, with their conditions 
    a maximum age of one day (a reviewer).
 3. It exits 1 if any witness has no cosignature, fails to verify, did not
    cosign the current checkpoint, or is too old. With no witness it exits
-   2, since a check of nothing reads as healthy (project lead).
+   2, since a check of nothing reads as healthy (the maintainers).
    `pkg.lightscript.org` pins no witness yet, so it exits 2 today.
 4. The operator runs it on a schedule as the alert. That job starts with
    the counted witness, before its key is pinned.

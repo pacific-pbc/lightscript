@@ -295,13 +295,13 @@ fn only_the_carried_lsc_page_is_lsc_page_on_dom() {
     let dir = scratch("own-lsc-page");
     write(&dir, "lsc/page/page.lsc", module);
     write(&dir, "main.dom.lsc", "import lsc/page\n\nfn main[dom]():\n  dom.writeText(page.hello())\n");
-    write(&dir, "main.lsc", "import lsc/page\n\nfn main[log]():\n  _ <= log.out(page.hello())\n");
+    write(&dir, "main.lsc", "import lsc/page\n\nfn main[log]():\n  log(page.hello())\n");
     refuses(&dir, &["check", "--target", "dom", "main.dom.lsc"], &format!("`lsc/page/page.lsc` {refusal}"));
     passes(&dir, &["check", "main.lsc"]);
     let dir = scratch("dep-lsc-page");
     write(&dir, "mine/page/page.lsc", module);
     write(&dir, "main.dom.lsc", "import lsc/page\n\nfn main[dom]():\n  dom.writeText(page.hello())\n");
-    write(&dir, "main.lsc", "import lsc/page\n\nfn main[log]():\n  _ <= log.out(page.hello())\n");
+    write(&dir, "main.lsc", "import lsc/page\n\nfn main[log]():\n  log(page.hello())\n");
     refuses(
         &dir,
         &["check", "--target", "dom", "--dep", "lsc=mine", "main.dom.lsc"],

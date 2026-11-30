@@ -157,9 +157,9 @@ import other
 import user
 
 fn main[log]():
-  _ <= log.out(\"run 0\")
-  _ <= log.out(user.run().text())
-  _ <= log.out(other.go().text())
+  log(\"run 0\")
+  log(user.run().text())
+  log(other.go().text())
 ";
 
 /// `api`: a struct, a small leaf (`bump`, which today's inliner copies into
@@ -368,7 +368,7 @@ fn two_programs_share_a_frame_type_name() {
         [("a", FRAMES_A, "frames.Frame(a: 1, b: 2)"), ("b", FRAMES_B, "frames.Frame(a: \"x\", b: [\"y\"])")]
     {
         let main = format!(
-            "import frames\nimport user\n\nfn main[log]():\n  _ <= log.out(\"run 0\")\n  _ <= log.out(user.keep({make}).length().text())\n"
+            "import frames\nimport user\n\nfn main[log]():\n  log(\"run 0\")\n  log(user.keep({make}).length().text())\n"
         );
         write_all(
             &top.join(name),

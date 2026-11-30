@@ -41,7 +41,7 @@ fn checked_in(directory: &PathBuf, paths: &[&str]) -> String {
 }
 
 fn program(head: &str, ty: &str) -> String {
-    format!("{head}fn f(x: {ty}) -> int:\n  1\n\nfn main[log]():\n  _ <= log.out(\"x\")\n")
+    format!("{head}fn f(x: {ty}) -> int:\n  1\n\nfn main[log]():\n  log(\"x\")\n")
 }
 
 const REGEX_HELP: &str = "  help: `lsc/regex` declares a `pub` type `RegexError`: if you mean it, with `import lsc/regex` write `regex.RegexError`, or import it by name: `import lsc/regex.{RegexError}`";
@@ -118,11 +118,8 @@ fn a_type_no_library_package_declares_or_with_its_own_help_gets_none() {
 #[test]
 fn the_one_file_help_stands_alone_after_a_guess() {
     let directory = project("alone", "struct AppConfig:\n  n: int\n\nfn f(x: Config) -> int:\n  1\n");
-    std::fs::write(
-        directory.join("b.lsc"),
-        "struct Config:\n  n: int\n\nfn main[log]():\n  _ <= log.out(\"x\")\n",
-    )
-    .unwrap();
+    std::fs::write(directory.join("b.lsc"), "struct Config:\n  n: int\n\nfn main[log]():\n  log(\"x\")\n")
+        .unwrap();
     let said = checked_in(&directory, &["main.lsc"]);
     assert!(said.contains("error: unknown type `Config`"), "{said}");
     // The guess comes first, as the case the review named needs.

@@ -184,7 +184,7 @@ fn tagged_unions_and_secrets_get_schemas_that_hold_to_decode() {
 /// `-o` writes over a module `lsc schema` wrote, and over no other file.
 #[test]
 fn schema_writes_over_its_own_module_only() {
-    let main = "import lsc/json\n\nstruct Point:\n  x: int\n\nfn main[log]():\n  p = json.decode<Point>(\"{}\")\n  if p is Point: _ <= log.out(p.x.text())\n";
+    let main = "import lsc/json\n\nstruct Point:\n  x: int\n\nfn main[log]():\n  p = json.decode<Point>(\"{}\")\n  if p is Point: log(p.x.text())\n";
     let dir = workspace("own", &[("main.lsc", main), ("mine.lsc", "// mine\n")]);
     let out = lsc(&dir, &["schema", "main.lsc", "-o", "mine.lsc"]);
     assert!(!out.status.success());
@@ -225,7 +225,7 @@ fn schema_writes_over_its_own_module_only() {
 /// What `lsc schema` refuses, each with what to do instead.
 #[test]
 fn schema_refuses_a_program_with_nothing_to_describe_or_a_type_with_no_json_form() {
-    let none = workspace("none", &[("main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n")]);
+    let none = workspace("none", &[("main.lsc", "fn main[log]():\n  log(\"hi\")\n")]);
     let out = lsc(&none, &["schema", "main.lsc"]);
     assert!(!out.status.success());
     let err = text(&out.stderr);
@@ -233,8 +233,7 @@ fn schema_refuses_a_program_with_nothing_to_describe_or_a_type_with_no_json_form
         err.contains("error: the program passes no type to `json.decode<T>` or `json.encode<T>`"),
         "{err}"
     );
-    let union =
-        "import lsc/json\n\nfn main[log]():\n  r = json.decode<int | str>(\"1\")\n  _ <= log.out(\"read\")\n";
+    let union = "import lsc/json\n\nfn main[log]():\n  r = json.decode<int | str>(\"1\")\n  log(\"read\")\n";
     let dir = workspace("union", &[("main.lsc", union)]);
     let schema = lsc(&dir, &["schema", "main.lsc"]);
     let check = lsc(&dir, &["check", "main.lsc"]);
@@ -244,7 +243,7 @@ fn schema_refuses_a_program_with_nothing_to_describe_or_a_type_with_no_json_form
     assert!(text(&check.stderr).starts_with(&text(&schema.stderr)), "{}", text(&check.stderr));
     // Two types that would take one name: neither takes it, so a name
     // never passes from one type to another as a program grows.
-    let twins = "import lsc/json\n\nstruct Item:\n  n: int\n\nstruct ListItem:\n  m: int\n\nfn main[log]():\n  a = json.decode<List<Item>>(\"[]\")\n  b = json.decode<ListItem>(\"{}\")\n  _ <= log.out(\"read\")\n";
+    let twins = "import lsc/json\n\nstruct Item:\n  n: int\n\nstruct ListItem:\n  m: int\n\nfn main[log]():\n  a = json.decode<List<Item>>(\"[]\")\n  b = json.decode<ListItem>(\"{}\")\n  log(\"read\")\n";
     let twins = workspace("twins", &[("main.lsc", twins)]);
     let out = lsc(&twins, &["schema", "main.lsc"]);
     assert!(!out.status.success());
@@ -255,7 +254,7 @@ fn schema_refuses_a_program_with_nothing_to_describe_or_a_type_with_no_json_form
     );
     assert!(err.contains("rename one of the two types"), "{err}");
     // So would two structs in `$defs`, as `Page<Item>` and `PageItem`.
-    let held = "import lsc/json\n\nstruct Item:\n  n: int\n\nstruct Page<T>:\n  rows: List<T>\n\nstruct PageItem:\n  m: int\n\nstruct Both:\n  a: Page<Item>\n  b: PageItem\n\nfn main[log]():\n  r = json.decode<Both>(\"{}\")\n  _ <= log.out(\"read\")\n";
+    let held = "import lsc/json\n\nstruct Item:\n  n: int\n\nstruct Page<T>:\n  rows: List<T>\n\nstruct PageItem:\n  m: int\n\nstruct Both:\n  a: Page<Item>\n  b: PageItem\n\nfn main[log]():\n  r = json.decode<Both>(\"{}\")\n  log(\"read\")\n";
     let held = workspace("held", &[("main.lsc", held)]);
     let err = text(&lsc(&held, &["schema", "main.lsc"]).stderr);
     assert!(
@@ -264,7 +263,7 @@ fn schema_refuses_a_program_with_nothing_to_describe_or_a_type_with_no_json_form
     );
     // And a union written out and a struct, as `Card | Cash` and
     // `CardOrCash`, each in `$defs`.
-    let union = "import lsc/json\n\nstruct Card:\n  n: int\n\nstruct Cash:\n  m: int\n\nstruct CardOrCash:\n  k: int\n\nstruct Both:\n  a: Card | Cash\n  b: CardOrCash\n\nfn main[log]():\n  r = json.decode<Both>(\"{}\")\n  _ <= log.out(\"read\")\n";
+    let union = "import lsc/json\n\nstruct Card:\n  n: int\n\nstruct Cash:\n  m: int\n\nstruct CardOrCash:\n  k: int\n\nstruct Both:\n  a: Card | Cash\n  b: CardOrCash\n\nfn main[log]():\n  r = json.decode<Both>(\"{}\")\n  log(\"read\")\n";
     let union = workspace("union-name", &[("main.lsc", union)]);
     let err = text(&lsc(&union, &["schema", "main.lsc"]).stderr);
     assert!(
@@ -287,7 +286,7 @@ fn schema_refuses_a_program_with_nothing_to_describe_or_a_type_with_no_json_form
 #[test]
 fn schema_writes_the_programs_types_not_a_dependencys() {
     let library = "import lsc/json\n\npub struct Inner:\n  n: int\n\npub fn read(text: str) -> int:\n  r = json.decode<Inner>(text)\n  if r is Inner: r.n else: 0\n";
-    let main = "import lsc/json\nimport util\n\nstruct Mine:\n  ok: bool\n\nfn main[log]():\n  inner = json.encode<List<util.Inner>>([])\n  if inner is str: _ <= log.out(inner)\n  _ <= log.out(util.read(\"{}\").text())\n  m = json.decode<Mine>(\"{}\")\n  if m is Mine: _ <= log.out(\"mine\")\n";
+    let main = "import lsc/json\nimport util\n\nstruct Mine:\n  ok: bool\n\nfn main[log]():\n  inner = json.encode<List<util.Inner>>([])\n  if inner is str: log(inner)\n  log(util.read(\"{}\").text())\n  m = json.decode<Mine>(\"{}\")\n  if m is Mine: log(\"mine\")\n";
     let dir = workspace("dep", &[("app/main.lsc", main), ("util/util.lsc", library)]);
     let out = lsc(&dir.join("app"), &["schema", "--dep", "util=../util", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -435,7 +434,7 @@ fn a_case_of_another_module_is_a_string_of_its_names() {
 /// it is absent (friction log, compiler 14; docs/l1-json.md, B6).
 #[test]
 fn a_field_with_a_default_is_not_required() {
-    let main = "import lsc/json\n\nstruct Retry:\n  times: int\n  wait_ms: int = 100\n  note: str | null = \"n\"\n\nfn main[log]():\n  r = json.decode<Retry>(\"{\\\"times\\\": 5}\")\n  if r is Retry: _ <= log.out(r.wait_ms.text())\n";
+    let main = "import lsc/json\n\nstruct Retry:\n  times: int\n  wait_ms: int = 100\n  note: str | null = \"n\"\n\nfn main[log]():\n  r = json.decode<Retry>(\"{\\\"times\\\": 5}\")\n  if r is Retry: log(r.wait_ms.text())\n";
     let dir = workspace("defaults", &[("main.lsc", main)]);
     let out = lsc(&dir, &["schema", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -451,7 +450,7 @@ fn a_field_with_a_default_is_not_required() {
 /// when the member leaves it out.
 #[test]
 fn a_tagged_members_field_with_a_default_is_not_required() {
-    let main = "import lsc/json\n\nstruct Retry:\n  times: int\n  wait_ms: int = 100\n\nstruct Stop {}\n\n@wire(tag: \"kind\")\ntype Step = Retry | Stop\n\nfn main[log]():\n  r = json.decode<Step>(\"{\\\"kind\\\": \\\"retry\\\", \\\"times\\\": 5}\")\n  if r is Retry: _ <= log.out(r.wait_ms.text())\n";
+    let main = "import lsc/json\n\nstruct Retry:\n  times: int\n  wait_ms: int = 100\n\nstruct Stop {}\n\n@wire(tag: \"kind\")\ntype Step = Retry | Stop\n\nfn main[log]():\n  r = json.decode<Step>(\"{\\\"kind\\\": \\\"retry\\\", \\\"times\\\": 5}\")\n  if r is Retry: log(r.wait_ms.text())\n";
     let dir = workspace("tagged-defaults", &[("main.lsc", main)]);
     let out = lsc(&dir, &["schema", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -469,7 +468,7 @@ fn a_tagged_members_field_with_a_default_is_not_required() {
 /// defaulted fields included, as decode requires each member.
 #[test]
 fn absent_reject_requires_every_member_but_an_omit_field() {
-    let main = "import lsc/json\n\n@wire(absent: reject)\nstruct Retry:\n  times: int\n  wait_ms: int = 100\n  note: str | null\n  @wire(omit: default)\n  tags: List<str> = []\n  @wire(omit: null)\n  stop_ms: int | null\n\nstruct Plain:\n  n: int\n  @wire(omit: default)\n  floor: int = 0\n\nfn main[log]():\n  r = json.decode<Retry>(\"{\\\"times\\\": 5, \\\"wait_ms\\\": 1, \\\"note\\\": null}\")\n  if r is Retry: _ <= log.out(r.wait_ms.text())\n  p = json.decode<Plain>(\"{\\\"n\\\": 1}\")\n  if p is Plain: _ <= log.out(p.floor.text())\n";
+    let main = "import lsc/json\n\n@wire(absent: reject)\nstruct Retry:\n  times: int\n  wait_ms: int = 100\n  note: str | null\n  @wire(omit: default)\n  tags: List<str> = []\n  @wire(omit: null)\n  stop_ms: int | null\n\nstruct Plain:\n  n: int\n  @wire(omit: default)\n  floor: int = 0\n\nfn main[log]():\n  r = json.decode<Retry>(\"{\\\"times\\\": 5, \\\"wait_ms\\\": 1, \\\"note\\\": null}\")\n  if r is Retry: log(r.wait_ms.text())\n  p = json.decode<Plain>(\"{\\\"n\\\": 1}\")\n  if p is Plain: log(p.floor.text())\n";
     let dir = workspace("absent", &[("main.lsc", main)]);
     let out = lsc(&dir, &["schema", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -504,7 +503,7 @@ fn a_fields_default_is_its_default() {
     let given: Vec<String> = defaults.iter().map(|(field, json)| format!("\"{field}\": {json}")).collect();
     let full = format!("{{\"times\": 5, {}}}", given.join(", ")).replace('\\', "\\\\").replace('"', "\\\"");
     let main = format!(
-        "import lsc/json\n\nconst limit = 3 * 4\n\nstruct Tls:\n  on: bool = true\n\nstruct Retry:\n  times: int\n  wait_ms: int = 100\n  backoff: float64 = 1_000.5\n  floor: int = -2\n  cap: int = limit\n  name: str = \"a\\\"b\"\n  verbose: bool = false\n  note: str | null = null\n  tags: List<str> = []\n  extra: Map<str, int> = Map<str, int>()\n  ratio: float32 = 1.0000000596046448\n  dip: float32 = -0.1\n  tls: Tls = Tls()\n\nfn main[log]():\n  left = json.decode<Retry>(\"{{\\\"times\\\": 5}}\")\n  all = json.decode<Retry>(\"{full}\")\n  if left is Retry and all is Retry:\n    _ <= log.out(left.cap.text())\n    _ <= log.out(if left == all: \"the same\" else: \"differs\")\n"
+        "import lsc/json\n\nconst limit = 3 * 4\n\nstruct Tls:\n  on: bool = true\n\nstruct Retry:\n  times: int\n  wait_ms: int = 100\n  backoff: float64 = 1_000.5\n  floor: int = -2\n  cap: int = limit\n  name: str = \"a\\\"b\"\n  verbose: bool = false\n  note: str | null = null\n  tags: List<str> = []\n  extra: Map<str, int> = Map<str, int>()\n  ratio: float32 = 1.0000000596046448\n  dip: float32 = -0.1\n  tls: Tls = Tls()\n\nfn main[log]():\n  left = json.decode<Retry>(\"{{\\\"times\\\": 5}}\")\n  all = json.decode<Retry>(\"{full}\")\n  if left is Retry and all is Retry:\n    log(left.cap.text())\n    log(if left == all: \"the same\" else: \"differs\")\n"
     );
     let dir = workspace("default-values", &[("main.lsc", &main)]);
     let out = lsc(&dir, &["schema", "main.lsc"]);
@@ -882,9 +881,9 @@ impl Parser<'_> {
 /// The program the wire.lock tests fingerprint: a struct with every label
 /// the fingerprint reads, a tagged union, and a call of a type that is no
 /// struct, with a test for `lsc test` to run.
-const LOCKED: &str = "import lsc/json\n\n@wire(absent: reject, max_bytes: 400)\nstruct Release:\n  id: str\n  @wire(\"case\")\n  mode: str\n  @wire(omit: default)\n  attempt: int in 1..100 = 1\n  @wire(omit: null, group: \"span\")\n  start_ms: int | null = null\n  @wire(omit: null, group: \"span\")\n  end_ms: int | null = null\n\nstruct Card:\n  last4: str\n\nstruct Bank:\n  iban: str\n\n@wire(tag: \"kind\")\ntype Payment = Card | Bank\n\nfn main[log]():\n  r = json.decode<Release>(\"{}\")\n  if r is Release: _ <= log.out(r.id)\n  p = json.decode<Payment>(\"{}\")\n  if p is Card: _ <= log.out(p.last4)\n  out = json.encode<List<Release>>([])\n  if out is str: _ <= log.out(out)\n";
+const LOCKED: &str = "import lsc/json\n\n@wire(absent: reject, max_bytes: 400)\nstruct Release:\n  id: str\n  @wire(\"case\")\n  mode: str\n  @wire(omit: default)\n  attempt: int in 1..100 = 1\n  @wire(omit: null, group: \"span\")\n  start_ms: int | null = null\n  @wire(omit: null, group: \"span\")\n  end_ms: int | null = null\n\nstruct Card:\n  last4: str\n\nstruct Bank:\n  iban: str\n\n@wire(tag: \"kind\")\ntype Payment = Card | Bank\n\nfn main[log]():\n  r = json.decode<Release>(\"{}\")\n  if r is Release: log(r.id)\n  p = json.decode<Payment>(\"{}\")\n  if p is Card: log(p.last4)\n  out = json.encode<List<Release>>([])\n  if out is str: log(out)\n";
 
-const PASSING_TEST: &str = "fn main[log]():\n  _ <= log.out(\"ok\")\n";
+const PASSING_TEST: &str = "fn main[log]():\n  log(\"ok\")\n";
 
 /// `lsc schema --fingerprint`
 /// prints each model's canonical text and its sha256, sorted by name, the
@@ -1140,7 +1139,7 @@ struct Grant:
 
 fn main[log]():
   g = json.decode<Grant>("{}")
-  if g is Grant: _ <= log.out(g.arn)
+  if g is Grant: log(g.arn)
 "#;
 
 #[test]
@@ -1187,7 +1186,7 @@ fn fingerprint_holds_a_nested_lenient_label() {
 /// reject`.
 #[test]
 fn a_shape_array_struct_has_a_prefix_items_schema() {
-    let source = "import lsc/json\n\n@wire(shape: array)\nstruct Mark:\n  at_ms: int\n  kind: str\n  rid: str = \"\"\n\n@wire(shape: array, unknown: reject)\nstruct Pair:\n  a: int\n  b: int | null\n\nfn main[log]():\n  _ <= log.out(json.encode<Mark>(Mark(at_ms: 1, kind: \"a\")) catch \"\")\n  _ <= log.out(json.encode<Pair>(Pair(a: 1, b: null)) catch \"\")\n";
+    let source = "import lsc/json\n\n@wire(shape: array)\nstruct Mark:\n  at_ms: int\n  kind: str\n  rid: str = \"\"\n\n@wire(shape: array, unknown: reject)\nstruct Pair:\n  a: int\n  b: int | null\n\nfn main[log]():\n  log(json.encode<Mark>(Mark(at_ms: 1, kind: \"a\")) catch \"\")\n  log(json.encode<Pair>(Pair(a: 1, b: null)) catch \"\")\n";
     let dir = workspace("schema-array", &[("main.lsc", source)]);
     let out = lsc(&dir, &["schema", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -1210,7 +1209,7 @@ fn a_shape_array_struct_has_a_prefix_items_schema() {
 /// reads the same.
 #[test]
 fn fingerprint_holds_the_slice_3_labels() {
-    let source = "import lsc/json\n\n@wire(shape: array)\nstruct Mark:\n  at_ms: int\n  kind: str\n\n@wire(read: lenient, absent: reject)\nstruct State:\n  offset: int\n  @wire(items: lenient)\n  marks: List<Mark> = []\n\nfn main[log]():\n  s = json.decode<State>(\"{}\")\n  if s is State: _ <= log.out(\"ok\")\n";
+    let source = "import lsc/json\n\n@wire(shape: array)\nstruct Mark:\n  at_ms: int\n  kind: str\n\n@wire(read: lenient, absent: reject)\nstruct State:\n  offset: int\n  @wire(items: lenient)\n  marks: List<Mark> = []\n\nfn main[log]():\n  s = json.decode<State>(\"{}\")\n  if s is State: log(\"ok\")\n";
     let dir = workspace("fingerprint-slice-3", &[("main.lsc", source)]);
     let out = lsc(&dir, &["schema", "--fingerprint", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -1227,7 +1226,7 @@ fn fingerprint_holds_the_slice_3_labels() {
 /// module it imports, as an app's compat test imports its state.
 const ARRAY_STATE: &str = "import lsc/json\n\n@wire(shape: array)\npub struct Mark:\n  at_ms: int\n  kind: str\n  source: str\n\npub fn first(text: str) -> str:\n  marks = json.decode<List<Mark>>(text)\n  if marks is List<Mark>:\n    m = marks.get(0) ?: return \"none\"\n    return m.kind\n  \"bad\"\n";
 const ARRAY_TEST: &str =
-    "import state\n\nfn main[log]():\n  _ <= log.out(state.first(\"[[1,\\\"a\\\",\\\"s\\\"]]\"))\n";
+    "import state\n\nfn main[log]():\n  log(state.first(\"[[1,\\\"a\\\",\\\"s\\\"]]\"))\n";
 
 /// `lsc test` fails a program
 /// it compiles that decodes or encodes a `shape: array` model no wire.lock
@@ -1261,7 +1260,7 @@ fn lsc_test_fails_on_a_shape_array_model_no_lock_records() {
 }
 
 /// A test program that declares and decodes its own `shape: array` `Mark`.
-const OWN_MARK_TEST: &str = "import lsc/json\n\n@wire(shape: array)\nstruct Mark:\n  at_ms: int\n  kind: str\n\nfn main[log]():\n  m = json.decode<Mark>(\"[1,\\\"a\\\"]\")\n  if m is Mark: _ <= log.out(m.kind)\n";
+const OWN_MARK_TEST: &str = "import lsc/json\n\n@wire(shape: array)\nstruct Mark:\n  at_ms: int\n  kind: str\n\nfn main[log]():\n  m = json.decode<Mark>(\"[1,\\\"a\\\"]\")\n  if m is Mark: log(m.kind)\n";
 
 /// Only the wire.lock of the program's own package counts. `b/`'s lock
 /// records a `Mark` of the same name, and `a/`'s test still fails, naming
@@ -1380,7 +1379,7 @@ fn a_run_of_a_packages_subfolder_checks_the_packages_lock() {
 /// form, with its strict entry beside it in `$defs`.
 #[test]
 fn a_lenient_read_has_a_lenient_defs_entry() {
-    let source = "import lsc/json\n\n@wire(absent: reject)\nstruct Health:\n  path: str\n  @wire(omit: default)\n  interval_s: int = 10\n  args: List<str> | null\n\nstruct Derived:\n  name: str\n  @wire(nested: lenient)\n  health: Health | null = null\n  stored: Health | null = null\n\n@wire(read: lenient, absent: reject)\nstruct State:\n  inode: int\n  @wire(omit: default)\n  checked: int = 0\n  health: Health | null = null\n\n@wire(read: lenient, absent: reject)\nstruct Start:\n  id: str\n  note: str | null\n  health: Health | null = null\n\nstruct Stop:\n  at: int\n\ntype Event = Start | Stop\n\nfn main[log]():\n  d = json.decode<Derived>(\"{}\")\n  s = json.decode<State>(\"{}\")\n  e = json.decode<Event>(\"{}\")\n  if d is Derived and s is State and e is Stop: _ <= log.out(\"ok\")\n";
+    let source = "import lsc/json\n\n@wire(absent: reject)\nstruct Health:\n  path: str\n  @wire(omit: default)\n  interval_s: int = 10\n  args: List<str> | null\n\nstruct Derived:\n  name: str\n  @wire(nested: lenient)\n  health: Health | null = null\n  stored: Health | null = null\n\n@wire(read: lenient, absent: reject)\nstruct State:\n  inode: int\n  @wire(omit: default)\n  checked: int = 0\n  health: Health | null = null\n\n@wire(read: lenient, absent: reject)\nstruct Start:\n  id: str\n  note: str | null\n  health: Health | null = null\n\nstruct Stop:\n  at: int\n\ntype Event = Start | Stop\n\nfn main[log]():\n  d = json.decode<Derived>(\"{}\")\n  s = json.decode<State>(\"{}\")\n  e = json.decode<Event>(\"{}\")\n  if d is Derived and s is State and e is Stop: log(\"ok\")\n";
     let dir = workspace("schema-lenient", &[("main.lsc", source)]);
     let out = lsc(&dir, &["schema", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -1441,7 +1440,7 @@ fn a_lenient_read_has_a_lenient_defs_entry() {
 /// names `json.Raw` and holds `bad: absent`.
 #[test]
 fn schema_and_fingerprint_hold_the_slice_4_labels() {
-    let source = "import lsc/json\n\nstruct Trigger:\n  id: str\n  payload: json.Raw\n  @wire(omit: null)\n  note: json.Raw | null = null\n  @wire(bad: absent)\n  client: str | null = null\n\nfn main[log]():\n  t = json.decode<Trigger>(\"{}\")\n  if t is Trigger: _ <= log.out(\"ok\")\n";
+    let source = "import lsc/json\n\nstruct Trigger:\n  id: str\n  payload: json.Raw\n  @wire(omit: null)\n  note: json.Raw | null = null\n  @wire(bad: absent)\n  client: str | null = null\n\nfn main[log]():\n  t = json.decode<Trigger>(\"{}\")\n  if t is Trigger: log(\"ok\")\n";
     let dir = workspace("schema-slice-4", &[("main.lsc", source)]);
     let out = lsc(&dir, &["schema", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -1466,7 +1465,7 @@ fn schema_and_fingerprint_hold_the_slice_4_labels() {
 /// `null` decode sets aside; the fingerprint holds `bad: null`.
 #[test]
 fn schema_and_fingerprint_hold_bad_null() {
-    let source = "import lsc/json\n\nstruct Session:\n  id: str\n  @wire(bad: null)\n  creator: str = \"\"\n\nfn main[log]():\n  s = json.decode<Session>(\"{}\")\n  if s is Session: _ <= log.out(\"ok\")\n";
+    let source = "import lsc/json\n\nstruct Session:\n  id: str\n  @wire(bad: null)\n  creator: str = \"\"\n\nfn main[log]():\n  s = json.decode<Session>(\"{}\")\n  if s is Session: log(\"ok\")\n";
     let dir = workspace("schema-bad-null", &[("main.lsc", source)]);
     let out = lsc(&dir, &["schema", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));

@@ -36,7 +36,7 @@ fn main[log, args]() -> null | flags.FlagError:
     verbose = read.getBool(\"verbose\") catch false
     limit = read.getInt(\"limit\")!
     own = Box(n: limit).getInt(\"m\") catch 0
-    if verbose: _ <= log.out(f'${limit} ${own}')
+    if verbose: log(f'${limit} ${own}')
   null
 ";
 
@@ -326,7 +326,7 @@ import helper
 fn main[log, args]() -> null | flags.FlagError:
   read = flags.parse(flags.command(\"t\", \"T.\").flag(flags.boolFlag(\"verbose\", false, \"say more\")), args.list())
   if read is flags.Parsed:
-    if read.getBool(\"verbose\")!: _ <= log.out(helper.used())
+    if read.getBool(\"verbose\")!: log(helper.used())
   null
 ",
     )
@@ -475,7 +475,7 @@ fn the_write_counts_the_sites_itself() {
 fn main[log, args]() -> null:
   read = flags.parse(flags.command(\"{name}\", \"T.\").flag(flags.boolFlag(\"verbose\", false, \"say more\")), args.list())
   if read is flags.Parsed:
-    if read.getBool(\"verbose\") catch false: _ <= log.out(\"v\")
+    if read.getBool(\"verbose\") catch false: log(\"v\")
   null
 "
         )
@@ -618,7 +618,7 @@ fn a_module_read_only_from_its_program_is_counted_through_it() {
     std::fs::create_dir_all(base.join("app/b")).unwrap();
     std::fs::write(
         base.join("app/main.lsc"),
-        "import lsc/flags\nimport a\n\nfn main[log, args]() -> null:\n  read = flags.parse(flags.command(\"t\", \"T.\").flag(flags.boolFlag(\"verbose\", false, \"say more\")), args.list())\n  if read is flags.Parsed:\n    if a.quiet(read): _ <= log.out(\"q\")\n  null\n",
+        "import lsc/flags\nimport a\n\nfn main[log, args]() -> null:\n  read = flags.parse(flags.command(\"t\", \"T.\").flag(flags.boolFlag(\"verbose\", false, \"say more\")), args.list())\n  if read is flags.Parsed:\n    if a.quiet(read): log(\"q\")\n  null\n",
     )
     .unwrap();
     std::fs::write(
@@ -642,7 +642,7 @@ fn the_message_names_a_flag_given_by_a_variable_as_name() {
     let base = tree("varname");
     std::fs::write(
         base.join("main.lsc"),
-        "import lsc/flags\n\nfn main[log, args]() -> null:\n  read = flags.parse(flags.command(\"t\", \"T.\").flag(flags.boolFlag(\"verbose\", false, \"say more\")), args.list())\n  which = \"verbose\"\n  if read is flags.Parsed:\n    if read.getBool(which) catch false: _ <= log.out(\"v\")\n  null\n",
+        "import lsc/flags\n\nfn main[log, args]() -> null:\n  read = flags.parse(flags.command(\"t\", \"T.\").flag(flags.boolFlag(\"verbose\", false, \"say more\")), args.list())\n  which = \"verbose\"\n  if read is flags.Parsed:\n    if read.getBool(which) catch false: log(\"v\")\n  null\n",
     )
     .unwrap();
     let (on, said) = lsc(&base, true, &["check", "main.lsc"]);

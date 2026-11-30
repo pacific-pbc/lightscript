@@ -38,7 +38,7 @@ pr: lsc/loud-changes
    1. `await {`, M18's `tasks:` and `tasks {` get the same error.
    2. `await for x in xs:` and `await while c:` are now "a `for` loop
       inside `tasks.all:` or `tasks.settle:`". The loop shorthand is
-      gone: write the loop inside the block. ☑️ The maintainers' call, from
+      gone: write the loop inside the block. The maintainers' call, from
       the counts: loops are 14 of the 85 task blocks in this
       repository's tests, tools and benchmarks (16%), 5 of 34 in the CI
       host's copies of the nine consumers (15%), and 1 of 23 in

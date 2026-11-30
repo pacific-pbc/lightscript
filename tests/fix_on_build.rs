@@ -184,10 +184,7 @@ fn a_failed_check_declares_pub_what_another_module_uses() {
     let dir = workspace(
         "check-pub",
         &[
-            (
-                "main.lsc",
-                "import frames\n\nfn main[log]():\n  _ <= log.out(frames.double(frames.Purchase(id: 2)))\n",
-            ),
+            ("main.lsc", "import frames\n\nfn main[log]():\n  log(frames.double(frames.Purchase(id: 2)))\n"),
             ("frames/f.lsc", module),
         ],
     );
@@ -283,7 +280,7 @@ fn lsc_run_that_fixes_in_a_copy_sweeps_old_unlocked_copies() {
 /// takes it only among its own flags, before the source.
 #[test]
 fn lsc_run_leaves_a_no_fix_after_the_source_to_the_program() {
-    let program = "fn main[args, log]():\n  _ <= log.out(args.list().join(\" \"))\n";
+    let program = "fn main[args, log]():\n  log(args.list().join(\" \"))\n";
     let dir = workspace("run-args", &[("main.lsc", program)]);
     let out = lsc(&dir, &["run", "main.lsc", "--no-fix"], &[]);
     assert!(out.status.success(), "{}", said(&out));
@@ -298,7 +295,7 @@ fn lsc_run_leaves_a_no_fix_after_the_source_to_the_program() {
 /// its file is left as it was.
 #[test]
 fn lsc_test_never_fixes_a_test_that_does_not_build() {
-    let test = "fn main[log]() -> int in 0..255:\n  x = 1\n  x = 2\n  _ <= log.out(f'${x}')\n  0\n";
+    let test = "fn main[log]() -> int in 0..255:\n  x = 1\n  x = 2\n  log(f'${x}')\n  0\n";
     for (name, set) in [("default", vec![]), ("on", vec![("LSC_FIX", "on")])] {
         let dir = workspace(&format!("test-{name}"), &[("test_a.lsc", test)]);
         let out = lsc(&dir, &["test", "test_a.lsc"], &set);
@@ -343,14 +340,14 @@ fn a_build_fix_leaves_what_only_a_warning_asks_for_and_old_map_literals() {
   n + 1
 
 fn show[log, clock](m: Map<str, int>):
-  _ <= log.out(f'${m.length()}')
+  log(f'${m.length()}')
 
 fn main[log, clock]():
   m = Map([(\"a\", 1)])
   x = 1
   x = add_one(2)
   await show(m)
-  _ <= log.out(f'${x}')
+  log(f'${x}')
 ";
     let dir = workspace("warnings", &[("main.lsc", source)]);
     let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[]);
@@ -382,7 +379,7 @@ fn main[log]() -> int in 0..255:
   x = 2
   q = (json.codec<Q>().decode(\"{\\\"y\\\": 2}\") catch Q(y: 0))
   v = (util.first() catch 0)
-  _ <= log.out(f'x is ${x}, v is ${v}, y is ${q.y}')
+  log(f'x is ${x}, v is ${v}, y is ${q.y}')
   3
 ";
     let value = "import lsc/json
@@ -446,19 +443,19 @@ fn promises(err: &str) -> Vec<&str> {
 #[test]
 fn one_fix_run_writes_a_regex_split_and_the_braces_after_it() {
     one_fix_run_writes_a_regex_split_and_braces(
-        "fn main[log]():\n  line = \"a  b\"\n  n = line.split(/\\s+/).length()\n  _ <= log.out(f'{n} fields')\n",
+        "fn main[log]():\n  line = \"a  b\"\n  n = line.split(/\\s+/).length()\n  log(f'{n} fields')\n",
         "split-then-braces",
     );
     // The braces above the split: only the split pass after the escapes
     // reaches it.
     one_fix_run_writes_a_regex_split_and_braces(
-        "fn main[log]():\n  line = \"a  b\"\n  n = 2\n  _ <= log.out(f'{n} fields')\n  m = line.split(/\\s+/).length()\n  _ <= log.out(f'${m}')\n",
+        "fn main[log]():\n  line = \"a  b\"\n  n = 2\n  log(f'{n} fields')\n  m = line.split(/\\s+/).length()\n  log(f'${m}')\n",
         "braces-then-split",
     );
     // Braces, then a split, then braces after the split: the splits, the
     // braces and the escapes go round until a round writes nothing, so one
     // run writes all three (the tuning corpus's vending-machine row).
-    let source = "fn main[log]():\n  line = \"a  b\"\n  n = 2\n  _ <= log.out(f'{n} fields')\n  for w in line.split(/\\s+/):\n    _ <= log.out(f'word {w}')\n";
+    let source = "fn main[log]():\n  line = \"a  b\"\n  n = 2\n  log(f'{n} fields')\n  for w in line.split(/\\s+/):\n    log(f'word {w}')\n";
     let dir = workspace("braces-split-braces", &[("main.lsc", source)]);
     let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[("LSC_FIX", "on")]);
     let fixed = read(&dir, "main.lsc");
@@ -543,7 +540,7 @@ fn quote_next_keeps_or_waits_a_promise_past_a_quote() {
 /// fix wrote an edit elsewhere and the build ran again.
 #[test]
 fn after_the_fix_ran_no_line_promises_it_for_an_error_it_left() {
-    let left = "import lsc/base64\n\nfn main[log]():\n  b = \"hi\".bytes()\n  _ <= log.out(base64.encode(b))\n  _ <= log.out(b.toBase64Url())\n";
+    let left = "import lsc/base64\n\nfn main[log]():\n  b = \"hi\".bytes()\n  log(base64.encode(b))\n  log(b.toBase64Url())\n";
     // Before the fix, the error promises it, where no dry fix checks the
     // promise; with the dry fix, which would write nothing, it does not
     // (`fixFlushChecked`).
@@ -631,13 +628,13 @@ fn a_build_fix_writes_a_default_after_a_slice_or_a_split_last() {
     let cases = [
         (
             "split-last",
-            "fn main[log]():\n  parts = \"a.com\".split(\".\")\n  tld = parts.last()\n  _ <= log.out(f'${tld.length()}')\n",
-            "fn main[log]():\n  parts = \"a.com\".split(\".\")\n  tld = parts.last() ?: \"\"\n  _ <= log.out(f'${tld.length()}')\n",
+            "fn main[log]():\n  parts = \"a.com\".split(\".\")\n  tld = parts.last()\n  log(f'${tld.length()}')\n",
+            "fn main[log]():\n  parts = \"a.com\".split(\".\")\n  tld = parts.last() ?: \"\"\n  log(f'${tld.length()}')\n",
         ),
         (
             "slice",
-            "fn main[log]():\n  rest = \"-5\".slice(1)\n  _ <= log.out(f'${rest.length()}')\n",
-            "fn main[log]():\n  rest = \"-5\".slice(1) ?: \"\"\n  _ <= log.out(f'${rest.length()}')\n",
+            "fn main[log]():\n  rest = \"-5\".slice(1)\n  log(f'${rest.length()}')\n",
+            "fn main[log]():\n  rest = \"-5\".slice(1) ?: \"\"\n  log(f'${rest.length()}')\n",
         ),
     ];
     for (name, source, fixed) in cases {
@@ -675,7 +672,7 @@ fn a_one_line_main_that_needs_a_closing_null_runs_no_fix() {
 /// before.
 #[test]
 fn an_error_lsc_fix_does_not_repair_runs_no_fix() {
-    let source = "fn main[log]():\n  x: int = \"a\"\n  _ <= log.out(f'${x}')\n";
+    let source = "fn main[log]():\n  x: int = \"a\"\n  log(f'${x}')\n";
     let dir = workspace("unrepaired", &[("main.lsc", source)]);
     let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[]);
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
@@ -810,7 +807,7 @@ fn the_first_fix_in_a_checkout_says_the_note_once() {
 #[test]
 fn a_build_fix_logs_each_edit_whole() {
     let long = "a".repeat(240);
-    let source = format!("fn main[log]():\n  x = \"b\"\n  x = \"{long}\"\n  _ <= log.out(x)\n");
+    let source = format!("fn main[log]():\n  x = \"b\"\n  x = \"{long}\"\n  log(x)\n");
     let whole = format!("main.lsc:3: `x = \"{long}\"` -> `now x = \"{long}\"`");
     let dir = workspace("whole-log", &[("main.lsc", &source)]);
     let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[("LSC_FIX_LOG", "")]);
@@ -946,7 +943,7 @@ fn a_fix_that_stands_aside_leaves_the_first_failure() {
 /// `LSC_FIX_RUN_WRITES=on`.
 #[test]
 fn lsc_run_fixes_a_source_that_does_not_load() {
-    let source = "import log\n\nfn main():\n  _ <= log.out(\"a\")\n";
+    let source = "import log\n\nfn main():\n  log(\"a\")\n";
     let dir = workspace("run-load", &[("main.lsc", source)]);
     let out = lsc(&dir, &["run", "main.lsc"], &[]);
     assert!(out.status.success(), "{}", said(&out));
@@ -959,14 +956,14 @@ fn lsc_run_fixes_a_source_that_does_not_load() {
     assert!(out.status.success(), "{}", said(&out));
     assert_eq!(text(&out.stdout), "a\n", "{}", said(&out));
     assert!(text(&out.stderr).contains(&format!("lsc run: {RAN}")), "{}", said(&out));
-    assert_eq!(read(&dir, "main.lsc"), "\nfn main[log]():\n  _ <= log.out(\"a\")\n");
+    assert_eq!(read(&dir, "main.lsc"), "\nfn main[log]():\n  log(\"a\")\n");
 }
 
 /// A build with a `--dep` passes it to its fix, which loads the
 /// dependency, fixes the program's own file and leaves the dependency's.
 #[test]
 fn a_build_fix_carries_its_deps() {
-    let main = "import ext\n\nfn main[log]() -> int in 0..255:\n  x = 1\n  x = ext.value()\n  _ <= log.out(f'x is ${x}')\n  3\n";
+    let main = "import ext\n\nfn main[log]() -> int in 0..255:\n  x = 1\n  x = ext.value()\n  log(f'x is ${x}')\n  3\n";
     let value = "pub fn value() -> int:\n  2\n";
     let dir = workspace("deps", &[("app/main.lsc", main), ("dep/value.lsc", value)]);
     let dep = format!("ext={}", dir.join("dep").display());
@@ -1130,7 +1127,7 @@ fn a_rebuild_that_stands_aside_after_the_fix_does_not_exit_3() {
 /// batch exits 0.
 #[test]
 fn check_each_fixes_each_program_that_failed_and_checks_it_again() {
-    let fine = "fn main[log]():\n  _ <= log.out(\"ok\")\n";
+    let fine = "fn main[log]():\n  log(\"ok\")\n";
     let dir = workspace("each", &[("a.lsc", BROKEN), ("b.lsc", fine)]);
     let out = lsc(&dir, &["check", "--each", "a.lsc", "b.lsc"], &[]);
     let err = text(&out.stderr);
@@ -1157,7 +1154,7 @@ fn check_each_fixes_each_program_that_failed_and_checks_it_again() {
 /// keeps its error.
 #[test]
 fn a_fix_that_writes_part_way_keeps_its_edits_and_fails_on_what_is_left() {
-    let source = "fn main[log]():\n  x = 1\n  x = 2\n  y: int = \"a\"\n  _ <= log.out(f'${x} ${y}')\n";
+    let source = "fn main[log]():\n  x = 1\n  x = 2\n  y: int = \"a\"\n  log(f'${x} ${y}')\n";
     let dir = workspace("part-way", &[("main.lsc", source)]);
     let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[]);
     let err = text(&out.stderr);
@@ -1180,7 +1177,7 @@ fn a_fix_that_writes_part_way_keeps_its_edits_and_fails_on_what_is_left() {
 #[test]
 fn check_each_checks_again_a_program_an_earlier_fix_repaired() {
     let module = "pub fn first() -> int:\n  x = 1\n  x = 2\n  x\n";
-    let program = "import util\n\nfn main[log]():\n  _ <= log.out(f'${util.first()}')\n";
+    let program = "import util\n\nfn main[log]():\n  log(f'${util.first()}')\n";
     let dir = workspace("each-shared", &[("util/value.lsc", module), ("a.lsc", program), ("b.lsc", program)]);
     let out = lsc(&dir, &["check", "--each", "a.lsc", "b.lsc"], &[]);
     let err = text(&out.stderr);
@@ -1222,7 +1219,7 @@ fn a_signal_stops_check_each_waiting_for_the_lock() {
 #[test]
 fn a_signal_during_check_each_fix_stops_the_fix_child_first() {
     use std::os::unix::process::ExitStatusExt;
-    let mut source = String::from("fn main[log]():\n  _ <= log.out(\"ok\")\n");
+    let mut source = String::from("fn main[log]():\n  log(\"ok\")\n");
     for k in 0..3000 {
         source.push_str(&format!("\nfn f{k}() -> int:\n  x = 1\n  x = 2\n  x\n"));
     }
@@ -1266,7 +1263,7 @@ fn a_signal_during_check_each_fix_stops_the_fix_child_first() {
 const QUOTED: &str = "fn main[log]():
   sep = ','
   n = \"3\"
-  _ <= log.out(f'${n + 1}${sep}')
+  log(f'${n + 1}${sep}')
 ";
 
 /// A failed check or build on a plain `'...'` prints the error it hides,
@@ -1314,7 +1311,7 @@ fn a_plain_quote_failure_prints_the_error_it_hides() {
 /// is longer (`'"'` is `"\""`), its column is the file's.
 #[test]
 fn the_next_error_on_a_quote_line_names_the_spelling() {
-    let source = "fn main[log]():\n  x: int = 'a' + 1\n  _ <= log.out(f'${x}')\n";
+    let source = "fn main[log]():\n  x: int = 'a' + 1\n  log(f'${x}')\n";
     let dir = workspace("quote-next-line", &[("main.lsc", source)]);
     // The fix is off, as `lsc fix` would write `'a'` as `"a"` itself.
     let output = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
@@ -1337,7 +1334,7 @@ fn the_next_error_on_a_quote_line_names_the_spelling() {
 /// gets the next error: the copy fails on the same import (the tuning corpus).
 #[test]
 fn a_bare_capability_import_still_gets_the_next_error() {
-    let source = "import stdio\n\nfn main[log]():\n  sep = ','\n  _ <= log.out(sep)\n";
+    let source = "import stdio\n\nfn main[log]():\n  sep = ','\n  log(sep)\n";
     let dir = workspace("quote-next-bare", &[("main.lsc", source)]);
     let output = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
     let err = text(&output.stderr);
@@ -1351,7 +1348,7 @@ fn a_bare_capability_import_still_gets_the_next_error() {
 /// one shown.
 #[test]
 fn a_quote_beside_another_lexing_error_shows_that_error_next() {
-    let source = "fn main[log]():\n  sep = ','\n  _ <= log.out(f'{sep}')\n";
+    let source = "fn main[log]():\n  sep = ','\n  log(f'{sep}')\n";
     let dir = workspace("quote-next-lex", &[("main.lsc", source)]);
     let output = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
     let err = text(&output.stderr);
@@ -1366,7 +1363,7 @@ fn a_quote_beside_another_lexing_error_shows_that_error_next() {
 /// error alone.
 #[test]
 fn an_import_that_is_no_capability_gets_the_quote_error_alone() {
-    let source = "import util\n\nfn main[log]():\n  _ <= log.out(',')\n";
+    let source = "import util\n\nfn main[log]():\n  log(',')\n";
     let dir = workspace("quote-next-near", &[("main.lsc", source)]);
     let output = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
     let err = text(&output.stderr);
@@ -1394,7 +1391,7 @@ fn a_program_of_modules_gets_the_quote_error_alone() {
     let dir = workspace(
         "quote-next-modules",
         &[
-            ("main.lsc", "import util\n\nfn main[log]():\n  _ <= log.out(util.s(','))\n"),
+            ("main.lsc", "import util\n\nfn main[log]():\n  log(util.s(','))\n"),
             ("util/util.lsc", "pub fn s(x: str) -> str:\n  x\n"),
         ],
     );
@@ -1416,14 +1413,14 @@ fn a_build_whose_only_error_is_a_missing_bang_or_a_reassignment_runs_the_fix() {
         (
             "missing-bang",
             "missing-bang",
-            "fn main[stdio, log]() -> null | IoError:\n  for line in stdio.input.reader().lines():\n    _ <= log.out(line.trim())\n",
-            "fn main[stdio, log]() -> null | IoError:\n  for line in stdio.input.reader().lines():\n    _ <= log.out(line!.trim())\n",
+            "fn main[stdio, log]() -> null | IoError:\n  for line in stdio.input.reader().lines():\n    log(line.trim())\n",
+            "fn main[stdio, log]() -> null | IoError:\n  for line in stdio.input.reader().lines():\n    log(line!.trim())\n",
         ),
         (
             "reassign-now",
             "reassign-now",
-            "fn main[log]():\n  let n = 0\n  for v in [1, 2]:\n    n = v\n  _ <= log.out(f'n is ${n}')\n",
-            "fn main[log]():\n  let n = 0\n  for v in [1, 2]:\n    now n = v\n  _ <= log.out(f'n is ${n}')\n",
+            "fn main[log]():\n  let n = 0\n  for v in [1, 2]:\n    n = v\n  log(f'n is ${n}')\n",
+            "fn main[log]():\n  let n = 0\n  for v in [1, 2]:\n    now n = v\n  log(f'n is ${n}')\n",
         ),
     ] {
         let dir = workspace(name, &[("main.lsc", before)]);
@@ -1441,7 +1438,7 @@ fn a_build_whose_only_error_is_a_missing_bang_or_a_reassignment_runs_the_fix() {
             failures.push(format!("{name}: {}\nsource:\n{source}", said(&out)));
         }
     }
-    let closure = "fn main[log]():\n  let best = 0\n  seen = [3, 5].map(x => if x > 0: best = x else: x)\n  _ <= log.out(f'${seen.length()} ${best}')\n";
+    let closure = "fn main[log]():\n  let best = 0\n  seen = [3, 5].map(x => if x > 0: best = x else: x)\n  log(f'${seen.length()} ${best}')\n";
     let dir = workspace("reassign-in-closure", &[("main.lsc", closure)]);
     let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[]);
     let err = text(&out.stderr);
@@ -1457,7 +1454,7 @@ fn a_build_whose_only_error_is_a_missing_bang_or_a_reassignment_runs_the_fix() {
 /// the reader to the wrong line).
 #[test]
 fn a_fix_on_build_failure_shows_the_remaining_error_first() {
-    let source = "fn main[log]() -> int in 0..255:\n  x = 1\n  x = 2\n  y: int = \"s\"\n  _ <= log.out(f'x is ${x} ${y}')\n  3\n";
+    let source = "fn main[log]() -> int in 0..255:\n  x = 1\n  x = 2\n  y: int = \"s\"\n  log(f'x is ${x} ${y}')\n  3\n";
     for command in ["build", "check"] {
         let dir = workspace("order", &[("main.lsc", source)]);
         let args: Vec<&str> = if command == "build" {
@@ -1564,9 +1561,9 @@ fn a_fix_off_failure_promises_no_edit_a_fix_run_would_not_make() {
     // files, or one whose run tries bare built-in names. The optional
     // capability's own no longer stops it (compiler/lsc2/fix_dry.test.lsc
     // keeps its stop line's shape).
-    let mut_main = "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  _ <= log.out(step(\"a\"))\n";
+    let mut_main = "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  log(step(\"a\"))\n";
     let mut_step = "fn step(mut state: str) -> str:\n  state\n";
-    let bare = "error struct ParseError:\n  message: str\n\nfn check(text: str) -> int | ParseError:\n  n = text.parseInt()\n  if n is ParseError: return ParseError(message: \"bad\")\n  n\n\nfn step(mut state: str) -> str:\n  state\n\nfn main[log]():\n  mut i = 0\n  now i = i + 1\n  _ <= log.out(check(\"4\"))\n  _ <= log.out(step(\"a\"))\n";
+    let bare = "error struct ParseError:\n  message: str\n\nfn check(text: str) -> int | ParseError:\n  n = text.parseInt()\n  if n is ParseError: return ParseError(message: \"bad\")\n  n\n\nfn step(mut state: str) -> str:\n  state\n\nfn main[log]():\n  mut i = 0\n  now i = i + 1\n  log(check(\"4\"))\n  log(step(\"a\"))\n";
     // (name, files, what to build, a piece of the line that says where the
     // fix stops or the error under it, whether a help's promise is said for
     // after the other errors)
@@ -1589,7 +1586,7 @@ fn a_fix_off_failure_promises_no_edit_a_fix_run_would_not_make() {
             "base64",
             vec![(
                 "main.lsc",
-                "import lsc/base64\n\nfn main[log]():\n  b = \"hi\".bytes()\n  _ <= log.out(base64.encode(b))\n  _ <= log.out(b.toBase64Url())\n",
+                "import lsc/base64\n\nfn main[log]():\n  b = \"hi\".bytes()\n  log(base64.encode(b))\n  log(b.toBase64Url())\n",
             )],
             "main.lsc",
             "unknown method `toBase64Url`",
@@ -1597,10 +1594,7 @@ fn a_fix_off_failure_promises_no_edit_a_fix_run_would_not_make() {
         ),
         (
             "keyword",
-            vec![(
-                "main.lsc",
-                "fn main[log]():\n  service = 3\n  _ <= log.out(f'${service} ${2.5 / 1.0:.2f}')\n",
-            )],
+            vec![("main.lsc", "fn main[log]():\n  service = 3\n  log(f'${service} ${2.5 / 1.0:.2f}')\n")],
             "main.lsc",
             "integer literal `2f`",
             true,
@@ -1653,7 +1647,7 @@ fn a_fix_off_failure_promises_no_edit_a_fix_run_would_not_make() {
 /// write and the build keeps its promise, with no line after the errors.
 #[test]
 fn a_fix_off_lone_mut_param_keeps_its_promise() {
-    let source = "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  _ <= log.out(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n";
+    let source = "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  log(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n";
     let dir = workspace("mut-param-lone", &[("main.lsc", source)]);
     let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[("LSC_FIX", "off")]);
     let err = text(&out.stderr);
@@ -1689,7 +1683,7 @@ fn a_fix_off_dry_line_puts_the_blocking_error_on_its_own_line() {
         ),
         (
             "base64url",
-            "import lsc/base64\nimport lsc/base64url\n\nfn main[log]():\n  _ <= log.out(base64.encode(\"a\".bytes()))\n  _ <= log.out(base64url.encode(\"a\".bytes()))\n",
+            "import lsc/base64\nimport lsc/base64url\n\nfn main[log]():\n  log(base64.encode(\"a\".bytes()))\n  log(base64url.encode(\"a\".bytes()))\n",
             "main.lsc:2:1",
             "`lsc fix` cannot load this program yet",
             "`import lsc/base64url` names no module",
@@ -1725,7 +1719,7 @@ fn a_fix_off_dry_line_puts_the_blocking_error_on_its_own_line() {
 /// build reaches it that a test can name today.
 #[test]
 fn a_fix_off_quote_inside_an_interpolation_keeps_its_true_promise() {
-    let source = "fn main[log]():\n  m = 5\n  _ <= log.out(f'${m.text().padStart(2, '0')}m')\n";
+    let source = "fn main[log]():\n  m = 5\n  log(f'${m.text().padStart(2, '0')}m')\n";
     let dir = workspace("same-error", &[("main.lsc", source)]);
     let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[("LSC_FIX", "off")]);
     let err = text(&out.stderr);
@@ -1745,7 +1739,7 @@ fn a_fix_off_quote_inside_an_interpolation_keeps_its_true_promise() {
 fn a_fix_off_dead_test_in_a_dependency_names_the_plain_fix() {
     let journal = "import lsc/json\n\npub struct Rec:\n  email: str\n\npub fn enc(r: Rec) -> str | IoError:\n  encoded = json.encode<Rec>(r)\n  if encoded is json.JsonError: return InvalidDataError(message: \"could not be encoded\")\n  encoded\n";
     let deps = "[\n  Dep(name: \"store\", path: \"../store\")\n]\n";
-    let prog = "import store\n\nfn main[log]() -> null | IoError:\n  out = store.enc(store.Rec(email: \"a\"))!\n  _ <= log.out(out)\n";
+    let prog = "import store\n\nfn main[log]() -> null | IoError:\n  out = store.enc(store.Rec(email: \"a\"))!\n  log(out)\n";
     let dir = workspace(
         "dead-test-dependency",
         &[("store/journal.lsc", journal), ("qa/deps.lsc", deps), ("qa/prog.lsc", prog)],
@@ -1788,7 +1782,7 @@ fn a_fix_off_rename_that_waits_names_the_error_it_waits_on() {
 fn a_fix_off_dry_fix_writes_no_diagnostics_record() {
     // Two files: one run writes a lone file's edits past the
     // `mut` parameter, so only a program of two files stops the fix there.
-    let mut_main = "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  _ <= log.out(step(\"a\"))\n";
+    let mut_main = "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  log(step(\"a\"))\n";
     let mut_step = "fn step(mut state: str) -> str:\n  state\n";
     let dir = workspace("dry-diagnostics", &[("main.lsc", mut_main), ("step.lsc", mut_step)]);
     // The log's folder must be the user's alone, mode 0700, for a log the
@@ -1847,13 +1841,13 @@ fn one_fix_run_writes_past_an_error_no_rule_repairs() {
     let blocked: [(&str, &str, (&str, &str), &str); 3] = [
         (
             "mut-param-lone",
-            "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  _ <= log.out(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n",
+            "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  log(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n",
             ("  mut i = 0\n", "  let i = 0\n"),
             "main.lsc:6:13: error: a `mut` parameter must be a struct",
         ),
         (
             "mut-param-linked",
-            "fn main[log, fs]():\n  mut i = 0\n  now i = i + 1\n  _ <= fs.exists(\"x\")\n  _ <= log.out(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n",
+            "fn main[log, fs]():\n  mut i = 0\n  now i = i + 1\n  _ <= fs.exists(\"x\")\n  log(step(\"a\"))\n\nfn step(mut state: str) -> str:\n  state\n",
             ("  mut i = 0\n", "  let i = 0\n"),
             "main.lsc:7:13: error: a `mut` parameter must be a struct",
         ),
@@ -1882,7 +1876,7 @@ fn one_fix_run_writes_past_an_error_no_rule_repairs() {
     // `--saturate`, which writes only its own rules' edits; and a program
     // whose run tries its bare built-in names, whose trials leave the
     // blocked text of a result that may not be the one chosen.
-    let mut_main = "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  _ <= log.out(step(\"a\"))\n";
+    let mut_main = "fn main[log]():\n  mut i = 0\n  now i = i + 1\n  log(step(\"a\"))\n";
     let step = "fn step(mut state: str) -> str:\n  state\n";
     let two = workspace("two-files", &[("main.lsc", mut_main), ("step.lsc", step)]);
     let out = lsc(&two, &["fix", "."], &[]);
@@ -1895,7 +1889,7 @@ fn one_fix_run_writes_past_an_error_no_rule_repairs() {
     let out = lsc(&sat, &["fix", "--saturate", "main.lsc"], &[]);
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
     assert_eq!(read(&sat, "main.lsc"), one);
-    let bare = "error struct ParseError:\n  message: str\n\nfn check(text: str) -> int | ParseError:\n  n = text.parseInt()\n  if n is ParseError: return ParseError(message: \"bad\")\n  n\n\nfn step(mut state: str) -> str:\n  state\n\nfn main[log]():\n  mut i = 0\n  now i = i + 1\n  _ <= log.out(check(\"4\"))\n  _ <= log.out(step(\"a\"))\n";
+    let bare = "error struct ParseError:\n  message: str\n\nfn check(text: str) -> int | ParseError:\n  n = text.parseInt()\n  if n is ParseError: return ParseError(message: \"bad\")\n  n\n\nfn step(mut state: str) -> str:\n  state\n\nfn main[log]():\n  mut i = 0\n  now i = i + 1\n  log(check(\"4\"))\n  log(step(\"a\"))\n";
     let dir = workspace("bare-names", &[("main.lsc", bare)]);
     let out = lsc(&dir, &["fix", "main.lsc"], &[]);
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
@@ -1974,7 +1968,7 @@ fn one_fix_run_writes_past_an_error_no_rule_repairs() {
 fn a_blocked_write_drops_emptied_lines_keeps_notes_and_refuses_a_setuid_file() {
     let step = "\nfn step(mut state: str) -> str:\n  state\n";
     let emptied = format!(
-        "fn fail() -> IoError:\n  IoError(\n    kind: \"notFound\",\n    message: \"gone\"\n  )\n{step}\nfn main[log]():\n  _ <= log.out(step(\"a\"))\n  e = fail()\n  _ <= log.out(e.message)\n"
+        "fn fail() -> IoError:\n  IoError(\n    kind: \"notFound\",\n    message: \"gone\"\n  )\n{step}\nfn main[log]():\n  log(step(\"a\"))\n  e = fail()\n  log(e.message)\n"
     );
     let dir = workspace("blocked-emptied", &[("main.lsc", emptied.as_str())]);
     let out = lsc(&dir, &["fix", "main.lsc"], &[]);
@@ -1986,7 +1980,7 @@ fn a_blocked_write_drops_emptied_lines_keeps_notes_and_refuses_a_setuid_file() {
     );
     assert!(text(&out.stderr).contains("a `mut` parameter must be a struct"), "{}", said(&out));
     let counted = format!(
-        "fn count() -> int:\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  runs\n{step}\nfn main[log]():\n  _ <= log.out(count())\n  _ <= log.out(step(\"a\"))\n"
+        "fn count() -> int:\n  let runs = 0\n  while true:\n    now runs = runs + 1\n    if runs > 2: break\n  runs\n{step}\nfn main[log]():\n  log(count())\n  log(step(\"a\"))\n"
     );
     let dir = workspace("blocked-note", &[("main.lsc", counted.as_str())]);
     let out = lsc(&dir, &["fix", "main.lsc"], &[]);
@@ -1997,7 +1991,7 @@ fn a_blocked_write_drops_emptied_lines_keeps_notes_and_refuses_a_setuid_file() {
         said(&out)
     );
     assert!(text(&out.stderr).contains("main.lsc:4: note: `runs.add(1, saturate)`"), "{}", said(&out));
-    let plain = format!("fn main[log]():\n  mut i = 0\n  now i = i + 1\n  _ <= log.out(step(\"a\"))\n{step}");
+    let plain = format!("fn main[log]():\n  mut i = 0\n  now i = i + 1\n  log(step(\"a\"))\n{step}");
     let dir = workspace("blocked-setuid", &[("main.lsc", plain.as_str())]);
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2039,8 +2033,8 @@ fn a_blocked_write_drops_emptied_lines_keeps_notes_and_refuses_a_setuid_file() {
 /// own `error struct ParseError` becomes `MyParseError`.
 #[test]
 fn the_built_in_rename_keeps_a_type_test_of_the_built_in() {
-    let source = "error struct ParseError:\n  message: str\n\nfn hour(text: str) -> int | ParseError:\n  h = int.parse(text)\n  if h is ParseError:\n    return ParseError(message: \"invalid hour\")\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    _ <= log.out(r)\n";
-    let want = "error struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is ParseError:\n    return MyParseError(message: \"invalid hour\")\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    _ <= log.out(r)\n";
+    let source = "error struct ParseError:\n  message: str\n\nfn hour(text: str) -> int | ParseError:\n  h = int.parse(text)\n  if h is ParseError:\n    return ParseError(message: \"invalid hour\")\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    log(r)\n";
+    let want = "error struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is ParseError:\n    return MyParseError(message: \"invalid hour\")\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    log(r)\n";
     let dir = workspace("renamed-type-test", &[("main.lsc", source)]);
     let out = lsc(&dir, &["fix", "main.lsc"], &[]);
     let err = text(&out.stderr);
@@ -2055,8 +2049,8 @@ fn the_built_in_rename_keeps_a_type_test_of_the_built_in() {
 /// writes `h is not MyParseError`, always true, goes back to the built-in.
 #[test]
 fn the_built_in_rename_keeps_a_negated_type_test_of_the_built_in() {
-    let source = "error struct ParseError:\n  message: str\n\nfn hour(text: str) -> int | ParseError:\n  h = int.parse(text)\n  if h is not ParseError:\n    return h\n  ParseError(message: \"invalid hour\")\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    _ <= log.out(r)\n";
-    let want = "error struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is not ParseError:\n    return h\n  MyParseError(message: \"invalid hour\")\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    _ <= log.out(r)\n";
+    let source = "error struct ParseError:\n  message: str\n\nfn hour(text: str) -> int | ParseError:\n  h = int.parse(text)\n  if h is not ParseError:\n    return h\n  ParseError(message: \"invalid hour\")\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    log(r)\n";
+    let want = "error struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is not ParseError:\n    return h\n  MyParseError(message: \"invalid hour\")\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    log(r)\n";
     let dir = workspace("renamed-negated-test", &[("main.lsc", source)]);
     let out = lsc(&dir, &["fix", "main.lsc"], &[]);
     let err = text(&out.stderr);
@@ -2069,7 +2063,7 @@ fn the_built_in_rename_keeps_a_negated_type_test_of_the_built_in() {
 /// only where the value's union holds the built-in.
 #[test]
 fn a_type_test_whose_value_holds_no_built_in_is_left() {
-    let source = "error struct MyParseError:\n  message: str\n\nfn pick(n: int) -> int | null:\n  if n > 0:\n    return n\n  null\n\nfn main[log]():\n  h = pick(3)\n  if h is MyParseError:\n    _ <= log.out(\"no\")\n";
+    let source = "error struct MyParseError:\n  message: str\n\nfn pick(n: int) -> int | null:\n  if n > 0:\n    return n\n  null\n\nfn main[log]():\n  h = pick(3)\n  if h is MyParseError:\n    log(\"no\")\n";
     let dir = workspace("own-type-test", &[("main.lsc", source)]);
     let out = lsc(&dir, &["fix", "main.lsc"], &[]);
     assert_eq!(read(&dir, "main.lsc"), source, "{}", said(&out));
@@ -2082,7 +2076,7 @@ fn a_type_test_whose_value_holds_no_built_in_is_left() {
 /// own error stands.
 #[test]
 fn a_hand_written_renamed_name_on_a_built_in_value_is_left() {
-    let source = "error struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is MyParseError:\n    return MyParseError(message: \"invalid hour\")\n  if h is ParseError:\n    return MyParseError(message: h.message)\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    _ <= log.out(r)\n";
+    let source = "error struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is MyParseError:\n    return MyParseError(message: \"invalid hour\")\n  if h is ParseError:\n    return MyParseError(message: h.message)\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    log(r)\n";
     let dir = workspace("hand-written-renamed-test", &[("main.lsc", source)]);
     let out = lsc(&dir, &["fix", "main.lsc"], &[]);
     assert_eq!(read(&dir, "main.lsc"), source, "{}", said(&out));
@@ -2096,7 +2090,7 @@ fn a_hand_written_renamed_name_on_a_built_in_value_is_left() {
 #[test]
 fn a_hand_written_renamed_name_in_another_module_is_left() {
     let util = "error struct ParseError:\n  message: str\n\npub fn check(n: int) -> int | ParseError:\n  if n < 0:\n    return ParseError(message: \"negative\")\n  n\n";
-    let main = "import util\n\nerror struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is MyParseError:\n    return MyParseError(message: \"invalid hour\")\n  if h is ParseError:\n    return MyParseError(message: h.message)\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    _ <= log.out(util.check(r))\n";
+    let main = "import util\n\nerror struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is MyParseError:\n    return MyParseError(message: \"invalid hour\")\n  if h is ParseError:\n    return MyParseError(message: h.message)\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    log(util.check(r))\n";
     let dir = workspace("hand-written-renamed-two-modules", &[("main.lsc", main), ("util/util.lsc", util)]);
     let out = lsc(&dir, &["fix", "main.lsc"], &[]);
     let err = text(&out.stderr);
@@ -2111,7 +2105,7 @@ fn a_hand_written_renamed_name_in_another_module_is_left() {
 #[test]
 fn a_hand_written_renamed_name_beside_a_qualified_use_is_left() {
     let util = "pub error struct ParseError:\n  message: str\n\npub fn check(n: int) -> int | ParseError:\n  if n < 0:\n    return ParseError(message: \"negative\")\n  n\n";
-    let main = "import util\n\nerror struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is MyParseError:\n    return MyParseError(message: \"invalid hour\")\n  if h is ParseError:\n    return MyParseError(message: h.message)\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    c = util.check(r)\n    if c is util.ParseError:\n      _ <= log.out(c.message)\n    else:\n      _ <= log.out(c)\n";
+    let main = "import util\n\nerror struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is MyParseError:\n    return MyParseError(message: \"invalid hour\")\n  if h is ParseError:\n    return MyParseError(message: h.message)\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    c = util.check(r)\n    if c is util.ParseError:\n      log(c.message)\n    else:\n      log(c)\n";
     let dir = workspace("hand-written-renamed-qualified", &[("main.lsc", main), ("util/util.lsc", util)]);
     let out = lsc(&dir, &["fix", "main.lsc"], &[]);
     let err = text(&out.stderr);
@@ -2129,7 +2123,7 @@ fn a_hand_written_renamed_name_beside_a_qualified_use_is_left() {
 /// record names none of its modules.
 #[test]
 fn a_hand_written_renamed_name_in_an_unreached_module_is_left() {
-    let main = "error struct ParseError:\n  message: str\n\nfn check(n: int) -> int | ParseError:\n  if n < 0:\n    return ParseError(message: \"negative\")\n  n\n\nfn main[log]():\n  _ <= log.out(check(3))\n";
+    let main = "error struct ParseError:\n  message: str\n\nfn check(n: int) -> int | ParseError:\n  if n < 0:\n    return ParseError(message: \"negative\")\n  n\n\nfn main[log]():\n  log(check(3))\n";
     let tool = "error struct MyParseError:\n  message: str\n\npub fn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is MyParseError:\n    return MyParseError(message: \"invalid hour\")\n  if h is ParseError:\n    return MyParseError(message: h.message)\n  h\n";
     let dir = workspace(
         "hand-written-renamed-unreached",
@@ -2156,7 +2150,7 @@ fn a_hand_written_renamed_name_in_an_unreached_module_is_left() {
 #[test]
 fn a_hand_written_renamed_name_beside_a_dependency_s_rename_is_left() {
     let util = "pub error struct ParseError:\n  message: str\n\npub fn check(n: int) -> int | ParseError:\n  if n < 0:\n    return ParseError(message: \"negative\")\n  n\n";
-    let main = "import util\n\nerror struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is MyParseError:\n    return MyParseError(message: \"invalid hour\")\n  if h is ParseError:\n    return MyParseError(message: h.message)\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    _ <= log.out(util.check(r))\n";
+    let main = "import util\n\nerror struct MyParseError:\n  message: str\n\nfn hour(text: str) -> int | MyParseError:\n  h = int.parse(text)\n  if h is MyParseError:\n    return MyParseError(message: \"invalid hour\")\n  if h is ParseError:\n    return MyParseError(message: h.message)\n  h\n\nfn main[log]():\n  r = hour(\"7\")\n  if r is int:\n    log(util.check(r))\n";
     let dir =
         workspace("hand-written-renamed-dependency", &[("app/main.lsc", main), ("util/util.lsc", util)]);
     let out = lsc(&dir, &["fix", "--dep", "util=util", "app/main.lsc"], &[]);
@@ -2183,9 +2177,9 @@ fn one_fix_run_writes_the_plain_quotes_inside_an_interpolation() {
     for (name, source) in [
         (
             "quote-and-inner-quote",
-            "fn main[log]():\n  label = 'time'\n  m = 5\n  _ <= log.out(f'${label} ${m.text(width: 2, fill: '0')}')\n",
+            "fn main[log]():\n  label = 'time'\n  m = 5\n  log(f'${label} ${m.text(width: 2, fill: '0')}')\n",
         ),
-        ("inner-quote-only", "fn main[log]():\n  m = 5\n  _ <= log.out(f'${m.text(width: 2, fill: '0')}')\n"),
+        ("inner-quote-only", "fn main[log]():\n  m = 5\n  log(f'${m.text(width: 2, fill: '0')}')\n"),
     ] {
         let dir = workspace(name, &[("main.lsc", source)]);
         let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[("LSC_FIX", "on")]);
@@ -2196,7 +2190,7 @@ fn one_fix_run_writes_the_plain_quotes_inside_an_interpolation() {
     // A one-character `'7'` inside `${...}` compared with a byte: written
     // `"7"` first, then `char-literals` writes `char'7'` where the checker
     // finds an integer there, in the same build.
-    let source = "fn main[log]():\n  for c in \"70\".bytes():\n    _ <= log.out(f'${c == '7'}')\n";
+    let source = "fn main[log]():\n  for c in \"70\".bytes():\n    log(f'${c == '7'}')\n";
     let dir = workspace("inner-quote-byte", &[("main.lsc", source)]);
     let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[("LSC_FIX", "on")]);
     let fixed = read(&dir, "main.lsc");
@@ -2212,7 +2206,7 @@ fn one_fix_run_writes_the_plain_quotes_inside_an_interpolation() {
 /// replay at 194a2025: 36 such rows).
 #[test]
 fn a_load_that_stops_at_a_missing_module_keeps_its_error_and_place() {
-    let source = "import lsc/nosuch\n\nfn main[log]():\n  _ <= log.out(nosuch.count())\n";
+    let source = "import lsc/nosuch\n\nfn main[log]():\n  log(nosuch.count())\n";
     let dir = workspace("load-nosuch", &[("main.lsc", source)]);
     let fixed = lsc(&dir, &["fix", "--check", "main.lsc"], &[]);
     let err = said(&fixed);
@@ -2223,7 +2217,7 @@ fn a_load_that_stops_at_a_missing_module_keeps_its_error_and_place() {
     let built = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[("LSC_FIX", "on")]);
     let err = said(&built);
     assert!(err.contains("main.lsc:1:1: error: `import lsc/nosuch` names no module"), "{err}");
-    let crypto = "import lsc/crypto\n\nfn main[log]():\n  _ <= log.out(crypto.sha256(\"a\"))\n";
+    let crypto = "import lsc/crypto\n\nfn main[log]():\n  log(crypto.sha256(\"a\"))\n";
     let dir = workspace("load-crypto", &[("main.lsc", crypto)]);
     let out = lsc(&dir, &["fix", "--check", "main.lsc"], &[]);
     let err = said(&out);
@@ -2233,7 +2227,7 @@ fn a_load_that_stops_at_a_missing_module_keeps_its_error_and_place() {
     );
     // With the fix off, a promise past the load (lsc/base64's waiting
     // help) starts the dry fix, which stops at the missing module.
-    let both = "import lsc/base64\nimport lsc/nosuch\n\nfn main[log]():\n  _ <= log.out(base64.encode(\"a\".bytes()))\n  _ <= log.out(nosuch.count())\n";
+    let both = "import lsc/base64\nimport lsc/nosuch\n\nfn main[log]():\n  log(base64.encode(\"a\".bytes()))\n  log(nosuch.count())\n";
     let dir = workspace("load-base64-nosuch", &[("main.lsc", both)]);
     let out = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
     let err = text(&out.stderr);
@@ -2250,7 +2244,7 @@ fn a_load_that_stops_at_a_missing_module_keeps_its_error_and_place() {
 #[test]
 fn a_module_of_the_programs_own_named_base64_loads_as_any_other() {
     for name in ["base64", "util"] {
-        let main = format!("import {name}\n\nfn main[log]():\n  _ <= log.out({name}.two())\n");
+        let main = format!("import {name}\n\nfn main[log]():\n  log({name}.two())\n");
         let module = "pub fn two() -> int:\n  x = (1\n";
         let file = format!("{name}/{name}.lsc");
         let dir = workspace(&format!("own-{name}"), &[("main.lsc", &main), (&file, module)]);
@@ -2276,26 +2270,26 @@ fn a_build_fix_writes_a_python_f_string_and_a_plain_interpolation() {
     let cases = [
         (
             "call",
-            "fn main[log]():\n  parts = [\"a\", \"b\"]\n  _ <= log.out(f\"line has {parts.length()} parts, not 2\")\n",
-            "fn main[log]():\n  parts = [\"a\", \"b\"]\n  _ <= log.out(f'line has ${parts.length()} parts, not 2')\n",
+            "fn main[log]():\n  parts = [\"a\", \"b\"]\n  log(f\"line has {parts.length()} parts, not 2\")\n",
+            "fn main[log]():\n  parts = [\"a\", \"b\"]\n  log(f'line has ${parts.length()} parts, not 2')\n",
             "line has 2 parts, not 2\n",
         ),
         (
             "name",
-            "fn main[log]():\n  line = \"x\"\n  _ <= log.out(f\"unknown command: {line}\")\n",
-            "fn main[log]():\n  line = \"x\"\n  _ <= log.out(f'unknown command: ${line}')\n",
+            "fn main[log]():\n  line = \"x\"\n  log(f\"unknown command: {line}\")\n",
+            "fn main[log]():\n  line = \"x\"\n  log(f'unknown command: ${line}')\n",
             "unknown command: x\n",
         ),
         (
             "braces",
-            "fn main[log]():\n  x = 3\n  _ <= log.out(f\"{{x}} is {x}\")\n",
-            "fn main[log]():\n  x = 3\n  _ <= log.out(f'\\{x} is ${x}')\n",
+            "fn main[log]():\n  x = 3\n  log(f\"{{x}} is {x}\")\n",
+            "fn main[log]():\n  x = 3\n  log(f'\\{x} is ${x}')\n",
             "{x} is 3\n",
         ),
         (
             "plain",
-            "fn main[log]():\n  name = \"x\"\n  _ <= log.out(\"hello ${name}\")\n",
-            "fn main[log]():\n  name = \"x\"\n  _ <= log.out(f'hello ${name}')\n",
+            "fn main[log]():\n  name = \"x\"\n  log(\"hello ${name}\")\n",
+            "fn main[log]():\n  name = \"x\"\n  log(f'hello ${name}')\n",
             "hello x\n",
         ),
     ];
@@ -2317,8 +2311,8 @@ fn a_build_fix_writes_a_python_f_string_and_a_plain_interpolation() {
 #[test]
 fn a_build_fix_leaves_a_python_f_string_with_a_format_spec() {
     for (name, source) in [
-        ("spec", "fn main[log]():\n  x = 3\n  _ <= log.out(f\"{x:.2f}\")\n"),
-        ("unknown", "fn main[log]():\n  _ <= log.out(f\"got {len(parts)}\")\n"),
+        ("spec", "fn main[log]():\n  x = 3\n  log(f\"{x:.2f}\")\n"),
+        ("unknown", "fn main[log]():\n  log(f\"got {len(parts)}\")\n"),
     ] {
         let dir = workspace(&format!("python-f-{name}"), &[("main.lsc", source)]);
         let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[("LSC_FIX", "on")]);
@@ -2334,8 +2328,7 @@ fn a_build_fix_leaves_a_python_f_string_with_a_format_spec() {
 /// fix this one by hand, so the build runs no fix and writes nothing.
 #[test]
 fn a_python_f_string_the_fix_cannot_write_promises_no_edit() {
-    let source =
-        "fn main[log]():\n  bad_lines = [\"a\"]\n  _ <= log.out(f\"bad lines: {bad_lines.join(\", \")}\")\n";
+    let source = "fn main[log]():\n  bad_lines = [\"a\"]\n  log(f\"bad lines: {bad_lines.join(\", \")}\")\n";
     let dir = workspace("python-f-nested-quote", &[("main.lsc", source)]);
     let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[("LSC_FIX", "on")]);
     let err = text(&out.stderr);
@@ -2706,8 +2699,8 @@ const FAMILY_NAMES: &str = "fn main[log]():
   line = \"a  b c\"
   let words = line.splitWhitespace()
   words.reverse()
-  _ <= log.out(words.join(\",\"))
-  _ <= log.out(line.equalSecret(\"a  b c\").text())
+  log(words.join(\",\"))
+  log(line.equalSecret(\"a  b c\").text())
 ";
 
 /// A build with `LSC_FIX=on` of a program with those names fixes them,
@@ -2725,8 +2718,8 @@ fn a_build_writes_the_names_of_the_unknown_method_family() {
   line = \"a  b c\"
   let words = line.fields()
   now words = words.reversed()
-  _ <= log.out(words.join(\",\"))
-  _ <= log.out(line.bytes().equalSecret(\"a  b c\".bytes()).text())
+  log(words.join(\",\"))
+  log(line.bytes().equalSecret(\"a  b c\".bytes()).text())
 "
     );
     let ran = Command::new(dir.join("main")).current_dir(&dir).output().unwrap();
@@ -2742,15 +2735,12 @@ fn a_build_leaves_the_names_of_the_family_it_does_not_write() {
     for (name, source) in [
         (
             "reverse-plain",
-            "fn main[log]():\n  words = [\"a\", \"b\"]\n  words.reverse()\n  _ <= log.out(words.join(\",\"))\n",
+            "fn main[log]():\n  words = [\"a\", \"b\"]\n  words.reverse()\n  log(words.join(\",\"))\n",
         ),
-        (
-            "fields-on-bytes",
-            "fn main[log]():\n  n = \"a b\".bytes().splitWhitespace()\n  _ <= log.out(n.text())\n",
-        ),
+        ("fields-on-bytes", "fn main[log]():\n  n = \"a b\".bytes().splitWhitespace()\n  log(n.text())\n"),
         (
             "fields-on-union",
-            "fn main[log]():\n  s: str | null = \"a b\"\n  _ <= log.out(s.splitWhitespace().text())\n",
+            "fn main[log]():\n  s: str | null = \"a b\"\n  log(s.splitWhitespace().text())\n",
         ),
     ] {
         let dir = workspace(name, &[("main.lsc", source)]);
@@ -2772,7 +2762,7 @@ fn a_build_leaves_the_names_of_the_family_it_does_not_write() {
 const JAVA_LIST: &str = "fn main[log]() -> int in 0..255:
   mut xs = List<int>()
   now xs.push(4)
-  _ <= log.out(f'n ${xs.length()}')
+  log(f'n ${xs.length()}')
   0
 ";
 
@@ -2800,7 +2790,7 @@ fn an_empty_list_call_the_fix_cannot_write_promises_nothing() {
   xs.length()
 
 fn main[log]() -> int in 0..255:
-  _ <= log.out(f'n ${count(List<int>())}')
+  log(f'n ${count(List<int>())}')
   0
 ";
     let dir = workspace("empty-list-kept", &[("main.lsc", source)]);
@@ -2820,7 +2810,7 @@ const TUPLE_PARTS: &str = "fn main[log]() -> int in 0..255:
   let total = 0
   for n in pairs.map(p => p.1):
     now total = total.add(n, saturate)
-  _ <= log.out(f'total ${total}')
+  log(f'total ${total}')
   0
 ";
 
@@ -2843,7 +2833,7 @@ fn a_build_destructures_a_bound_tuple_part() {
     let source = "fn main[log]() -> int in 0..255:
   result = (\"ok\", 7)
   n = result.1
-  _ <= log.out(f'n ${n}')
+  log(f'n ${n}')
   0
 ";
     let dir = workspace("tuple-bind", &[("main.lsc", source)]);
@@ -2866,7 +2856,7 @@ fn a_build_unpacks_a_checked_list_by_index() {
   name + \"/\" + ms + \"/\" + outcome
 
 fn main[log]() -> int in 0..255:
-  _ <= log.out(parse(\"a:1:ok\"))
+  log(parse(\"a:1:ok\"))
   0
 ";
     let dir = workspace("list-unpack", &[("main.lsc", source)]);
@@ -2886,7 +2876,7 @@ fn a_tuple_part_the_fix_cannot_write_promises_nothing() {
   result = (\"ok\", 7)
   kept = [result]
   n = result.1 + 1
-  _ <= log.out(f'n ${n}')
+  log(f'n ${n}')
   0
 ";
     let dir = workspace("tuple-kept", &[("main.lsc", source)]);
@@ -2904,7 +2894,7 @@ fn a_tuple_part_the_fix_cannot_write_promises_nothing() {
 fn a_build_respells_an_old_raw_string() {
     let source = "fn main[log]() -> int in 0..255:
   s = r'a\\nb'
-  _ <= log.out(f'n ${s.length()}')
+  log(f'n ${s.length()}')
   0
 ";
     let dir = workspace("old-raw", &[("main.lsc", source)]);
@@ -2927,7 +2917,7 @@ fn an_old_raw_string_beside_another_lexer_error() {
     let later = "fn main[log]() -> int in 0..255:
   s = r'a'
   t = 1;
-  _ <= log.out(s)
+  log(s)
   0
 ";
     let dir = workspace("old-raw-later", &[("main.lsc", later)]);
@@ -2937,7 +2927,7 @@ fn an_old_raw_string_beside_another_lexer_error() {
     assert!(read(&dir, "main.lsc").contains("raw'a'"), "{}", said(&fixed));
     let same = "fn main[log]() -> int in 0..255:
   s = r'a'; t = 1
-  _ <= log.out(s)
+  log(s)
   0
 ";
     let dir = workspace("old-raw-same", &[("main.lsc", same)]);
@@ -2959,7 +2949,7 @@ fn a_build_writes_an_empty_list_literal_for_a_labelled_argument() {
 
 fn main[log]() -> int in 0..255:
   b = Box(items: List<int>())
-  _ <= log.out(f'n ${b.items.length()}')
+  log(f'n ${b.items.length()}')
   0
 ";
     let dir = workspace("empty-list-label", &[("main.lsc", source)]);
@@ -2983,7 +2973,7 @@ fn a_build_destructures_a_tuple_parameter_read_only_by_parts() {
   p.1
 
 fn main[log]() -> int in 0..255:
-  _ <= log.out(f'n ${second((\"a\", 5))}')
+  log(f'n ${second((\"a\", 5))}')
   0
 ";
     let dir = workspace("tuple-param", &[("main.lsc", source)]);
@@ -3004,7 +2994,7 @@ fn a_tuple_part_after_a_non_ascii_token_on_its_line_is_promised_and_fixed() {
     let source = "fn main[log]() -> int in 0..255:
   pairs = [(\"a\", 1), (\"b\", 2)]
   for s in pairs.map(p => \"\u{2192} \" + p.0):
-    _ <= log.out(s)
+    log(s)
   0
 ";
     let dir = workspace("tuple-non-ascii", &[("main.lsc", source)]);
@@ -3028,7 +3018,7 @@ fn a_build_destructures_a_loop_variable_read_only_by_parts() {
     let source = "fn main[log]() -> int in 0..255:
   pairs = [(\"a\", 1), (\"b\", 2)]
   for t in pairs:
-    _ <= log.out(f'${t.0} ${t.1}')
+    log(f'${t.0} ${t.1}')
   0
 ";
     let dir = workspace("tuple-var", &[("main.lsc", source)]);
@@ -3053,7 +3043,7 @@ fn main[log]() -> int in 0..255:
   mut count = 0
   result = step(count)
   now count = result.0
-  _ <= log.out(f'n ${count} ${result.1}')
+  log(f'n ${count} ${result.1}')
   0
 ";
     let dir = workspace("tuple-var-bind", &[("main.lsc", source)]);
@@ -3075,14 +3065,14 @@ fn a_variable_the_fix_cannot_prove_read_only_by_parts_is_not_promised() {
   pairs = [(\"a\", 1)]
   mut kept: List<(str, int)> = []
   for t in pairs:
-    _ <= log.out(f'${t.0}')
+    log(f'${t.0}')
     now kept.push(t)
   0
 ";
     let reassigned = "fn main[log]() -> int in 0..255:
   let t = (\"a\", 1)
   now t = (\"b\", 2)
-  _ <= log.out(t.0)
+  log(t.0)
   0
 ";
     for (name, source) in [("tuple-var-whole", whole), ("tuple-var-now", reassigned)] {
@@ -3107,9 +3097,9 @@ const FAMILY_SHAPES: &str = "fn main[log]():
   word = \"ab\"
   empty = \"\"
   n = 7
-  _ <= log.out(f'${word.isAlpha().text()} ${empty.isAlpha().text()} ${n.text().padStart(3, \"0\")}')
+  log(f'${word.isAlpha().text()} ${empty.isAlpha().text()} ${n.text().padStart(3, \"0\")}')
   gap = \" \"
-  _ <= log.out(f'${gap.isWhitespace().text()} ${word.isWhitespace().text()}')
+  log(f'${gap.isWhitespace().text()} ${word.isWhitespace().text()}')
 ";
 
 /// A build with `LSC_FIX=on` writes the code-point test and the left fill,
@@ -3127,9 +3117,9 @@ fn a_build_writes_the_string_shapes_of_the_unknown_method_family() {
   word = \"ab\"
   empty = \"\"
   n = 7
-  _ <= log.out(f'${(word.length() > 0 and word.codePoints().all(cp => cp.isLetter())).text()} ${(empty.length() > 0 and empty.codePoints().all(cp2 => cp2.isLetter())).text()} ${(\"0\".repeat(3 - n.text().utf16Count()) + n.text())}')
+  log(f'${(word.length() > 0 and word.codePoints().all(cp => cp.isLetter())).text()} ${(empty.length() > 0 and empty.codePoints().all(cp2 => cp2.isLetter())).text()} ${(\"0\".repeat(3 - n.text().utf16Count()) + n.text())}')
   gap = \" \"
-  _ <= log.out(f'${(gap.length() > 0 and gap.codePoints().all(cp3 => cp3.isWhitespace())).text()} ${(word.length() > 0 and word.codePoints().all(cp4 => cp4.isWhitespace())).text()}')
+  log(f'${(gap.length() > 0 and gap.codePoints().all(cp3 => cp3.isWhitespace())).text()} ${(word.length() > 0 and word.codePoints().all(cp4 => cp4.isWhitespace())).text()}')
 "
     );
     let ran = Command::new(dir.join("main")).current_dir(&dir).output().unwrap();
@@ -3141,9 +3131,9 @@ fn a_build_writes_the_string_shapes_of_the_unknown_method_family() {
 #[test]
 fn a_build_leaves_the_string_shapes_it_does_not_write() {
     for (name, source) in [
-        ("statement", "fn main[log]():\n  w = \"ab\"\n  w.isAlpha()\n  _ <= log.out(\"x\")\n"),
-        ("call-receiver", "fn main[log]():\n  w = \"ab\"\n  _ <= log.out(w.trim().isAlpha().text())\n"),
-        ("fill-two", "fn main[log]():\n  w = \"ab\"\n  _ <= log.out(w.padStart(5, \"01\"))\n"),
+        ("statement", "fn main[log]():\n  w = \"ab\"\n  w.isAlpha()\n  log(\"x\")\n"),
+        ("call-receiver", "fn main[log]():\n  w = \"ab\"\n  log(w.trim().isAlpha().text())\n"),
+        ("fill-two", "fn main[log]():\n  w = \"ab\"\n  log(w.padStart(5, \"01\"))\n"),
     ] {
         let dir = workspace(name, &[("main.lsc", source)]);
         let check = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
@@ -3246,7 +3236,7 @@ const DEP_BROKEN: &str = "pub fn value() -> int:
 const USES_DEP: &str = "import ext
 
 fn main[log]() -> int in 0..255:
-  _ <= log.out(f'v is ${ext.value()}')
+  log(f'v is ${ext.value()}')
   0
 ";
 
@@ -3306,7 +3296,7 @@ fn the_programs_own_folder_is_fixed_beside_a_dependency_error() {
 fn main[log]() -> int in 0..255:
   x = 1
   x = ext.value()
-  _ <= log.out(f'x is ${x}')
+  log(f'x is ${x}')
   0
 ";
     let dir = workspace("own-and-dep", &[("app/main.lsc", main), ("dep/value.lsc", DEP_BROKEN)]);
@@ -3409,7 +3399,7 @@ fn check_each_in_a_marker_tree_names_only_the_failed_program() {
 /// program, in a marker tree, for build, check and run.
 #[test]
 fn the_marker_line_keeps_the_dep_flags_and_its_command_repairs_the_program() {
-    let main = "import ext\n\nfn main[log]() -> int in 0..255:\n  x = 1\n  x = ext.value()\n  _ <= log.out(f'x is ${x}')\n  0\n";
+    let main = "import ext\n\nfn main[log]() -> int in 0..255:\n  x = 1\n  x = ext.value()\n  log(f'x is ${x}')\n  0\n";
     let value = "pub fn value() -> int:\n  2\n";
     for command in ["build", "check", "run"] {
         let dir = workspace(
@@ -3557,7 +3547,7 @@ fn the_automatic_fix_does_not_write_over_a_file_that_changed_since_it_read_it() 
 /// and named, the others are written, and the run fails.
 #[test]
 fn a_module_that_changed_since_the_fix_read_it_is_skipped_and_the_others_are_written() {
-    let main = "import util\n\nfn main[log]() -> int in 0..255:\n  x = 1\n  x = util.value()\n  _ <= log.out(f'x is ${x}')\n  0\n";
+    let main = "import util\n\nfn main[log]() -> int in 0..255:\n  x = 1\n  x = util.value()\n  log(f'x is ${x}')\n  0\n";
     let util = "pub fn value() -> int:\n  y = 1\n  y = 2\n  y\n";
     let dir = workspace("race-modules", &[("main.lsc", main), ("util/value.lsc", util)]);
     let out = fix_racing(&dir, &["fix", "main.lsc"], "util/value.lsc");
@@ -3575,7 +3565,7 @@ fn a_module_that_changed_since_the_fix_read_it_is_skipped_and_the_others_are_wri
 fn a_package_lsc_that_changed_since_the_fix_read_it_is_not_written() {
     let app =
         "Package(\n  name: \"acme/app\"\n  version: \"0.1.0\"\n  capabilities: [log, env]\n  deps: []\n)\n";
-    let main = "fn main[log, env]():\n  _ <= log.out(\"x\")\n";
+    let main = "fn main[log, env]():\n  log(\"x\")\n";
     let dir = workspace("race-package", &[("app/package.lsc", app), ("app/main.lsc", main)]);
     let locked = lsc(&dir, &["pkg", "lock", "app"], &[]);
     assert!(locked.status.success(), "{}", said(&locked));
@@ -3595,7 +3585,7 @@ const USES_STRING: &str = "fn greet(name: String) -> String:
   \"hi \" + name
 
 fn main[log]():
-  _ <= log.out(greet(\"ana\"))
+  log(greet(\"ana\"))
 ";
 
 /// `git` with `args` in `dir`, as a test's own committer.
@@ -3681,7 +3671,7 @@ fn show(n: int) -> String:
   f'v is ${n}'
 
 fn main[log]():
-  _ <= log.out(show(lib.value()))
+  log(show(lib.value()))
 ";
     let value = "pub fn value() -> int:\n  2\n";
     let Some(dir) = git_repo("run-copy-dep", &[("app/main.lsc", main), ("lib/value.lsc", value)]) else {

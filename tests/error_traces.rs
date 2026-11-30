@@ -87,13 +87,13 @@ fn again(e: Bad) -> int | Bad:
 fn main[log]():
   r = outer(5)
   if r is Bad:
-    for place in r.trace(): _ <= log.out(place)
-    _ <= log.out(debugText(r))
-    _ <= log.out((r == Bad(message: \"too big\", code: 5)).text())
-    _ <= log.out([Bad(message: \"too big\", code: 5)].contains(r).text())
+    for place in r.trace(): log(place)
+    log(debugText(r))
+    log((r == Bad(message: \"too big\", code: 5)).text())
+    log([Bad(message: \"too big\", code: 5)].contains(r).text())
     a = again(r)
-    if a is Bad: _ <= log.out(a.trace().length().text())
-    _ <= log.out(r.trace().length().text())
+    if a is Bad: log(a.trace().length().text())
+    log(r.trace().length().text())
 "
     );
     let out = run("list", &source);
@@ -124,9 +124,9 @@ fn main[log]() -> null | Deep:
   r = ping(20)
   if r is Deep:
     places = r.trace()
-    _ <= log.out(places.length().text())
-    _ <= log.out(places.get(0) ?: \"none\")
-    _ <= log.out(places.get(16) ?: \"none\")
+    log(places.length().text())
+    log(places.get(0) ?: \"none\")
+    log(places.get(16) ?: \"none\")
   w = ping(20)!
   null
 ";
@@ -180,7 +180,7 @@ fn worker(n: int in 0..10) -> int | Bad:
 
 fn main[task, log]() -> null | Bad:
   p = parsed(\"x1\")
-  if p is ParseError: _ <= log.out(debugText(p.trace()))
+  if p is ParseError: log(debugText(p.trace()))
   h = task worker(5)
   v <= h
   w = v!
@@ -210,12 +210,12 @@ fn main[task, log]():
   h = task worker(5)
   select:
     r <= h:
-      if r is Bad: _ <= log.out(debugText(r.trace()))
+      if r is Bad: log(debugText(r.trace()))
   ch = Channel<int>(capacity: 1)
   now ch.close()
   select:
     s <= ch.send(1):
-      if s is ChannelClosed: _ <= log.out(debugText(s.trace()))
+      if s is ChannelClosed: log(debugText(s.trace()))
 ";
     let out = run("select", source);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
@@ -255,9 +255,9 @@ fn mixed(n: int) -> null | Bad | Failure:
 
 fn main[log]() -> null | Failure:
   m = mixed(1)
-  if m is Bad: _ <= log.out(debugText(m.trace()))
+  if m is Bad: log(debugText(m.trace()))
   f = mixed(0)
-  _ <= log.out(debugText(f is Failure))
+  log(debugText(f is Failure))
   open(0)!
   null
 ";
@@ -290,10 +290,10 @@ fn main[fs, log]() -> null | IoError:
   a <= load(\"/nonexistent/lsc-traces\")
   b <= fs.readTextStrict(\"/nonexistent/lsc-traces\")
   c = again(b)
-  if a is IoError: _ <= log.out(debugText(a.trace()))
-  if b is NotFoundError: _ <= log.out(debugText(b.trace()))
-  if c is IoError: _ <= log.out(debugText(c.trace()))
-  _ <= log.out(debugText(a == b))
+  if a is IoError: log(debugText(a.trace()))
+  if b is NotFoundError: log(debugText(b.trace()))
+  if c is IoError: log(debugText(c.trace()))
+  log(debugText(a == b))
   v = a!
   null
 ";
@@ -319,7 +319,7 @@ fn the_errors_own_trace_method_wins() {
   fn trace(self) -> str: \"mine\"
 
 fn main[log]():
-  _ <= log.out(Bad(code: 1).trace())
+  log(Bad(code: 1).trace())
 ";
     let out = run("own", source);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
@@ -339,7 +339,7 @@ fn main[log]():
     r = outer(5)
     if r is Bad: now failed = failed + 1
     now i = i + 1
-  _ <= log.out(failed.text())
+  log(failed.text())
 "
     );
     let out = run_with("freed", &source, &["--memory", "8_mib"]);
@@ -375,11 +375,11 @@ fn main[log]():
     s = relay(r)
     if s is Failure and r is Failure: now failed = failed + 1
     now i = i + 1
-  _ <= log.out(failed.text())
+  log(failed.text())
   a = open(0)
   b = relay(a)
-  if a is Failure: _ <= log.out(debugText(a.trace()))
-  if b is Failure: _ <= log.out(debugText(b.trace()))
+  if a is Failure: log(debugText(a.trace()))
+  if b is Failure: log(debugText(b.trace()))
 ";
     let out = run_with("family-freed", source, &["--memory", "8_mib"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
@@ -426,21 +426,21 @@ fn waitsIo[clock, task](n: int) -> int:
 
 fn main[clock, task, log]():
   a <= within(ms: 20, waits(1))
-  if a is int: _ <= log.out(f'within: ${a}')
-  else: _ <= log.out(\"within: TimedOut\")
+  if a is int: log(f'within: ${a}')
+  else: log(\"within: TimedOut\")
   b <= within(ms: 20, waitsIo(1))
-  if b is int: _ <= log.out(f'within: ${b}')
-  else: _ <= log.out(\"within: TimedOut\")
+  if b is int: log(f'within: ${b}')
+  else: log(\"within: TimedOut\")
   h = task waits(2)
   await clock.sleepMs(20)
   c <= h.cancel()
-  if c is int: _ <= log.out(f'cancel: ${c}')
-  else: _ <= log.out(\"cancel: Cancelled\")
+  if c is int: log(f'cancel: ${c}')
+  else: log(\"cancel: Cancelled\")
   k = task waitsIo(2)
   await clock.sleepMs(20)
   d <= k.cancel()
-  if d is int: _ <= log.out(f'cancel: ${d}')
-  else: _ <= log.out(\"cancel: Cancelled\")
+  if d is int: log(f'cancel: ${d}')
+  else: log(\"cancel: Cancelled\")
 ";
     let out = run("stopped-family", source);
     assert_eq!(out.status.code(), Some(0), "{:?}\n{}", out.status, text(&out.stderr));
@@ -479,7 +479,7 @@ fn a_modules_other_trace_function_leaves_the_builtin() {
     std::fs::create_dir_all(dir.join("a")).unwrap();
     std::fs::write(
         dir.join("main.lsc"),
-        "import a\n\nfn main[log]() -> null | a.Bad:\n  _ <= log.out(a.places().text())\n  _ <= log.out(a.trace(3).text())\n  v = a.fail()!\n  null\n",
+        "import a\n\nfn main[log]() -> null | a.Bad:\n  log(a.places().text())\n  log(a.trace(3).text())\n  v = a.fail()!\n  null\n",
     )
     .unwrap();
     std::fs::write(

@@ -5,7 +5,7 @@
 //! names `missing-bang` or `reassign-now` and the program then checks
 //! clean. A build outside CI runs the fix where this line is
 //! (tests/fix_on_build.rs), so the line must never promise an edit the
-//! rule refuses (the language lead, Nov 24 2026).
+//! rule refuses (the maintainers, Nov 24 2026).
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

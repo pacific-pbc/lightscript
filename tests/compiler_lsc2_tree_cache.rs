@@ -115,8 +115,8 @@ fn trees(log: &str) -> (usize, usize) {
 const MAIN: &str = "import util
 
 fn main[log]():
-  _ <= log.out(util.greeting())
-  _ <= log.out(util.twice(3))
+  log(util.greeting())
+  log(util.twice(3))
 ";
 
 const UTIL: &str = "pub fn greeting() -> str:
@@ -246,9 +246,9 @@ fn an_unknown_mode_is_refused() {
 const HIDDEN_MAIN: &str = "import util
 
 fn main[fs, log]():
-  _ <= log.out(util.greeting())
+  log(util.greeting())
   listed <= fs.listInfo(\".\")
-  if listed is IoError: _ <= log.out(\"no list\")
+  if listed is IoError: log(\"no list\")
 ";
 
 /// From the log's `tree cache hidden: <read> read, <parsed> parsed` line,
@@ -353,8 +353,8 @@ struct Io:
 
 fn main[log]():
   stdio = Io(output: Out(tag: \"local\"))
-  _ <= log.out(stdio.output.writeSecret(Secret(\"x\".bytes())))
-  _ <= log.out(util.greeting())
+  log(stdio.output.writeSecret(Secret(\"x\".bytes())))
+  log(util.greeting())
 ";
 
 #[test]
@@ -383,7 +383,7 @@ struct P:
   name: str
 
 fn main[log]() -> null | json.JsonError:
-  _ <= log.out(json.encode<P>(P(name: \"ada\")))
+  log(json.encode<P>(P(name: \"ada\")))
 ";
 
 /// The log's `tree cache codecs: <read|parsed...>` line's rest, or "".

@@ -7,7 +7,7 @@ pr: 3503
 # A confined program's `fs.write` leaves out lsc's own folder
 
 From the sandbox's security follow-up (the lsc2 OS-sandbox port design, "As built:
-step 3", ☑️).
+step 3").
 
 1. What changed. Under `lsc run --unstable-os-sandbox` and
    `proc.start(..., confine: grants)`, the OS rules for `fs.write` no

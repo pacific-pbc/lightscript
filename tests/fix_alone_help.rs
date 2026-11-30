@@ -38,7 +38,7 @@ fn stderr(out: &Output) -> String {
 
 /// The incident's shape: an interface method that needs `log`, and
 /// `ready`, in a file of its own, that calls it without holding it.
-const MAIN: &str = "interface Inbox:\n  fn send[log](self, s: str)\n\nstruct Po impl Inbox:\n  n: int\n\n  fn send[log](self, s: str):\n    _ <= log.out(s)\n\nfn main[log]():\n  ready(Po(n: 1) as Inbox)\n";
+const MAIN: &str = "interface Inbox:\n  fn send[log](self, s: str)\n\nstruct Po impl Inbox:\n  n: int\n\n  fn send[log](self, s: str):\n    log(s)\n\nfn main[log]():\n  ready(Po(n: 1) as Inbox)\n";
 const READY: &str = "fn ready(i: Inbox):\n  i.send(\"hi\")\n";
 
 #[test]
@@ -97,7 +97,7 @@ fn lsc_fix_check_of_one_file_of_a_folder_writes_nothing() {
 fn lsc_fix_of_a_lone_file_fixes_that_file() {
     let dir = workspace("lone");
     std::fs::create_dir_all(dir.join("solo")).unwrap();
-    let source = "fn helper():\n  _ <= log.out(\"x\")\n\nfn main[log]():\n  helper()\n";
+    let source = "fn helper():\n  log(\"x\")\n\nfn main[log]():\n  helper()\n";
     std::fs::write(dir.join("solo/one.lsc"), source).unwrap();
 
     let fixed = lsc(&dir, &["fix", "solo/one.lsc"]);
@@ -138,7 +138,7 @@ fn a_folder_fix_that_fails_still_fails() {
 fn another_failure_of_one_file_stays_a_failure() {
     let dir = workspace("not-siblings");
     std::fs::create_dir_all(dir.join("app")).unwrap();
-    let main = "fn main[log]():\n  _ <= log.out(\"hi\")\n";
+    let main = "fn main[log]():\n  log(\"hi\")\n";
     let odd = "fn odd(x: Missing) -> int:\n  1\n";
     std::fs::write(dir.join("app/main.lsc"), main).unwrap();
     std::fs::write(dir.join("app/odd.lsc"), odd).unwrap();

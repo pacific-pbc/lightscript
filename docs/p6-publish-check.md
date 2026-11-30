@@ -4,7 +4,7 @@ This is the semantic-version check promised by
 the design decision "LightScript: packages, the lock file and the registry",
 made exact in
 the publish check's design decision
-(☑️, reviewed by Codex). Status, Nov 5 2026: built.
+(reviewed). Status, Nov 5 2026: built.
 
 ## Takeaways
 

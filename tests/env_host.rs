@@ -83,30 +83,30 @@ fn shown(value: int | null) -> str:
 fn main[env, log]():
   m <= env.memory()
   if m is IoError:
-    _ <= log.out(f'memory error ${m.message}')
+    log(f'memory error ${m.message}')
   else:
-    _ <= log.out(f'total ${m.totalBytes}')
-    _ <= log.out(f'available ${m.availableBytes}')
-    _ <= log.out(f'swap_total ${m.swapTotalBytes}')
-    _ <= log.out(f'swap_used ${m.swapUsedBytes}')
-    _ <= log.out(f'pressure ${m.pressure ?: "null"}')
+    log(f'total ${m.totalBytes}')
+    log(f'available ${m.availableBytes}')
+    log(f'swap_total ${m.swapTotalBytes}')
+    log(f'swap_used ${m.swapUsedBytes}')
+    log(f'pressure ${m.pressure ?: "null"}')
   l <= env.load()
   if l is IoError:
-    _ <= log.out(f'load error ${l.message}')
+    log(f'load error ${l.message}')
   else:
-    _ <= log.out(f'load ${l.oneMinute} ${l.fiveMinutes} ${l.fifteenMinutes}')
+    log(f'load ${l.oneMinute} ${l.fiveMinutes} ${l.fifteenMinutes}')
   b <= env.bootMs()
-  if b is IoError: _ <= log.out(f'boot error ${b.message}') else: _ <= log.out(f'boot ${b}')
+  if b is IoError: log(f'boot error ${b.message}') else: log(f'boot ${b}')
   c <= hostOnly[env.host]()
   if c is IoError:
-    _ <= log.out(f'limits error ${c.message}')
+    log(f'limits error ${c.message}')
   else:
-    _ <= log.out(f'memory_max ${shown(c.memoryMaxBytes)}')
-    _ <= log.out(f'memory_current ${shown(c.memoryCurrentBytes)}')
-    _ <= log.out(f'cpu_quota ${shown(c.cpuQuotaUs)}')
-    _ <= log.out(f'cpu_period ${shown(c.cpuPeriodUs)}')
-    _ <= log.out(f'pids_max ${shown(c.pidsMax)}')
-  _ <= log.out(f'cpus ${env.cpuCount()}')
+    log(f'memory_max ${shown(c.memoryMaxBytes)}')
+    log(f'memory_current ${shown(c.memoryCurrentBytes)}')
+    log(f'cpu_quota ${shown(c.cpuQuotaUs)}')
+    log(f'cpu_period ${shown(c.cpuPeriodUs)}')
+    log(f'pids_max ${shown(c.pidsMax)}')
+  log(f'cpus ${env.cpuCount()}')
 "#;
 
 /// The value of the line that starts `name `.
@@ -310,7 +310,7 @@ fn it_agrees_with_proc_and_the_cgroup_files() {
 #[test]
 fn it_reads_under_the_os_sandbox_with_the_leaf_alone() {
     let dir = fresh("sandbox");
-    let source = "fn main[env.host, log]():\n  m <= env.memory()\n  l <= env.load()\n  b <= env.bootMs()\n  c <= env.limits()\n  ok = m is HostMemory and l is LoadAverages and b is int and c is HostLimits\n  if m is IoError: _ <= log.out(f'memory ${m.message}')\n  if l is IoError: _ <= log.out(f'load ${l.message}')\n  if b is IoError: _ <= log.out(f'boot ${b.message}')\n  if c is IoError: _ <= log.out(f'limits ${c.message}')\n  _ <= log.out(f'read ${ok} ${env.hostname() is str} ${env.cpuCount() >= 1}')\n";
+    let source = "fn main[env.host, log]():\n  m <= env.memory()\n  l <= env.load()\n  b <= env.bootMs()\n  c <= env.limits()\n  ok = m is HostMemory and l is LoadAverages and b is int and c is HostLimits\n  if m is IoError: log(f'memory ${m.message}')\n  if l is IoError: log(f'load ${l.message}')\n  if b is IoError: log(f'boot ${b.message}')\n  if c is IoError: log(f'limits ${c.message}')\n  log(f'read ${ok} ${env.hostname() is str} ${env.cpuCount() >= 1}')\n";
     std::fs::write(dir.join("main.lsc"), source).unwrap();
     let plain = lsc(&dir, &["run", "--grant", "env.host", "--grant", "log", "main.lsc"]);
     let stdout = text(&plain.stdout);
@@ -341,7 +341,7 @@ fn a_confined_child_reads_on_each_start_route() {
         eprintln!("the contained start is omitted because its cgroup prerequisite probe failed: {why}");
     }
     let dir = fresh("routes");
-    let child_source = "fn main[env.host, log]():\n  m <= env.memory()\n  l <= env.load()\n  b <= env.bootMs()\n  if m is IoError: _ <= log.out(f'memory ${m.message}')\n  if l is IoError: _ <= log.out(f'load ${l.message}')\n  if b is IoError: _ <= log.out(f'boot ${b.message}')\n  _ <= log.out(f'read ${m is HostMemory and l is LoadAverages and b is int}')\n";
+    let child_source = "fn main[env.host, log]():\n  m <= env.memory()\n  l <= env.load()\n  b <= env.bootMs()\n  if m is IoError: log(f'memory ${m.message}')\n  if l is IoError: log(f'load ${l.message}')\n  if b is IoError: log(f'boot ${b.message}')\n  log(f'read ${m is HostMemory and l is LoadAverages and b is int}')\n";
     std::fs::write(dir.join("child.lsc"), child_source).unwrap();
     let child = dir.join("child");
     let out = lsc(&dir, &["build", "child.lsc", "-o", child.to_str().unwrap()]);
@@ -359,15 +359,15 @@ fn a_confined_child_reads_on_each_start_route() {
     let parent = format!(
         r#"fn ran[proc, log](name: str, started: Process | IoError):
   if started is IoError:
-    _ <= log.out(f'${{name}} start ${{started.message}}')
+    log(f'${{name}} start ${{started.message}}')
     return
   s <= started.wait()
-  if s is IoError: _ <= log.out(f'${{name}} wait ${{s.message}}')
+  if s is IoError: log(f'${{name}} wait ${{s.message}}')
 
 fn main[proc, log, fs.write]():
   g = proc.grantsOf(["env.host"], best_effort: false)
   if g is IoError:
-    _ <= log.out(f'grants ${{g.message}}')
+    log(f'grants ${{g.message}}')
     return
   a <= proc.start("{child}", args: [], confine: g, stdout: "{dir}/plain")
   await ran("plain", a)
@@ -375,13 +375,13 @@ fn main[proc, log, fs.write]():
   await ran("niced", b)
 {contained}  whole = proc.grantsOf(["env"], best_effort: false)
   if whole is IoError:
-    _ <= log.out(f'grants ${{whole.message}}')
+    log(f'grants ${{whole.message}}')
     return
   d <= proc.start("{child}", args: [], confine: whole, stdout: "{dir}/whole")
   await ran("whole", d)
   none = proc.grantsOf([], best_effort: false)
   if none is IoError:
-    _ <= log.out(f'grants ${{none.message}}')
+    log(f'grants ${{none.message}}')
     return
   e <= proc.start("{child}", args: [], confine: none, stdout: "{dir}/none")
   await ran("none", e)
@@ -554,7 +554,7 @@ fn the_leaf_holds_no_entries() {
 fn each_read_waits() {
     let dir = fresh("waits");
     for call in ["env.memory()", "env.load()", "env.bootMs()", "env.limits()"] {
-        let source = format!("fn main[env, log]():\n  r = {call}\n  _ <= log.out(r is IoError)\n");
+        let source = format!("fn main[env, log]():\n  r = {call}\n  log(r is IoError)\n");
         std::fs::write(dir.join("main.lsc"), source).unwrap();
         let out = lsc(&dir, &["check", "main.lsc"]);
         assert!(!out.status.success(), "{call}: the check passed");
@@ -592,7 +592,7 @@ fn the_raw_read_is_no_operation() {
 fn node_refuses_each_read() {
     let dir = fresh("node");
     for call in ["memory", "load", "bootMs", "limits"] {
-        let source = format!("fn main[env, log]():\n  r <= env.{call}()\n  _ <= log.out(r is IoError)\n");
+        let source = format!("fn main[env, log]():\n  r <= env.{call}()\n  log(r is IoError)\n");
         std::fs::write(dir.join("main.lsc"), source).unwrap();
         let out = lsc(&dir, &["build", "--target", "node", "--main", "main.lsc", "-o", "main.mjs"]);
         assert!(!out.status.success(), "{call}: the node build passed");
@@ -602,7 +602,7 @@ fn node_refuses_each_read() {
     // The leaf's other two still build for node.
     std::fs::write(
         dir.join("main.lsc"),
-        "fn main[env.host, log]():\n  _ <= log.out(env.cpuCount() >= 1)\n  _ <= log.out(env.hostname() is str)\n",
+        "fn main[env.host, log]():\n  log(env.cpuCount() >= 1)\n  log(env.hostname() is str)\n",
     )
     .unwrap();
     let out = lsc(&dir, &["build", "--target", "node", "--main", "main.lsc", "-o", "main.mjs"]);
@@ -613,7 +613,7 @@ fn node_refuses_each_read() {
 #[test]
 fn grants_of_takes_the_leaf() {
     let dir = fresh("grants");
-    let source = "fn main[proc, log]():\n  g = proc.grantsOf([\"env.host\"], best_effort: false)\n  if g is IoError:\n    _ <= log.out(g.message)\n    return\n  _ <= log.out(f'${g.env_host} ${g.env}')\n";
+    let source = "fn main[proc, log]():\n  g = proc.grantsOf([\"env.host\"], best_effort: false)\n  if g is IoError:\n    log(g.message)\n    return\n  log(f'${g.env_host} ${g.env}')\n";
     std::fs::write(dir.join("main.lsc"), source).unwrap();
     let out = lsc(&dir, &["run", "main.lsc"]);
     let stdout = text(&out.stdout);
@@ -740,11 +740,11 @@ const LIMITS: &str = r#"fn shown(value: int | null) -> str:
 fn main[env.host, log]():
   c <= env.limits()
   if c is IoError:
-    _ <= log.out(f'limits error ${c.message}')
+    log(f'limits error ${c.message}')
   else:
-    _ <= log.out(f'memory_max ${shown(c.memoryMaxBytes)}')
-    _ <= log.out(f'memory_current ${shown(c.memoryCurrentBytes)}')
-    _ <= log.out(f'pids_max ${shown(c.pidsMax)}')
+    log(f'memory_max ${shown(c.memoryMaxBytes)}')
+    log(f'memory_current ${shown(c.memoryCurrentBytes)}')
+    log(f'pids_max ${shown(c.pidsMax)}')
 "#;
 
 /// Faults put into the runtime's own reads by a ptrace tracer, so the

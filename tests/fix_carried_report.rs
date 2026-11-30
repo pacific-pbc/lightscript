@@ -1,5 +1,5 @@
 //! `LSC_FIX_CARRIED=report|off` (compiler/lsc2/fix.lsc, `fxCarriedReport`;
-//! the language lead's spec). Unset or `off`, `lsc fix` asks no
+//! the maintainers' spec). Unset or `off`, `lsc fix` asks no
 //! edit of lsc's carried library modules (`Program.fix_kept_modules`,
 //! typer_errors.lsc `fixWrites`), so a user's fix proposes no edit to a file
 //! it cannot write. `report` treats them as written, as a library author's

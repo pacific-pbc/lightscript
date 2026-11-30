@@ -41,5 +41,5 @@ release). Without either, lookups are as before.
 
 Not loud: ☑️ what /etc/resolv.conf says is a fact of the host a program
 runs on, which no compile error can see; the change makes a LightScript
-program honour the option as glibc does (Nov 13, with the LightScript
-lead's go).
+program honour the option as glibc does (Nov 13, with the
+maintainers' go).

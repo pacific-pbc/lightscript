@@ -217,7 +217,7 @@ fn lsc_fix_writes_each_literal_as_its_member() {
     let padding: String = (0..40).map(|i| format!("  // line {i}\n")).collect();
     let body = |literal: &str| {
         format!(
-            "import lsc/json\n\nstruct Point:\n  x: int\n\nfn read(text: str) -> int:\n  p = json.decode<Point>(text)\n  if p is json.DecodeError: return 0\n  p.x\n\nfn check(path: str) -> int | IoError:\n{padding}  if path == \"\":\n{literal}  0\n\nfn main[log]():\n  _ <= log.out(read(\"{{}}\"))\n  r = check(\"p\")\n  if r is IoError: _ <= log.out(r.message)\n"
+            "import lsc/json\n\nstruct Point:\n  x: int\n\nfn read(text: str) -> int:\n  p = json.decode<Point>(text)\n  if p is json.DecodeError: return 0\n  p.x\n\nfn check(path: str) -> int | IoError:\n{padding}  if path == \"\":\n{literal}  0\n\nfn main[log]():\n  log(read(\"{{}}\"))\n  r = check(\"p\")\n  if r is IoError: log(r.message)\n"
         )
     };
     let old = body(
@@ -238,7 +238,7 @@ fn lsc_fix_writes_each_literal_as_its_member() {
 fn lsc_fix_renames_the_programs_member_name_before_writing_the_member() {
     let dir = tree("own-member");
     let src = dir.join("own.lsc");
-    let source = "error struct NotFoundError:\n  message: str\n\nfn mine() -> NotFoundError:\n  NotFoundError(message: \"mine\")\n\nfn gone() -> IoError:\n  IoError(message: \"gone\", kind: \"notFound\")\n\nfn main[log]():\n  _ <= log.out(mine().message)\n  _ <= log.out(gone().message)\n";
+    let source = "error struct NotFoundError:\n  message: str\n\nfn mine() -> NotFoundError:\n  NotFoundError(message: \"mine\")\n\nfn gone() -> IoError:\n  IoError(message: \"gone\", kind: \"notFound\")\n\nfn main[log]():\n  log(mine().message)\n  log(gone().message)\n";
     std::fs::write(&src, source).unwrap();
     let out = lsc(&["fix", src.to_str().unwrap()]);
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -326,7 +326,7 @@ fn the_new_prelude_names_are_reserved() {
             "{name}: {error}"
         );
     }
-    // The old names are free again: foundry's `struct TimedOut {}` is its own.
+    // The old names are free again: a downstream project's `struct TimedOut {}` is its own.
     for name in ["TimedOut", "Cancelled"] {
         let dir = tree("own");
         let src = dir.join("own.lsc");
@@ -378,20 +378,20 @@ fn main[env, log]():
   pair = ["LSC_T_A"]
   a: str = env.get(pair.get(0) ?: "") ?: "unset"
   b: str = env.get("a(b") ?: "none"
-  _ <= log.out(home + a + b + two(true) + two(false))
-  _ <= log.out(shown(env.get("LSC_T_F")))
+  log(home + a + b + two(true) + two(false))
+  log(shown(env.get("LSC_T_F")))
   m = Map<str, str>()
-  _ <= log.out(mapped(m) + other(m) + field(Holder(env: m)) + caught())
-  _ <= log.out(tested())
+  log(mapped(m) + other(m) + field(Holder(env: m)) + caught())
+  log(tested())
   p = passed()
-  if p is str: _ <= log.out(p)
-  _ <= log.out(branch(""))
-  _ <= log.out(readChoice(true))
-  _ <= log.out(pipeChoice(true))
-  _ <= log.out(compared(true))
+  if p is str: log(p)
+  log(branch(""))
+  log(readChoice(true))
+  log(pipeChoice(true))
+  log(compared(true))
   r = returnPass()
-  if r is str: _ <= log.out("[" + r + "]")
-  _ <= log.out(piped(true))
+  if r is str: log("[" + r + "]")
+  log(piped(true))
 
 fn two[env](b: bool) -> str:
   if b: env.get("LSC_T_C") ?: "c" else: env.get("LSC_T_D") ?: "d"
@@ -485,12 +485,12 @@ service Cfg:
     env.get("A") ?: ""
 
 fn main[env, log]():
-  _ <= log.out(arms(true) + nulled() + looped([]))
-  _ <= log.out(walrused())
-  _ <= log.out(returned() + strictly(true))
+  log(arms(true) + nulled() + looped([]))
+  log(walrused())
+  log(returned() + strictly(true))
   c = Cfg()
   r <= c.read()
-  _ <= log.out(r)
+  log(r)
 "#;
 
 #[test]
@@ -609,16 +609,13 @@ fn an_env_get_lsc_fix_wrote_reads_bad_bytes_with_u_fffd() {
     use std::os::unix::ffi::OsStrExt;
     let dir = tree("env-get-lossy");
     let src = dir.join("main.lsc");
-    std::fs::write(
-        &src,
-        "fn main[env, log]():\n  v: str = env.get(\"LSC_T_BAD\") ?: \"unset\"\n  _ <= log.out(v)\n",
-    )
-    .unwrap();
+    std::fs::write(&src, "fn main[env, log]():\n  v: str = env.get(\"LSC_T_BAD\") ?: \"unset\"\n  log(v)\n")
+        .unwrap();
     let out = lsc(&["fix", src.to_str().unwrap()]);
     assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
     assert_eq!(
         std::fs::read_to_string(&src).unwrap(),
-        "fn main[env, log]():\n  v: str = env.getRaw(\"LSC_T_BAD\")?.textLossy() ?: \"unset\"\n  _ <= log.out(v)\n"
+        "fn main[env, log]():\n  v: str = env.getRaw(\"LSC_T_BAD\")?.textLossy() ?: \"unset\"\n  log(v)\n"
     );
     let exe = dir.join("main");
     let built = lsc(&["build", "--dev", src.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
@@ -655,7 +652,7 @@ fn lsc_fix_leaves_an_env_get_it_cannot_read_as_before() {
         ),
         (
             "passes-up",
-            "fn up[env](c: bool) -> str | IoError:\n  if c: env.get(\"A\") else: \"x\"\n\nfn main[env, log]():\n  r = up(true)\n  if r is str: _ <= log.out(r)\n",
+            "fn up[env](c: bool) -> str | IoError:\n  if c: env.get(\"A\") else: \"x\"\n\nfn main[env, log]():\n  r = up(true)\n  if r is str: log(r)\n",
             &[],
             "found `IoError | str | null`",
         ),
@@ -775,12 +772,12 @@ fn mappedErrors(env: Map<str, str | IoError>) -> str:
   if value is str: value else: "unset"
 
 fn main[env, log]():
-  _ <= log.out(f'${bound()} ${direct()} ${nulled()} ${defaulted()} ${walrused()} ${negated()}')
-  _ <= log.out(forwarded().join(","))
-  _ <= log.out(f'${piped()} ${pipedHead()} ${letBound()} ${branched(true)}')
-  _ <= log.out(f'${handled()} ${caught()} ${matched()} ${mappedErrors(Map<str, str | IoError>())} ${covered()}')
+  log(f'${bound()} ${direct()} ${nulled()} ${defaulted()} ${walrused()} ${negated()}')
+  log(forwarded().join(","))
+  log(f'${piped()} ${pipedHead()} ${letBound()} ${branched(true)}')
+  log(f'${handled()} ${caught()} ${matched()} ${mappedErrors(Map<str, str | IoError>())} ${covered()}')
   p = passedUp()
-  _ <= log.out(if p is str: p else: "error")
+  log(if p is str: p else: "error")
 "#;
 
 #[test]
@@ -886,7 +883,7 @@ fn an_env_get_only_an_is_test_takes_in_a_library_keeps_its_error() {
 fn an_env_get_in_a_function_that_binds_env_keeps_its_error_without_the_fix_help() {
     let dir = tree("env-get-drops-binds-env");
     let src = dir.join("main.lsc");
-    let source = "fn main[env, log]():\n  value = env.get(\"LSC_T_X\")\n  names = [\"a\"].map(env => env + \"!\")\n  if value is str: _ <= log.out(value + names.join(\",\"))\n";
+    let source = "fn main[env, log]():\n  value = env.get(\"LSC_T_X\")\n  names = [\"a\"].map(env => env + \"!\")\n  if value is str: log(value + names.join(\",\"))\n";
     std::fs::write(&src, source).unwrap();
     let check = lsc(&["check", src.to_str().unwrap()]);
     let stderr = text(&check.stderr);
@@ -897,7 +894,7 @@ fn an_env_get_in_a_function_that_binds_env_keeps_its_error_without_the_fix_help(
     assert!(!out.status.success(), "`lsc fix` succeeded:\n{}", text(&out.stderr));
     assert_eq!(std::fs::read_to_string(&src).unwrap(), source);
     // The error at a use as text, in such a function, leaves it out too.
-    let used = "fn main[env, log]():\n  names = [\"a\"].map(env => env + \"!\")\n  home: str = env.get(\"HOME\") ?: \"\"\n  _ <= log.out(home + names.join(\",\"))\n";
+    let used = "fn main[env, log]():\n  names = [\"a\"].map(env => env + \"!\")\n  home: str = env.get(\"HOME\") ?: \"\"\n  log(home + names.join(\",\"))\n";
     std::fs::write(&src, used).unwrap();
     let check = lsc(&["check", src.to_str().unwrap()]);
     let stderr = text(&check.stderr);
@@ -914,7 +911,7 @@ fn lsc_fix_names_env_get_lossy_on_its_edit() {
     let src = dir.join("main.lsc");
     std::fs::write(
         &src,
-        "fn twice[env](b: bool) -> str:\n  if b: env.get(\"LSC_T_C\") ?: \"c\" else: env.get(\"LSC_T_D\") ?: \"d\"\n\nfn later(): ...\n\nfn main[env, log]():\n  later()\n  _ <= log.out(twice(true))\n",
+        "fn twice[env](b: bool) -> str:\n  if b: env.get(\"LSC_T_C\") ?: \"c\" else: env.get(\"LSC_T_D\") ?: \"d\"\n\nfn later(): ...\n\nfn main[env, log]():\n  later()\n  log(twice(true))\n",
     )
     .unwrap();
     let out = Command::new(lsc_test_compiler::path())

@@ -36,7 +36,7 @@ fn run(name: &str, text: &str, command: &str) -> (bool, String, String) {
 
 #[test]
 fn a_time_read_with_parse_ms_proves_a_deadline_sum_and_a_step_back() {
-    let text = "import lsc/time\n\nfn main[log]():\n  launched = time.parseMs(\"2026-11-23T12:00:00Z\") catch 0\n  deadline = launched + 300_000\n  before = launched - 1\n  late = launched + 20 * 60_000\n  _ <= log.out(f'${deadline - launched} ${launched - before} ${late - launched}')\n";
+    let text = "import lsc/time\n\nfn main[log]():\n  launched = time.parseMs(\"2026-11-23T12:00:00Z\") catch 0\n  deadline = launched + 300_000\n  before = launched - 1\n  late = launched + 20 * 60_000\n  log(f'${deadline - launched} ${launched - before} ${late - launched}')\n";
     let (ok, out, err) = run("sum", text, "run");
     assert!(ok, "{err}");
     assert_eq!(out, "300000 1 1200000\n", "{err}");
@@ -44,7 +44,7 @@ fn a_time_read_with_parse_ms_proves_a_deadline_sum_and_a_step_back() {
 
 #[test]
 fn parse_ms_reads_the_ends_of_its_range() {
-    let text = "import lsc/time\n\nfn main[log]():\n  for t in [\"0000-01-01T00:00:00+23:59\", \"9999-12-31T23:59:59.999-23:59\", \"1970-01-01T00:00:00Z\"]:\n    _ <= log.out(time.parseMs(t) catch -1)\n";
+    let text = "import lsc/time\n\nfn main[log]():\n  for t in [\"0000-01-01T00:00:00+23:59\", \"9999-12-31T23:59:59.999-23:59\", \"1970-01-01T00:00:00Z\"]:\n    log(time.parseMs(t) catch -1)\n";
     let (ok, out, err) = run("ends", text, "run");
     assert!(ok, "{err}");
     assert_eq!(out, "-62167305540000\n253402387139999\n0\n", "{err}");

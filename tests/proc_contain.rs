@@ -707,25 +707,25 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
   started <= proc.start(wrapper, args: [marker], group: true, contain: contained)
   p = started!
   up <= appears(marker + ".up")
-  _ <= log.out(f'up: ${up}')
+  log(f'up: ${up}')
   if mode == "group":
     now p.killGroup(force: true)
     _ <= p.wait()
-    _ <= log.out("group killed")
+    log("group killed")
     // This program stays until the sleeper's marker appears, so its cgroup
     // holds a live process of the job while the orphaned sleeper runs:
     // the sandbox's sweep stops a process that no live job's cgroup holds.
     escaped <= appears(marker)
-    _ <= log.out(f'escaped: ${escaped}')
+    log(f'escaped: ${escaped}')
     return null
   if mode == "crash":
     now p.kill(force: true)
     status <= p.wait()
     code = status!
-    _ <= log.out(f'wrapper ended: ${code}')
+    log(f'wrapper ended: ${code}')
   now p.killTree(force: true)!
   settled <= p.waitTree(timeout_ms: 5000)
-  _ <= log.out(shown(settled))
+  log(shown(settled))
   null
 "#
 }
@@ -795,7 +795,7 @@ fn a_killed_programs_ended_containment_goes_at_the_next_contained_start() {
     let holder = built(
         &dir,
         "holder",
-        "fn main[proc, log, clock]() -> null | IoError:\n  p <= proc.start(\"/bin/sleep\", args: [\"1\"], contain: true)\n  if p is IoError: return p\n  _ <= log.out(\"started\")\n  await clock.sleepMs(30000)\n  _ <= p.wait()\n  null\n",
+        "fn main[proc, log, clock]() -> null | IoError:\n  p <= proc.start(\"/bin/sleep\", args: [\"1\"], contain: true)\n  if p is IoError: return p\n  log(\"started\")\n  await clock.sleepMs(30000)\n  _ <= p.wait()\n  null\n",
     );
     let starter = built(
         &dir,
@@ -973,28 +973,28 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
   setsid_ran <= appears(setsid_up)
   orphan_ran <= appears(orphan_up)
   all_up = ready and setsid_ran and orphan_ran
-  _ <= log.out(f'ready: ${all_up}')
+  log(f'ready: ${all_up}')
   // A control stays until its escapees' markers appear, so its cgroup holds
   // a live process of the job while the orphans run: the sandbox's sweep stops
   // a process that no live job's cgroup holds.
   if mode == "child":
     now p.kill(force: true)
     _ <= p.wait()
-    _ <= log.out("child killed")
+    log("child killed")
     setsid_escaped <= appears(dir + "/setsid")
     orphan_escaped <= appears(dir + "/orphan")
-    _ <= log.out(f'setsid: ${setsid_escaped}, orphan: ${orphan_escaped}')
+    log(f'setsid: ${setsid_escaped}, orphan: ${orphan_escaped}')
     return null
   if mode == "group":
     now p.killGroup(force: true)
     _ <= p.wait()
-    _ <= log.out("group killed")
+    log("group killed")
     setsid_escaped <= appears(dir + "/setsid")
-    _ <= log.out(f'setsid: ${setsid_escaped}')
+    log(f'setsid: ${setsid_escaped}')
     return null
   now p.killTree(force: true)!
   settled <= p.waitTree(timeout_ms: 5000)
-  _ <= log.out(shown(settled))
+  log(shown(settled))
   null
 "#
 }
@@ -1042,13 +1042,13 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
   started <= proc.start("/bin/sh", args: ["-c", script], env: ["PATH=/usr/bin:/bin"], contain: true)
   p = started!
   first <= p.waitTree(timeout_ms: 300)
-  _ <= log.out("first: " + shown(first))
+  log("first: " + shown(first))
   second <= p.waitTree(timeout_ms: 10000)
   settled_at = clock.nowMs()
-  _ <= log.out("second: " + shown(second))
+  log("second: " + shown(second))
   info <= fs.info(marker)
   written = info!.modifiedMs
-  _ <= log.out(f'lag: ${settled_at.sub(written, saturate)}')
+  log(f'lag: ${settled_at.sub(written, saturate)}')
   null
 "#
 }
@@ -1095,10 +1095,10 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
   ready <= appears(dir + "/ready")
   sleeper_up <= appears(dir + "/sleeper-up")
   all_up = ready and sleeper_up
-  _ <= log.out(f'ready: ${all_up}')
+  log(f'ready: ${all_up}')
   now p.killTree()!
   settled <= p.waitTree(timeout_ms: 10000)
-  _ <= log.out(shown(settled))
+  log(shown(settled))
   null
 "#
 }
@@ -1125,12 +1125,12 @@ fn main[args, proc, log]() -> null | IoError:
   marker = args.list().get(0) ?: ""
   started <= proc.start("/bin/sh", args: ["-c", "echo ran > " + marker], contain: true)
   if started is UnsupportedError:
-    _ <= log.out("unsupported: " + started.message)
+    log("unsupported: " + started.message)
   elif started is IoError:
-    _ <= log.out("error: " + started.message)
+    log("error: " + started.message)
   else:
     _ <= started.wait()
-    _ <= log.out("started")
+    log("started")
   out <= proc.output(
     "/bin/sh"
     args: ["-c", "echo ran > " + marker + ".output"]
@@ -1138,11 +1138,11 @@ fn main[args, proc, log]() -> null | IoError:
     contain: true
   )
   if out is UnsupportedError:
-    _ <= log.out("output unsupported: " + out.message)
+    log("output unsupported: " + out.message)
   elif out is IoError:
-    _ <= log.out("output error: " + out.message)
+    log("output error: " + out.message)
   else:
-    _ <= log.out("output ran")
+    log("output ran")
   null
 "#
 }
@@ -1227,17 +1227,17 @@ fn held[proc, fs, clock, log](dir: str) -> null | IoError:
   p = started!
   _ <= p.wait()
   settled <= p.waitTree(timeout_ms: 10000)
-  _ <= log.out("held: " + shown(settled))
+  log("held: " + shown(settled))
   go <= appears(dir + "/go-1")
-  _ <= log.out(f'go: ${go}')
+  log(f'go: ${go}')
   null
 
 fn main[args, proc, fs, clock, log]() -> null | IoError:
   dir = args.list().get(0) ?: ""
   await held(dir)!
-  _ <= log.out("released")
+  log("released")
   go <= appears(dir + "/go-2")
-  _ <= log.out(f'go: ${go}')
+  log(f'go: ${go}')
   null
 "#
 }
@@ -1427,9 +1427,9 @@ fn main[proc, log]() -> null | IoError:
   p = started!
   _ <= p.wait()
   killed = now p.killTree(force: true)
-  _ <= log.out("killTree: " + shown(killed))
+  log("killTree: " + shown(killed))
   settled <= p.waitTree(timeout_ms: 1000)
-  _ <= log.out("waitTree: " + shown(settled))
+  log("waitTree: " + shown(settled))
   null
 "#;
 
@@ -1496,12 +1496,12 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
   await clock.sleepMs(20)
   now p.killTree(force: true)!
   settled <= p.waitTree(timeout_ms: 10000)
-  _ <= log.out(f'ready: ${ready}')
-  _ <= log.out("forks: " + shown(settled))
+  log(f'ready: ${ready}')
+  log("forks: " + shown(settled))
   if settled is IoError:
     now p.killTree(force: true)!
     again <= p.waitTree(timeout_ms: 10000)
-    _ <= log.out("again: " + shown(again))
+    log("again: " + shown(again))
   null
 "#
 }
@@ -1542,14 +1542,14 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
   )
   p = started!
   ready <= appears(dir + "/ready")
-  _ <= log.out(f'ready: ${ready}')
+  log(f'ready: ${ready}')
   now p.killTree(force: true)!
   settled <= p.waitTree(timeout_ms: 10000)
-  _ <= log.out("threads: " + shown(settled))
+  log("threads: " + shown(settled))
   if settled is IoError:
     now p.killTree(force: true)!
     again <= p.waitTree(timeout_ms: 10000)
-    _ <= log.out("again: " + shown(again))
+    log("again: " + shown(again))
   null
 "#
 }
@@ -1692,15 +1692,15 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
   ready <= appears(dir + "/ready")
   sleeper_up <= appears(dir + "/sleeper-up")
   all_up = ready and sleeper_up
-  _ <= log.out(f'ready: ${all_up}')
+  log(f'ready: ${all_up}')
   go <= appears(dir + "/go")
-  _ <= log.out(f'go: ${go}')
+  log(f'go: ${go}')
   if how == "force":
     now p.killTree(force: true)!
   else:
     now p.killTree()!
   settled <= p.waitTree(timeout_ms: 10000)
-  _ <= log.out(shown(settled))
+  log(shown(settled))
   null
 "#
 }
@@ -1763,10 +1763,10 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
   started <= proc.start("/bin/sh", args: ["-c", script], confine: grants, contain: true)
   p = started!
   up <= appears(marker + ".up")
-  _ <= log.out(f'up: ${up}')
+  log(f'up: ${up}')
   now p.killTree(force: true)!
   settled <= p.waitTree(timeout_ms: 5000)
-  _ <= log.out(shown(settled))
+  log(shown(settled))
   null
 "#
 }
@@ -1800,7 +1800,7 @@ fn main[args, proc, fs, log]() -> null | IoError:
   p = started!
   _ <= p.wait(timeout_ms: 60000)
   said <= fs.readTextStrict(marker + ".said")
-  _ <= log.out(said catch "nothing said")
+  log(said catch "nothing said")
   null
 "#
     .to_string()
@@ -1859,7 +1859,7 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
   t = tied!
   free <= proc.start("/bin/sleep", args: ["300"], contain: true, tied: false, stdout: "/dev/null")
   f = free!
-  _ <= log.out(f'ready ${t.pid} ${f.pid}')
+  log(f'ready ${t.pid} ${f.pid}')
   await clock.sleepMs(300000)
   null
 "#
@@ -1916,7 +1916,7 @@ fn main[args, proc, clock, fs.read, log]():
   script = "trap 'echo term > " + marker + "; exit 0' TERM; echo armed > " + armed + "; while :; do /bin/sleep 0.05; done"
   started <= proc.start("/bin/sh", args: ["-c", script], stdout: "/dev/null", tied: true, contain: true)
   if started is IoError:
-    _ <= log.out("child failed: " + started.message)
+    log("child failed: " + started.message)
     return
   _ = started.stopOnExit()
   let waited = 0
@@ -1925,7 +1925,7 @@ fn main[args, proc, clock, fs.read, log]():
     if there is bool and there: break
     await clock.sleepMs(20)
     now waited = waited + 20
-  _ <= log.out("ready")
+  log("ready")
 "#
     .to_string()
 }
@@ -1952,15 +1952,15 @@ fn leftover_program() -> String {
         + r#"
 fn main[args, proc, fs, clock, log]() -> null | IoError:
   dir = args.list().get(0) ?: ""
-  _ <= log.out("waiting")
+  log("waiting")
   go <= appears(dir + "/go-1")
   started <= proc.start("/bin/sh", args: ["-c", "sleep 30"], env: ["PATH=/usr/bin:/bin"], contain: true)
   p = started!
-  _ <= log.out(f'started: ${go}')
+  log(f'started: ${go}')
   go_again <= appears(dir + "/go-2")
   now p.killTree(force: true)!
   settled <= p.waitTree(timeout_ms: 10000)
-  _ <= log.out(f'${go_again} ${shown(settled)}')
+  log(f'${go_again} ${shown(settled)}')
   null
 "#
 }
@@ -2106,12 +2106,12 @@ fn main[args, proc, fs, clock, log, task]() -> null | IoError:
   ready <= appears(dir + "/ready")
   up <= appears(dir + "/setsid-up")
   all_up = ready and up
-  _ <= log.out(f'ready: ${all_up}')
+  log(f'ready: ${all_up}')
   r <= h.cancel()
   stopped = if r is CancelledError: "cancelled" else: "ended"
-  _ <= log.out("stopped: " + stopped)
+  log("stopped: " + stopped)
   escaped <= appearsWithin(dir + "/setsid", 4000)
-  _ <= log.out(f'setsid: ${escaped}')
+  log(f'setsid: ${escaped}')
   null
 "#
 }
@@ -2200,19 +2200,19 @@ fn main[args, proc, fs, clock, log, task]() -> null | IoError:
   if mode == "stopped":
     h = task captured(mode, dir, 30000)
     up <= appears(dir + "/up")
-    _ <= log.out(f'up: ${up}')
+    log(f'up: ${up}')
     r <= h.cancel()
     stopped = if r is CancelledError: "cancelled" else: "ended"
-    _ <= log.out("stopped: " + stopped)
+    log("stopped: " + stopped)
   else:
     t0 = clock.monoNs()
     out <= captured(mode, dir, 1000)
     took = clock.monoNs().sub(t0, saturate) / 1000000
-    _ <= log.out("out: " + told(out))
+    log("out: " + told(out))
     if mode != "left":
-      _ <= log.out(f'at the deadline: ${took >= 900 and took < 3500}')
+      log(f'at the deadline: ${took >= 900 and took < 3500}')
   escaped <= appearsWithin(dir + "/marker", 6000)
-  _ <= log.out(f'escaped: ${escaped}')
+  log(f'escaped: ${escaped}')
   null
 "#
 }
@@ -2307,12 +2307,12 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
     up <= appears(dir + f'/up-${i}')
     if not up: now all_up = false
     now i = i + 1
-  _ <= log.out(f'dropped: ${all_up}')
+  log(f'dropped: ${all_up}')
   go <= appears(dir + "/go")
   again <= once()
-  _ <= log.out(f'go: ${go}, ' + shown(again))
+  log(f'go: ${go}, ' + shown(again))
   done <= appears(dir + "/done")
-  _ <= log.out(f'done: ${done}')
+  log(f'done: ${done}')
   null
 "#
 }
@@ -2384,7 +2384,7 @@ fn main[args, proc, fs, clock, log, task]() -> null | IoError:
   dir = words.get(1) ?: ""
   first <= round(mode)
   if first is IoError: return first
-  _ <= log.out("first: ok")
+  log("first: ok")
   go <= appears(dir + "/go")
   let failed = 0
   let i = 0
@@ -2392,9 +2392,9 @@ fn main[args, proc, fs, clock, log, task]() -> null | IoError:
     r <= round(mode)
     if r is IoError: now failed = failed.add(1, saturate)
     now i = i + 1
-  _ <= log.out(f'go: ${go}, failed: ${failed}')
+  log(f'go: ${go}, failed: ${failed}')
   done <= appears(dir + "/done")
-  _ <= log.out(f'done: ${done}')
+  log(f'done: ${done}')
   null
 "#
 }
@@ -2497,15 +2497,15 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
   started <= proc.start("/bin/sh", args: ["-c", script], env: ["PATH=/usr/bin:/bin"], contain: true)
   p = started!
   ready <= appears(dir + "/ready")
-  _ <= log.out(f'ready: ${ready}')
+  log(f'ready: ${ready}')
   termed = now p.killTree()
-  _ <= log.out("term: " + shown(termed))
+  log("term: " + shown(termed))
   settled <= p.waitTree(timeout_ms: 10000)
-  _ <= log.out("wait: " + shown(settled))
+  log("wait: " + shown(settled))
   if settled is IoError:
     now p.killTree(force: true)!
     again <= p.waitTree(timeout_ms: 10000)
-    _ <= log.out("again: " + shown(again))
+    log("again: " + shown(again))
   null
 "#
 }
@@ -2543,11 +2543,11 @@ fn main[args, proc, fs, clock, log]() -> null | IoError:
     contain: mode != "plain"
   )
   if started is IoError:
-    _ <= log.out("start: error: " + started.message)
+    log("start: error: " + started.message)
   else:
-    _ <= log.out("start: ok")
+    log("start: ok")
   ran <= appearsWithin(dir + "/marker", 3000)
-  _ <= log.out(f'ran: ${ran}')
+  log(f'ran: ${ran}')
   null
 "#
 }

@@ -1,4 +1,4 @@
-//! L3.5: registered cleanups on `--target node` (the errors lane's
+//! L3.5: registered cleanups on `--target node` (the errors
 //! cleanups design, "Node"): `fs.removeOnExit(path)`, `p.stopOnExit()`
 //! and `now c.cancel()`. The list runs at a normal end and at the runtime's
 //! own abort, never after a signal from outside. Each program runs on node,
@@ -215,7 +215,7 @@ fn lifecycle(dir: &Path, rest: &str) -> String {
   p <= proc.start(\"/bin/sleep\", args: [\"30\"])
   child = p!
   stop = child.stopOnExit()
-  _ <= log.out(f'pid ${{child.pid}}')
+  log(f'pid ${{child.pid}}')
 {rest}  null
 "
     )
@@ -321,7 +321,7 @@ fn a_cancelled_cleanup_never_runs() {
   now keep.cancel()
   now keep.cancel()
   now stop.cancel()
-  _ <= log.out(f'pid ${{child.pid}}')
+  log(f'pid ${{child.pid}}')
   null
 "
     );
@@ -364,11 +364,11 @@ fn registration_refuses_as_fs_remove_does() {
 
 fn show[log](label: str, r: Cleanup | IoError):
   if r:
-    | is IoError: _ <= log.out(f'${{label}}: ${{r.message}} (${{kindOf(r)}}) ${{r.path ?: \"-\"}}')
-    | else: _ <= log.out(f'${{label}}: registered')
+    | is IoError: log(f'${{label}}: ${{r.message}} (${{kindOf(r)}}) ${{r.path ?: \"-\"}}')
+    | else: log(f'${{label}}: registered')
 
 fn removed[log](label: str, r: null | IoError):
-  if r is IoError: _ <= log.out(f'${{label}}: ${{r.message}} (${{kindOf(r)}}) ${{r.path ?: \"-\"}}')
+  if r is IoError: log(f'${{label}}: ${{r.message}} (${{kindOf(r)}}) ${{r.path ?: \"-\"}}')
 
 fn both[fs.write, log](label: str, path: str):
   await show(label, fs.removeOnExit(path))
@@ -476,10 +476,10 @@ fn an_abort_runs_the_list_before_its_sigkill() {
   p <= proc.start(\"/bin/sleep\", args: [\"30\"])
   child = p!
   stop = child.stopOnExit()
-  _ <= log.out(f'pid ${{child.pid}}')
+  log(f'pid ${{child.pid}}')
   ch = Channel<int>(capacity: 1)
   v <= ch.receive()
-  _ <= log.out(f'got ${{v ?: 0}}')
+  log(f'got ${{v ?: 0}}')
   null
 "
     );

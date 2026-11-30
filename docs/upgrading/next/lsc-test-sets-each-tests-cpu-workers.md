@@ -6,7 +6,7 @@ pr: 13419
 
 # `lsc test` runs each test with `LSC_CPU_WORKERS` set to the CPUs it may use, from 2 to 32, where its caller set none
 
-From the project lead's ask (Nov 20), after the change that set a test's CPU workers.
+From the maintainers' ask (Nov 20), after the change that set a test's CPU workers.
 
 1. What changed. Where `lsc test`'s own environment has no
    `LSC_CPU_WORKERS`, or an empty one, each test now runs with it set
@@ -48,4 +48,4 @@ Not loud: ☑️ the count is an environment variable `lsc test` sets when a
 test starts, not anything a program's source says, so no compile error
 can catch it; the tests run as before, with fewer workers on a host of
 more than 32 CPUs, and setting `LSC_CPU_WORKERS` gives the old count back
-(the project lead, Nov 20).
+(the maintainers, Nov 20).

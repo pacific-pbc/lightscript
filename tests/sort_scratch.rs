@@ -22,7 +22,7 @@ use std::process::Command;
 /// and the result's length.
 fn program(sort: &str) -> String {
     format!(
-        "fn main[log, mem]():\n  mut xs: List<int> = []\n  let i = 0\n  while i < 300000:\n    now xs.push(i)\n    now i = i + 1\n  before = mem.taken()\n  out = {sort}\n  after = mem.taken()\n  _ <= log.out(f'${{after.sub(before, saturate)}} ${{out.length()}}')\n"
+        "fn main[log, mem]():\n  mut xs: List<int> = []\n  let i = 0\n  while i < 300000:\n    now xs.push(i)\n    now i = i + 1\n  before = mem.taken()\n  out = {sort}\n  after = mem.taken()\n  log(f'${{after.sub(before, saturate)}} ${{out.length()}}')\n"
     )
 }
 

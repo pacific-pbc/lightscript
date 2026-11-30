@@ -66,7 +66,7 @@ fn run_with(name: &str, source: &str, vars: &[(&str, &str)]) -> String {
 /// calls of `P` give it.
 #[test]
 fn calls_of_one_type_share_one_codec_value() {
-    let source = "import lsc/json\n\nstruct P:\n  x: int\n\nstruct Q:\n  y: int\n\nfn load<T>(codec: json.Codec<T>, text: str) -> T | json.DecodeError:\n  codec.decode(text)\n\nfn main[log]() -> null | json.DecodeError | json.JsonError:\n  a = load(json.codec<P>(), \"{\\\"x\\\": 1}\")!\n  b = load(json.codec<P>(), \"{\\\"x\\\": 2}\")!\n  q = load(json.codec<Q>(), \"{\\\"y\\\": 3}\")!\n  qs = json.codec<Q>()\n  _ <= log.out(f'${a.x} ${b.x} ${qs.encode(q)!}')\n  null\n";
+    let source = "import lsc/json\n\nstruct P:\n  x: int\n\nstruct Q:\n  y: int\n\nfn load<T>(codec: json.Codec<T>, text: str) -> T | json.DecodeError:\n  codec.decode(text)\n\nfn main[log]() -> null | json.DecodeError | json.JsonError:\n  a = load(json.codec<P>(), \"{\\\"x\\\": 1}\")!\n  b = load(json.codec<P>(), \"{\\\"x\\\": 2}\")!\n  q = load(json.codec<Q>(), \"{\\\"y\\\": 3}\")!\n  qs = json.codec<Q>()\n  log(f'${a.x} ${b.x} ${qs.encode(q)!}')\n  null\n";
     assert_eq!(run("one_codec_value", source), "1 2 {\"y\":3}\n");
     let dir = workspace("one_codec_value_codecs", &[("main.lsc", source)]);
     let out = lsc(&dir, &["expand", "main.lsc", "--target", "wire"]);
@@ -87,7 +87,7 @@ fn calls_of_one_type_share_one_codec_value() {
 /// rewrites it (tests/lsc_tune_fix_rules.rs).
 #[test]
 fn a_codec_called_at_once_warns_of_the_direct_call() {
-    let main = "import lsc/json\nimport helper\n\nstruct P:\n  x: int\n\nfn load<T>(codec: json.Codec<T>, text: str) -> T | json.DecodeError:\n  codec.decode(text)\n\nfn main[log]() -> null | json.DecodeError | json.JsonError:\n  a = json.codec<P>().decode(\"{\\\"x\\\": 1}\")!\n  ps = json.codec<P>()\n  b = load(ps, \"{\\\"x\\\": 2}\")!\n  c = load(json.codec<P>(), \"{\\\"x\\\": 3}\")!\n  _ <= log.out(f'${a.x} ${b.x} ${c.x} ${ps.encode(a)!} ${helper.shown()}')\n  _ <= log.out(f'${json.codec<P>().encode(b)!}')\n  null\n";
+    let main = "import lsc/json\nimport helper\n\nstruct P:\n  x: int\n\nfn load<T>(codec: json.Codec<T>, text: str) -> T | json.DecodeError:\n  codec.decode(text)\n\nfn main[log]() -> null | json.DecodeError | json.JsonError:\n  a = json.codec<P>().decode(\"{\\\"x\\\": 1}\")!\n  ps = json.codec<P>()\n  b = load(ps, \"{\\\"x\\\": 2}\")!\n  c = load(json.codec<P>(), \"{\\\"x\\\": 3}\")!\n  log(f'${a.x} ${b.x} ${c.x} ${ps.encode(a)!} ${helper.shown()}')\n  log(f'${json.codec<P>().encode(b)!}')\n  null\n";
     let helper = "import lsc/json as j\n\npub struct Q:\n  y: int\n\npub fn shown() -> str:\n  j.codec<Q>().encode(Q(y: 4)) catch \"!\"\n";
     let dir = workspace("codec_direct", &[("main.lsc", main), ("helper/helper.lsc", helper)]);
     let out = lsc(&dir, &["check", "main.lsc"]);
@@ -98,7 +98,7 @@ fn a_codec_called_at_once_warns_of_the_direct_call() {
         warnings,
         vec![
             "main.lsc:11:7: warning: `json.codec<P>().decode(...)` is `json.decode<P>(...)` where the type is known: a codec is for handing to generic code, and `lsc fix` rewrites it".to_string(),
-            "main.lsc:16:20: warning: `json.codec<P>().encode(...)` is `json.encode<P>(...)` where the type is known: a codec is for handing to generic code, and `lsc fix` rewrites it".to_string(),
+            "main.lsc:16:11: warning: `json.codec<P>().encode(...)` is `json.encode<P>(...)` where the type is known: a codec is for handing to generic code, and `lsc fix` rewrites it".to_string(),
             "helper/helper.lsc:7:3: warning: `j.codec<Q>().encode(...)` is `j.encode<Q>(...)` where the type is known: a codec is for handing to generic code, and `lsc fix` rewrites it".to_string(),
         ],
         "{}",
@@ -138,13 +138,13 @@ fn hand_check(dir: &Path, file: &str) -> Output {
 /// A program that uses a codec and builds `body` as `case` says (line 11).
 fn hand_program(case: &str) -> String {
     format!(
-        "import lsc/json\nimport proto\n\nstruct P:\n  x: int\n\nfn main[log]():\n  p = P(x: 1)\n  _ <= log.out(json.encode<P>(p))\n  name = \"n\"\n{case}\n  _ <= log.out(body)\n"
+        "import lsc/json\nimport proto\n\nstruct P:\n  x: int\n\nfn main[log]():\n  p = P(x: 1)\n  log(json.encode<P>(p))\n  name = \"n\"\n{case}\n  log(body)\n"
     )
 }
 
 /// A program with no codec in it.
 fn plain_program(case: &str) -> String {
-    format!("fn main[log]():\n  name = \"n\"\n{case}\n  _ <= log.out(body)\n")
+    format!("fn main[log]():\n  name = \"n\"\n{case}\n  log(body)\n")
 }
 
 fn hand_errors(out: &Output) -> Vec<String> {
@@ -241,7 +241,7 @@ fn hand_json_that_is_no_write_is_left_alone() {
     let out = hand_check(&dir, "main.lsc");
     assert!(out.status.success(), "{}", text(&out.stderr));
     let reads = hand_program(
-        "  body = \"x\"\n  if body.startsWith(\"{\\\"name\\\":\" + name): _ <= log.out(\"starts\")\n  q = json.decode<P>(\"{\\\"x\\\":\" + \"1}\") catch P(x: 0)\n  _ <= log.out(q.x)",
+        "  body = \"x\"\n  if body.startsWith(\"{\\\"name\\\":\" + name): log(\"starts\")\n  q = json.decode<P>(\"{\\\"x\\\":\" + \"1}\") catch P(x: 0)\n  log(q.x)",
     );
     let dir = hand_workspace("hand_reads", &[("main.lsc", &reads)]);
     let out = hand_check(&dir, "main.lsc");
@@ -498,7 +498,7 @@ fn the_baseline_walk_stops_at_a_checkout_and_skips_code_outside_one() {
     let _ = std::fs::remove_dir_all(&bare);
     // A library module with a site: unchecked in no checkout, checked in one.
     let lib = "pub fn framed(s: str) -> str:\n  \"{\\\"k\\\":\" + s + \"}\"\n";
-    let main = "import lib\n\nfn main[log]():\n  _ <= log.out(lib.framed(\"x\"))\n";
+    let main = "import lib\n\nfn main[log]():\n  log(lib.framed(\"x\"))\n";
     let scratch = std::env::temp_dir().join(format!("hand_json_lib-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(scratch.join("lib")).unwrap();
@@ -548,7 +548,7 @@ fn hand_warnings(out: &Output) -> Vec<String> {
 #[test]
 fn a_file_off_its_line_is_a_warning_where_it_is_imported() {
     let lib = "pub fn framed(s: str) -> str:\n  \"{\\\"k\\\":\" + s + \"}\"\n";
-    let main = "import lib\n\nfn main[log]():\n  _ <= log.out(lib.framed(\"x\"))\n";
+    let main = "import lib\n\nfn main[log]():\n  log(lib.framed(\"x\"))\n";
     // A test of the root folder, which imports lib as main.lsc does.
     let test = "import lib\n\nerror struct FrameCheck:\n  message: str\n\nfn framed() -> null | FrameCheck:\n  if lib.framed(\"a\") == \"{\\\"k\\\":a}\": return null\n  FrameCheck(message: \"frame\")\n\ndescribe \"frame\":\n  it \"frames\":\n    framed()!\n";
     // lib's own test, which calls lib's `framed` unqualified.
@@ -895,7 +895,7 @@ fn an_explicit_baselines_file_replaces_the_walk() {
 /// keeps a per-file `// allow: naming` at column 1.
 #[test]
 fn fmt_indents_a_hand_json_allow_and_keeps_a_per_file_one() {
-    let source = "// allow: naming\nfn main[log]():\n  name = \"n\"\n// allow: hand-json: because it is a deliberate writer\n  body = \"{\\\"a\\\":\" + name\n  _ <= log.out(body)\n";
+    let source = "// allow: naming\nfn main[log]():\n  name = \"n\"\n// allow: hand-json: because it is a deliberate writer\n  body = \"{\\\"a\\\":\" + name\n  log(body)\n";
     let dir = workspace("hand_fmt", &[("main.lsc", source)]);
     let out = lsc(&dir, &["fmt", "main.lsc"]);
     let formatted = text(&out.stdout);
@@ -913,7 +913,7 @@ fn fmt_indents_a_hand_json_allow_and_keeps_a_per_file_one() {
 /// not.
 #[test]
 fn a_bounded_structs_type_decodes_and_encodes() {
-    let source = "import lsc/json\n\nstruct Tagged<T: Equal>:\n  value: T\n  tag: str\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  t = json.decode<Tagged<int>>(\"{\\\"value\\\": 3, \\\"tag\\\": \\\"a\\\"}\")!\n  _ <= log.out(json.encode<Tagged<int>>(t))\n  _ <= log.out(t == Tagged(value: 3, tag: \"a\"))\n  null\n";
+    let source = "import lsc/json\n\nstruct Tagged<T: Equal>:\n  value: T\n  tag: str\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  t = json.decode<Tagged<int>>(\"{\\\"value\\\": 3, \\\"tag\\\": \\\"a\\\"}\")!\n  log(json.encode<Tagged<int>>(t))\n  log(t == Tagged(value: 3, tag: \"a\"))\n  null\n";
     assert_eq!(run("bounded", source), "{\"value\":3,\"tag\":\"a\"}\ntrue\n");
 }
 
@@ -1184,7 +1184,7 @@ fn secrets_are_wrapped_and_left_out() {
 /// the hidden module that declares it.
 #[test]
 fn a_secret_in_a_calls_type_arguments_alone_loads_secret() {
-    let source = "import lsc/json\n\nfn main[log]() -> null | json.DecodeError:\n  s = json.decode<Secret<str>>(\"\\\"hunter2\\\"\")!\n  _ <= log.out(f'${s} ${s.reveal().length()}')\n  null\n";
+    let source = "import lsc/json\n\nfn main[log]() -> null | json.DecodeError:\n  s = json.decode<Secret<str>>(\"\\\"hunter2\\\"\")!\n  log(f'${s} ${s.reveal().length()}')\n  null\n";
     assert_eq!(run("secret_type_argument", source), "(secret) 7\n");
 }
 
@@ -1194,7 +1194,7 @@ fn a_secret_in_a_calls_type_arguments_alone_loads_secret() {
 #[test]
 fn a_secret_is_no_member_of_a_union() {
     let err = refused(
-        "import lsc/json\n\nstruct Card:\n  number: str\n\nstruct Cash:\n  cents: int\n\nfn main[log]():\n  r = json.decode<Secret<Card> | Cash>(\"{}\")\n  if r is Cash: _ <= log.out(\"cash\")\n",
+        "import lsc/json\n\nstruct Card:\n  number: str\n\nstruct Cash:\n  cents: int\n\nfn main[log]():\n  r = json.decode<Secret<Card> | Cash>(\"{}\")\n  if r is Cash: log(\"cash\")\n",
     );
     assert!(
         err.contains("has no JSON form: a union's members are structs, told apart by a tag, and `Secret<Card>` is not a struct"),
@@ -1208,7 +1208,7 @@ fn a_secret_is_no_member_of_a_union() {
 /// decode wraps it.
 #[test]
 fn a_union_member_leaves_its_secret_out_unless_it_sends_it() {
-    let source = "import lsc/json\n\nstruct Card:\n  number: Secret<str>\n  last4: str\n\n@wire(secrets: send)\nstruct Login:\n  password: Secret<str>\n\ntype Auth = Card | Login\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  card: Auth = Card(number: Secret(\"4242424242424242\"), last4: \"4242\")\n  login: Auth = Login(password: Secret(\"hunter2\"))\n  _ <= log.out(json.encode<List<Auth>>([card, login]))\n  back = json.decode<Auth>(\"{\\\"type\\\": \\\"login\\\", \\\"password\\\": \\\"p\\\"}\")!\n  if back is Login: _ <= log.outSecret(Secret(f'${back.password} ${back.password.reveal()}'))\n  null\n";
+    let source = "import lsc/json\n\nstruct Card:\n  number: Secret<str>\n  last4: str\n\n@wire(secrets: send)\nstruct Login:\n  password: Secret<str>\n\ntype Auth = Card | Login\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  card: Auth = Card(number: Secret(\"4242424242424242\"), last4: \"4242\")\n  login: Auth = Login(password: Secret(\"hunter2\"))\n  log(json.encode<List<Auth>>([card, login]))\n  back = json.decode<Auth>(\"{\\\"type\\\": \\\"login\\\", \\\"password\\\": \\\"p\\\"}\")!\n  if back is Login: _ <= log.outSecret(Secret(f'${back.password} ${back.password.reveal()}'))\n  null\n";
     let out = run("union_secret", source);
     assert_eq!(
         out,
@@ -1307,7 +1307,7 @@ fn a_union_of_structs_is_an_object_with_a_tag() {
 /// through `Mid`, the program's only other alias.
 #[test]
 fn a_tag_reaches_through_every_alias_of_the_program() {
-    let source = "import lsc/json\n\nstruct A:\n  n: int\n\nstruct B {}\n\nstruct C {}\n\n@wire(tag: \"kind\")\ntype Inner = A | B\n\ntype Mid = Inner | C\n\ntype Outer = Mid | null\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  a: Outer = A(n: 1)\n  _ <= log.out(json.encode<Outer>(a))\n  c = json.decode<Outer>(\"{\\\"kind\\\": \\\"c\\\"}\")!\n  _ <= log.out(json.encode<Outer>(c))\n  _ <= log.out(json.encode<Mid>(B()))\n  null\n";
+    let source = "import lsc/json\n\nstruct A:\n  n: int\n\nstruct B {}\n\nstruct C {}\n\n@wire(tag: \"kind\")\ntype Inner = A | B\n\ntype Mid = Inner | C\n\ntype Outer = Mid | null\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  a: Outer = A(n: 1)\n  log(json.encode<Outer>(a))\n  c = json.decode<Outer>(\"{\\\"kind\\\": \\\"c\\\"}\")!\n  log(json.encode<Outer>(c))\n  log(json.encode<Mid>(B()))\n  null\n";
     assert_eq!(
         run("tag-through-aliases", source),
         "{\"kind\":\"a\",\"n\":1}\n{\"kind\":\"c\"}\n{\"kind\":\"b\"}\n"
@@ -1325,27 +1325,27 @@ fn a_union_without_a_json_form_is_refused_at_the_call() {
     let structs = "import lsc/json\n\nstruct Card:\n  number: str\n\n@wire(\"card\")\nstruct Visa:\n  number: str\n\nstruct Box<T>:\n  value: T\n\nstruct Typed:\n  type: str\n\nstruct Voucher:\n  code: str\n\n@wire(tag: \"kind\")\ntype Payment = Card | Voucher\n\n@wire(tag: \"type\")\ntype Wrapped = Box<int> | Visa\n\n";
     let cases: &[(&str, &str, &str)] = &[
         (
-            "fn main[log]():\n  r = json.decode<Card | int | null>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "fn main[log]():\n  r = json.decode<Card | int | null>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:26:11: error: `json.decode<Card | int | null>`: `Card | int` has no JSON form: a union's members are structs, told apart by a tag, and `int` is not a struct",
             "  help: put `int` in a struct of its own, as a member of the union",
         ),
         (
-            "fn main[log]():\n  r = json.decode<Card | Visa>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "fn main[log]():\n  r = json.decode<Card | Visa>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:26:11: error: `json.decode<Card | Visa>`: members `Card` and `Visa` of `Card | Visa` both have the tag value \"card\"",
             "  help: give one its own with `@wire(\"...\")` on its struct",
         ),
         (
-            "fn main[log]():\n  r = json.decode<List<Box<int> | Box<str>>>(\"[]\")\n  _ <= log.out(\"x\")\n",
+            "fn main[log]():\n  r = json.decode<List<Box<int> | Box<str>>>(\"[]\")\n  log(\"x\")\n",
             "main.lsc:26:11: error: `json.decode<List<Box<int> | Box<str>>>`: members `Box<int>` and `Box<str>` of `Box<int> | Box<str>` both have the tag value \"box\"",
             "  help: give one its own with `@wire(\"...\")` on its struct",
         ),
         (
-            "fn main[log]():\n  r = json.encode<Typed | Card>(Card(number: \"1\"))\n  _ <= log.out(\"x\")\n",
+            "fn main[log]():\n  r = json.encode<Typed | Card>(Card(number: \"1\"))\n  log(\"x\")\n",
             "main.lsc:26:11: error: `json.encode<Typed | Card>`: the tag \"type\" of `Typed | Card` is also the JSON name of field `type` of `Typed`",
             "  help: give the union another tag with `@wire(tag: \"...\")`, or the field another name with `@wire(\"...\")`",
         ),
         (
-            "fn main[log]():\n  r = json.decode<Payment | Wrapped>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "fn main[log]():\n  r = json.decode<Payment | Wrapped>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:26:11: error: `json.decode<Payment | Wrapped>`: `Payment | Wrapped` has two tags: `Payment` gives \"kind\", and `Wrapped` gives \"type\"",
             "  help: give the unions one tag with `@wire(tag: \"...\")`, so that each member reads the same in each",
         ),
@@ -1369,7 +1369,7 @@ fn a_union_from_another_module_has_its_members_names() {
         &[
             (
                 "main.lsc",
-                "import lsc/json\nimport pay\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  p = json.decode<pay.Payment>(\"{\\\"type\\\": \\\"bank_account\\\", \\\"iban\\\": \\\"DE89\\\"}\")!\n  ps: List<pay.Payment> = [pay.HTTPCard(number: \"1\"), p]\n  _ <= log.out(json.encode<List<pay.Payment>>(ps))\n  bad = json.decode<pay.Payment>(\"{}\")\n  if bad is json.DecodeError: _ <= log.out(bad.message)\n  null\n",
+                "import lsc/json\nimport pay\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  p = json.decode<pay.Payment>(\"{\\\"type\\\": \\\"bank_account\\\", \\\"iban\\\": \\\"DE89\\\"}\")!\n  ps: List<pay.Payment> = [pay.HTTPCard(number: \"1\"), p]\n  log(json.encode<List<pay.Payment>>(ps))\n  bad = json.decode<pay.Payment>(\"{}\")\n  if bad is json.DecodeError: log(bad.message)\n  null\n",
             ),
             (
                 "pay/pay.lsc",
@@ -1504,7 +1504,7 @@ fn a_case_of_the_roots_type_is_its_own() {
 /// at a line of lsc/json.
 #[test]
 fn a_new_that_does_not_take_its_fields_type_is_refused_at_the_call() {
-    let source = "import lsc/json\n\nstruct Id:\n  value: int\n\n  fn new(value: str) -> Id:\n    Self(value: value.length())\n\nfn main[log]():\n  r = json.decode<Id>(\"{\\\"value\\\": 3}\")\n  _ <= log.out(r is Id)\n";
+    let source = "import lsc/json\n\nstruct Id:\n  value: int\n\n  fn new(value: str) -> Id:\n    Self(value: value.length())\n\nfn main[log]():\n  r = json.decode<Id>(\"{\\\"value\\\": 3}\")\n  log(r is Id)\n";
     let err = refused(source);
     assert!(
         err.starts_with(
@@ -1524,7 +1524,7 @@ fn a_new_that_does_not_take_its_fields_type_is_refused_at_the_call() {
 /// error on the `new` call's argument is still `fn new`'s.
 #[test]
 fn a_new_that_does_not_take_a_defaulted_fields_type_is_refused_at_the_call() {
-    let source = "import lsc/json\n\nfn defaultValue() -> int:\n  7\n\nstruct Id:\n  value: int = defaultValue()\n\n  fn new(value: str) -> Id:\n    Self(value: value.length())\n\nfn main[log]():\n  r = json.decode<Id>(\"{\\\"value\\\": 3}\")\n  _ <= log.out(r is Id)\n";
+    let source = "import lsc/json\n\nfn defaultValue() -> int:\n  7\n\nstruct Id:\n  value: int = defaultValue()\n\n  fn new(value: str) -> Id:\n    Self(value: value.length())\n\nfn main[log]():\n  r = json.decode<Id>(\"{\\\"value\\\": 3}\")\n  log(r is Id)\n";
     let err = refused(source);
     assert!(
         err.starts_with(
@@ -1540,7 +1540,7 @@ fn a_new_that_does_not_take_a_defaulted_fields_type_is_refused_at_the_call() {
 /// call.
 #[test]
 fn a_new_that_gives_another_type_is_refused_at_the_call() {
-    let source = "import lsc/json\n\nerror struct TooBig:\n  limit: int\n\nstruct Id:\n  value: int\n\n  fn new(value: int) -> int | TooBig:\n    if value > 9: return TooBig(limit: 9)\n    value\n\nfn main[log]():\n  r = json.decode<Id>(\"{\\\"value\\\": 3}\")\n  _ <= log.out(r is Id)\n";
+    let source = "import lsc/json\n\nerror struct TooBig:\n  limit: int\n\nstruct Id:\n  value: int\n\n  fn new(value: int) -> int | TooBig:\n    if value > 9: return TooBig(limit: 9)\n    value\n\nfn main[log]():\n  r = json.decode<Id>(\"{\\\"value\\\": 3}\")\n  log(r is Id)\n";
     let err = refused(source);
     assert!(
         err.starts_with("main.lsc:14:19: error: `json.decode` cannot build `Id` with its `fn new`: "),
@@ -1575,7 +1575,7 @@ fn cases_without_a_json_form_are_refused_at_the_call() {
         ),
     ];
     for (call, message, help) in cases {
-        let err = refused(&format!("{types}fn main[log]():\n  x = {call}\n  _ <= log.out(x is str)\n"));
+        let err = refused(&format!("{types}fn main[log]():\n  x = {call}\n  log(x is str)\n"));
         assert!(err.contains(message), "{call}:\n{err}");
         assert!(err.contains(help), "{call}:\n{err}");
     }
@@ -1600,7 +1600,7 @@ fn random_values_round_trip() {
 /// `| is` case; the program then runs, and ignores the member `host`.
 #[test]
 fn code_for_the_old_decode_error_is_refused_and_lsc_fix_rewrites_it() {
-    let old = "import lsc/json\n\nstruct Config:\n  port: int\n\nfn load(text: str) -> Config | json.JsonError:\n  json.decode<Config>(text)!\n\nfn kind(text: str) -> str:\n  r = json.decode<Config>(text)\n  if r:\n    | is Config: \"config\"\n    | is json.JsonError: \"error\"\n\nfn main[log]() -> null | json.JsonError:\n  c = load(\"{\\\"port\\\": 1, \\\"host\\\": \\\"a\\\"}\")!\n  r = json.decode<Config>(\"{}\")\n  if r is json.JsonError: _ <= log.out(r.message)\n  _ <= log.out(c.port.text() + \" \" + kind(\"[]\"))\n  null\n";
+    let old = "import lsc/json\n\nstruct Config:\n  port: int\n\nfn load(text: str) -> Config | json.JsonError:\n  json.decode<Config>(text)!\n\nfn kind(text: str) -> str:\n  r = json.decode<Config>(text)\n  if r:\n    | is Config: \"config\"\n    | is json.JsonError: \"error\"\n\nfn main[log]() -> null | json.JsonError:\n  c = load(\"{\\\"port\\\": 1, \\\"host\\\": \\\"a\\\"}\")!\n  r = json.decode<Config>(\"{}\")\n  if r is json.JsonError: log(r.message)\n  log(c.port.text() + \" \" + kind(\"[]\"))\n  null\n";
     let help = "  help: `json.decode<T>` gives `json.DecodeError`, with every problem, where it gave `json.JsonError`; it also ignores a member that names no field, unless the struct says `@wire(unknown: reject)` (`lsc doc json`)\n";
     assert_eq!(
         refused(old),
@@ -1621,17 +1621,17 @@ fn code_for_the_old_decode_error_is_refused_and_lsc_fix_rewrites_it() {
     assert_eq!(text(&out.stdout), "$.port: missing field `port` of `Config`\n1 error\n");
     // What `lsc fix` leaves: a parameter written for the old error, and
     // the old error's `path`.
-    let param = "import lsc/json\n\nstruct Config:\n  port: int\n\nfn show(r: Config | json.JsonError) -> str:\n  if r is json.JsonError: r.message else: \"ok\"\n\nfn main[log]():\n  _ <= log.out(show(json.decode<Config>(\"{}\")))\n";
+    let param = "import lsc/json\n\nstruct Config:\n  port: int\n\nfn show(r: Config | json.JsonError) -> str:\n  if r is json.JsonError: r.message else: \"ok\"\n\nfn main[log]():\n  log(show(json.decode<Config>(\"{}\")))\n";
     assert_eq!(
         refused(param),
         format!(
-            "main.lsc:10:25: error: expected `Config | lsc/json.JsonError`, found `Config | lsc/json.DecodeError`\n  help: write `json.DecodeError` where the expected type has `json.JsonError`\n{help}the language reference on this error: `lsc doc optional`; all topics: `lsc doc`\n"
+            "main.lsc:10:16: error: expected `Config | lsc/json.JsonError`, found `Config | lsc/json.DecodeError`\n  help: write `json.DecodeError` where the expected type has `json.JsonError`\n{help}the language reference on this error: `lsc doc optional`; all topics: `lsc doc`\n"
         )
     );
-    let path = "import lsc/json\n\nstruct Config:\n  port: int\n\nfn main[log]():\n  r = json.decode<Config>(\"{}\")\n  if r is json.DecodeError: _ <= log.out(r.path)\n";
+    let path = "import lsc/json\n\nstruct Config:\n  port: int\n\nfn main[log]():\n  r = json.decode<Config>(\"{}\")\n  if r is json.DecodeError: log(r.path)\n";
     assert_eq!(
         refused(path),
-        "main.lsc:8:42: error: `lsc/json.DecodeError` has no field `path`\n  help: each of its `problems` has a `path`, a JSON Pointer, as in `e.problems.get(0)?.path`; its `message` starts with the first problem's JSONPath\nthe language reference: `lsc doc`, and one topic of it: `lsc doc <topic>`\n"
+        "main.lsc:8:33: error: `lsc/json.DecodeError` has no field `path`\n  help: each of its `problems` has a `path`, a JSON Pointer, as in `e.problems.get(0)?.path`; its `message` starts with the first problem's JSONPath\nthe language reference: `lsc doc`, and one topic of it: `lsc doc <topic>`\n"
     );
 }
 
@@ -1642,7 +1642,7 @@ fn code_for_the_old_decode_error_is_refused_and_lsc_fix_rewrites_it() {
 /// `pub fn` with a one-line body that names `json.JsonError` gains it.
 #[test]
 fn lsc_fix_edits_only_the_declaration_of_the_function_with_the_decode() {
-    let source = "import lsc/json\n\nstruct Config:\n  port: int\n\nfn before(text: str) -> str | json.JsonError:\n  json.encode<Config>(Config(port: 1))\n\npub fn exported[log]():\n  c = json.decode<Config>(\"{}\")!\n  _ <= log.out(c.port.text())\n\nfn plain[log]():\n  c = json.decode<Config>(\"{}\")!\n  _ <= log.out(c.port.text())\n\nfn after(text: str) -> str | json.JsonError:\n  json.encode<Config>(Config(port: 2))\n\npub fn load(text: str) -> Config | json.JsonError: json.decode<Config>(text)!\n\nfn main[log]():\n  await exported()\n  await plain()\n";
+    let source = "import lsc/json\n\nstruct Config:\n  port: int\n\nfn before(text: str) -> str | json.JsonError:\n  json.encode<Config>(Config(port: 1))\n\npub fn exported[log]():\n  c = json.decode<Config>(\"{}\")!\n  log(c.port.text())\n\nfn plain[log]():\n  c = json.decode<Config>(\"{}\")!\n  log(c.port.text())\n\nfn after(text: str) -> str | json.JsonError:\n  json.encode<Config>(Config(port: 2))\n\npub fn load(text: str) -> Config | json.JsonError: json.decode<Config>(text)!\n\nfn main[log]():\n  await exported()\n  await plain()\n";
     let dir = workspace("fix-bounds", &[("main.lsc", source)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(
@@ -1663,221 +1663,221 @@ fn lsc_fix_edits_only_the_declaration_of_the_function_with_the_decode() {
 fn misuse_is_a_compile_error_that_says_what_to_write() {
     let cases: &[(&str, &str, &str)] = &[
         (
-            "import lsc/json\n\nfn main[log]():\n  r = json.decode(\"[1]\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nfn main[log]():\n  r = json.decode(\"[1]\")\n  log(\"x\")\n",
             "main.lsc:4:11: error: `json.decode` needs the type to read: write `json.decode<T>(text)`, as in `json.decode<Config>(text)`",
             "",
         ),
         // `json.decodeDoc<T>(doc, i)`'s own errors (its `warnings:` is the third argument).
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  doc = json.parse(\"{}\")\n  r = json.decodeDoc<P>(doc, 0, dropped)\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  doc = json.parse(\"{}\")\n  r = json.decodeDoc<P>(doc, 0, dropped)\n  log(\"x\")\n",
             "main.lsc:8:33: error: `decodeDoc<T>` takes the list its warnings go to after the label `warnings:`, as in `json.decodeDoc<State>(doc, 0, warnings: mut dropped)`",
             "",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  doc = json.parse(\"{}\")\n  r = json.decodeDoc<P>(doc)\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  doc = json.parse(\"{}\")\n  r = json.decodeDoc<P>(doc)\n  log(\"x\")\n",
             "main.lsc:8:11: error: `json.decodeDoc<T>` takes two arguments, the `json.Doc` and the index of the node to read, as in `json.decodeDoc<Config>(doc, 0)`",
             "",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  doc = json.parse(\"{}\")\n  dropped: List<json.Problem> = []\n  r = json.decodeDoc<P>(doc, 0, warnings: dropped)\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  doc = json.parse(\"{}\")\n  dropped: List<json.Problem> = []\n  r = json.decodeDoc<P>(doc, 0, warnings: dropped)\n  log(\"x\")\n",
             "main.lsc:9:43: error: `json.decodeDoc<T>`'s `warnings:` takes a list it adds to, written `mut`, as in `json.decodeDoc<State>(doc, 0, warnings: mut dropped)`, where `mut dropped: List<json.Problem> = []`",
             "",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.decodeDoc<P>\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.decodeDoc<P>\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.decodeDoc<...>` is a call: write `json.decodeDoc<T>(doc, 0)`, as in `json.decodeDoc<Config>(doc, 0)`",
             "",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  doc = json.parse(\"{}\")\n  r = json.decodeDoc(doc, 0)\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  doc = json.parse(\"{}\")\n  r = json.decodeDoc(doc, 0)\n  log(\"x\")\n",
             "main.lsc:8:11: error: `json.decodeDoc` needs the type to read: write `json.decodeDoc<T>(doc, 0)`, as in `json.decodeDoc<Config>(doc, 0)`",
             "",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.encodeRaw<P>\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.encodeRaw<P>\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.encodeRaw<...>` is a call: write `json.encodeRaw<T>(value)`, as in `json.encodeRaw<Config>(config)`",
             "",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  p = P(x: 1)\n  r = json.encodeRaw(p)\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  p = P(x: 1)\n  r = json.encodeRaw(p)\n  log(\"x\")\n",
             "main.lsc:8:11: error: `json.encodeRaw` needs the type of the value: write `json.encodeRaw<T>(value)`, as in `json.encodeRaw<Config>(config)`",
             "",
         ),
         (
-            "import lsc/json\n\n@wire(max_bytes: 100)\nstruct P:\n  x: int\n\nfn main[log]():\n  doc = json.parse(\"{}\")\n  r = json.decodeDoc<P>(doc, 0)\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\n@wire(max_bytes: 100)\nstruct P:\n  x: int\n\nfn main[log]():\n  doc = json.parse(\"{}\")\n  r = json.decodeDoc<P>(doc, 0)\n  log(\"x\")\n",
             "main.lsc:3:7: error: `@wire(max_bytes:)` and `max_depth:` limit a text, and `json.decodeDoc<T>` reads a parsed Doc, so they would never apply to `P`, which this program reads that way",
             "  help: read it with `json.decode<T>(text)`, or take the caps off",
         ),
         (
-            "import lsc/json\n\nfn main[log]():\n  r = json.encode(1)\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nfn main[log]():\n  r = json.encode(1)\n  log(\"x\")\n",
             "main.lsc:4:11: error: `json.encode` needs the type of the value: write `json.encode<T>(value)`, as in `json.encode<Config>(config)`",
             "",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int | str\n\nfn main[log]():\n  r = json.decode<P>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int | str\n\nfn main[log]():\n  r = json.decode<P>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.decode<P>`: field `x` of `P`: `int | str` has no JSON form: a union's members are structs, told apart by a tag, and `int` is not a struct",
             "  help: put `int` in a struct of its own, as a member of the union",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: Map<int, str>\n\nfn main[log]():\n  r = json.encode<P>(P(x: Map<int, str>()))\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: Map<int, str>\n\nfn main[log]():\n  r = json.encode<P>(P(x: Map<int, str>()))\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.encode<P>`: field `x` of `P`: `Map<int, str>` has no JSON form: a JSON object's keys are strings",
             "  help: use `Map<str, str>`, and convert each key with `.text()`",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: (int, int)\n\nfn main[log]():\n  r = json.decode<P>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: (int, int)\n\nfn main[log]():\n  r = json.decode<P>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.decode<P>`: field `x` of `P`: `(int, int)` has no JSON form: a tuple has none yet",
             "  help: use a struct, whose fields name the parts",
         ),
         (
-            "import lsc/json\n\nfn read<T>(text: str) -> T | json.DecodeError:\n  json.decode<T>(text)\n\nfn main[log]():\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nfn read<T>(text: str) -> T | json.DecodeError:\n  json.decode<T>(text)\n\nfn main[log]():\n  log(\"x\")\n",
             "main.lsc:4:15: error: `json.decode<...>` needs a type it can see the fields of, and `T` is a type parameter here",
             "  help: call `json.decode` where the type is known, as in `json.decode<Config>(text)`, and pass the result in, or take a `json.Codec<T>` parameter and call its `.decode(text)`",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int | str\n\nfn main[log]():\n  c = json.codec<P>()\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int | str\n\nfn main[log]():\n  c = json.codec<P>()\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.codec<P>`: field `x` of `P`: `int | str` has no JSON form: a union's members are structs, told apart by a tag, and `int` is not a struct",
             "  help: put `int` in a struct of its own, as a member of the union",
         ),
         (
-            "import lsc/json\n\nfn main[log]():\n  c = json.codec<Secret<str>>()\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nfn main[log]():\n  c = json.codec<Secret<str>>()\n  log(\"x\")\n",
             "main.lsc:4:11: error: `json.codec<Secret<str>>` would write a secret when it encodes, which only a struct that says `@wire(secrets: send)` sends",
             "  help: hand generic code the codec of a struct that holds the secret and says `@wire(secrets: send)`, or read it where the type is known, as `json.decode<Secret<str>>(text)`",
         ),
         (
-            "import lsc/json\n\nfn read<T>(text: str) -> T | json.DecodeError:\n  json.codec<T>().decode(text)\n\nfn main[log]():\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nfn read<T>(text: str) -> T | json.DecodeError:\n  json.codec<T>().decode(text)\n\nfn main[log]():\n  log(\"x\")\n",
             "main.lsc:4:14: error: `json.codec<...>` needs a type it can see the fields of, and `T` is a type parameter here",
             "  help: take a `json.Codec<T>` parameter, and call `json.codec<Config>()` where the type is known to pass one in",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  c = json.codec<P>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  c = json.codec<P>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.codec<T>` takes no arguments, as in `json.codec<Config>()`: call `.decode(text)` or `.encode(value)` on the codec it gives",
             "",
         ),
         (
-            "struct P:\n  x: int\n\nfn main[log]():\n  r = json.decode<P>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "struct P:\n  x: int\n\nfn main[log]():\n  r = json.decode<P>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:5:11: error: `json` in `json.decode<...>` is not an imported module: add `import lsc/json`",
             "",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.parse<P>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.parse<P>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.parse` takes no type arguments: of lsc/json's functions, only `encode<T>`, `encodeRaw<T>`, `decode<T>`, `decodeDoc<T>`, `codec<T>` and `fields<T>` take one",
             "",
         ),
         (
-            "fn main[log]():\n  xs = [1, 2]\n  ys = xs.map<int>(x => x)\n  _ <= log.out(\"x\")\n",
+            "fn main[log]():\n  xs = [1, 2]\n  ys = xs.map<int>(x => x)\n  log(\"x\")\n",
             "main.lsc:3:10: error: `map` takes no type arguments: only `json.encode<T>(value)`, `json.encodeRaw<T>(value)`, `json.decode<T>(text)`, `json.decodeDoc<T>(doc, i)`, `json.codec<T>()` and `json.fields<T>()` of `lsc/json` take one",
             "  help: write `.map(...)` without `<...>`",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.decode<P, P>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.decode<P, P>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.decode` takes one type, as in `json.decode<Config>(text)`, and this call names 2",
             "",
         ),
         (
-            "import lsc/json\n\nfn main[log]():\n  r = json.decode<Nope>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nfn main[log]():\n  r = json.decode<Nope>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:4:11: error: `json.decode<Nope>`: unknown type `Nope`",
             "  help: check the name, and the module that declares it",
         ),
         (
-            "import lsc/json\n\nfn main[log]():\n  r = json.decode<Task<int>>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nfn main[log]():\n  r = json.decode<Task<int>>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:4:11: error: `json.decode<Task<int>>`: `Task<int>` has no JSON form: it is a task",
             "  help: leave it out of the type, and read or write the data it holds",
         ),
         (
-            "import lsc/json\n\nfn main[log]():\n  r = json.decode<null>(\"null\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nfn main[log]():\n  r = json.decode<null>(\"null\")\n  log(\"x\")\n",
             "main.lsc:4:11: error: `json.decode<null>`: `null` alone has no JSON form to read or write",
             "  help: use `T | null` for a value that may be null",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: Map<str in 1..5, int | str>\n\nfn main[log]():\n  r = json.decode<P>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: Map<str in 1..5, int | str>\n\nfn main[log]():\n  r = json.decode<P>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.decode<P>`: field `x` of `P`: `int | str` has no JSON form: a union's members are structs, told apart by a tag, and `int` is not a struct",
             "  help: put `int` in a struct of its own, as a member of the union",
         ),
         // M28: money has no JSON form until it travels as a string.
         (
-            "import lsc/json\n\nstruct P:\n  price: Money<usd>\n\nfn main[log]():\n  r = json.encode<P>(P(price: 5.00_usd))\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  price: Money<usd>\n\nfn main[log]():\n  r = json.encode<P>(P(price: 5.00_usd))\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.encode<P>`: field `price` of `P`: `Money<usd>` has no JSON form yet: money will travel as a string, as in \"100000.00\"",
             "  help: until then, keep its count of minor units, `x.minor()`, in an `int` field, and make it money again with `n * 0.01_usd`",
         ),
         // Set<T> (set-collections): a refusal that names the List to use.
         (
-            "import lsc/json\n\nstruct P:\n  tags: Set<str>\n\nfn main[log]():\n  r = json.decode<P>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  tags: Set<str>\n\nfn main[log]():\n  r = json.decode<P>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.decode<P>`: field `tags` of `P`: `Set<str>` has no JSON form yet: a JSON list may repeat an element",
             "  help: use `List<str>`, then `Set(list)` after `decode`, or `s.toList()` before `encode`",
         ),
         (
-            "import lsc/json\n\nfn main[log]():\n  r = json.encode<Set<int>>(Set([1, 2]))\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nfn main[log]():\n  r = json.encode<Set<int>>(Set([1, 2]))\n  log(\"x\")\n",
             "main.lsc:4:11: error: `json.encode<Set<int>>`: `Set<int>` has no JSON form yet: a JSON list may repeat an element",
             "  help: use `List<int>`, then `Set(list)` after `decode`, or `s.toList()` before `encode`",
         ),
         // A struct that holds a larger instance of itself: the checker's
         // message, not a stack overflow.
         (
-            "import lsc/json\n\nstruct Grow<T>:\n  value: T\n  kids: List<Grow<List<T>>> | null\n\nfn main[log]():\n  g: Grow<int> = Grow(value: 1, kids: null)\n  _ <= log.out(json.encode<Grow<int>>(g) ?: \"\")\n",
-            "main.lsc:9:20: error: `json.encode<Grow<int>>`: field `kids` of `Grow<int>`: struct `Grow` needs unbounded instances: `Grow<int>` holds `Grow<List<int>>`",
+            "import lsc/json\n\nstruct Grow<T>:\n  value: T\n  kids: List<Grow<List<T>>> | null\n\nfn main[log]():\n  g: Grow<int> = Grow(value: 1, kids: null)\n  log(json.encode<Grow<int>>(g) ?: \"\")\n",
+            "main.lsc:9:11: error: `json.encode<Grow<int>>`: field `kids` of `Grow<int>`: struct `Grow` needs unbounded instances: `Grow<int>` holds `Grow<List<int>>`",
             "",
         ),
         // A typed call with no argument list, or with no module.
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.decode<P>\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.decode<P>\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.decode<...>` is a call: write `json.decode<T>(text)`, as in `json.decode<Config>(text)`",
             "",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.encode<List<P>>\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.encode<List<P>>\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.encode<...>` is a call: write `json.encode<T>(value)`, as in `json.encode<Config>(config)`",
             "",
         ),
         (
-            "import lsc/json.{decode}\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = decode<P>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json.{decode}\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = decode<P>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:7:7: error: `decode<...>` needs lsc/json's module name: write `json.decode<T>(text)` after `import lsc/json`, as in `json.decode<Config>(text)`",
             "",
         ),
         // `json.codec<T>()` takes no argument, so its help writes none.
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.codec<P>\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.codec<P>\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.codec<...>` is a call: write `json.codec<T>()`, as in `json.codec<Config>()`",
             "",
         ),
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = codec<P>()\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = codec<P>()\n  log(\"x\")\n",
             "main.lsc:7:7: error: `codec<...>` needs lsc/json's module name: write `json.codec<T>()` after `import lsc/json`, as in `json.codec<Config>()`",
             "",
         ),
         // `json.fields<T>()` takes no argument
         // either; a bare `fields<...>` is a name of the program's own.
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.fields<P>\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.fields<P>\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.fields<...>` is a call: write `json.fields<T>()`, as in `json.fields<Config>()`",
             "",
         ),
         // A Stream's Reader is a handle, whose fields the program cannot see:
         // the error names it alone, not its hidden field `stream`.
         (
-            "import lsc/json\n\nstruct S:\n  r: Reader\n\nfn main[stdio, log]():\n  r = json.encode<S>(S(r: stdio.input.reader()))\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct S:\n  r: Reader\n\nfn main[stdio, log]():\n  r = json.encode<S>(S(r: stdio.input.reader()))\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.encode<S>`: field `r` of `S`: `Reader` has no JSON form: it is a handle",
             "  help: leave it out of the type, and read or write the data it holds",
         ),
         (
-            "import lsc/json\n\nstruct S:\n  rs: List<Reader | null>\n\nfn main[log]():\n  r = json.decode<S>(\"{}\")\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct S:\n  rs: List<Reader | null>\n\nfn main[log]():\n  r = json.decode<S>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.decode<S>`: field `rs` of `S`: `Reader` has no JSON form: it is a handle",
             "  help: leave it out of the type, and read or write the data it holds",
         ),
         // A secret on its own, or in a list, says nothing about sending
         // it: only a struct's `@wire(secrets: send)` does.
         (
-            "import lsc/json\n\nfn main[log]():\n  s: Secret<str> = Secret(\"k\")\n  r = json.encode<Secret<str>>(s)\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nfn main[log]():\n  s: Secret<str> = Secret(\"k\")\n  r = json.encode<Secret<str>>(s)\n  log(\"x\")\n",
             "main.lsc:5:11: error: `json.encode<Secret<str>>` would write a secret, which only a struct that says `@wire(secrets: send)` sends",
             "  help: encode the value itself, as `json.encode<str>(s.reveal())`, or a struct that holds the secret and says `@wire(secrets: send)`",
         ),
         (
-            "import lsc/json\n\nfn main[log]():\n  s: Secret<str> = Secret(\"k\")\n  r = json.encode<List<Secret<str>>>([s])\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nfn main[log]():\n  s: Secret<str> = Secret(\"k\")\n  r = json.encode<List<Secret<str>>>([s])\n  log(\"x\")\n",
             "main.lsc:5:11: error: `json.encode<List<Secret<str>>>` would write a secret, which only a struct that says `@wire(secrets: send)` sends",
             "  help: encode the value itself, as `json.encode<str>(s.reveal())`, or a struct that holds the secret and says `@wire(secrets: send)`",
         ),
         // The codec's argument is checked as any call's is.
         (
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.decode<P>(3)\n  _ <= log.out(\"x\")\n",
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.decode<P>(3)\n  log(\"x\")\n",
             "main.lsc:7:22: error: expected `str`, found `int`",
             "",
         ),
@@ -1900,7 +1900,7 @@ fn misuse_is_a_compile_error_that_says_what_to_write() {
 /// Stream's Reader, which is a handle.
 #[test]
 fn a_struct_named_reader_has_a_json_form() {
-    let source = "import lsc/json\n\nstruct MyReader:\n  name: str\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  r = json.decode<MyReader>(\"{\\\"name\\\": \\\"ada\\\"}\")!\n  _ <= log.out(json.encode<List<MyReader>>([r]))\n  null\n";
+    let source = "import lsc/json\n\nstruct MyReader:\n  name: str\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  r = json.decode<MyReader>(\"{\\\"name\\\": \\\"ada\\\"}\")!\n  log(json.encode<List<MyReader>>([r]))\n  null\n";
     assert_eq!(run("own-reader", source), "[{\"name\":\"ada\"}]\n");
 }
 
@@ -1911,7 +1911,7 @@ fn a_struct_named_reader_has_a_json_form() {
 /// is an ordinary struct.
 #[test]
 fn a_port_is_its_number_in_json() {
-    let source = "import lsc/json\n\nstruct Service:\n  name: str\n  port: Port\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  text = json.encode<Service>(Service(name: \"web\", port: Port(8080)))\n  _ <= log.out(text)\n  back = json.decode<Service>(text)!\n  _ <= log.out(back.port.number)\n  zero = json.decode<Service>(\"{\\\"name\\\": \\\"x\\\", \\\"port\\\": 0}\")!\n  _ <= log.out(zero.port == Port(0))\n  for bad in [\"70000\", \"-1\", \"{\\\"number\\\": 1}\"]:\n    got = json.decode<Service>(\"{\\\"name\\\": \\\"x\\\", \\\"port\\\": \" + bad + \"}\")\n    if got is json.DecodeError: _ <= log.out(got.message)\n  null\n";
+    let source = "import lsc/json\n\nstruct Service:\n  name: str\n  port: Port\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  text = json.encode<Service>(Service(name: \"web\", port: Port(8080)))\n  log(text)\n  back = json.decode<Service>(text)!\n  log(back.port.number)\n  zero = json.decode<Service>(\"{\\\"name\\\": \\\"x\\\", \\\"port\\\": 0}\")!\n  log(zero.port == Port(0))\n  for bad in [\"70000\", \"-1\", \"{\\\"number\\\": 1}\"]:\n    got = json.decode<Service>(\"{\\\"name\\\": \\\"x\\\", \\\"port\\\": \" + bad + \"}\")\n    if got is json.DecodeError: log(got.message)\n  null\n";
     assert_eq!(
         run("port", source),
         "{\"name\":\"web\",\"port\":8080}\n8080\ntrue\n\
@@ -1919,7 +1919,7 @@ fn a_port_is_its_number_in_json() {
          $.port: expected a port, an int in 0..65535, found a number out of range\n\
          $.port: expected a port, an int in 0..65535, found an object\n"
     );
-    let own = "import lsc/json\n\nstruct MyPort:\n  host: str\n\nfn main[log]() -> null | json.JsonError:\n  _ <= log.out(json.encode<MyPort>(MyPort(host: \"h\")))\n  null\n";
+    let own = "import lsc/json\n\nstruct MyPort:\n  host: str\n\nfn main[log]() -> null | json.JsonError:\n  log(json.encode<MyPort>(MyPort(host: \"h\")))\n  null\n";
     assert_eq!(run("own-port", own), "{\"host\":\"h\"}\n");
 }
 
@@ -1978,7 +1978,7 @@ const BYTES: &str = r#"520 random values, 0 failures
 #[test]
 fn a_vendored_lib_json_needs_no_other_package() {
     let manifest = "Package(\n  name: \"me/app\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [Dep(name: \"json\", path: \"../lib/json\")]\n)\n";
-    let main = "import json\n\nstruct Blob:\n  data: Bytes\n\nfn check(b: Blob) -> null | json.JsonError:\n  if b.data.length() == 0: return json.JsonError(at: 0, message: \"empty\", path: \"\")\n  null\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  b = json.decode<Blob>(\"{\\\"data\\\": \\\"aGk=\\\"}\")!\n  check(b)!\n  _ <= log.out(json.encode<Blob>(b))\n  e = check(Blob(data: Bytes.withCapacity(0)))\n  if e is json.JsonError: _ <= log.out(e.message + \" [\" + e.path + \"]\")\n  null\n";
+    let main = "import json\n\nstruct Blob:\n  data: Bytes\n\nfn check(b: Blob) -> null | json.JsonError:\n  if b.data.length() == 0: return json.JsonError(at: 0, message: \"empty\", path: \"\")\n  null\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  b = json.decode<Blob>(\"{\\\"data\\\": \\\"aGk=\\\"}\")!\n  check(b)!\n  log(json.encode<Blob>(b))\n  e = check(Blob(data: Bytes.withCapacity(0)))\n  if e is json.JsonError: log(e.message + \" [\" + e.path + \"]\")\n  null\n";
     let dir = workspace("vendored", &[("app/package.lsc", manifest), ("app/main.lsc", main)]);
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/json");
     let vendored = dir.join("lib/json");
@@ -2046,7 +2046,7 @@ fn the_programs_own_json_error_gets_no_help_about_lsc_json() {
 /// imports `lsc/json` with no alias writes it.
 #[test]
 fn a_json_error_or_null_is_told_to_narrow_the_null() {
-    let source = "import lsc/json\n\nstruct Holder:\n  err: json.JsonError | null\n\nfn show(e: json.JsonError) -> str: e.message\n\nfn main[log]():\n  h = Holder(err: json.JsonError(at: 2, message: \"held\", path: \"\"))\n  _ <= log.out(show(h.err))\n";
+    let source = "import lsc/json\n\nstruct Holder:\n  err: json.JsonError | null\n\nfn show(e: json.JsonError) -> str: e.message\n\nfn main[log]():\n  h = Holder(err: json.JsonError(at: 2, message: \"held\", path: \"\"))\n  log(show(h.err))\n";
     let dir = workspace("narrow-null", &[("main.lsc", source)]);
     for args in [&["check", "main.lsc"][..], &["check", "--target", "node", "main.lsc"][..]] {
         let out = lsc(&dir, args);
@@ -2070,15 +2070,15 @@ fn a_json_error_or_null_is_told_to_narrow_the_null() {
 /// how to keep the comparisons.
 #[test]
 fn comparisons_in_an_argument_list_are_not_type_arguments() {
-    let source = "struct T:\n  n: int\n\nfn both(a: bool, b: bool) -> bool:\n  a and b\n\nfn main[log]():\n  t = T(n: 1)\n  limit = 3\n  most = 4\n  _ <= log.out(both(t.n < 3, 4 > (1)))\n  _ <= log.out(both(t.n < limit, most > (1)))\n  _ <= log.out(both(t.n < 3, 4 > (5)))\n";
+    let source = "struct T:\n  n: int\n\nfn both(a: bool, b: bool) -> bool:\n  a and b\n\nfn main[log]():\n  t = T(n: 1)\n  limit = 3\n  most = 4\n  log(both(t.n < 3, 4 > (1)))\n  log(both(t.n < limit, most > (1)))\n  log(both(t.n < 3, 4 > (5)))\n";
     assert_eq!(run("comparisons", source), "true\ntrue\nfalse\n");
-    let typed = "struct T:\n  n: int\n\nfn both(a: bool, b: bool) -> bool:\n  a and b\n\nfn main[log]():\n  t = T(n: 1)\n  _ <= log.out(both(t.n < Limit, Most > (1)))\n";
+    let typed = "struct T:\n  n: int\n\nfn both(a: bool, b: bool) -> bool:\n  a and b\n\nfn main[log]():\n  t = T(n: 1)\n  log(both(t.n < Limit, Most > (1)))\n";
     let stderr = refused(typed);
     let lines: Vec<&str> = stderr.lines().collect();
     assert_eq!(
         lines.first().copied(),
         Some(
-            "main.lsc:9:22: error: `n` takes no type arguments: only `json.encode<T>(value)`, `json.encodeRaw<T>(value)`, `json.decode<T>(text)`, `json.decodeDoc<T>(doc, i)`, `json.codec<T>()` and `json.fields<T>()` of `lsc/json` take one"
+            "main.lsc:9:13: error: `n` takes no type arguments: only `json.encode<T>(value)`, `json.encodeRaw<T>(value)`, `json.decode<T>(text)`, `json.decodeDoc<T>(doc, i)`, `json.codec<T>()` and `json.fields<T>()` of `lsc/json` take one"
         ),
         "{stderr}"
     );
@@ -2101,7 +2101,7 @@ fn a_manifest_dependency_named_json_takes_typed_calls() {
         "Package(\n  name: \"pacific/typed\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [Dep(name: \"json\", path: \"{}\")]\n)\n",
         json.display()
     );
-    let main = "import json\n\nstruct Point:\n  x: int\n  y: int | null\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  p = json.decode<Point>(\"{\\\"x\\\": 1}\")!\n  _ <= log.out(json.encode<List<Point>>([p, Point(x: 2, y: 3)]))\n  bad = json.decode<Point>(\"{\\\"y\\\": 1, \\\"z\\\": 2}\")\n  if bad is json.DecodeError: _ <= log.out(bad.message)\n  null\n";
+    let main = "import json\n\nstruct Point:\n  x: int\n  y: int | null\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  p = json.decode<Point>(\"{\\\"x\\\": 1}\")!\n  log(json.encode<List<Point>>([p, Point(x: 2, y: 3)]))\n  bad = json.decode<Point>(\"{\\\"y\\\": 1, \\\"z\\\": 2}\")\n  if bad is json.DecodeError: log(bad.message)\n  null\n";
     let dir = workspace("dependency", &[("app/package.lsc", &manifest), ("app/main.lsc", main)]);
     let lock = lsc(&dir, &["pkg", "lock", "app"]);
     assert!(lock.status.success(), "lsc pkg lock: {}", text(&lock.stderr));
@@ -2118,8 +2118,8 @@ fn a_manifest_dependency_named_json_takes_typed_calls() {
 /// spelling of the type.
 #[test]
 fn calls_of_one_type_share_one_codec() {
-    let one = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  _ <= log.out(json.encode<P>(json.decode<P>(\"{\\\"x\\\": 1}\")!))\n  null\n";
-    let three = "import lsc/json\n\nstruct P:\n  x: int\n\ntype Q = P\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  a = json.decode<P>(\"{\\\"x\\\": 1}\")!\n  b = json.decode<Q>(\"{\\\"x\\\": 2}\")!\n  _ <= log.out(json.encode<P>(a) + json.encode<Q>(b))\n  null\n";
+    let one = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  log(json.encode<P>(json.decode<P>(\"{\\\"x\\\": 1}\")!))\n  null\n";
+    let three = "import lsc/json\n\nstruct P:\n  x: int\n\ntype Q = P\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  a = json.decode<P>(\"{\\\"x\\\": 1}\")!\n  b = json.decode<Q>(\"{\\\"x\\\": 2}\")!\n  log(json.encode<P>(a) + json.encode<Q>(b))\n  null\n";
     assert_eq!(run("one", one), "{\"x\":1}\n");
     assert_eq!(run("three", three), "{\"x\":1}{\"x\":2}\n");
     for (name, source, spellings) in [("one", one, 1), ("three", three, 2)] {
@@ -2140,13 +2140,13 @@ fn calls_of_one_type_share_one_codec() {
 /// arguments, not between `<` and `>`.
 #[test]
 fn fmt_keeps_the_type_arguments_together() {
-    let short = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  p = json.decode<P>(\"{}\")!\n  _ <= log.out(json.encode<List<P | null>>([p])!)\n  null\n";
+    let short = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  p = json.decode<P>(\"{}\")!\n  log(json.encode<List<P | null>>([p])!)\n  null\n";
     let dir = workspace("fmt", &[("main.lsc", short)]);
     let out = lsc(&dir, &["fmt", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), short);
     let long = format!(
-        "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  p = json.decode<P>(\"{}\")!\n  _ <= log.out(p.x.text())\n  null\n",
+        "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError | json.DecodeError:\n  p = json.decode<P>(\"{}\")!\n  log(p.x.text())\n  null\n",
         "x".repeat(100)
     );
     let dir = workspace("fmt-long", &[("main.lsc", &long)]);
@@ -2286,7 +2286,7 @@ fn a_models_checks_in_another_module_run() {
 /// does.
 #[test]
 fn a_dev_build_names_each_rules_attribute() {
-    let source = "import lsc/json\n\nfn isHex(s: str) -> bool:\n  s.length() > 1\n\n@wire(absent: reject, max_bytes: 200)\nstruct Release:\n  @check(isHex, \"lowercase hex\")\n  id: str\n  @wire(omit: default)\n  attempt: int = 1\n  @wire(omit: null, group: \"span\")\n  start_ms: int | null = null\n  @wire(omit: null, group: \"span\")\n  end_ms: int | null = null\n  tags: List<str> = []\n\n@wire(max_depth: 2)\nstruct Vault:\n  key: Secret<List<List<int>>>\n\nfn show[log](text: str):\n  r = json.decode<Release>(text)\n  if r is json.DecodeError:\n    for p in r.problems:\n      _ <= log.out(p.message)\n\nfn main[log]():\n  await show(\"{\\\"id\\\":\\\"a\\\",\\\"attempt\\\":1,\\\"start_ms\\\":3}\")\n  await show(\"{\\\"id\\\":\\\"a\\\",\\\"tags\\\":[]}\")\n  await show(\"{\\\"id\\\":\\\"\" + \"a\".repeat(200) + \"\\\"}\")\n  v = json.decode<Vault>(\"{\\\"key\\\":[[1]]}\")\n  if v is json.DecodeError: _ <= log.out(v.message)\n";
+    let source = "import lsc/json\n\nfn isHex(s: str) -> bool:\n  s.length() > 1\n\n@wire(absent: reject, max_bytes: 200)\nstruct Release:\n  @check(isHex, \"lowercase hex\")\n  id: str\n  @wire(omit: default)\n  attempt: int = 1\n  @wire(omit: null, group: \"span\")\n  start_ms: int | null = null\n  @wire(omit: null, group: \"span\")\n  end_ms: int | null = null\n  tags: List<str> = []\n\n@wire(max_depth: 2)\nstruct Vault:\n  key: Secret<List<List<int>>>\n\nfn show[log](text: str):\n  r = json.decode<Release>(text)\n  if r is json.DecodeError:\n    for p in r.problems:\n      log(p.message)\n\nfn main[log]():\n  await show(\"{\\\"id\\\":\\\"a\\\",\\\"attempt\\\":1,\\\"start_ms\\\":3}\")\n  await show(\"{\\\"id\\\":\\\"a\\\",\\\"tags\\\":[]}\")\n  await show(\"{\\\"id\\\":\\\"\" + \"a\".repeat(200) + \"\\\"}\")\n  v = json.decode<Vault>(\"{\\\"key\\\":[[1]]}\")\n  if v is json.DecodeError: log(v.message)\n";
     let dir = workspace("dev-rules", &[("main.lsc", source)]);
     // The decode input it builds with `+` is no JSON the program writes out.
     let dev = Command::new(lsc_test_compiler::path())
@@ -2539,7 +2539,7 @@ fn encode_gives_a_text_in_a_block_of_its_own_length() {
 /// `spaced:` is `encode`'s alone, and only as a label.
 #[test]
 fn encode_spaced_takes_its_label() {
-    let source = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError:\n  _ <= log.out(json.encode<P>(P(x: 1), true)!)\n  null\n";
+    let source = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError:\n  log(json.encode<P>(P(x: 1), true)!)\n  null\n";
     let dir = workspace("encode-spaced-label", &[("main.lsc", source)]);
     let out = lsc(&dir, &["check", "main.lsc"]);
     assert!(!out.status.success());
@@ -2646,7 +2646,7 @@ fn encode_takes_spaced_or_indent_not_both() {
         [("indent-spaced", "indent: 2, spaced: true"), ("spaced-indent", "spaced: true, indent: 2")]
     {
         let source = format!(
-            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError:\n  _ <= log.out(json.encode<P>(P(x: 1), {call})!)\n  null\n"
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError:\n  log(json.encode<P>(P(x: 1), {call})!)\n  null\n"
         );
         let dir = workspace(&format!("encode-both-{name}"), &[("main.lsc", &source)]);
         let out = lsc(&dir, &["check", "main.lsc"]);
@@ -2657,7 +2657,7 @@ fn encode_takes_spaced_or_indent_not_both() {
             text(&out.stderr)
         );
     }
-    let source = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError:\n  _ <= log.out(json.encode<P>(P(x: 1), spaced: true, foo: 1)!)\n  null\n";
+    let source = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError:\n  log(json.encode<P>(P(x: 1), spaced: true, foo: 1)!)\n  null\n";
     let dir = workspace("encode-spaced-foo", &[("main.lsc", source)]);
     let out = lsc(&dir, &["check", "main.lsc"]);
     assert!(!out.status.success());
@@ -2702,7 +2702,7 @@ fn a_sure_encode_gives_str_and_the_fallible_encoders_bytes() {
 /// sure encoder's bytes.
 #[test]
 fn a_type_that_cant_fail_has_one_encode_body() {
-    let source = "import lsc/json\n\nstruct Item:\n  name: str\n  tags: List<str>\n  count: int\n\nstruct Part:\n  label: str\n  sizes: List<int>\n\nstruct Doc:\n  parts: List<Part>\n  ratio: float64\n\nfn main[log]() -> null | json.JsonError:\n  item = Item(name: \"a\", tags: [\"x\", \"y\"], count: 2)\n  codec = json.codec<Item>()\n  _ <= log.out(json.encode<Item>(item))\n  _ <= log.out(codec.encode(item)!)\n  doc = Doc(parts: [Part(label: \"p\", sizes: [1, 2])], ratio: 0.5)\n  _ <= log.out(json.encode<Doc>(doc)!)\n  null\n";
+    let source = "import lsc/json\n\nstruct Item:\n  name: str\n  tags: List<str>\n  count: int\n\nstruct Part:\n  label: str\n  sizes: List<int>\n\nstruct Doc:\n  parts: List<Part>\n  ratio: float64\n\nfn main[log]() -> null | json.JsonError:\n  item = Item(name: \"a\", tags: [\"x\", \"y\"], count: 2)\n  codec = json.codec<Item>()\n  log(json.encode<Item>(item))\n  log(codec.encode(item)!)\n  doc = Doc(parts: [Part(label: \"p\", sizes: [1, 2])], ratio: 0.5)\n  log(json.encode<Doc>(doc)!)\n  null\n";
     let item = "{\"name\":\"a\",\"tags\":[\"x\",\"y\"],\"count\":2}";
     assert_eq!(
         run("one_encode_body", source),
@@ -3076,7 +3076,7 @@ fn a_baselines_file_does_not_judge_another_checkouts_module() {
     }
     std::fs::write(
         base.join("app/main.lsc"),
-        "import frames\n\nfn main[log]():\n  _ <= log.out(frames.frame(\"a\"))\n",
+        "import frames\n\nfn main[log]():\n  log(frames.frame(\"a\"))\n",
     )
     .unwrap();
     std::fs::create_dir_all(base.join("lib/frames")).unwrap();
@@ -3195,7 +3195,7 @@ fn a_kept_program_and_the_node_and_several_source_builds_are_stopped() {
     let two = hand_workspace(
         "hand_two",
         &[
-            ("a.lsc", "fn main[log]():\n  _ <= log.out(other())\n"),
+            ("a.lsc", "fn main[log]():\n  log(other())\n"),
             ("b.lsc", "fn other() -> str:\n  \"{\\\"id\\\":\" + \"1\" + \"}\"\n"),
         ],
     );
@@ -3288,7 +3288,8 @@ fn fix_write_baseline_takes_its_root_from_the_given_baselines_file() {
 #[test]
 fn a_prefer_in_another_file_of_the_same_module_names_its_replacement() {
     let helper = "@prefer(\"folder.encode<T> (a @wire struct)\", rule: \"hand-json\")\npub fn frame(s: str) -> str:\n  \"[\" + s + \"]\"\n";
-    let main = "fn main[log]():\n  name = \"n\"\n  body = \"{\\\"name\\\":\" + frame(name) + \"}\"\n  _ <= log.out(body)\n";
+    let main =
+        "fn main[log]():\n  name = \"n\"\n  body = \"{\\\"name\\\":\" + frame(name) + \"}\"\n  log(body)\n";
     let dir = workspace("hand_same_module", &[("main.lsc", main), ("helper.lsc", helper)]);
     let cache = dir.join("cache");
     let out = Command::new(lsc_test_compiler::path())

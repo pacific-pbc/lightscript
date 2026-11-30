@@ -23,4 +23,4 @@ write goes out at once rather than waiting on Nagle's algorithm; the
 bytes a peer reads are the same, in the same order.
 
 Not loud: ☑️ only packet timing changes, which no compile error can see
-(the limits team's call, with the CI lead's yes to the change, Nov 27 2026).
+(the maintainers' call, Nov 27 2026).

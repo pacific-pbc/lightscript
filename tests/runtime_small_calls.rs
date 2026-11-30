@@ -169,7 +169,7 @@ fn main[fs, log]() -> null | IoError:
   for line in text.split("\n"):
     doc = json.parse(line)
     if doc is json.Doc: now parsed = parsed.add(1, saturate)
-  _ <= log.out(f'parsed ${parsed} lines')
+  log(f'parsed ${parsed} lines')
   null
 "#;
 
@@ -222,7 +222,7 @@ const LISTING_PROGRAM: &str = r#"fn main[fs, log]() -> null | IoError:
     now entries = entries.add(listed!.length(), saturate)
     now round = round + 1
   _ <= fs.removeTree(dir)
-  _ <= log.out(f'${infos} infos, ${entries} entries')
+  log(f'${infos} infos, ${entries} entries')
   null
 "#;
 
@@ -339,7 +339,7 @@ fn main[fs, log]() -> null | IoError:
       now f.close()
     now round = round + 1
   _ <= fs.removeTree(dir)
-  _ <= log.out(f'${opened} opened, ${stated} stated, ${written} written')
+  log(f'${opened} opened, ${stated} stated, ${written} written')
   null
 "#;
 
@@ -411,7 +411,7 @@ fn main[fs, log, task]() -> null | IoError:
     listed <= handle
     now entries = entries.add(listed, saturate)
   _ <= fs.removeTree(dir)
-  _ <= log.out(f'${entries} entries')
+  log(f'${entries} entries')
   null
 "#;
 
@@ -488,7 +488,7 @@ fn main[fs.read, clock, task, args, log]() -> null | IoError:
   if mode == "order":
     names <= fs.list("big")
     if names is IoError: return names
-    for name in names: _ <= log.out(name)
+    for name in names: log(name)
     return null
   if mode == "late":
     s = task sleeper(100)
@@ -502,13 +502,13 @@ fn main[fs.read, clock, task, args, log]() -> null | IoError:
     for handle in handles:
       n <= handle
       now entries = entries.add(n, saturate)
-    _ <= log.out(f'${entries} entries, late ${worst} ms')
+    log(f'${entries} entries, late ${worst} ms')
     return null
   how = args.list().get(1) ?: "listInfo"
   root = args.list().get(2) ?: ""
   r <= within(ms: 1, counted(how, root))
-  if r is int: _ <= log.out(f'within: ${r}')
-  else: _ <= log.out("within: TimedOut")
+  if r is int: log(f'within: ${r}')
+  else: log("within: TimedOut")
   h = task counted(how, root)
   // 1 ms by the scheduler's deadline, as `within`'s: a timed receive
   // that nothing sends to. `clock.sleepMs(1)` ends at the readiness
@@ -517,8 +517,8 @@ fn main[fs.read, clock, task, args, log]() -> null | IoError:
   quiet = Channel<int>(capacity: 1)
   _ <= quiet.receive(timeout_ms: 1)
   c <= h.cancel()
-  if c is int: _ <= log.out(f'cancel: ${c}')
-  else: _ <= log.out("cancel: Cancelled")
+  if c is int: log(f'cancel: ${c}')
+  else: log("cancel: Cancelled")
   null
 "#;
 
@@ -713,7 +713,7 @@ fn main[fs.read, args, log]() -> null | IoError:
   how = args.list().get(0) ?: "list"
   n <= short(how, 300)
   if n is IoError: return n
-  _ <= log.out(f'${how}: ${n} of 300 short')
+  log(f'${how}: ${n} of 300 short')
   null
 "#;
 

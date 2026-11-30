@@ -1078,7 +1078,7 @@ fn every_refusal_names_its_feature_at_its_place() {
 /// UART through print's unit, in a prod build, with no `print`.
 #[test]
 fn log_out_writes_to_the_console() {
-    let source = "pub fn osMain[log](deviceTree: int) -> int:\n  _ <= log.out(\"booted\")\n  _ <= log.out(42)\n  return 3\n";
+    let source = "pub fn osMain[log](deviceTree: int) -> int:\n  log(\"booted\")\n  log(42)\n  return 3\n";
     boots_to("log-out", source, Flags::default(), "booted\n42\nbare-metal: exit 3");
 }
 

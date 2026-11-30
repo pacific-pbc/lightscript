@@ -172,7 +172,7 @@ fn dom_page(imports: &str, body: &str) -> String {
          fn view() -> ui.Node<Msg>:\n  {body}\n\n\
          fn main[dom, log]():\n  s: page.Screen<Msg> = page.screen(1)\n  \
          shown = page.render(s, page.empty(), view())\n  \
-         if (refused := shown.error): _ <= log.err(refused.message)\n"
+         if (refused := shown.error): log.error(refused.message)\n"
     )
 }
 

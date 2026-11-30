@@ -86,7 +86,7 @@ fn slow[clock](n: int in 0..10) -> int in 0..10:
 
 fn quiet[clock, log](n: int in 0..10):
   await clock.sleepMs(1)
-  _ <= log.out(n)
+  log(n)
 
 fn maybe[clock](n: int in 0..10) -> int in 0..10 | IoError:
   await clock.sleepMs(1)
@@ -113,36 +113,36 @@ fn back[clock](n: int in 0..10) -> int in 0..10:
 
 fn main[log, clock]() -> null | IoError:
   a = slow(1)
-  _ <= log.out(a)
+  log(a)
   quiet(2)
   b = maybe(3)!
-  _ <= log.out(b)
+  log(b)
   maybe(4)!
-  _ <= log.out(twice(slow(5)))
+  log(twice(slow(5)))
   ok = a > 0 and slow(6) > 0
-  _ <= log.out(ok)
+  log(ok)
   if f := found(7):
-    _ <= log.out(f)
-  _ <= log.out(f'${slow(8)}')
-  _ <= log.out(Box(n: 3).slow())
+    log(f)
+  log(f'${slow(8)}')
+  log(Box(n: 3).slow())
   c = util.later(4)
-  _ <= log.out(c)
-  _ <= log.out(tail(5))
-  _ <= log.out(back(6))
+  log(c)
+  log(tail(5))
+  log(back(6))
   typed: int in 0..10 = slow(7)
-  _ <= log.out(typed)
+  log(typed)
   y = add(1,
     2)
-  _ <= log.out(y)
+  log(y)
   mut counter = Counter(n: 1)
   now counter.bump()
-  _ <= log.out(counter.n)
+  log(counter.n)
   ns: List<int in 0..10> = [1, 2]
-  _ <= log.out(ns.map(x => slow(x)).length())
-  _ <= log.out(viaMethod(Client(n: 9)))
+  log(ns.map(x => slow(x)).length())
+  log(viaMethod(Client(n: 9)))
   mut m = Map<str, int>()
   now m[\"a\"] = 4
-  _ <= log.out(lookup(m))
+  log(lookup(m))
   null
 
 struct Client:
@@ -175,10 +175,10 @@ fn lsc_fix_adds_the_wait_that_runs_the_same() {
         "main.lsc:51:3: error: `quiet` waits for I/O; write `await quiet(...)`",
         "main.lsc:62:11: error: `util.later` waits for I/O; write `x <= util.later(...)`",
         "main.lsc:72:14: error: `Counter.bump` waits for I/O",
-        "main.lsc:75:28: error: `slow` waits for I/O",
+        "main.lsc:75:19: error: `slow` waits for I/O",
         // `viaMethod` waits only through its method call, and `lookup`'s
         // `Map` `get` does not wait.
-        "main.lsc:76:16: error: `viaMethod` waits for I/O",
+        "main.lsc:76:7: error: `viaMethod` waits for I/O",
         "main.lsc:90:4: error: `Client.get` waits for I/O",
     ] {
         assert!(err.contains(want), "{want}:\n{err}");
@@ -246,6 +246,8 @@ fn a_return_at_a_built_in_calls_place_takes_its_wait_after_return() {
         .find(|(_, indent)| *indent == 4)
         .or(places.first())
         .expect("compiler/lsc2/carried/hash.lsc has a `now x.f(...)` line for the fixture");
+    // `finish` waits on the clock, so its call takes a wait: its log lines
+    // never wait.
     let mut head = String::from(
         "error struct Fail:
   message: str
@@ -254,13 +256,14 @@ fn narrow[clock]() -> str | Fail:
   await clock.sleepMs(1)
   \"narrow\"
 
-fn finish[log](result: str | Fail | IoError) -> int in 0..255:
+fn finish[clock, log](result: str | Fail | IoError) -> int in 0..255:
+  await clock.sleepMs(1)
   if result is Fail:
-    _ <= log.err(result.message)
+    log.error(result.message)
     return 2
   if result is IoError:
     return 2
-  _ <= log.out(result)
+  log(result)
   0
 
 fn run[clock, log](c: int) -> int in 0..255:
@@ -277,8 +280,8 @@ fn run[clock, log](c: int) -> int in 0..255:
 
 fn main[clock, log]():
   n <= run(1)
-  _ <= log.out(n)
-  _ <= log.out(hash.sha256(\"abc\".bytes()).finish().hex())
+  log(n)
+  log(hash.sha256(\"abc\".bytes()).finish().hex())
 ";
     let main = format!("{}{head}{plain}{tail}", "// padding\n".repeat(padding));
     assert_eq!(main.lines().nth(line - 1).map(|l| l.len() + 1), Some(indent + 17), "{main}");
@@ -312,9 +315,9 @@ fn a_function_set_aside_for_another_error_still_waits() {
 
 fn main[log, clock]():
   v <= broken(1)
-  _ <= log.out(v)
+  log(v)
   w = broken(2)
-  _ <= log.out(w)
+  log(w)
 ";
     let dir = workspace("set-aside", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
@@ -364,9 +367,9 @@ fn broken[clock](d: Disk) -> int in 0..10:
 fn main[log, clock]():
   d = Disk(n: 1)
   v <= broken(d)
-  _ <= log.out(v)
+  log(v)
   w = broken(d)
-  _ <= log.out(w)
+  log(w)
 ";
     let dir = workspace("set-aside-method", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
@@ -403,20 +406,20 @@ fn pick[clock](mut counter: Counter, flag: bool) -> int in 0..10:
 
 fn main[log, clock]():
   mut counter = Counter(n: 1)
-  _ <= log.out(now counter.take())
+  log(now counter.take())
   taken = (
     now counter.take()
   )
-  _ <= log.out(taken)
-  _ <= log.out(last(mut counter).await)
-  _ <= log.out(pick(mut counter, true).await)
+  log(taken)
+  log(last(mut counter).await)
+  log(pick(mut counter, true).await)
 ";
     let dir = workspace("now-in-line", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
     assert_eq!(
         read(&dir, "main.lsc"),
-        main.replace("_ <= log.out(now counter.take())", "_ <= log.out((now counter.take()).await)")
+        main.replace("log(now counter.take())", "log((now counter.take()).await)")
             .replace("(\n    now counter.take()\n", "(\n    (now counter.take()).await\n")
             .replace("  now counter.take()\n\nfn pick", "  await now counter.take()\n\nfn pick")
             .replace("flag:\n    now counter.take()\n", "flag:\n    await now counter.take()\n")
@@ -436,9 +439,9 @@ fn give[clock](n: int in 0..10) -> int in 0..10:
 
 fn main[log, clock]():
   x <= give(pure().await)
-  _ <= log.out(x)
+  log(x)
   ok = 1 <= pure().await
-  _ <= log.out(ok)
+  log(ok)
 ";
     let dir = workspace("needless-in-line", &[("main.lsc", main)]);
     let checked = lsc(&dir, &["check", "main.lsc"]);
@@ -462,7 +465,7 @@ fn main[log, clock]():
 /// A call in a `.then` continuation runs in the task, and the wait on the
 /// task waits for it: a function of the program's own that waits takes no
 /// wait there, through `.then!` and down a chain too, and `lsc fix` leaves
-/// it (codex review 4: it once appended `.await` to the task for ever).
+/// it (review 4: it once appended `.await` to the task for ever).
 #[test]
 fn a_then_continuation_takes_no_wait() {
     let main = std::fs::read_to_string(
@@ -478,7 +481,7 @@ fn a_then_continuation_takes_no_wait() {
 
 /// A call in a `.then` continuation that must wait by its capabilities, as
 /// one of a function that holds `fs`, has no wait to write there, and is an
-/// error as before rule S9: `lsc fix` leaves it, and stops (codex review 5).
+/// error as before rule S9: `lsc fix` leaves it, and stops (review 5).
 /// `take` uses its `fs`, or `lsc fix` would remove it as unused.
 #[test]
 fn lsc_fix_leaves_a_continuation_that_must_wait() {
@@ -634,9 +637,9 @@ fn main[log, clock]() -> null | IoError:
   mut counter = Counter(n: 6)
   d = last(mut counter)
   e = back()
-  if f := found(7): _ <= log.out(f)
+  if f := found(7): log(f)
   p = pick(mut counter, true)
-  _ <= log.out(a + b + c + d + e + p + slow(8))
+  log(a + b + c + d + e + p + slow(8))
 ";
     let dir = workspace("fmt-keeps", &[("main.lsc", main)]);
     let before = lsc(&dir, &["fmt", "--check", "main.lsc"]);
@@ -719,7 +722,7 @@ fn main[log, clock]() -> null | IoError:
   b = marked(mut counter)
   c = noted()
   d = back()
-  _ <= log.out(a + b + c + d)
+  log(a + b + c + d)
 ";
     let dir = workspace("bracketed", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);

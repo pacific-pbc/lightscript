@@ -336,6 +336,6 @@ unaligned offsets and the full unsigned range without traps.
 # Meeting notes
 
 September 26, 2026: M9 implemented.
-Independent Codex review found a shared-descriptor close defect. Regression
+An independent review found a shared-descriptor close defect. Regression
 tests now cover that defect, close-triggered EOF, and output backpressure.
 See [the handoff](m9-handoff.md) for verification results and remaining checks.

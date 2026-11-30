@@ -82,8 +82,8 @@ fn lsc_fix_rewrites_each_habit_and_the_program_runs() {
         ),
         (
             "log-capability-import",
-            "import lsc/log\n\nfn main[log]():\n  _ <= log.out(\"hi\")\n",
-            "\nfn main[log]():\n  _ <= log.out(\"hi\")\n",
+            "import lsc/log\n\nfn main[log]():\n  log(\"hi\")\n",
+            "\nfn main[log]():\n  log(\"hi\")\n",
             "hi\n",
         ),
     ];
@@ -115,10 +115,7 @@ fn lsc_fix_leaves_each_habit_it_cannot_rewrite() {
         // The first mention reads it.
         ("bare-let", "fn main():\n  let x: int\n  print(x)\n  x = 1\n"),
         // The file reads an item of lsc/log.
-        (
-            "log-capability-import",
-            "import lsc/log\n\nfn main[log]():\n  l = log.new()\n  _ <= log.out(\"hi\")\n",
-        ),
+        ("log-capability-import", "import lsc/log\n\nfn main[log]():\n  l = log.new()\n  log(\"hi\")\n"),
     ];
     for (rule, source) in cases {
         let dir = workspace(&format!("{rule}-kept"), source);

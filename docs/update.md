@@ -120,7 +120,7 @@ manifests.
    6. `LSC_UPDATE_S3`: where the release asset is read first ("Release
       assets on S3"). Unset: the recorded source's bucket for the
       recorded forge, and no S3 for another forge. `off`: the forge only.
-      A bucket name: that bucket, for any forge. ☑️
+      A bucket name: that bucket, for any forge.
    7. `LSC_UPDATE_AWS`: the aws CLI that reads S3, an absolute path.
       Default: the first of `/usr/local/bin/aws`, `/opt/homebrew/bin/aws`
       and `/usr/bin/aws` that exists; never `PATH`'s.
@@ -733,7 +733,7 @@ manifest field and an lsc that reads it, together.
 4. Bytes from S3 whose size or sha256 is not the manifest's (and so not
    the hash list's) are a `bad-bytes` miss: lsc removes them and
    downloads from the forge, whose bytes then pass every check or are
-   refused as before. ☑️ A damaged or stale S3 object never stops an
+   refused as before. A damaged or stale S3 object never stops an
    update the forge can still serve; it never installs either. Bytes
    from S3 that match the manifest and then fail the header,
    `--version` or smoke check are refused, as the forge's would be,

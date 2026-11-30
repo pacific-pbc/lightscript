@@ -804,32 +804,32 @@ fn a_page_that_can_patch_keeps_the_whole_membrane() {
 /// browser host v2's host.mjs is 28,991. Growth past the budget is then a
 /// decision, not a drift. U5's layers (kinds, the stack, sheets, the scroll lock, placement, Escape, presses,
 /// typeahead and moves) took it to 32,299 (112,280 bytes, GNU gzip -9),
-/// and ☑️ reset it to 34 KB, which leaves U4 about 1.7 KB. U4
-/// took it to about 33.7 KB, and the outbound check past 34 KB, so ☑️ it is 35 KB.
+/// and reset it to 34 KB, which leaves U4 about 1.7 KB. U4
+/// took it to about 33.7 KB, and the outbound check past 34 KB, so it is 35 KB.
 /// Punctuation keys, the typing controls they skip and the page's
 /// shortcuts with focus on nothing (F29)
-/// add about 430 bytes and took it to about 35.2 KB, so ☑️ it is 36 KB.
+/// add about 430 bytes and took it to about 35.2 KB, so it is 36 KB.
 /// Ids scoped to a component instance fit within it. Punctuation keys on macOS and full
 /// loads took it to 35,982 (main b4ccd44c, GNU gzip -9), so the
 /// header's rules moved to docs/j1-js-backend.md ("The membrane"),
 /// leaving a pointer: 34,034.
 /// Until Nov 9 the measure counted those comments, which no page ships.
-/// ☑️ Since then it counts the membrane as a page ships it
+/// Since then it counts the membrane as a page ships it
 /// (`shipped_membrane`): on main c3f49dfd
 /// that was 92,575 bytes and 23,268 gzipped, where the source with its
 /// comments was 122,493 and 35,303. 36 KB of the source held about 24 KB
-/// of shipped code, so 36 KB shipped would be a raise of about half; ☑️
+/// of shipped code, so 36 KB shipped would be a raise of about half;
 /// the budget is 28 KB, about 4.7 KB of room.
 /// It counts from the membrane's header on: the sections above that
 /// header in jsgen-runtime-dom.js (F27, F25, F27b, F19) ship too but are
-/// not counted here. ☑️ Raised to 28,200 when several islands' rules (the
+/// not counted here. Raised to 28,200 when several islands' rules (the
 /// scroll lock counted over a page's islands, Escape by the order layers
 /// opened in) took the shipped membrane to 28,048: about 150 bytes of room.
-/// ☑️ `ui.drag`'s runtime (a sheet that follows the thumb, swipe rows),
+/// `ui.drag`'s runtime (a sheet that follows the thumb, swipe rows),
 /// the membrane's first new behaviour of that size since layers, adds
 /// about 3.8 KB more: the budget is 33 KB, a decision made with that
 /// change (Nov 29 2026) because the feature needs the runtime on the page.
-/// ☑️ The same day the drag moved to its own file, which only a page that
+/// The same day the drag moved to its own file, which only a page that
 /// makes a drag carries (compiler/lsc2/carried/jsgen-runtime-drag.js, with
 /// its own budget, `DRAG_BUDGET_GZIPPED`): the membrane shipped 28,311
 /// gzipped, and the budget is 29 KB, about 700 bytes of room for the
@@ -948,7 +948,7 @@ fn only_a_page_that_makes_a_drag_carries_the_drag_runtime() {
 }
 
 /// The drag runtime's budget, gzipped, as a page that makes a drag ships it
-/// (`shipped_drag`). ☑️ Set with its move out of the membrane (Nov 29
+/// (`shipped_drag`). Set with its move out of the membrane (Nov 29
 /// 2026), when it shipped 17,728 bytes, 4,780 gzipped: pages with no drag
 /// pay none of it, and growth past it is a decision, as the membrane's is.
 const DRAG_BUDGET_GZIPPED: usize = 5_000;

@@ -134,7 +134,7 @@ app, can be written in LightScript. The capability design is
    only the check of `inherit:` and `unset:` names (S1-01).
    1. A relative path with a `/` (`./x`, `sub/x`, `../bin/x`) resolves
       against this program's working directory, never against `cwd:`, as
-      the redirect paths of task 1973 B do. Ruling: the project lead, 12:26
+      the redirect paths of task 1973 B do. Ruling: the maintainers, 12:26
       UTC Oct 7 2026.
    2. The resolution is lexical, on top of `getcwd`, which is a real path:
       `.` and empty components are dropped, and `..` removes the component
@@ -334,10 +334,10 @@ until the timeout. Native and node behave the same.
          too much output or a failed read), a graced group call waits out
          the whole grace before returning. A task stopped during the call
          (docs/m7-tasks.md, "Cancellation (S1-13)") kills the group too.
-      2. Decided (the lead's ruling, Nov 3 2026, for RC2): `group:` stays
-         opt-in until node has `group:` (S2-03), although S1-13's scope
-         says a timeout or a stop kills the whole group. The reason is
-         C7: node has no groups yet (item 3), so a default of `true`
+      2. Decided (the maintainers' ruling, Nov 3 2026, for RC2): `group:`
+         stays opt-in until node has `group:` (S2-03), although S1-13's
+         scope says a timeout or a stop kills the whole group. The reason
+         is C7: node has no groups yet (item 3), so a default of `true`
          would kill a grandchild natively and leave it running on node, a
          silent difference that C7 forbids, and refusing every node
          `proc.output` instead would break them all. A second reason: the
@@ -595,7 +595,7 @@ error that names it.
    `Stream`: `lsc doc processes`, item 1.8),
    `stdout: String`, `stderr: String`, `append: bool` and `group: bool`.
    Each may be left out, as the earlier labels may. They were fixed in
-   this order, after `cwd:`, by the project lead's ruling of 11:40 UTC
+   this order, after `cwd:`, by the maintainers' ruling of 11:40 UTC
    Oct 7; since S1-11 every label may come in any order. The parser still
    fills the operands in that order, but each back end computes the values
    in the order written (`check::written_order`).
@@ -826,8 +826,8 @@ error that names it.
       `posix_spawn` gave (node's `child.pid`), and stays after the child
       ends. `proc.pid()` is a compile error, as every renamed spelling
       is, and `lsc fix` rewrites it. `selfPid` is the
-      adopted name (the lead's ruling, November 2026; docs/reference.md,
-      "Built-in errors").
+      adopted name (the maintainers' ruling, November 2026;
+      docs/reference.md, "Built-in errors").
       1. `proc.parentPid() -> int in 0..2147483647` returns this
          program's parent's pid (`getppid(2)`; node's `process.ppid`),
          read on each call: once the parent has ended, the process the

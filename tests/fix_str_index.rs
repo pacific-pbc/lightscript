@@ -1038,11 +1038,11 @@ fn b_the_chain_leaves_a_call_whose_result_the_caller_tests() {
     let cases = [
         (
             "chain-tested-binding",
-            "fn main[log]() -> int in 0..3:\n  value = sign(\"-7\")\n  if value is BadInput:\n    _ <= log.err(\"bad input\")\n    return 2\n  _ <= log.out(value)\n  0\n",
+            "fn main[log]() -> int in 0..3:\n  value = sign(\"-7\")\n  if value is BadInput:\n    log.error(\"bad input\")\n    return 2\n  log(value)\n  0\n",
         ),
         (
             "chain-tested-is-not",
-            "fn main[log]() -> int in 0..3:\n  value = sign(\"-7\")\n  if value is not BadInput:\n    _ <= log.out(value)\n    return 0\n  2\n",
+            "fn main[log]() -> int in 0..3:\n  value = sign(\"-7\")\n  if value is not BadInput:\n    log(value)\n    return 0\n  2\n",
         ),
         (
             "chain-tested-direct",
@@ -1058,19 +1058,19 @@ fn b_the_chain_leaves_a_call_whose_result_the_caller_tests() {
         ),
         (
             "chain-tested-catch",
-            "fn main[log]() -> int in 0..3:\n  value = sign(\"-7\")\n  n = value catch 0\n  _ <= log.out(n)\n  0\n",
+            "fn main[log]() -> int in 0..3:\n  value = sign(\"-7\")\n  n = value catch 0\n  log(n)\n  0\n",
         ),
         (
             "chain-tested-direct-catch",
-            "fn main[log]() -> int in 0..3:\n  n = sign(\"-7\") catch 0\n  _ <= log.out(n)\n  0\n",
+            "fn main[log]() -> int in 0..3:\n  n = sign(\"-7\") catch 0\n  log(n)\n  0\n",
         ),
         (
             "chain-tested-typed",
-            "fn main[log]() -> int in 0..3:\n  let value: int | BadInput = sign(\"-7\")\n  if value is BadInput:\n    return 2\n  _ <= log.out(value)\n  0\n",
+            "fn main[log]() -> int in 0..3:\n  let value: int | BadInput = sign(\"-7\")\n  if value is BadInput:\n    return 2\n  log(value)\n  0\n",
         ),
         (
             "chain-tested-wait",
-            "fn main[log, task]() -> int in 0..3:\n  value <= task sign(\"-7\")\n  if value is BadInput:\n    return 2\n  _ <= log.out(value)\n  0\n",
+            "fn main[log, task]() -> int in 0..3:\n  value <= task sign(\"-7\")\n  if value is BadInput:\n    return 2\n  log(value)\n  0\n",
         ),
     ];
     for (name, tail) in cases {

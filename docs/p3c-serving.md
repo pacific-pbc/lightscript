@@ -44,7 +44,7 @@ Going public still waits for approval.
    order: `lightscript-archive v1\n`, then per file its path, a newline,
    its byte length in decimal, a newline, and its bytes.
 2. The client reads the whole archive and checks it in memory before it
-   writes any file (project lead's review):
+   writes any file (the maintainers' review):
    1. it recomputes the tree hash from the files and refuses a mismatch,
       so the server needs no trust;
    2. it refuses a path that is empty, absolute, or holds a `..`, `.` or
@@ -82,14 +82,14 @@ Going public still waits for approval.
 1. `pkg/src/trust_root.rs` holds, per pinned registry, its URL, its
    origin and its log key line (`ssh-ed25519 …`), as a compiled constant:
    no environment variable or file can add or change a root.
-2. Pin matching (project lead's review): the normalized URL
+2. Pin matching (the maintainers' review): the normalized URL
    must equal the root's URL. A URL on a pinned root's host that is not
    that URL (another path or port) is refused, so no spelling of a pinned
    registry falls back to trust on first use.
 3. For a pinned registry, `load_trust` uses the compiled key and origin
    and never the server's `key.pub`. The server's `key.pub` must equal
    the pinned key, or the client refuses the registry.
-4. The origin is pinned too (project lead's note): a
+4. The origin is pinned too (the maintainers' note): a
    checkpoint with another origin is refused.
 5. A key rotation is a new `lsc` release (a design decision). A
    log-key rotation entry, signed by the old key, is P5 work with the
@@ -121,7 +121,7 @@ R6) holds on the tailnet.
       `_github-pages-challenge-pacific-pbc.lightscript.org`.
    Each is read back after it is made; no other record changes.
 3. The log key: an Ed25519 key generated on the Mac mini, private half in
-   `~/.foundryos/keys/lightscript-registry/` (mode 0600, never committed,
+   a key folder on that host (mode 0600, never committed,
    printed, or put in a PR, an artifact or mail; its other copies are
    item 3.3's), public half
    compiled into `lsc`. Only the registry writer reads it.
@@ -139,8 +139,8 @@ R6) holds on the tailnet.
       upgrade. That is acceptable while the registry has no outside users;
       the P5 log-key rotation entry, and witnesses, ship before the first
       outside user.
-   3. A host copy, from Nov 28 2026 (approved by the language lead,
-      ☑️; amended that evening by the hosts lead, ☑️): a dedicated
+   3. A host copy, from Nov 28 2026 (approved by the maintainers;
+      amended that evening by the hosts' administrators): a dedicated
       publish host that runs nothing but the registry's publishing unit,
       not the release build host, where build jobs run with sudo. The
       key is a systemd credential sealed to that host for the unit,

@@ -185,14 +185,14 @@ fn shown() -> str:
   \"shown\"
 
 fn main[log]():
-  _ <= log.out(b.greeting())
-  _ <= log.out(b.doubled())
-  _ <= log.out(b.point())
-  _ <= log.out(b.named())
-  _ <= log.out(b.later())
-  _ <= log.out(b.xs())
-  _ <= log.out(a.scale(1))
-  _ <= log.out(shown())
+  log(b.greeting())
+  log(b.doubled())
+  log(b.point())
+  log(b.named())
+  log(b.later())
+  log(b.xs())
+  log(a.scale(1))
+  log(shown())
 ";
 
 fn program(directory: &Path) {
@@ -594,9 +594,9 @@ const MAIN_CLOSURES: &str = "import early
 import late
 
 fn main[log]():
-  _ <= log.out(early.spare())
-  _ <= log.out(late.later())
-  _ <= log.out(late.last())
+  log(early.spare())
+  log(late.later())
+  log(late.last())
 ";
 
 /// A statement above a
@@ -732,10 +732,10 @@ const MAIN_REFUSED: &str = "import early
 import late
 
 fn main[log, task]():
-  _ <= log.out(early.go(6))
-  _ <= log.out(late.later())
+  log(early.go(6))
+  log(late.later())
   n <= late.spare(2)
-  _ <= log.out(n)
+  log(n)
 ";
 
 /// The lines of a build's log that name a refused kept job of `module`.
@@ -775,11 +775,15 @@ fn a_refused_kept_job_is_removed_and_checked_again() {
     assert!(pool_cold.status.success(), "{}", text(&pool_cold.stderr));
     let d = first_digest(&cold.on);
     let spare = "  n <= late.spare(2)\n";
+    // The edits write `log.info`, not a bare `log`: the linker gives each
+    // bare `log(x)` its `log.info` receiver as a node past the slots
+    // (`Linker.expr`), which the D line counts, so adding one would move
+    // the line's count though not D.
     edit(
         &directory,
         "main.lsc",
         spare,
-        "  h = task early.fib(3)\n  m <= h\n  _ <= log.out(m)\n  n <= late.spare(2)\n",
+        "  h = task early.fib(3)\n  m <= h\n  log.info(m)\n  n <= late.spare(2)\n",
     );
     let off = build_with(&directory, "off", &[]);
     assert!(off.status.success(), "{}", text(&off.stderr));
@@ -813,7 +817,7 @@ fn a_refused_kept_job_is_removed_and_checked_again() {
         &directory,
         "main.lsc",
         spare,
-        "  _ <= log.out([1, 2].map(k => k.text()).length())\n  n <= late.spare(2)\n",
+        "  log.info([1, 2].map(k => k.text()).length())\n  n <= late.spare(2)\n",
     );
     let off = build_with(&directory, "off", &[]);
     assert!(off.status.success(), "{}", text(&off.stderr));
@@ -875,8 +879,8 @@ const MAIN_TESTED: &str = "import early
 import late
 
 fn main[log]():
-  _ <= log.out(early.spare())
-  _ <= log.out(late.later())
+  log(early.spare())
+  log(late.later())
 ";
 
 const MAIN_TESTS: &str = "import lsc/testing.{expectEqual}
@@ -1023,10 +1027,10 @@ import late
 
 fn main[log]():
   points = [early.Point(x: 1, y: 2)]
-  _ <= log.out(early.xs(points).length())
-  _ <= log.out(early.sums([(1, 2, 3)]))
-  _ <= log.out(late.later(points))
-  _ <= log.out(late.last())
+  log(early.xs(points).length())
+  log(early.sums([(1, 2, 3)]))
+  log(late.later(points))
+  log(late.last())
 ";
 
 /// Lines added above the accessors and the `for (a, b, c)` loop move the
@@ -1076,14 +1080,14 @@ fn each_place_made_name_alone_keeps_the_later_modules() {
             "pub struct Point:\n  x: int\n  y: int\n\npub fn xs(points: List<Point>) -> List<int>:\n  points.map(.x)\n",
             "pub fn xs",
             "import early\n\npub fn later(points: List<early.Point>) -> str:\n  f'later ${early.xs(points).length()}'\n\npub fn last() -> str:\n  \"last\"\n",
-            "import early\nimport late\n\nfn main[log]():\n  points = [early.Point(x: 1, y: 2)]\n  _ <= log.out(late.later(points))\n  _ <= log.out(late.last())\n",
+            "import early\nimport late\n\nfn main[log]():\n  points = [early.Point(x: 1, y: 2)]\n  log(late.later(points))\n  log(late.last())\n",
         ),
         (
             "for",
             "pub fn sums(items: List<(int, int, int)>) -> int:\n  let total = 0\n  for (a, b, c) in items:\n    now total = total.add(a.add(b, saturate).add(c, saturate), saturate)\n  total\n\npub fn spare() -> int:\n  1\n",
             "pub fn sums",
             "import early\n\npub fn later() -> str:\n  f'later ${early.sums([(1, 2, 3)])}'\n\npub fn last() -> str:\n  \"last\"\n",
-            "import early\nimport late\n\nfn main[log]():\n  _ <= log.out(early.spare())\n  _ <= log.out(late.later())\n  _ <= log.out(late.last())\n",
+            "import early\nimport late\n\nfn main[log]():\n  log(early.spare())\n  log(late.later())\n  log(late.last())\n",
         ),
     ];
     for (kind, early, above, late, main) in cases {
@@ -1178,8 +1182,8 @@ const MAIN_NAMES: &str = "import other
 import user
 
 fn main[log]():
-  _ <= log.out(user.run())
-  _ <= log.out(other.solo())
+  log(user.run())
+  log(other.solo())
 ";
 
 fn names_program(directory: &Path) {
@@ -1308,10 +1312,7 @@ fn a_function_losing_pub_misses_a_caller_in_another_package() {
             "app/package.lsc",
             "Package(\n  name: \"pacific/app\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [\n    Dep(name: \"greet\", path: \"../greet\")\n  ]\n)\n",
         ),
-        (
-            "app/main.lsc",
-            "import greet\n\nfn main[log]():\n  c = greet.Count(n: 2)\n  _ <= log.out(c.doubled())\n",
-        ),
+        ("app/main.lsc", "import greet\n\nfn main[log]():\n  c = greet.Count(n: 2)\n  log(c.doubled())\n"),
         ("greet/package.lsc", "Package(\n  name: \"pacific/greet\"\n  version: \"0.2.0\"\n)\n"),
         (
             "greet/greet.lsc",
@@ -1349,10 +1350,7 @@ fn a_function_losing_pub_misses_a_caller_in_another_package() {
 fn a_function_changing_its_package_mark_misses_its_callers() {
     let directory = scratch("package-mark");
     for (file, source) in [
-        (
-            "main.lsc",
-            "import frames\n\nfn main[log]():\n  o = frames.Purchase(id: 2)\n  _ <= log.out(o.double())\n",
-        ),
+        ("main.lsc", "import frames\n\nfn main[log]():\n  o = frames.Purchase(id: 2)\n  log(o.double())\n"),
         (
             "frames/f.lsc",
             "pub struct Purchase:\n  id: int in 0..100\n\npub(package) fn double(o: Purchase) -> int in 0..200:\n  o.id * 2\n",
@@ -1392,10 +1390,7 @@ fn a_function_narrowed_to_its_package_misses_a_caller_in_another_package() {
             "app/package.lsc",
             "Package(\n  name: \"pacific/app\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [\n    Dep(name: \"greet\", path: \"../greet\")\n  ]\n)\n",
         ),
-        (
-            "app/main.lsc",
-            "import greet\n\nfn main[log]():\n  c = greet.Count(n: 2)\n  _ <= log.out(c.doubled())\n",
-        ),
+        ("app/main.lsc", "import greet\n\nfn main[log]():\n  c = greet.Count(n: 2)\n  log(c.doubled())\n"),
         ("greet/package.lsc", "Package(\n  name: \"pacific/greet\"\n  version: \"0.2.0\"\n)\n"),
         (
             "greet/greet.lsc",
@@ -1438,7 +1433,7 @@ fn a_private_function_added_to_a_package_keeps_every_other_module() {
         ),
         (
             "app/main.lsc",
-            "import greet\n\nfn main[log]():\n  c = greet.Count(n: 2)\n  _ <= log.out(greet.doubled(c))\n",
+            "import greet\n\nfn main[log]():\n  c = greet.Count(n: 2)\n  log(greet.doubled(c))\n",
         ),
         ("greet/package.lsc", "Package(\n  name: \"pacific/greet\"\n  version: \"0.2.0\"\n)\n"),
         (
@@ -1491,7 +1486,7 @@ fn a_package_function_added_to_a_package_keeps_every_other_module() {
         ),
         (
             "app/main.lsc",
-            "import greet\n\nfn main[log]():\n  c = greet.Count(n: 2)\n  _ <= log.out(greet.doubled(c))\n",
+            "import greet\n\nfn main[log]():\n  c = greet.Count(n: 2)\n  log(greet.doubled(c))\n",
         ),
         ("greet/package.lsc", "Package(\n  name: \"pacific/greet\"\n  version: \"0.2.0\"\n)\n"),
         (
@@ -1567,7 +1562,7 @@ pub fn run() -> int:
 const SHAPES_MAIN: &str = "import user2
 
 fn main[log]():
-  _ <= log.out(user2.run())
+  log(user2.run())
 ";
 
 /// `s.scaled()` on a `Sq` first calls the struct's method; when the method
@@ -1651,7 +1646,7 @@ fn a_module_that_warns_is_kept_and_warns_again() {
         "pub fn scale(n: int in 0..100) -> int in 0..200:\n  n * 2\n",
         "pub fn scale(n: int in 0..100) -> int | null:\n  n * 2\n",
     );
-    edit(&directory, "main.lsc", "log.out(a.scale(1))", "log.out(a.scale(1) ?: 0)");
+    edit(&directory, "main.lsc", "log(a.scale(1))", "log(a.scale(1) ?: 0)");
     edit(&directory, "b/b.lsc", "  a.scale(21)\n", "  a.scale(21) ?: 0\n");
     let other = step(&directory);
     let left = warning_lines(&printed(&other.on));
@@ -1940,7 +1935,7 @@ pub fn via<V>(v: V, ch: Channel<int>) -> bool:
 pub fn later() -> str:
 ",
     );
-    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  _ <= log.out(b.boxed())\n");
+    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  log(b.boxed())\n");
     let first = step(&directory);
     assert!(first.on.status.success(), "{}", text(&first.on.stderr));
     assert!(first.misses.contains(&"a".to_string()), "{:?}", first.misses);
@@ -1997,7 +1992,7 @@ pub fn narrowed<T>(s: Shape, t: T) -> T:
 pub fn later() -> str:
 ",
     );
-    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  _ <= log.out(b.narrowedFrom(4))\n");
+    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  log(b.narrowedFrom(4))\n");
     let first = step(&directory);
     assert!(first.on.status.success(), "{}", text(&first.on.stderr));
     assert!(first.misses.contains(&"a".to_string()), "{:?}", first.misses);
@@ -2068,7 +2063,7 @@ pub fn grow<T>(x: T) -> int:
 pub fn later() -> str:
 ",
     );
-    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  _ <= log.out(b.grownFrom(4))\n");
+    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  log(b.grownFrom(4))\n");
     let first = step(&directory);
     assert!(first.on.status.success(), "{}", text(&first.on.stderr));
     assert!(first.misses.contains(&"a".to_string()), "{:?}", first.misses);
@@ -2139,13 +2134,13 @@ pub fn relayed[fs.read](path: str) -> str:
         "main.lsc",
         "fn main[log]():\n",
         "fn main[log, env, fs.read]():
-  _ <= log.out(\"b with env: \" + b.withEnv())
-  _ <= log.out(\"b without: \" + b.without())
-  _ <= log.out(\"main: \" + c.probe())
+  log(\"b with env: \" + b.withEnv())
+  log(\"b without: \" + b.without())
+  log(\"main: \" + c.probe())
   seen <= b.relayed(\"/lsc-optional-no-such-file\")
-  _ <= log.out(\"relayed: \" + seen)
+  log(\"relayed: \" + seen)
   none <= c.relay[](\"/lsc-optional-no-such-file\")
-  _ <= log.out(\"relayed with none: \" + none)
+  log(\"relayed with none: \" + none)
 ",
     );
     let first = step(&directory);
@@ -2244,7 +2239,7 @@ pub fn tally<K>(k: K) -> int:
 pub fn later() -> str:
 ",
     );
-    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  _ <= log.out(b.tallied())\n");
+    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  log(b.tallied())\n");
     let first = step(&directory);
     assert!(first.on.status.success(), "{}", text(&first.on.stderr));
     assert!(first.misses.contains(&"a".to_string()), "{:?}", first.misses);
@@ -2375,7 +2370,10 @@ fn verify_counts_a_one_module_programs_accessor_nodes() {
     let directory = scratch("one-module-fallbacks");
     std::fs::write(
         directory.join("main.lsc"),
-        "struct P:\n  size: int\n\nfn main[log]():\n  sizes = [P(size: 1), P(size: 2)].map(.size)\n  _ <= log.out(sizes.length().text())\n",
+        // `log.info`, not a bare `log`: a bare `log(x)` links even a
+        // one-file program (modules.lsc, `linksAlone`), which the check
+        // cache then keys.
+        "struct P:\n  size: int\n\nfn main[log]():\n  sizes = [P(size: 1), P(size: 2)].map(.size)\n  log.info(sizes.length().text())\n",
     )
     .unwrap();
     let verify = check_with(&directory, "verify", &[]);
@@ -2660,16 +2658,16 @@ import b
 import c
 
 fn main[log]():
-  _ <= log.out(b.greeting())
-  _ <= log.out(a.scale(1))
-  _ <= log.out(c.narrow(7))
-  _ <= log.out(c.wide(3_ms))
-  _ <= log.out(c.half(2.5))
-  _ <= log.out(c.count(c.Pen(hens: [1_chicken], name: \"pen\")))
-  _ <= log.out(c.tally([\"a\", \"b\", \"a\"]))
-  _ <= log.out(c.size(\"four\"))
-  _ <= log.out(c.bumped([1, 2]).length())
-  _ <= log.out(c.given(null))
+  log(b.greeting())
+  log(a.scale(1))
+  log(c.narrow(7))
+  log(c.wide(3_ms))
+  log(c.half(2.5))
+  log(c.count(c.Pen(hens: [1_chicken], name: \"pen\")))
+  log(c.tally([\"a\", \"b\", \"a\"]))
+  log(c.size(\"four\"))
+  log(c.bumped([1, 2]).length())
+  log(c.given(null))
 ";
 
 /// `verify` checks each run it checks again from the state it started
@@ -3478,7 +3476,7 @@ fn bump(mut p: Holder):
 fn main[log]():
   mut h = Holder(inner: Inner(n: 0))
   bump(mut h)
-  _ <= log.out(h.inner.n)
+  log(h.inner.n)
 ";
 
 #[test]
@@ -3757,7 +3755,7 @@ import mid
 fn main[log]():
   mut h = low.Holder(inner: low.Inner(n: mid.relay()))
   low.bump(mut h)
-  _ <= log.out(h.inner.n)
+  log(h.inner.n)
 ";
 
 /// A module read back whose kept facts hold no units, as a program in which
@@ -3925,9 +3923,9 @@ import c
 import s
 
 fn main[log]():
-  _ <= log.out(b.heavy())
-  _ <= log.out(c.plain())
-  _ <= log.out(s.tagged())
+  log(b.heavy())
+  log(c.plain())
+  log(s.tagged())
 ";
 
 fn decl_program(directory: &Path) {
@@ -4007,8 +4005,8 @@ const SPREAD_MAIN: &str = "import svc
 import c
 
 fn main[log]():
-  _ <= log.out(c.plain())
-  _ <= log.out(svc.read())
+  log(c.plain())
+  log(svc.read())
 ";
 
 #[test]
@@ -4141,14 +4139,14 @@ import q
 import c
 
 fn main[log]():
-  _ <= log.out(y.made())
-  _ <= log.out(m.viaMethod())
-  _ <= log.out(n.nested())
-  _ <= log.out(r.viaAlias())
-  _ <= log.out(ch.viaChain())
-  _ <= log.out(l.linked())
-  _ <= log.out(q.holds())
-  _ <= log.out(c.plain())
+  log(y.made())
+  log(m.viaMethod())
+  log(n.nested())
+  log(r.viaAlias())
+  log(ch.viaChain())
+  log(l.linked())
+  log(q.holds())
+  log(c.plain())
 ";
 
 #[test]
@@ -4251,8 +4249,8 @@ const SLOT_MAIN: &str = "import svm
 import c
 
 fn main[log]():
-  _ <= log.out(svm.ticks())
-  _ <= log.out(c.plain())
+  log(svm.ticks())
+  log(c.plain())
 ";
 
 #[test]
@@ -4360,8 +4358,8 @@ pub fn padC() -> List<str>:
 const GROUPED_MAIN: &str = "import m
 
 fn main[log]():
-  _ <= log.out(m.sized())
-  _ <= log.out(m.tail())
+  log(m.sized())
+  log(m.tail())
 ";
 
 fn grouped_program(directory: &Path) {
@@ -4689,9 +4687,9 @@ pub fn padC() -> List<str>:
 const READS_MAIN: &str = "import m
 
 fn main[log]():
-  _ <= log.out(m.called(m.Dog(tag: \"rex\")))
-  _ <= log.out(m.labelled())
-  _ <= log.out(m.limited())
+  log(m.called(m.Dog(tag: \"rex\")))
+  log(m.labelled())
+  log(m.limited())
 ";
 
 #[test]
@@ -4817,11 +4815,11 @@ const MOVE_MAIN: &str = "import a
 import b
 
 fn main[log]():
-  _ <= log.out(a.first(3))
-  _ <= log.out(b.counted(b.Tally(n: 4)))
-  _ <= log.out(b.named())
-  _ <= log.out(a.second(1))
-  _ <= log.out(b.summed([b.Tally(n: 1), b.Tally(n: 2)]))
+  log(a.first(3))
+  log(b.counted(b.Tally(n: 4)))
+  log(b.named())
+  log(a.second(1))
+  log(b.summed([b.Tally(n: 1), b.Tally(n: 2)]))
 ";
 
 /// The bases the `modules at` line of a build's log names, in order.
@@ -4900,10 +4898,7 @@ fn other_programs_between_builds_keep_a_programs_regions() {
     move_program(&directory);
     let cold = step(&directory);
     assert!(cold.on.status.success(), "{}", text(&cold.on.stderr));
-    for (k, body) in ["_ <= log.out(b.named())", "_ <= log.out(a.first(1))", "_ <= log.out(a.second(2))"]
-        .iter()
-        .enumerate()
-    {
+    for (k, body) in ["log(b.named())", "log(a.first(1))", "log(a.second(2))"].iter().enumerate() {
         let name = format!("other{k}.lsc");
         let source = format!("import a\nimport b\n\nfn main[log]():\n  {body}\n");
         std::fs::write(directory.join(&name), source).unwrap();
@@ -5089,7 +5084,7 @@ fn ended_program(directory: &Path) {
         .unwrap();
     std::fs::write(
         directory.join("main.lsc"),
-        "import e\nimport z\n\nfn main[log]():\n  _ <= log.out(e.ended([1]).add(z.last(), saturate))\n",
+        "import e\nimport z\n\nfn main[log]():\n  log(e.ended([1]).add(z.last(), saturate))\n",
     )
     .unwrap();
 }
@@ -5152,12 +5147,12 @@ fn a_kept_check_read_in_a_program_whose_earlier_sections_differ_moves_its_ids_by
     .unwrap();
     std::fs::write(
         directory.join("seam.lsc"),
-        "import m\n\nfn main[log]():\n  _ <= log.out(m.f().add(m.s(), saturate).add(m.listed(4, 5), saturate))\n",
+        "import m\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate).add(m.listed(4, 5), saturate))\n",
     )
     .unwrap();
     std::fs::write(
         directory.join("deployer.lsc"),
-        "import m\n\nfn main[log]():\n  _ <= log.out(m.f().add(m.s(), saturate).add(2, saturate))\n",
+        "import m\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate).add(2, saturate))\n",
     )
     .unwrap();
     let off = build_at(&directory, "off", &[], "deployer.lsc");
@@ -5208,12 +5203,12 @@ fn a_kept_job_of_one_program_merges_in_another_that_holds_its_module() {
     .unwrap();
     std::fs::write(
         directory.join("main.lsc"),
-        "import m\n\nfn main[log]():\n  _ <= log.out(m.f().add(m.s(), saturate))\n",
+        "import m\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate))\n",
     )
     .unwrap();
     std::fs::write(
         directory.join("other.lsc"),
-        "import m\n\nfn shout[log]() -> int:\n  _ <= log.out(\"other\")\n  1\n\nfn main[log]():\n  _ <= log.out(m.f().add(m.s(), saturate))\n  k <= shout()\n  _ <= log.out(k)\n",
+        "import m\n\nfn shout[log]() -> int:\n  log(\"other\")\n  1\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate))\n  k <= shout()\n  log(k)\n",
     )
     .unwrap();
     let off = build_at(&directory, "off", &[], "other.lsc");
@@ -5282,12 +5277,12 @@ fn a_kept_job_is_a_hit_where_its_module_sits_elsewhere_in_another_program() {
     }
     std::fs::write(
         directory.join("main.lsc"),
-        "import m\n\nfn main[log]():\n  _ <= log.out(m.f().add(m.s(), saturate))\n",
+        "import m\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate))\n",
     )
     .unwrap();
     std::fs::write(
         directory.join("other.lsc"),
-        "import aaa\nimport m\n\nfn main[log]():\n  _ <= log.out(aaa.pad())\n  _ <= log.out(m.f().add(m.s(), saturate))\n",
+        "import aaa\nimport m\n\nfn main[log]():\n  log(aaa.pad())\n  log(m.f().add(m.s(), saturate))\n",
     )
     .unwrap();
     let off = build_at(&directory, "off", &[], "other.lsc");
@@ -5349,13 +5344,17 @@ fn a_kept_job_whose_callee_now_waits_is_refused() {
     }
     std::fs::write(
         directory.join("main.lsc"),
-        "import m\n\nfn main[log]():\n  _ <= log.out(m.f().add(m.s(), saturate))\n",
+        "import m\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate))\n",
     )
     .unwrap();
     let cold = step_ways(&directory, "kept", "jobs", &[]);
     assert!(cold.on.status.success(), "{}", text(&cold.on.stderr));
-    std::fs::write(directory.join("n/n.lsc"), "pub fn g[log]() -> int:\n  _ <= log.out(\"g\")\n  1\n")
-        .unwrap();
+    // A log line never waits, so g waits on a channel.
+    std::fs::write(
+        directory.join("n/n.lsc"),
+        "pub fn g[log]() -> int:\n  log(\"g\")\n  ch = Channel<int>(capacity: 1)\n  _ <= ch.send(1)\n  _ <= ch.receive()\n  1\n",
+    )
+    .unwrap();
     let waits = step_ways(&directory, "kept", "jobs", &[]);
     assert!(!waits.on.status.success(), "a plain call of a waiting g built: {}", text(&waits.on.stderr));
     assert!(
@@ -5384,7 +5383,7 @@ fn runs_with_a_kept_job_are_not_queued_for_the_workers() {
     }
     std::fs::write(
         directory.join("main.lsc"),
-        "import a\nimport a2\nimport b\nimport c\n\nfn main[log]():\n  _ <= log.out(a.f().add(a2.g(), saturate).add(b.h(), saturate).add(c.k(), saturate))\n",
+        "import a\nimport a2\nimport b\nimport c\n\nfn main[log]():\n  log(a.f().add(a2.g(), saturate).add(b.h(), saturate).add(c.k(), saturate))\n",
     )
     .unwrap();
     let cold = step_ways(&directory, "kept", "jobs", &[]);
@@ -5463,8 +5462,7 @@ fn a_module_added_with_kept_jobs_merges_alike() {
         "pub fn closing() -> int:\n  9\n\npub fn spare() -> int:\n  10\n",
     )
     .unwrap();
-    let main =
-        format!("{}  _ <= log.out(c.closing())\n", MOVE_MAIN.replace("import b\n", "import b\nimport c\n"));
+    let main = format!("{}  log(c.closing())\n", MOVE_MAIN.replace("import b\n", "import b\nimport c\n"));
     std::fs::write(directory.join("main.lsc"), &main).unwrap();
     let cold = step_ways(&directory, "kept", "jobs", &[]);
     assert!(cold.on.status.success(), "{}", text(&cold.on.stderr));
@@ -5515,13 +5513,17 @@ fn a_module_removed_before_others_keeps_d() {
     .unwrap();
     let scoped =
         MOVE_MAIN.replace("\nfn main", "\nscopes:\n  Scope(\"tallies:read\", class: read)\n\nfn main");
-    let main = format!("import a0\n{scoped}  _ <= log.out(a0.zero())\n  _ <= log.out(b.tallied(2))\n");
+    // The removed call is `log.info`, not a bare `log`: the linker gives
+    // each bare `log(x)` its `log.info` receiver as a node past the slots
+    // (`Linker.expr`), which the D line counts, so removing one would move
+    // the line's count though not D.
+    let main = format!("import a0\n{scoped}  log.info(a0.zero())\n  log(b.tallied(2))\n");
     std::fs::write(directory.join("main.lsc"), &main).unwrap();
     let cold = step(&directory);
     assert!(cold.on.status.success(), "{}", text(&cold.on.stderr));
     // a0 goes: main loses its import and its call; a and b move down.
     std::fs::remove_dir_all(directory.join("a0")).unwrap();
-    std::fs::write(directory.join("main.lsc"), format!("{scoped}  _ <= log.out(b.tallied(2))\n")).unwrap();
+    std::fs::write(directory.join("main.lsc"), format!("{scoped}  log(b.tallied(2))\n")).unwrap();
     let removed = step(&directory);
     assert!(removed.on.status.success(), "{}", text(&removed.on.stderr));
     let (before, after) = (bases_of(&cold.on), bases_of(&removed.on));
@@ -5545,8 +5547,7 @@ fn the_last_module_grown_with_kept_jobs_merges_alike() {
         "pub fn closing() -> int:\n  9\n\npub fn spare() -> int:\n  10\n",
     )
     .unwrap();
-    let main =
-        format!("{}  _ <= log.out(c.closing())\n", MOVE_MAIN.replace("import b\n", "import b\nimport c\n"));
+    let main = format!("{}  log(c.closing())\n", MOVE_MAIN.replace("import b\n", "import b\nimport c\n"));
     std::fs::write(directory.join("main.lsc"), &main).unwrap();
     let cold = step_ways(&directory, "kept", "jobs", &[]);
     assert!(cold.on.status.success(), "{}", text(&cold.on.stderr));
@@ -5760,7 +5761,7 @@ fn two_programs_in_one_cache_keep_a_check_end_pack_each() {
     let second = scratch("stops-pack-second");
     let cache = first.join("cache-shared");
     stops_program(&first);
-    std::fs::write(second.join("main.lsc"), "fn main[log]():\n  _ <= log.out(\"second\\n\")\n").unwrap();
+    std::fs::write(second.join("main.lsc"), "fn main[log]():\n  log(\"second\\n\")\n").unwrap();
     let a = pack_build_in(&first, &cache, "on", "on", "");
     assert!(a.status.success(), "{}", text(&a.stderr));
     let modules = end_kept_count(&a);
@@ -5936,7 +5937,7 @@ fn a_union_tested_by_is_arms_with_no_task_keeps_the_uses_walks_clean() {
     std::fs::write(
         directory.join("main.lsc"),
         "import look\nimport mid\n\nfn main[task, log]():\n  t <= look.all([\"a\", \"b\", \"c\"])\n  \
-         _ <= log.out(t.add(mid.relay(), saturate).text())\n",
+         log(t.add(mid.relay(), saturate).text())\n",
     )
     .unwrap();
     let first = pack_build(&directory, "on", "on");
@@ -6073,7 +6074,7 @@ fn a_check_and_a_build_share_the_json_codecs_entry() {
     let directory = scratch("check-build-codecs");
     std::fs::write(
         directory.join("main.lsc"),
-        "import lsc/json\n\nstruct Point:\n  x: int\n  y: int = 2\n\nfn main[log]():\n  r = json.encode<Point>(Point(x: 1))\n  if r is str: _ <= log.out(r)\n",
+        "import lsc/json\n\nstruct Point:\n  x: int\n  y: int = 2\n\nfn main[log]():\n  r = json.encode<Point>(Point(x: 1))\n  if r is str: log(r)\n",
     )
     .unwrap();
     let cold = check_with(&directory, "on", &[]);
@@ -6112,7 +6113,7 @@ fn a_warm_check_keeps_the_json_codecs_link() {
     let directory = scratch("check-codecs-kept");
     std::fs::write(
         directory.join("main.lsc"),
-        "import lsc/json\n\nstruct Point:\n  x: int\n  y: int = 2\n\nfn other() -> str:\n  \"a\"\n\nfn main[log]():\n  r = json.encode<Point>(Point(x: 1))\n  if r is str: _ <= log.out(r + other())\n",
+        "import lsc/json\n\nstruct Point:\n  x: int\n  y: int = 2\n\nfn other() -> str:\n  \"a\"\n\nfn main[log]():\n  r = json.encode<Point>(Point(x: 1))\n  if r is str: log(r + other())\n",
     )
     .unwrap();
     let cold = check_with(&directory, "on", &[]);
@@ -6266,7 +6267,7 @@ fn the_catalogs_error_comes_before_a_later_start_error() {
     let directory = scratch("catalog-late");
     std::fs::write(
         directory.join("main.lsc"),
-        "struct Holder:\n  inner: NoSuchType\n\n@noinline\nfn helper() -> int:\n  1\n\nfn main[log]():\n  _ <= log.out(f'${helper()}')\n",
+        "struct Holder:\n  inner: NoSuchType\n\n@noinline\nfn helper() -> int:\n  1\n\nfn main[log]():\n  log(f'${helper()}')\n",
     )
     .unwrap();
     for way in ["on", "off"] {
@@ -6299,7 +6300,7 @@ fn rest_program(name: &str, a: &str, b: &str, c: &str) -> PathBuf {
     }
     std::fs::write(
         directory.join("main.lsc"),
-        "import a\nimport b\nimport c\n\nfn main[log]():\n  _ <= log.out(f'${a.one()} ${b.two()} ${c.three()}')\n",
+        "import a\nimport b\nimport c\n\nfn main[log]():\n  log(f'${a.one()} ${b.two()} ${c.three()}')\n",
     )
     .unwrap();
     directory
@@ -6511,13 +6512,13 @@ fn lsc_check_timings_prints_each_phase() {
 
     // A file with no imports, passing and failing: `load` and `typecheck`.
     let alone = scratch("check-timings-alone");
-    std::fs::write(alone.join("main.lsc"), "fn main[log]():\n  _ <= log.out(\"alone\")\n").unwrap();
+    std::fs::write(alone.join("main.lsc"), "fn main[log]():\n  log(\"alone\")\n").unwrap();
     let passed = check_with(&alone, "plain", &["--timings"]);
     assert!(passed.status.success(), "{}", text(&passed.stderr));
     for phase in ["load", "typecheck"] {
         assert!(has(&text(&passed.stderr), phase), "no {phase} line alone: {}", text(&passed.stderr));
     }
-    std::fs::write(alone.join("main.lsc"), "fn main[log]():\n  _ <= log.out(1 + \"x\")\n").unwrap();
+    std::fs::write(alone.join("main.lsc"), "fn main[log]():\n  log(1 + \"x\")\n").unwrap();
     let failed = check_with(&alone, "plain", &["--timings"]);
     assert!(!failed.status.success(), "{}", text(&failed.stderr));
     assert!(
@@ -6883,7 +6884,7 @@ fn the_check_cutoff_checks_drawn_runs_within_its_budget_and_a_miss_spends_none()
     }
     std::fs::write(
         directory.join("main.lsc"),
-        "import a\nimport b\n\nfn main[log]():\n  _ <= log.out(f'${a.a1()} ${b.b2()}')\n",
+        "import a\nimport b\n\nfn main[log]():\n  log(f'${a.a1()} ${b.b2()}')\n",
     )
     .unwrap();
     let cache = directory.join("cache");
@@ -6938,7 +6939,7 @@ fn the_check_cutoff_samples_by_default_in_ci_alone_and_within_its_time_cap() {
     }
     std::fs::write(
         directory.join("main.lsc"),
-        "import a\nimport b\n\nfn main[log]():\n  _ <= log.out(f'${a.a1()} ${b.b2()}')\n",
+        "import a\nimport b\n\nfn main[log]():\n  log(f'${a.a1()} ${b.b2()}')\n",
     )
     .unwrap();
     let cache = directory.join("cache");
@@ -7012,7 +7013,7 @@ fn a_drawn_run_past_the_cap_defers_as_a_plain_hit() {
     }
     std::fs::write(
         directory.join("main.lsc"),
-        "import a\nimport b\n\nfn main[log]():\n  _ <= log.out(f'${a.a1()} ${b.b2()}')\n",
+        "import a\nimport b\n\nfn main[log]():\n  log(f'${a.a1()} ${b.b2()}')\n",
     )
     .unwrap();
     let cache = directory.join("cache");
@@ -7087,7 +7088,7 @@ fn the_check_cutoffs_time_cap_skips_a_later_draw_apart_from_its_budget() {
     }
     std::fs::write(
         directory.join("main.lsc"),
-        "import a\nimport b\n\nfn main[log]():\n  _ <= log.out(f'${a.a1()} ${b.b2()}')\n",
+        "import a\nimport b\n\nfn main[log]():\n  log(f'${a.a1()} ${b.b2()}')\n",
     )
     .unwrap();
     let cache = directory.join("cache");
@@ -7139,7 +7140,7 @@ fn a_refused_kept_job_spends_none_of_the_cutoffs_budget() {
     }
     std::fs::write(
         directory.join("main.lsc"),
-        "import a\nimport b\nimport c\n\nfn main[log]():\n  _ <= log.out(a.f().add(b.b1(), saturate).add(c.c2(), saturate))\n",
+        "import a\nimport b\nimport c\n\nfn main[log]():\n  log(a.f().add(b.b1(), saturate).add(c.c2(), saturate))\n",
     )
     .unwrap();
     let cache = directory.join("cache");
@@ -7259,12 +7260,12 @@ fn the_incidents_two_programs_under_the_check_cutoff_miss_m_and_trip_nothing() {
     .unwrap();
     std::fs::write(
         directory.join("seam.lsc"),
-        "import m\n\nfn main[log]():\n  _ <= log.out(m.f().add(m.s(), saturate).add(m.listed(4, 5), saturate))\n",
+        "import m\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate).add(m.listed(4, 5), saturate))\n",
     )
     .unwrap();
     std::fs::write(
         directory.join("deployer.lsc"),
-        "import m\n\nfn main[log]():\n  _ <= log.out(m.f().add(m.s(), saturate).add(2, saturate))\n",
+        "import m\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate).add(2, saturate))\n",
     )
     .unwrap();
     std::fs::create_dir_all(directory.join("out")).unwrap();
@@ -7416,7 +7417,7 @@ fn a_default_copy_moved_by_an_earlier_module_moves_an_untouched_modules_content(
     std::fs::write(dir.join("b/b.lsc"), "import a\n\npub fn made() -> int:\n  a.Point(x: 1).z\n").unwrap();
     std::fs::write(
         dir.join("main.lsc"),
-        "import a\nimport b\n\nfn main[log]():\n  _ <= log.out(f'${a.first()} ${b.made()} shown')\n",
+        "import a\nimport b\n\nfn main[log]():\n  log(f'${a.first()} ${b.made()} shown')\n",
     )
     .unwrap();
     let first = step(&dir);
@@ -7600,7 +7601,7 @@ const NAMES_MAIN: &str = "import opts
 import use
 
 fn main[log]():
-  _ <= log.out(opts.names() + use.go())
+  log(opts.names() + use.go())
 ";
 
 fn names_rule_program(directory: &Path) {
@@ -7712,7 +7713,7 @@ fn values<T>(codec: Codec<T>) -> str:
 fn main[log]():
   c: Codec<Given> = codecOf()
   o = other.Given()
-  _ <= log.out(declare(\"x\") + values(c) + o.dry_run)
+  log(declare(\"x\") + values(c) + o.dry_run)
 ";
 
 #[test]
@@ -8049,28 +8050,27 @@ fn closure_of(directory: &Path, module: &str) -> (String, String) {
 fn count_names_each_detector_and_an_order_free_digest() {
     // `early` requests a codec. With no other request outside its
     // closure, no `codec`; with the root's own, `codec`.
-    let quiet =
-        closure_program("closure-quiet", "import early\n\nfn main[log]():\n  _ <= log.out(early.greet())\n");
+    let quiet = closure_program("closure-quiet", "import early\n\nfn main[log]():\n  log(early.greet())\n");
     let (_, rest) = closure_of(&quiet, "early");
     assert!(rest.contains(" fallback=none "), "{rest}");
     assert!(rest.ends_with(" env=0"), "{rest}");
     let coded = closure_program(
         "closure-coded",
-        "import lsc/json\nimport early\nimport shapes\n\nfn main[log]():\n  r = json.encode<shapes.Point>(shapes.Point(x: 9))\n  if r is str: _ <= log.out(r)\n  _ <= log.out(early.greet())\n",
+        "import lsc/json\nimport early\nimport shapes\n\nfn main[log]():\n  r = json.encode<shapes.Point>(shapes.Point(x: 9))\n  if r is str: log(r)\n  log(early.greet())\n",
     );
     let (_, rest) = closure_of(&coded, "early");
     assert!(rest.contains("codec"), "the root's request outside early's closure: {rest}");
     // `env.with` in the root sets env's bit 1 on every line.
     let env = closure_program(
         "closure-env",
-        "import early\n\nfn show[env, log]():\n  _ <= log.out(early.greet())\n\nfn main[env, log]():\n  await show[env.with([\"A=b\"]), log]()\n",
+        "import early\n\nfn show[env, log]():\n  log(early.greet())\n\nfn main[env, log]():\n  await show[env.with([\"A=b\"]), log]()\n",
     );
     let (_, rest) = closure_of(&env, "early");
     assert!(rest.ends_with(" env=1"), "{rest}");
     // A root that declares `greet` too: `leaks` on early's line.
     let leaking = closure_program(
         "closure-leaks",
-        "import early\n\nfn greet() -> str:\n  \"root\"\n\nfn main[log]():\n  _ <= log.out(early.greet() + greet())\n",
+        "import early\n\nfn greet() -> str:\n  \"root\"\n\nfn main[log]():\n  log(early.greet() + greet())\n",
     );
     let (_, rest) = closure_of(&leaking, "early");
     assert!(rest.contains("leaks"), "{rest}");
@@ -8080,7 +8080,7 @@ fn count_names_each_detector_and_an_order_free_digest() {
     // A typed route fires `routes`, program-wide.
     let routed = closure_program(
         "closure-routes",
-        "import lsc/web\nimport early\n\nstruct Acked:\n  acked: int\n\n@route(post: \"/v1/ack\", reply: Acked)\nstruct AckAsk:\n  lane: str\n\nfn main[log, clock, net]():\n  c = web.Client(host: \"127.0.0.1\", port: 8490, token: \"\")\n  got <= web.call<AckAsk>(c, AckAsk(lane: \"x\"), timeout_ms: 1000)\n  if got is Acked: _ <= log.out(got.acked)\n  _ <= log.out(early.greet())\n",
+        "import lsc/web\nimport early\n\nstruct Acked:\n  acked: int\n\n@route(post: \"/v1/ack\", reply: Acked)\nstruct AckAsk:\n  lane: str\n\nfn main[log, clock, net]():\n  c = web.Client(host: \"127.0.0.1\", port: 8490, token: \"\")\n  got <= web.call<AckAsk>(c, AckAsk(lane: \"x\"), timeout_ms: 1000)\n  if got is Acked: log(got.acked)\n  log(early.greet())\n",
     );
     let (_, rest) = closure_of(&routed, "early");
     assert!(rest.contains("routes"), "{rest}");
@@ -8090,10 +8090,9 @@ fn count_names_each_detector_and_an_order_free_digest() {
     // give `mid` the same digest.
     let first = closure_program(
         "closure-order-a",
-        "import shapes\nimport early\nimport mid\n\nfn main[log]():\n  _ <= log.out(mid.both() + early.greet() + shapes.Point(x: 1).x.text())\n",
+        "import shapes\nimport early\nimport mid\n\nfn main[log]():\n  log(mid.both() + early.greet() + shapes.Point(x: 1).x.text())\n",
     );
-    let second =
-        closure_program("closure-order-b", "import mid\n\nfn main[log]():\n  _ <= log.out(mid.both())\n");
+    let second = closure_program("closure-order-b", "import mid\n\nfn main[log]():\n  log(mid.both())\n");
     let (a, _) = closure_of(&first, "mid");
     let (b, _) = closure_of(&second, "mid");
     assert_eq!(a, b, "mid's closure digest followed the loader's order");
@@ -8128,9 +8127,9 @@ struct Hen:
 
 fn main[log]():
   r = json.encode<Hen>(Hen(name: \"ada\"))
-  if r is str: _ <= log.out(r)
-  _ <= log.out(a.moved().x)
-  _ <= log.out(a.small())
+  if r is str: log(r)
+  log(a.moved().x)
+  log(a.small())
 ";
 
 fn codec_program(directory: &Path) {
@@ -8258,8 +8257,8 @@ fn a_codec_edit_misses_the_json_codecs() {
     edit(
         &directory,
         "main.lsc",
-        "  _ <= log.out(a.small())\n",
-        "  _ <= log.out(a.small())\n  d = json.decode<Hen>(\"{}\")\n  if d is Hen: _ <= log.out(d.name)\n",
+        "  log(a.small())\n",
+        "  log(a.small())\n  d = json.decode<Hen>(\"{}\")\n  if d is Hen: log(d.name)\n",
     );
     let decode = build_with(&directory, "codecv", &[]);
     assert!(decode.status.success(), "{}", text(&decode.stderr));
@@ -8373,11 +8372,11 @@ import zed
 
 fn main[log]():
   n <= zed.fetch()
-  _ <= log.out(n.text())
-  _ <= log.out(mid.relay().text())
+  log(n.text())
+  log(mid.relay().text())
   m = far.apply(2): x => x.add(1, saturate)
-  _ <= log.out(m.text())
-  _ <= log.out(far.label())
+  log(m.text())
+  log(far.label())
 ";
 
 /// `parse` made to wait, and its call in `fetch` waited.
@@ -8409,7 +8408,7 @@ fn mk_program_shifted(directory: &Path) {
     .unwrap();
     let main = MK_MAIN.replacen("import low\n", "import aaa\nimport low\n", 1).replacen(
         "fn main[log]():\n",
-        "fn main[log]():\n  _ <= log.out(aaa.extra())\n",
+        "fn main[log]():\n  log(aaa.extra())\n",
         1,
     );
     std::fs::write(directory.join("main.lsc"), main).unwrap();
@@ -8719,7 +8718,10 @@ fn the_unchained_run_keys_are_the_same_where_a_modules_ids_moved() {
     let vars = [("LSC_MODULE_KEYS", "on"), ("LSC_TEST_CHECK_VERIFY", "module-key-parts")];
     let before = mk_build(&directory, &cache, &vars);
     assert!(before.status.success(), "{}", text(&before.stderr));
-    let grown: String = (0..700).map(|i| format!("  _ <= log.out(\"grown {i}\")\n")).collect();
+    // Each `log("...")` line is 2 nodes (the call and its string), and
+    // main.lsc leaves its 2048-id slot past 1920 nodes (`moduleSlot`), so
+    // 1200 lines outgrow it; its lines stay in their 2048-line slot.
+    let grown: String = (0..1200).map(|i| format!("  log(\"grown {i}\")\n")).collect();
     edit(&directory, "main.lsc", "fn main[log]():\n", &format!("fn main[log]():\n{grown}"));
     let after = mk_build(&directory, &cache, &vars);
     assert!(after.status.success(), "{}", text(&after.stderr));
@@ -9603,7 +9605,7 @@ fn an_alias_retargeted_elsewhere_moves_the_unchained_key() {
         &directory,
         "main.lsc",
         "fn main[log]():\n",
-        "fn main[log]():\n  _ <= log.out(mid.peeked(low.make()).text())\n",
+        "fn main[log]():\n  log(mid.peeked(low.make()).text())\n",
     );
     let (end_missed, err) = mk_on_after(&directory, |d| {
         edit(d, "low/low.lsc", "pub type Handle = Conn\n", "pub type Handle = Pool\n");
@@ -9633,7 +9635,7 @@ fn a_method_made_to_wait_moves_the_unchained_keys() {
         "pub fn relay() -> int:\n",
         "pub fn sum() -> int:\n  low.total(low.Cell(n: 2))\n\npub fn relay() -> int:\n",
     );
-    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  _ <= log.out(mid.sum().text())\n");
+    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  log(mid.sum().text())\n");
     let (end_missed, err) = mk_on_after(&directory, |d| {
         edit(
             d,
@@ -9648,12 +9650,7 @@ fn a_method_made_to_wait_moves_the_unchained_keys() {
             "  low.total(low.Cell(n: 2))\n",
             "  got <= low.total(low.Cell(n: 2))\n  got\n",
         );
-        edit(
-            d,
-            "main.lsc",
-            "  _ <= log.out(mid.sum().text())\n",
-            "  s <= mid.sum()\n  _ <= log.out(s.text())\n",
-        );
+        edit(d, "main.lsc", "  log(mid.sum().text())\n", "  s <= mid.sum()\n  log(s.text())\n");
     });
     assert!(end_missed.iter().any(|m| m == "mid"), "{end_missed:?}: {err}");
 }
@@ -9674,7 +9671,7 @@ fn mm_program(directory: &Path) {
         "pub fn relay() -> int:\n",
         "pub fn sum() -> int:\n  c = low.Cell(n: 2)\n  c.get()\n\npub fn relay() -> int:\n",
     );
-    edit(directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  _ <= log.out(mid.sum().text())\n");
+    edit(directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  log(mid.sum().text())\n");
 }
 
 /// How many `check miss` lines a build's log has.
@@ -9804,12 +9801,7 @@ fn a_method_taken_from_a_type_that_fits_a_contract_moves_the_groups_that_fit_it(
         "pub fn relay() -> int:\n",
         "pub fn measure() -> int:\n  low.size(low.tile())\n\npub fn relay() -> int:\n",
     );
-    edit(
-        &directory,
-        "main.lsc",
-        "fn main[log]():\n",
-        "fn main[log]():\n  _ <= log.out(mid.measure().text())\n",
-    );
+    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  log(mid.measure().text())\n");
     let cache = directory.join("cache");
     let vars = [("LSC_MODULE_KEYS", "on")];
     let first = mk_build(&directory, &cache, &vars);
@@ -9896,12 +9888,7 @@ fn the_check_methods_parts_are_the_same_where_a_module_sits_elsewhere() {
             "pub fn relay() -> int:\n",
             "pub fn sum() -> int:\n  c = low.Cell(n: 2)\n  c.get()\n\npub fn relay() -> int:\n",
         );
-        edit(
-            &shifted,
-            "main.lsc",
-            "fn main[log]():\n",
-            "fn main[log]():\n  _ <= log.out(mid.sum().text())\n",
-        );
+        edit(&shifted, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  log(mid.sum().text())\n");
         let a = mk_build(&plain, &plain.join("cache"), &vars);
         let b = mk_build(&shifted, &shifted.join("cache"), &vars);
         assert!(a.status.success(), "{}", text(&a.stderr));
@@ -9975,7 +9962,7 @@ fn verify_compares_a_kept_uses_verdict_with_the_walk_and_finds_it_clean() {
                 "far/far.lsc",
                 "import low\n\npub fn many() -> int:\n  ws: List<low.Weird> = [low.Weird(w: 1)]\n  ws.length()\n",
             ),
-            ("main.lsc", "import mid\nimport far\n\nfn main[log]():\n  _ <= log.out(far.many().text())\n"),
+            ("main.lsc", "import mid\nimport far\n\nfn main[log]():\n  log(far.many().text())\n"),
         ],
     );
     let cache = directory.join("cache");
@@ -10030,12 +10017,7 @@ fn a_run_that_reads_an_earlier_modules_closure_keeps_the_later_records_correct()
         "pub fn relay() -> int:\n",
         "pub fn plusTwo(x: int) -> int:\n  low.twice(x): y => y.add(1, saturate)\n\npub fn relay() -> int:\n",
     );
-    edit(
-        &directory,
-        "main.lsc",
-        "fn main[log]():\n",
-        "fn main[log]():\n  _ <= log.out(mid.plusTwo(1).text())\n",
-    );
+    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  log(mid.plusTwo(1).text())\n");
     let (end_missed, err) = mk_on_after(&directory, |d| {
         edit(d, "low/low.lsc", "  f(f(x))\n", "  f(f(f(x)))\n");
     });
@@ -10146,14 +10128,14 @@ fn the_verify_sample_all_compares_every_hits_unchained_key() {
     let cache = directory.join("cache");
     let first = mk_build(&directory, &cache, &[("LSC_MODULE_KEYS", "verify")]);
     assert!(first.status.success(), "{}", text(&first.stderr));
-    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  _ <= log.out(\"a\")\n");
+    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  log(\"a\")\n");
     let all =
         mk_build(&directory, &cache, &[("LSC_MODULE_KEYS", "verify"), ("LSC_MODULE_KEYS_SAMPLE", "all")]);
     assert!(all.status.success(), "{}", text(&all.stderr));
     let (compared, hits) = mk_pack_compared(&all);
     assert!(hits > 0, "{}", text(&all.stderr));
     assert_eq!(compared, hits, "{}", text(&all.stderr));
-    edit(&directory, "main.lsc", "  _ <= log.out(\"a\")\n", "  _ <= log.out(\"b\")\n");
+    edit(&directory, "main.lsc", "  log(\"a\")\n", "  log(\"b\")\n");
     let sampled = mk_build(&directory, &cache, &[("LSC_MODULE_KEYS", "verify")]);
     assert!(sampled.status.success(), "{}", text(&sampled.stderr));
     let (compared, hits) = mk_pack_compared(&sampled);
@@ -10176,12 +10158,7 @@ fn the_verify_sample_switch_refuses_another_value_and_says_its_mode() {
     for (step, (value, said)) in [("all", "sample all"), ("16", "sample 16")].into_iter().enumerate() {
         // An edit before each build: the sample enters no key, so the same
         // tree would be a whole-build hit and run no check.
-        edit(
-            &directory,
-            "main.lsc",
-            "fn main[log]():\n",
-            &format!("fn main[log]():\n  _ <= log.out(\"{step}\")\n"),
-        );
+        edit(&directory, "main.lsc", "fn main[log]():\n", &format!("fn main[log]():\n  log(\"{step}\")\n"));
         let output =
             mk_build(&directory, &cache, &[("LSC_MODULE_KEYS", "verify"), ("LSC_MODULE_KEYS_SAMPLE", value)]);
         assert!(output.status.success(), "{}", text(&output.stderr));

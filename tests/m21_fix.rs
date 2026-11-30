@@ -390,8 +390,7 @@ fn regression_builtin_precedence_collisions_preserve_sources() {
 /// "42" as a number (docs/upgrading/2026-11.md, N8).
 #[test]
 fn a_behaviour_rename_prints_its_note_at_the_call() {
-    let input =
-        "fn main[log]():\n  x = float64.parse(\"0\")\n  if x is ParseError: _ <= log.out(\"missing\")\n";
+    let input = "fn main[log]():\n  x = float64.parse(\"0\")\n  if x is ParseError: log(\"missing\")\n";
     let source = Source::new("behaviour-rename", input);
     let output = source.run(&[]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -433,7 +432,7 @@ fn a_writers_size_label_is_renamed() {
 /// drops that label either way, so the call does what it did.
 #[test]
 fn a_programs_own_writer_keeps_its_call_after_the_label_rename() {
-    let input = "struct Box:\n  n: int\n  fn writer(self, size: int) -> int: self.n.add(size, saturate)\nfn main[log]():\n  b = Box(n: 4)\n  _ <= log.out(b.writer(size: 3).text())\n";
+    let input = "struct Box:\n  n: int\n  fn writer(self, size: int) -> int: self.n.add(size, saturate)\nfn main[log]():\n  b = Box(n: 4)\n  log(b.writer(size: 3).text())\n";
     let source = Source::new("own-writer", input);
     let fixed = source.fix();
     assert_eq!(fixed, input.replace("writer(size: 3)", "writer(buffer_bytes: 3)"));
@@ -445,7 +444,7 @@ fn a_programs_own_writer_keeps_its_call_after_the_label_rename() {
 /// searches from 0), compile, and `lsc fix` leaves them as they are.
 #[test]
 fn a_computed_or_zero_from_keeps_the_search_rule() {
-    let input = "fn main[log]():\n  s = \"a,b,a\"\n  n = 3\n  _ <= log.out((s.indexOf(\"a\", from: -0) ?: -1).text())\n  _ <= log.out((s.indexOf(\"a\", from: -(3)) ?: -1).text())\n  _ <= log.out((s.indexOf(\"a\", from: -n) ?: -1).text())\n  _ <= log.out((s.indexOf(\"a\", from: 1 - 4) ?: -1).text())\n";
+    let input = "fn main[log]():\n  s = \"a,b,a\"\n  n = 3\n  log((s.indexOf(\"a\", from: -0) ?: -1).text())\n  log((s.indexOf(\"a\", from: -(3)) ?: -1).text())\n  log((s.indexOf(\"a\", from: -n) ?: -1).text())\n  log((s.indexOf(\"a\", from: 1 - 4) ?: -1).text())\n";
     let source = Source::new("from-computed", input);
     assert_program_output(&source, "0\n0\n0\n0\n");
     assert_eq!(source.fix(), input);

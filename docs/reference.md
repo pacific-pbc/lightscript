@@ -197,7 +197,7 @@ x9
    an f-string prints the braces", whose help says to write `${key}` for
    its value or `\{key}` to keep the braces. Other braces are text, as
    in `f'{"port": ${port}}'` and `"{key}"`.
-   `lsc migrate` writes `\{` in code written for an earlier lsc, which
+   lsc-89a37e35's `lsc migrate` wrote `\{` in code written for an earlier lsc, which
    printed the braces (`f-string-braces`); `lsc fix` writes `${name}`
    (`f-string-placeholders`) where the file writes that name elsewhere and
    the project's lightscript.migrated is absent or lists `f-string-braces`,
@@ -1299,9 +1299,9 @@ true
       `_ <= fs.lock(p, timeout_ms: 0)!` keeps the lock until then.
    2. An error kept as data counts too: `now m.remove(k)` on a
       `Map<int, Bad>` gives a `Bad`.
-   3. `lsc migrate` writes `_ = f()` or `_ <= f()` at each, in code
+   3. lsc-89a37e35's `lsc migrate` wrote `_ = f()` or `_ <= f()` at each, in code
       written before this rule, which keeps what the program did;
-      `lsc migrate --bubble-errors` writes `f()!` where the function's
+      its `--bubble-errors` wrote `f()!` where the function's
       return type holds the error (Commands, item 10.7). `lsc fix` writes
       neither: in code written today, the choice is yours.
    4. A statement whose value is dropped and that can do nothing does not
@@ -1503,7 +1503,7 @@ Rulings on these errors (the maintainers, November 2026; they may be revisited):
    A literal names all three, as any struct literal does:
    `json.JsonError(at: 0, message: m, path: "")` is an error about no
    part of a document. A literal without `path` is an error whose help
-   says what to write, and `lsc migrate` adds `path: ""` to code written
+   says what to write, and lsc-89a37e35's `lsc migrate` added `path: ""` to code written
    before it was required (RC3 added it itself; docs/upgrading/2026-11.md,
    "Next release").
 
@@ -2302,8 +2302,8 @@ after each closure call; a result past 2147483647 elements stops the
 program, as `concat` past it does, and `flatMap` stops right after the
 call that takes it past, as a `concat` loop would. A
 program's own function named `flatMap`, `flatten`, `minBy` or `maxBy`
-that takes a List first is an error at a method call, which `lsc migrate`
-rewrites to the plain call `flatten(xs)`.
+that takes a List first is an error at a method call, which
+lsc-89a37e35's `lsc migrate` rewrote to the plain call `flatten(xs)`.
 
 `fold`'s total has the type `start` gives a binding, or the one the
 context names, as `ys: List<int> = xs.fold([], (acc, x) => ...)`; the
@@ -2588,8 +2588,8 @@ Hello, there
 10. These methods came after programs could name their own functions
     so: beside a program's own function `lines`, `fields`, `cut`,
     `stripPrefix`, `stripSuffix`, `codePoints` or one of the classes that
-    takes the receiver, `s.lines()` is an error, and `lsc migrate` writes
-    the plain call `lines(s)` in code written for an earlier lsc ("Names",
+    takes the receiver, `s.lines()` is an error, and lsc-89a37e35's `lsc migrate`
+    wrote the plain call `lines(s)` in code written for an earlier lsc ("Names",
     "Methods and your own functions"). The same holds for one named
     `repeat`, `charCount`, `utf16Count`, `takeChars`, `takeBytes`,
     `sliceChars` or `lastChar`: beside a `fn repeat(s: str, n: int)`,
@@ -3085,8 +3085,8 @@ fn main[log]():
 12. `pow`, `remEuclid`, `clamp`, `countOnes`, `leadingZeros` and
     `trailingZeros` came after programs could name their own functions
     so: where a program's own function of one of those names takes the
-    receiver, `x.clamp(lo, hi)` is an error, and `lsc migrate` writes the
-    plain call `clamp(x, lo, hi)` in code written for an earlier lsc
+    receiver, `x.clamp(lo, hi)` is an error, and lsc-89a37e35's `lsc migrate`
+    wrote the plain call `clamp(x, lo, hi)` in code written for an earlier lsc
     ("Names", "Methods and your own functions").
 13. Text: `n.text()` is decimal. `n.text(radix: 16)` writes another radix,
    2 to 36, in lowercase. `width: w` pads on the left to `w` characters
@@ -3534,7 +3534,7 @@ fn main[log, task]():
       too: `cpu.noYield:` (item 14.6) and `cpu.cold:` ("Control flow",
       item 9).
    2. `await:`, `await for`, `await while` and M18's `tasks:` are errors
-      that name both groups, and `lsc migrate` rewrites them in code
+      that name both groups, and lsc-89a37e35's `lsc migrate` rewrote them in code
       written for an older lsc (Commands, item 10.5); `lsc fix` drops
       the `with` of N40's first spelling and moves a group's loop into
       its block (Commands, item 9.6).
@@ -3573,7 +3573,7 @@ fn main[log, task]():
    `CancelledError(message: "cancelled")`; it is the handle's one wait. A
    task's `cancel` is a built-in method, so it wins: beside
    `fn cancel(h: Task<int>)`, `h.cancel()` is an error, and
-   `lsc migrate` writes `cancel(h)` in code written for an earlier lsc,
+   lsc-89a37e35's `lsc migrate` wrote `cancel(h)` in code written for an earlier lsc,
    which calls yours ("Names", "Methods and your own functions"). A function of yours named `stop` keeps its method calls
    on a task, which has no `stop`. A task
    asked to stop stops at its next wait (a sleep, a channel, I/O, a
@@ -3627,8 +3627,8 @@ fn main[log, task]():
       end, and a `tasks.settle:` block inside a `tasks.all:` one
       keeps its own tasks running to their end. A generator's `!` does
       not stop them: it gives the error as its last item, and its end
-      waits for its tasks, as a `return` does. `lsc migrate
-      --wait-on-error` rewrites a `!` written for an older lsc that may
+      waits for its tasks, as a `return` does. lsc-89a37e35's `lsc migrate`
+      `--wait-on-error` rewrote a `!` written for an older lsc that may
       stop a block's task into the waiting form (Commands, item 10.2).
 10. `select:` waits on several things at once and runs exactly one arm:
     the first whose operation can go on. Each arm is a wait on a line of
@@ -4298,7 +4298,7 @@ fn main():
    built-in method without a word: the call is an error that names both.
    To call yours, write the plain call `m(x, args)`; to call the
    built-in method, rename yours. In code written for an earlier `lsc`
-   that called yours, `lsc migrate` writes the plain call (Commands,
+   that called yours, lsc-89a37e35's `lsc migrate` wrote the plain call (Commands,
    items 10.1 and 10.8), except beside str's `compact` (str, item
    10), a Map's and a List's `reserve` ("Maps", "Lists"), a Bytes' `wipe`, a Stream's `peer` and `closeWrite`, a DirHandle's `listRaw`, a FileLock's `readText` and `writeText`, a Process's `killTree` and `waitTree`, a Listener's `port`, a FileHandle's `info`, `flock` and `unflock`, a linked call (`m::f`) of a DirHandle's methods, a Process's `resizePty` and its
    `groupSize` ("Handles"), a Stream's `peerAddress` ("Handles"), an integer's
@@ -4319,7 +4319,7 @@ fn main():
    `xs.push(x)`, `m.has(k)` or `n.abs()`. Such a call's help says
    ``which no earlier lsc called here``. A changing call, as
    `now b.setBytes(0, s)` beside your `fn setBytes(mut b: Bytes, ...)`,
-   becomes `setBytes(mut b, 0, s)`. `lsc migrate` leaves two shapes for
+   becomes `setBytes(mut b, 0, s)`. lsc-89a37e35's `lsc migrate` left two shapes for
    you: a changing call on a field, as `now buf.b.setBytes(0, s)`,
    since `mut` takes a binding and not a field (copy the field to a
    `mut` binding, call `setBytes(mut b, 0, s)`, and store it back), and
@@ -4614,7 +4614,7 @@ unset
    drops the write's error on purpose, `await log.out(x)!` passes it up,
    and `x <= random.int(1, 6)!` passes a failed draw up. Before L3.2 a
    write that failed lost its line and a failed draw stopped the
-   program; `lsc migrate` writes the new forms (`log-random-waits`).
+   program; lsc-89a37e35's `lsc migrate` wrote the new forms (`log-random-waits`).
    The levels, `log.info`, `log.warn` and `log.error`, and a plain
    `log.debug`, are statements that give no value and take no wait; a
    failed one makes the exit status nonzero. Code that must react to a
@@ -12240,9 +12240,9 @@ lsc build --timings main.lsc     # each build phase's time on stderr
 lsc fmt --write main.lsc         # format in place; --check to verify
 lsc fmt a.lsc b.lsc lib/         # several paths or a folder: checks them, as --check; names the --write command if one is not formatted
 lsc fix main.lsc                 # rewrite old spellings only; --fmt also formats
-lsc migrate                      # rewrite code written for an older lsc, once
-lsc migrate --from 2026-11 --wait-on-error main.lsc # also make a block's `!` wait
-lsc migrate --bubble-errors main.lsc # pass a dropped error up with `!` where it can
+lsc migrate                      # check the project and record this lsc, once (no rewrite: `lsc fix`; the migrations were lsc-89a37e35's)
+lsc migrate --from 2026-11 --wait-on-error main.lsc # lsc-89a37e35's migrate also made a block's `!` wait; this lsc names it as due, or says the project is past it
+lsc migrate --bubble-errors main.lsc # lsc-89a37e35's migrate passed a dropped error up with `!` where it could; this lsc only checks the builds
 lsc refactor rename Point Vec2 .  # rename with every use: `lsc doc refactoring`
 lsc schema . -o schemas.lsc      # JSON Schema of each type json.decode<T> reads
 lsc schema --fingerprint --write .  # wire.lock: each model's wire shape; lsc test checks it
@@ -12422,7 +12422,7 @@ lsc test                         # run every test under this folder
    its error names, by the design rule: a plain `int` counter's step gets
    `saturate`, and `lsc fix` prints a `note:` at each such edit (item
    9.9). A rewrite that depends on which lsc the code was written for is
-   a migration, `lsc migrate`'s (item 10):
+   a migration, lsc-89a37e35's `lsc migrate` (item 10):
    `lsc fix` leaves its old form, exits 1 and prints
    `` lsc fix: left 1 old form that only `lsc migrate` rewrites, ... ``
    with the rule and the `lsc migrate` to run. It also
@@ -12489,7 +12489,7 @@ lsc test                         # run every test under this folder
       `let mut`: `mut x = []` becomes `let mut x = []`, which allows
       both, as `mut` alone did before.
    2. A function with any other error keeps its text, but for the
-      repairs of items 9.1, 9.6 to 9.9, 9.11 and 9.15 (and, by `lsc migrate`,
+      repairs of items 9.1, 9.6 to 9.9, 9.11 and 9.15 (and, by lsc-89a37e35's `lsc migrate`,
       those of items 10.1, 10.4, 10.5, 10.6 and 10.8): `lsc fix` prints
       the error, rewrites the rest of the program, says how many repairs
       it made in those functions, and exits 1. Fix the error and run it again. An
@@ -12508,7 +12508,7 @@ lsc test                         # run every test under this folder
       writes these only when the program links to the same items as
       before; a program that does not link for another reason gets none.
       An `as` name that only kept a module's name clear of another file
-      stays: it builds, and `lsc migrate` takes it off (item 10.3). It
+      stays: it builds, and lsc-89a37e35's `lsc migrate` took it off (item 10.3). It
       changes no other byte: each line keeps its line break, and an empty
       file stays empty. Where other files import one name from different
       modules, it writes nothing and says why: add the import the file
@@ -12658,19 +12658,19 @@ lsc test                         # run every test under this folder
          write <path>: <error>, so each edit is above`. The exit status is
          0 when nothing is left to fix, whether or not it changed files
          (Nov 5: "Changing things isn't a failure case!"); 1 when
-         an error or an old form only `lsc migrate` rewrites is left, or
+         an error or an old form only lsc-89a37e35's `lsc migrate` rewrote is left, or
          on a usage error; 3 when `--check` finds a file it would change,
          or, with `--exit-changed`, when it changed one. A dependency
          dropped from `package.lsc` is a change too. 1 wins over 3: a run
          that changed files and left an error or an old form exits 1.
          Its errors print before the summary, and the old forms that
-         only `lsc migrate` rewrites after it. The log's folder is never
+         only lsc-89a37e35's `lsc migrate` rewrote after it. The log's folder is never
          part of a package: `lsc pkg publish` and a lock's hashes leave
          it out.
-      8. `lsc migrate` (item 10), which makes the same fixes, prints its
-         own edits on standard output and writes no log. Of these lines
-         it prints only the `would fix` ones and the line for a
-         dependency it drops from `package.lsc`.
+      8. `lsc migrate` (item 10) makes no fix and writes no log;
+         lsc-89a37e35's made the same fixes and printed its own edits on
+         standard output. Of these lines it printed only the `would fix`
+         ones and the line for a dependency it dropped from `package.lsc`.
       9. `LSC_FIX_LOG=off` writes no log, and looks for no project root
          to put one in: each edit goes to the terminal, as the log would
          have it, then the summary and `lsc fix: made 2 edits in 1 file;
@@ -12737,7 +12737,7 @@ lsc test                         # run every test under this folder
       lsc fix: made 1 edit in 1 file, 1 with a note; each edit is in .lightscript/fix.log
       ```
 
-      `lsc migrate` prints the same note lines. In a function with
+      lsc-89a37e35's `lsc migrate` printed the same note lines. In a function with
       another error, a step the check reaches before that error is
       rewritten and counted (item 9.2). `now n += 1` is not LightScript:
       its parse error says to write `now n = n + 1`.
@@ -12977,18 +12977,26 @@ lsc test                         # run every test under this folder
        `log(x)`, `log.info(x)` and `log.error(x)` build only with an lsc
        that has step A's plain log calls, so run it once your builders
        have that release.
-10. `lsc migrate` makes the migrations: rewrites that keep what code
-    written for an older lsc meant, which on code written today would be
-    a guess. It makes only those newer than the lsc the code was written
-    for, which the project's `lightscript.migrated` records, or
-    `--from <version>` names, as `--from 2026-11` or
-    `--from lsc-0672d078`. It makes every fix of item 9 too, prints each
-    edit as before (`-`) and after (`+`), and, with no source, migrates
-    the whole project and records what it made in `lightscript.migrated`,
-    so each migration runs once. `--check` writes nothing, and `--list`
-    prints each rule with its release. docs/upgrading/README.md has the
-    rest. The migrations, each with the commit that made its old form an
-    error:
+10. `lsc migrate` moves a project to this lsc. This lsc makes no
+    rewrite itself: the migrations, rewrites that keep what code written
+    for an older lsc meant, which on code written today would be a guess,
+    and the fixes of item 9 that its `lsc migrate` made too, were made by
+    lsc's last Rust release, lsc-89a37e35. A migration is due unless
+    the project's `lightscript.migrated` lists it, or `--from <version>`
+    (`--from 2026-11`, `--from lsc-0672d078`) names an lsc no older than
+    the release that made its old form an error, or, without `--from`, a
+    `lightscript.pin` does (with a record, only a pin at lsc-89a37e35 or
+    later counts). Where one is due, this `lsc migrate` stops without
+    writing a source or the record, names the migrations and says to run
+    that release's `lsc migrate` first, then this lsc's. Where none is
+    due, it checks each build, prints `0 of <n> migrations` and `changed 0
+    files`, and, with no source, records this lsc in `lightscript.migrated`
+    only if every build passes and `--check` was not given. `--check`
+    writes nothing, not even the record, and `--list` prints each rule
+    with its release. Run `lsc fix` for the repairs of item 9.
+    docs/upgrading/README.md has the rest. The migrations, in the words of
+    the release that made them, each with the commit that made its old
+    form an error:
     1. `new-methods-plain-call` (1f5e44d6, 2026-11-04). A method call of
        the program's own function, which is an error once a built-in
        method has the same name ("`join` is both a method of
@@ -13515,7 +13523,7 @@ here.
 | `LSC_FUNC_ALIGN` | `on`, `off` | `on` | Whether every x86_64 function starts on a 64-byte line; `off` starts them on 32 bytes, as before, the kill switch. |
 | `LSC_INSTANTIATE_QUIET` | `on`, `off`, `verify` | on, verify in CI and on our runners | Whether instantiation skips the function bodies the reached-only cut found quiet: `off` walks every body, and `verify`, which CI and the project's own runners take when unset, also fails where a skipped body makes an instance. |
 | `LSC_JOB_DATA` | `on`, `off`, `verify` | on, verify in CI | Whether each job of a multi-job lowering stage starts with no data items of its own: `off` starts each with the stage's items, as before, and `verify` fails where the output differs. |
-| `LSC_JS_NUMBER_INTS` | `on`, `off` | `on` | Whether `--target node` holds an int whose range fits within ±(2^53 - 1) as a JS `number` in parameters, return values and struct fields; `off` keeps it a `bigint`, as before. When `off`, JS goes back to BigInt arithmetic: slower, with the same outputs. It is the way back: anyone who traces a JS regression to this lowering sets it `off`, and says so on the regression's issue. The switch is to be removed no sooner than Mon Dec 14, 2026, and no sooner than 14 days after the first lsc release that carries lib/json's number-represented offsets, once that release's benchmark rerun has passed, unless a JS regression traced to this lowering shows up first. |
+| `LSC_JS_NUMBER_INTS` | `on`, `off` | `on` | Whether `--target node` holds an int whose range fits within ±(2^53 - 1) as a JS `number` in parameters, return values and struct fields, and an `add`, `sub` or `mul` step with a mode (`saturate`, `wrap`) as a `number` when its result fits; `off` keeps them `bigint`s, as before. When `off`, JS goes back to BigInt arithmetic: slower, with the same outputs. It is the way back: anyone who traces a JS regression to this lowering sets it `off`, and says so on the regression's issue. The switch is to be removed no sooner than Mon Dec 14, 2026, and no sooner than 14 days after the first lsc release that carries lib/json's number-represented offsets, once that release's benchmark rerun has passed, unless a JS regression traced to this lowering shows up first. |
 | `LSC_KEEP_FACTS_STATIC` | `off`, `on` | `on` | Whether lowering marks its type facts static before its parallel jobs start; `off` leaves them as before, the kill switch. |
 | `LSC_KEY_PRESENCE` | `on`, `off`, `verify` | on, verify in CI and on our runners | How the lowering keys read sparse per-node maps: `on` through a view of which nodes have entries; `off` reads every map; `verify`, which CI and the project's own runners take when unset, uses the view and fails where it is wrong. |
 | `LSC_LINK_CACHE` | `off`, `verify`, `on` | `on` | The link cache: a build reuses kept per-module links; `off` links every module, and `verify` links every module too and fails where a kept entry differs. |

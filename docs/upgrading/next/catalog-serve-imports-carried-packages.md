@@ -47,4 +47,4 @@ manifest names no `catalog_server` dependency; one that names it still gets the 
 Not loud: ☑️ the generator writes a different but valid module for the
 same package, which no compile error of the served package can see; a
 host that links a copy against the new dispatch gets a type error at its
-build (the language lead's approval of the change, Nov 29).
+build (the maintainers' approval of the change, Nov 29).

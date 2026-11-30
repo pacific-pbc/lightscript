@@ -320,7 +320,7 @@ any `IoError` as "missing", so a permission error read as absence.
    otherwise walk the whole disk; a link whose own canonical path is not `/`
    is unaffected, still removed as a link. So is `"link/"`, with a trailing
    slash: removeTree removes the link and never what it names, though GNU
-   `rm -r link/` follows it (the project lead). The walk is
+   `rm -r link/` follows it (the maintainers). The walk is
    descriptor-relative (`openat` with `O_NOFOLLOW | O_DIRECTORY`,
    `fdopendir`, `unlinkat`), so a directory
    swapped for a link mid-walk is not followed; the node target stands in
@@ -381,7 +381,7 @@ any `IoError` as "missing", so a permission error read as absence.
    the folder opened. `device:` and `inode:` come together: either alone,
    or a `null` in either, is a compile error. A plain
    `fs.removeTree(path)` removes whatever is at `path` when it runs, as
-   before. (☑️ Both labels are `FileInfo`'s field names, so `info.device`
+   before. (Both labels are `FileInfo`'s field names, so `info.device`
    and `info.inode` pass straight through; both targets have the check.)
 
    `fs.removeTree(path, writable: true)`, pinned or not, also removes

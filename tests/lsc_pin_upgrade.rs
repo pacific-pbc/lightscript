@@ -145,7 +145,7 @@ fn each_pin_shape_upgrades_and_prints_the_lines_that_change() {
 
     // Shape 1, a bare commit line: refused unless --no-validate, which
     // rewrites the one line and keeps the shape.
-    let bare = Project::new(&setup, "bare", &format!("# foundry's lsc\n{A}\n"));
+    let bare = Project::new(&setup, "bare", &format!("# an app's lsc\n{A}\n"));
     let refused = failed(&bare.upgrade(&setup, &[]));
     assert!(refused.contains("is a bare commit line, which has no room for a `validate` line"), "{refused}");
     assert!(refused.contains(&format!("  commit = \"{A}\"\n  validate = [")), "{refused}");
@@ -158,7 +158,7 @@ fn each_pin_shape_upgrades_and_prints_the_lines_that_change() {
         "{out}"
     );
     assert!(out.contains("validation: none (--no-validate)"), "{out}");
-    assert_eq!(bare.read(), format!("# foundry's lsc\n{B}\n"));
+    assert_eq!(bare.read(), format!("# an app's lsc\n{B}\n"));
 
     // Shape 2, `commit` and one `lsc_sha256`: the target is the one whose
     // sha256 in the old release is the pin's.

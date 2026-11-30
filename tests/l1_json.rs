@@ -215,19 +215,19 @@ fn a_fallback_on_a_json_reader_names_get_or_and_opt() {
     let cases = [
         (
             "typed",
-            "  name: str = doc.getString(doc.root(), \"name\") ?: \"\"\n  _ <= log.out(name)\n",
+            "  name: str = doc.getString(doc.root(), \"name\") ?: \"\"\n  log(name)\n",
             "expected `str`, found `str | lsc/json.JsonError`",
             "`?:` replaces only `null`, and `doc.getString(doc.root(), \"name\")` is `str | lsc/json.JsonError`: write `doc.getString(doc.root(), \"name\") catch \"\"`, which replaces the error, or, for `\"\"` wherever `getString` gives an error or finds `null`, write `doc.getStringOr(doc.root(), \"name\", \"\")`; to pass up the error for a value of another kind, write `doc.optString(doc.root(), \"name\")! ?: \"\"`",
         ),
         (
             "printed",
-            "  _ <= log.out(doc.getInt(0, \"n\") ?: -1)\n",
+            "  log(doc.getInt(0, \"n\") ?: -1)\n",
             "cannot print a value of type `int | lsc/json.JsonError`",
             "`?:` replaces only `null`, and `doc.getInt(0, \"n\")` is `int | lsc/json.JsonError`: write `doc.getInt(0, \"n\") catch -1`, which replaces the error, or, for `-1` wherever `getInt` gives an error or finds `null`, write `doc.getIntOr(0, \"n\", -1)`; to pass up the error for a value of another kind, write `doc.optInt(0, \"n\")! ?: -1`",
         ),
         (
             "optional",
-            "  on: bool = doc.optBool(0, \"on\") ?: false\n  _ <= log.out(on)\n",
+            "  on: bool = doc.optBool(0, \"on\") ?: false\n  log(on)\n",
             "expected `bool`, found `bool | lsc/json.JsonError`",
             "`?:` replaces only `null`, and `doc.optBool(0, \"on\")` is `bool | lsc/json.JsonError | null`: pass the error up first, as in `doc.optBool(0, \"on\")! ?: false`, or write `doc.getBoolOr(0, \"on\", false)`, which gives `false` for a value of another kind too",
         ),
@@ -245,7 +245,7 @@ fn a_fallback_on_a_json_reader_names_get_or_and_opt() {
         .join("l1-json")
         .join(format!("suggested-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
-    let source = "import lsc/json\n\nfn main[log]() -> null | json.JsonError:\n  doc = json.parse(\"{\\\"n\\\": 2}\")!\n  name: str = doc.getStringOr(doc.root(), \"name\", \"\")\n  _ <= log.out(name)\n  caught: str = doc.getString(doc.root(), \"name\") catch \"-\"\n  _ <= log.out(caught)\n  _ <= log.out(doc.getIntOr(0, \"n\", -1))\n  on: bool = doc.optBool(0, \"on\")! ?: false\n  _ <= log.out(on)\n  _ <= log.out(doc.get(0, \"n\") ?: -1)\n  null\n";
+    let source = "import lsc/json\n\nfn main[log]() -> null | json.JsonError:\n  doc = json.parse(\"{\\\"n\\\": 2}\")!\n  name: str = doc.getStringOr(doc.root(), \"name\", \"\")\n  log(name)\n  caught: str = doc.getString(doc.root(), \"name\") catch \"-\"\n  log(caught)\n  log(doc.getIntOr(0, \"n\", -1))\n  on: bool = doc.optBool(0, \"on\")! ?: false\n  log(on)\n  log(doc.get(0, \"n\") ?: -1)\n  null\n";
     std::fs::write(directory.join("main.lsc"), source).unwrap();
     assert_eq!(succeeded(invoke(&directory, &["run", "main.lsc"])), "\n-\n2\nfalse\n1\n");
 }
@@ -254,7 +254,7 @@ fn a_fallback_on_a_json_reader_names_get_or_and_opt() {
 /// reader: `lsc doc json`.
 #[test]
 fn an_unknown_doc_method_names_lsc_doc_json() {
-    let stderr = checked("unknown", "  _ <= log.out(doc.getStringOrDefault(0, \"k\", \"\"))\n");
+    let stderr = checked("unknown", "  log(doc.getStringOrDefault(0, \"k\", \"\"))\n");
     assert!(stderr.contains("unknown method `getStringOrDefault` for `lsc/json.Doc`"), "{stderr}");
     assert_eq!(
         stderr.lines().last(),

@@ -75,7 +75,7 @@ fn leaves(name: &str, source: &str) {
     assert_eq!(std::fs::read_to_string(dir.join("main.lsc")).unwrap(), source, "{name}");
 }
 
-const DEPOSIT: &str = "struct Account:\n  balance: int\n\nfn deposit(account: mut Account, n: int in 0..1000):\n  now account.balance = account.balance.add(n, saturate)\n\nfn main[log]():\n  mut a = Account(balance: 1)\n  deposit(mut a, 5)\n  _ <= log.out(a.balance)\n";
+const DEPOSIT: &str = "struct Account:\n  balance: int\n\nfn deposit(account: mut Account, n: int in 0..1000):\n  now account.balance = account.balance.add(n, saturate)\n\nfn main[log]():\n  mut a = Account(balance: 1)\n  deposit(mut a, 5)\n  log(a.balance)\n";
 
 #[test]
 fn a_mut_in_a_parameters_type_says_where_mut_goes() {
@@ -98,7 +98,7 @@ fn lsc_fix_moves_a_parameters_mut_before_its_name() {
         "param",
         DEPOSIT,
         1,
-        "struct Account:\n  balance: int\n\nfn deposit(mut account: Account, n: int in 0..1000):\n  now account.balance = account.balance.add(n, saturate)\n\nfn main[log]():\n  mut a = Account(balance: 1)\n  deposit(mut a, 5)\n  _ <= log.out(a.balance)\n",
+        "struct Account:\n  balance: int\n\nfn deposit(mut account: Account, n: int in 0..1000):\n  now account.balance = account.balance.add(n, saturate)\n\nfn main[log]():\n  mut a = Account(balance: 1)\n  deposit(mut a, 5)\n  log(a.balance)\n",
         "6\n",
     );
 }
@@ -107,9 +107,9 @@ fn lsc_fix_moves_a_parameters_mut_before_its_name() {
 fn lsc_fix_moves_each_of_two_parameters_mut() {
     fixes(
         "two-params",
-        "struct Account:\n  balance: int\n\nfn transfer(src: mut Account, dst: mut Account, n: int in 0..1000):\n  now src.balance = src.balance.sub(n, saturate)\n  now dst.balance = dst.balance.add(n, saturate)\n\nfn main[log]():\n  mut a = Account(balance: 10)\n  mut b = Account(balance: 0)\n  transfer(mut a, mut b, 3)\n  _ <= log.out(a.balance)\n  _ <= log.out(b.balance)\n",
+        "struct Account:\n  balance: int\n\nfn transfer(src: mut Account, dst: mut Account, n: int in 0..1000):\n  now src.balance = src.balance.sub(n, saturate)\n  now dst.balance = dst.balance.add(n, saturate)\n\nfn main[log]():\n  mut a = Account(balance: 10)\n  mut b = Account(balance: 0)\n  transfer(mut a, mut b, 3)\n  log(a.balance)\n  log(b.balance)\n",
         2,
-        "struct Account:\n  balance: int\n\nfn transfer(mut src: Account, mut dst: Account, n: int in 0..1000):\n  now src.balance = src.balance.sub(n, saturate)\n  now dst.balance = dst.balance.add(n, saturate)\n\nfn main[log]():\n  mut a = Account(balance: 10)\n  mut b = Account(balance: 0)\n  transfer(mut a, mut b, 3)\n  _ <= log.out(a.balance)\n  _ <= log.out(b.balance)\n",
+        "struct Account:\n  balance: int\n\nfn transfer(mut src: Account, mut dst: Account, n: int in 0..1000):\n  now src.balance = src.balance.sub(n, saturate)\n  now dst.balance = dst.balance.add(n, saturate)\n\nfn main[log]():\n  mut a = Account(balance: 10)\n  mut b = Account(balance: 0)\n  transfer(mut a, mut b, 3)\n  log(a.balance)\n  log(b.balance)\n",
         "7\n3\n",
     );
 }
@@ -118,9 +118,9 @@ fn lsc_fix_moves_each_of_two_parameters_mut() {
 fn lsc_fix_moves_a_generic_parameters_mut() {
     fixes(
         "generic",
-        "fn grow(xs: mut List<int>):\n  now xs.push(1)\n\nfn main[log]():\n  mut xs: List<int> = []\n  grow(mut xs)\n  _ <= log.out(xs.length())\n",
+        "fn grow(xs: mut List<int>):\n  now xs.push(1)\n\nfn main[log]():\n  mut xs: List<int> = []\n  grow(mut xs)\n  log(xs.length())\n",
         1,
-        "fn grow(mut xs: List<int>):\n  now xs.push(1)\n\nfn main[log]():\n  mut xs: List<int> = []\n  grow(mut xs)\n  _ <= log.out(xs.length())\n",
+        "fn grow(mut xs: List<int>):\n  now xs.push(1)\n\nfn main[log]():\n  mut xs: List<int> = []\n  grow(mut xs)\n  log(xs.length())\n",
         "1\n",
     );
 }
@@ -129,18 +129,18 @@ fn lsc_fix_moves_a_generic_parameters_mut() {
 fn lsc_fix_moves_a_fields_and_a_locals_mut() {
     fixes(
         "field",
-        "struct Cart:\n  items: mut List<int>\n\nfn main[log]():\n  c = Cart(items: [])\n  now c.items.push(4)\n  _ <= log.out(c.items.length())\n",
+        "struct Cart:\n  items: mut List<int>\n\nfn main[log]():\n  c = Cart(items: [])\n  now c.items.push(4)\n  log(c.items.length())\n",
         1,
-        "struct Cart:\n  mut items: List<int>\n\nfn main[log]():\n  c = Cart(items: [])\n  now c.items.push(4)\n  _ <= log.out(c.items.length())\n",
+        "struct Cart:\n  mut items: List<int>\n\nfn main[log]():\n  c = Cart(items: [])\n  now c.items.push(4)\n  log(c.items.length())\n",
         "1\n",
     );
     // `let` keeps its place: `let xs: mut T` is `let mut xs: T`; a `mut`
     // written twice loses the one in the type.
     fixes(
         "locals",
-        "fn main[log]():\n  let xs: mut List<int> = [1]\n  now xs.push(2)\n  now xs = [3]\n  mut ys: mut List<int> = []\n  now ys.push(1)\n  _ <= log.out(xs.length() + ys.length())\n",
+        "fn main[log]():\n  let xs: mut List<int> = [1]\n  now xs.push(2)\n  now xs = [3]\n  mut ys: mut List<int> = []\n  now ys.push(1)\n  log(xs.length() + ys.length())\n",
         2,
-        "fn main[log]():\n  let mut xs: List<int> = [1]\n  now xs.push(2)\n  now xs = [3]\n  mut ys: List<int> = []\n  now ys.push(1)\n  _ <= log.out(xs.length() + ys.length())\n",
+        "fn main[log]():\n  let mut xs: List<int> = [1]\n  now xs.push(2)\n  now xs = [3]\n  mut ys: List<int> = []\n  now ys.push(1)\n  log(xs.length() + ys.length())\n",
         "2\n",
     );
 }
@@ -151,26 +151,26 @@ fn lsc_fix_moves_a_fields_and_a_locals_mut() {
 fn lsc_fix_moves_a_keyword_fields_mut_and_one_on_the_next_line() {
     fixes(
         "keyword-field",
-        "struct Job:\n  type: mut List<int>\n\nfn main[log]():\n  j = Job(type: [])\n  now j.type.push(1)\n  _ <= log.out(j.type.length())\n",
+        "struct Job:\n  type: mut List<int>\n\nfn main[log]():\n  j = Job(type: [])\n  now j.type.push(1)\n  log(j.type.length())\n",
         1,
-        "struct Job:\n  mut type: List<int>\n\nfn main[log]():\n  j = Job(type: [])\n  now j.type.push(1)\n  _ <= log.out(j.type.length())\n",
+        "struct Job:\n  mut type: List<int>\n\nfn main[log]():\n  j = Job(type: [])\n  now j.type.push(1)\n  log(j.type.length())\n",
         "1\n",
     );
     fixes(
         "next-line",
-        "fn grow(\n  xs:\n    mut List<int>\n):\n  now xs.push(1)\n\nfn main[log]():\n  mut xs: List<int> = []\n  grow(mut xs)\n  _ <= log.out(xs.length())\n",
+        "fn grow(\n  xs:\n    mut List<int>\n):\n  now xs.push(1)\n\nfn main[log]():\n  mut xs: List<int> = []\n  grow(mut xs)\n  log(xs.length())\n",
         1,
-        "fn grow(\n  mut xs:\n    List<int>\n):\n  now xs.push(1)\n\nfn main[log]():\n  mut xs: List<int> = []\n  grow(mut xs)\n  _ <= log.out(xs.length())\n",
+        "fn grow(\n  mut xs:\n    List<int>\n):\n  now xs.push(1)\n\nfn main[log]():\n  mut xs: List<int> = []\n  grow(mut xs)\n  log(xs.length())\n",
         "1\n",
     );
 }
 
 #[test]
 fn a_return_types_mut_and_a_for_variables_mut_keep_their_own_errors() {
-    let returned = "fn fresh() -> mut List<int>:\n  [1]\n\nfn main[log]():\n  mut xs = fresh()\n  now xs.push(2)\n  _ <= log.out(xs.length())\n";
+    let returned = "fn fresh() -> mut List<int>:\n  [1]\n\nfn main[log]():\n  mut xs = fresh()\n  now xs.push(2)\n  log(xs.length())\n";
     refuses("return-error", returned, "a return type takes no `mut`: drop it");
     leaves("return", returned);
-    let looped = "fn main[log]():\n  rows = [[1], [2, 3]]\n  for mut row in rows:\n    now row.push(0)\n    _ <= log.out(row.length())\n";
+    let looped = "fn main[log]():\n  rows = [[1], [2, 3]]\n  for mut row in rows:\n    now row.push(0)\n    log(row.length())\n";
     refuses("for-error", looped, "a `for` variable takes no `mut`: write `for row in ...:`");
     leaves("for", looped);
 }

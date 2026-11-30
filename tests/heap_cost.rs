@@ -91,9 +91,9 @@ fn main[clock, log]():
     if i < kept.length(): now kept[i] = Bytes.withCapacity(0)
     now i = i + 2
   many = median(batches())
-  _ <= log.out("kept=" + kept.length().text())
-  _ <= log.out("few_ns=" + few.text())
-  _ <= log.out("many_ns=" + many.text())
+  log("kept=" + kept.length().text())
+  log("few_ns=" + few.text())
+  log("many_ns=" + many.text())
 "#;
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("heap_cost-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

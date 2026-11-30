@@ -158,7 +158,7 @@ fn missing_import_leaves_a_name_the_file_binds() {
             "import lsc/sha256 as testing\n\nfn main():\n  print(testing.sha256Hex(\"\".bytes()).length())\n",
         ),
         ("selected", "import lsc/testing.{expectEqual as flags}\n\nfn main():\n  print(flags.verbose)\n"),
-        ("a-capability", "fn main[log]():\n  _ <= log.out(\"x\")\n"),
+        ("a-capability", "fn main[log]():\n  log(\"x\")\n"),
         // A tuning row, sha256-files#1|2: a name a failing import selects is
         // bound; that import's rewrite is no rule of this one's.
         (

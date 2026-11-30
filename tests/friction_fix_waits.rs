@@ -83,9 +83,9 @@ fn main[proc, log]() -> null | IoError:
   n <= pure()
   await note(n)
   count <= reader.chunks()
-  _ <= log.out(count! > 0)
+  log(count! > 0)
   after <= reader.after()
-  _ <= log.out(after)
+  log(after)
   <= note(after)
   null
 ";
@@ -148,14 +148,14 @@ fn a_loop_that_handles_its_error_is_left_as_it_is() {
   while piece <:= child.stdout.read(max: 16384):
     if piece:
       | is IoError: return piece
-      | else: _ <= log.out(piece.length())
+      | else: log(piece.length())
   while part <:= child.stdout.read(max: 16384):
     if part is IoError: break
-    _ <= log.out(part.length())
+    log(part.length())
   while bit <:= child.stdout.read(max: 16384):
     if bit is IoError: continue
-    _ <= log.out(bit.length())
-  _ <= log.out(out.textLossy().trim())
+    log(bit.length())
+  log(out.textLossy().trim())
   _ <= child.wait()
   now child.close()
   null
@@ -184,17 +184,17 @@ fn failing(n: int in 0..9) -> int in 0..9 | IoError | null:
 
 fn main[log]() -> null | IoError:
   if y <= pure(2):
-    _ <= log.out(y)
+    log(y)
   while w <= pure(0):
-    _ <= log.out(w)
+    log(w)
   if z <= util.pure(3) and z > 2:
-    _ <= log.out(z)
+    log(z)
   if v <= failing(4)!:
-    _ <= log.out(v)
+    log(v)
   await util.quiet(5)
   if q <:= util.pure(6):
-    _ <= log.out(q)
-  _ <= log.out(\"end\")
+    log(q)
+  log(\"end\")
   null
 ";
     let util = "pub fn pure(n: int in 0..9) -> int in 0..9 | null:
@@ -249,7 +249,7 @@ fn a_needless_statement_wait_over_two_lines_is_left_as_it_is() {
 
 /// A wait on `print` whose value is bound or used: taking the wait off
 /// would leave `x = print(1)`, which has no value, one error for another,
-/// so `lsc fix` leaves it (the language lead; a tuning
+/// so `lsc fix` leaves it (the maintainers; a tuning
 /// replay). A statement's wait on `print`, at its line's start or
 /// after a block head's `:`, still goes.
 #[test]
@@ -282,7 +282,7 @@ fn a_head_wait_for_a_function_that_lists_keychain_gets_its_help() {
         "keychain-wait",
         &[(
             "main.lsc",
-            "fn token[keychain]() -> int | null:\n  1\n\nfn main[keychain, log]():\n  if got <= token(): _ <= log.out(\"got one\")\n",
+            "fn token[keychain]() -> int | null:\n  1\n\nfn main[keychain, log]():\n  if got <= token(): log(\"got one\")\n",
         )],
     );
     let out = lsc(&dir, &["check", "main.lsc"]);
@@ -317,7 +317,7 @@ fn a_no_value_calls_plain_binding_becomes_await() {
 fn main[fs, log]():
   x = note(\"/etc/hosts\")
   n = size(\"/etc/hosts\")
-  _ <= log.out(n > 0)
+  log(n > 0)
 ";
     let (after, stderr) = fixed_text("no-value-plain", body);
     assert_eq!(
@@ -330,7 +330,7 @@ fn main[fs, log]():
 fn main[fs, log]():
   await note(\"/etc/hosts\")
   n <= size(\"/etc/hosts\")
-  _ <= log.out(n > 0)
+  log(n > 0)
 "
         ),
         "{stderr}"
@@ -357,9 +357,9 @@ fn a_no_value_calls_other_bindings_are_left_alone() {
         ("no-value-mut", "  mut y = note(\"/etc/hosts\")\n", "  let y = note(\"/etc/hosts\")\n", false),
     ];
     for (name, line, left, says_wait) in cases {
-        let body = format!("fn main[fs, log]():\n{line}  _ <= log.out(\"done\")\n");
+        let body = format!("fn main[fs, log]():\n{line}  log(\"done\")\n");
         let (after, stderr) = fixed_text(name, &body);
-        let want = format!("fn main[fs, log]():\n{left}  _ <= log.out(\"done\")\n");
+        let want = format!("fn main[fs, log]():\n{left}  log(\"done\")\n");
         assert_eq!(after, format!("{NOTE}{want}"), "{name}: {stderr}");
         assert!(!stderr.contains("go on making"), "{name}: {stderr}");
         assert!(!stderr.contains("expected"), "{name}: a syntax error in text lsc fix wrote: {stderr}");
@@ -373,11 +373,11 @@ fn a_no_value_calls_other_bindings_are_left_alone() {
 /// `await`, as any waiting call's statement does (tests/s9_fix_waits.rs).
 #[test]
 fn a_no_value_calls_statement_takes_await() {
-    let body = "fn main[fs, log]():\n  note(\"/etc/hosts\")\n  _ <= log.out(\"done\")\n";
+    let body = "fn main[fs, log]():\n  note(\"/etc/hosts\")\n  log(\"done\")\n";
     let (after, stderr) = fixed_text("no-value-statement", body);
     assert_eq!(
         after,
-        format!("{NOTE}fn main[fs, log]():\n  await note(\"/etc/hosts\")\n  _ <= log.out(\"done\")\n"),
+        format!("{NOTE}fn main[fs, log]():\n  await note(\"/etc/hosts\")\n  log(\"done\")\n"),
         "{stderr}"
     );
 }
@@ -389,16 +389,16 @@ fn a_no_value_calls_statement_takes_await() {
 fn a_builtins_needless_wait_goes_and_readers_stays() {
     let dir = workspace(
         "builtin-needless",
-        &[("main.lsc", "fn main[log]():\n  xs = [1, 2, 3]\n  n <= xs.length()\n  _ <= log.out(n)\n")],
+        &[("main.lsc", "fn main[log]():\n  xs = [1, 2, 3]\n  n <= xs.length()\n  log(n)\n")],
     );
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert_eq!(
         read(&dir, "main.lsc"),
-        "fn main[log]():\n  xs = [1, 2, 3]\n  n = xs.length()\n  _ <= log.out(n)\n",
+        "fn main[log]():\n  xs = [1, 2, 3]\n  n = xs.length()\n  log(n)\n",
         "{}",
         text(&fixed.stderr)
     );
-    let reader = "fn main[stdio, log]():\n  r <= stdio.input.reader()\n  _ <= log.out(\"made\")\n";
+    let reader = "fn main[stdio, log]():\n  r <= stdio.input.reader()\n  log(\"made\")\n";
     let dir = workspace("reader-needless", &[("main.lsc", reader)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert_eq!(read(&dir, "main.lsc"), reader, "{}", text(&fixed.stderr));

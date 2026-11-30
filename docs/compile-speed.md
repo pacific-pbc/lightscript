@@ -11,7 +11,7 @@ R-day (Nov 14-17) ships lsc2 as `lsc` only if stage 2, the binary that
 ships (lsc2 built by lsc2 built by the Rust lsc), builds a large application (`app` below)
 **no slower by the clock than the Rust lsc** on T1 (no-op
 rebuild), T2 (one-function edit to app/model/types.lsc) and T5 (cold
-build) (lsc2-shipover, section 7). ☑️ From Nov 6, T2 counts two kinds of
+build) (lsc2-shipover, section 7). From Nov 6, T2 counts two kinds of
 edit, and a pass needs both: T2 changes only a string, so no id moves,
 and T2M adds a statement, which moves the node and local ids of every
 module compiled after app/model/types.lsc, as an everyday one-line edit
@@ -428,7 +428,7 @@ off its time at this load. Stage 1 passes T2 (0.71x per round) and T2M
 (0.69x) and still fails T5 (1.04x), so the harness exits 1.
 
 Run 15: CI host G, under a 32-core build-host reservation pinned with
-`--strict-hosts`, 19:55-20:04 UTC, 5 interleaved rounds. Other lanes'
+`--strict-hosts`, 19:55-20:04 UTC, 5 interleaved rounds. Other jobs'
 tests loaded the host: the load was 21 to 92, and 47 of 80 runs were
 over the limit of 48. The ratios come from the same rounds, but the
 times are slower than on a quiet host: the Rust lsc's T5 took 10.9 s,
@@ -547,7 +547,7 @@ that step alone takes about as much off, so it is the main cause.
 Run 13: CI host G, under a 32-core build-host reservation pinned with
 `--strict-hosts`, 17:03-17:12 UTC, 5 interleaved rounds. The load was
 4.1 to 11.1, below the limit of 48 throughout. Just after the run,
-another lane held 16 of the host's cores. The Rust lsc, stage 1 and
+another job held 16 of the host's cores. The Rust lsc, stage 1 and
 stage 2 came from d42a5831, and stage 2 == stage 3, byte for byte
 (sha256 e1acd1f5…).
 JSON: the 20261107T170338Z-gate results file.
@@ -590,7 +590,7 @@ run 10's profile below, is where S3a acts.
 
 Run 12: CI host G, under a 32-core build-host reservation pinned with
 `--strict-hosts`, 15:18-15:27 UTC, 5 interleaved rounds. The load was
-3.9 to 9.8, below the limit of 48 throughout. Other lanes held
+3.9 to 9.8, below the limit of 48 throughout. Other jobs held
 reservations for 48 of the host's cores. The Rust lsc, stage 1 and
 stage 2 came from 634dba36, and stage 2 == stage 3, byte for byte
 (sha256 f996d6b7…).
@@ -794,7 +794,7 @@ the Rust lsc's 14.7 to 21.2 s; here 16.6 s (CPU 50.8 s) against 21.5 s
 
 ### check
 
-☑️ From Nov 7, at the lead's ask, each gate run also times `lsc check`,
+From Nov 7, at the maintainers' request, each gate run also times `lsc check`,
 stage 2 against the Rust lsc, on the same host right after the gate. It
 checks two programs: app (`check app/main.lsc`, in a copy of the
 gate's migrated app) and the PR tool (in a copy of the run's
@@ -1760,13 +1760,13 @@ Wall time of one build, median of 3 runs:
       1. Bound: jsonpath's largest function by clang time, `jqRunCases`,
          takes 2.42 s of clang's 15.5 s of function passes at -O2
          (section 1.4). That is a share of the time, not a growth rate.
-      2. Codex measured another program, a large application's coordinator test.
+      2. A second measurement took another program, a large application's coordinator test.
          After one large test function was split in two, its -O2 compile
-         took 38.29 s. Codex: "This helps this test; it is not a general
+         took 38.29 s. Its author: "This helps this test; it is not a general
          compiler-latency fix".
       3. The reading that the optimizer's cost grows faster than the
-         function size is the project lead's, not
-         Codex's. No complete -O2 compile of the unsplit file was
+         function size is the maintainers', not
+         the measurement's. No complete -O2 compile of the unsplit file was
          measured, so it is not tested (section 1.3, item 4).
    3. A unit cache in lsc2: 0.7 s on bench.
       1. Bound: a 5-line program with bench's four capabilities builds in
@@ -1919,20 +1919,20 @@ cache. This doc measures both proposals.
    jsonpath 558 against 533 ms.
 3. A module of one small function takes 30 ms at -O0 and 44 ms at -O2.
    That is clang's own start.
-4. Codex's single-sample measurement, on a shared host, at pin a2840a05:
+4. A single-sample measurement, on a shared host, at pin a2840a05:
    1. One 3,923,215-byte IR file from a large application's coordinator test, clang-19
-      on Linux x86_64: -O1 169.60 s, -O0 16.38 s. Codex: "Single samples
+      on Linux x86_64: -O1 169.60 s, -O0 16.38 s. Its author: "Single samples
       on shared host; O0 overlapped the final O1 segment on spare cores."
    2. After one large test function was split in two, the -O2 compile
       took 38.29 s.
-   3. Codex's two caveats, word for word:
+   3. Its author's two caveats, word for word:
       1. On the earlier CI time: "that is whole-stage timing, not isolated
          clang timing."
       2. On the split: "This helps this test; it is not a general
          compiler-latency fix or an exact speedup ratio against the
          whole-stage baseline."
    4. The reading that the optimizer's cost grows faster than the
-      function size is the project lead's, not Codex's.
+      function size is the maintainers', not the measurement's.
       It is not tested: no complete -O2 compile of the unsplit file was
       measured.
    5. An earlier sample of the unsplit compile
@@ -2289,7 +2289,7 @@ Go's 9,400 lines/s on one thread.
     and a LightScript line hold different amounts of code.
 15. A self-built lsc2 (stage 2) on jsonpath and hello: not measured. Only
     its time on compiler/lsc2 is known (57.5 s).
-16. A complete -O2 compile of Codex's unsplit IR file: not measured by
+16. A complete -O2 compile of the unsplit IR file: not measured by
     anyone (section 1.3, item 4).
 17. The agent times in takeaways 3 and 4 and section 5 are estimates, not
     measurements.

@@ -185,8 +185,8 @@ fn every_route_into_a_closed_pipe_gives_141() {
     }
     let routes: [(&str, &str, Sink, Sink); 8] = [
         ("print", "fn main():\n  print(\"lost\")\n", Sink::Closed, Sink::Read),
-        ("log-out", "fn main[log]():\n  _ <= log.out(\"lost\")\n", Sink::Closed, Sink::Read),
-        ("log-err", "fn main[log]():\n  _ <= log.err(\"lost\")\n", Sink::Read, Sink::Closed),
+        ("log-out", "fn main[log]():\n  log(\"lost\")\n", Sink::Closed, Sink::Read),
+        ("log-err", "fn main[log]():\n  log.error(\"lost\")\n", Sink::Read, Sink::Closed),
         (
             "stream-output",
             "fn main[stdio]():\n  r <= stdio.output.write(\"lost\\n\".bytes())\n  if r is IoError: return\n",
@@ -238,10 +238,10 @@ fn a_failure_other_than_a_broken_pipe_gives_1_after_one_note() {
         r#"
 fn main[stdio, log]():
   print("lost")
-  _ <= log.out("lost too")
+  log("lost too")
   r <= stdio.output.write("and this\n".bytes())
-  if r is IoError: _ <= log.err("the write: " + kindOf(r) + ": " + r.message)
-  _ <= log.err("still running")
+  if r is IoError: log.error("the write: " + kindOf(r) + ": " + r.message)
+  log.error("still running")
 "#,
         kind_of!()
     );
@@ -257,8 +257,8 @@ a write to standard output failed: IoError: I/O failed: no space left on device 
     );
     let source = r#"
 fn main[log]():
-  _ <= log.err("lost")
-  _ <= log.out("still running")
+  log.error("lost")
+  log("still running")
 "#;
     expect("full-error", source, Sink::Read, Sink::Full, "still running\n", "", 1);
 }
@@ -273,8 +273,8 @@ fn a_handled_failure_still_exits_nonzero() {
     let source = r#"
 fn main[stdio, log]():
   r <= stdio.output.write("lost\n".bytes())
-  if r is IoError: _ <= log.err("handled: " + r.message)
-  _ <= log.err("still running")
+  if r is IoError: log.error("handled: " + r.message)
+  log.error("still running")
 "#;
     expect(
         "handled",
@@ -314,7 +314,7 @@ fn mains_status_or_error_wins() {
     if !node_available() {
         return;
     }
-    let status = |n: u8| format!("fn main[log]() -> int in 0..255:\n  _ <= log.out(\"lost\")\n  {n}\n");
+    let status = |n: u8| format!("fn main[log]() -> int in 0..255:\n  log(\"lost\")\n  {n}\n");
     expect("status-3", &status(3), Sink::Closed, Sink::Read, "", "", 3);
     expect("status-0", &status(0), Sink::Closed, Sink::Read, "", "", 141);
     let error = r#"
@@ -322,7 +322,7 @@ error struct Oops:
   message: str
 
 fn main[log]() -> null | Oops:
-  _ <= log.out("lost")
+  log("lost")
   Oops(message: "bad")
 "#;
     expect("error", error, Sink::Closed, Sink::Read, "", "Oops: bad\n", 1);
@@ -348,11 +348,11 @@ fn log_calls_give_the_writes_error() {
         r#"
 fn main[log]():
   r <= log.out("lost")
-  if r is IoError: _ <= log.err("log.out: " + kindOf(r) + ": " + r.message)
+  if r is IoError: log.error("log.out: " + kindOf(r) + ": " + r.message)
   b <= log.outBytes("lost".bytes())
-  if b is IoError: _ <= log.err("log.outBytes: " + kindOf(b) + ": " + b.message)
+  if b is IoError: log.error("log.outBytes: " + kindOf(b) + ": " + b.message)
   e <= log.outBytes("".bytes())
-  if e is null: _ <= log.err("no bytes: null")
+  if e is null: log.error("no bytes: null")
 "#,
         kind_of!()
     );
@@ -369,11 +369,11 @@ fn main[log]():
         r#"
 fn main[log]():
   r <= log.err("lost")
-  if r is IoError: _ <= log.out("log.err: " + kindOf(r) + ": " + r.message)
+  if r is IoError: log("log.err: " + kindOf(r) + ": " + r.message)
   d <= log.debug([1, 2])
-  if d is IoError: _ <= log.out("log.debug: " + d.message)
+  if d is IoError: log("log.debug: " + d.message)
   b <= log.errBytes("lost\n".bytes())
-  if b is IoError: _ <= log.out("log.errBytes: " + b.message)
+  if b is IoError: log("log.errBytes: " + b.message)
 "#,
         kind_of!()
     );
@@ -391,7 +391,7 @@ fn main[log]():
             r#"
 fn main[log]():
   r <= log.out("lost")
-  if r is IoError: _ <= log.err("log.out: " + kindOf(r) + ": " + r.message)
+  if r is IoError: log.error("log.out: " + kindOf(r) + ": " + r.message)
 "#,
             kind_of!()
         );
@@ -423,9 +423,9 @@ fn client[net, log](path: str) -> null | IoError:
   c <= net.unix(path)
   conn = c!
   data <= conn.read(max: 16, timeout_ms: 5000)
-  if data is null: _ <= log.out("client: end")
+  if data is null: log("client: end")
   r <= conn.write("hello\n".bytes())
-  if r is IoError: _ <= log.out("client: " + r.message)
+  if r is IoError: log("client: " + r.message)
   null
 
 fn serve(l: Listener) -> null | IoError:

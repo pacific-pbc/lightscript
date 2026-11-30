@@ -196,33 +196,33 @@ fn main[fs, clock, task, log, args, signals, proc]() -> int in 0..255:
   n = int.parse(list.get(2) ?: "1") catch 1
   if mode == "read":
     got <= reads(path, n)
-    _ <= log.out(if got is IoError: "error " + got.message else: "sum " + got.text())
+    log(if got is IoError: "error " + got.message else: "sum " + got.text())
   elif mode == "write":
     got <= writes(path, n)
-    _ <= log.out(if got is IoError: "error " + got.message else: "sum " + got.text())
+    log(if got is IoError: "error " + got.message else: "sum " + got.text())
   elif mode == "locks":
     got <= locks(path, n)
-    _ <= log.out(if got is IoError: "error " + got.message else: "size " + got.text())
+    log(if got is IoError: "error " + got.message else: "size " + got.text())
   elif mode == "script":
     got <= script(path, list)
-    _ <= log.out(if got is IoError: "error " + got.message else: "bytes " + got.text())
+    log(if got is IoError: "error " + got.message else: "bytes " + got.text())
   elif mode == "deep":
     // In a task whose first segment is 4 KiB, the least a task takes, so
     // the reads cross many segment ends.
     deep = task(stack: 4096) deeps(path, n, int.parse(list.get(3) ?: "0") catch 0)
     got <= deep
-    _ <= log.out(if got is IoError: "error " + got.message else: "bad " + got.text())
+    log(if got is IoError: "error " + got.message else: "bad " + got.text())
   elif mode == "sigread":
     // The capture is on before "ready", so no SIGHUP the test sends after
     // it ends the process.
     _ <= signals.next(timeout_ms: 0)
     done = Channel<int>(capacity: 1)
     counter = task sigCount(done)
-    _ <= log.out("ready")
+    log("ready")
     got <= reads(path, n)
     _ <= done.send(1)
     seen <= counter
-    _ <= log.out((if got is IoError: "error " + got.message else: "sum " + got.text()) + " signals " + seen.text())
+    log((if got is IoError: "error " + got.message else: "sum " + got.text()) + " signals " + seen.text())
   elif mode == "fairw":
     a = Channel<int>(capacity: 1)
     b = Channel<int>(capacity: 1)
@@ -233,7 +233,7 @@ fn main[fs, clock, task, log, args, signals, proc]() -> int in 0..255:
     now a.close()
     rounds <= pings
     <= pongs
-    _ <= log.out((if got is IoError: "error " + got.message else: "sum " + got.text()) + " rounds " + rounds.text())
+    log((if got is IoError: "error " + got.message else: "sum " + got.text()) + " rounds " + rounds.text())
   else:
     a = Channel<int>(capacity: 1)
     b = Channel<int>(capacity: 1)
@@ -244,7 +244,7 @@ fn main[fs, clock, task, log, args, signals, proc]() -> int in 0..255:
     now a.close()
     rounds <= pings
     <= pongs
-    _ <= log.out((if got is IoError: "error " + got.message else: "sum " + got.text()) + " rounds " + rounds.text())
+    log((if got is IoError: "error " + got.message else: "sum " + got.text()) + " rounds " + rounds.text())
   0
 "#;
 

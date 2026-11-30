@@ -6,7 +6,7 @@ Wadler's pretty printer normalizes them.
 
 ## Open choice, built on the marked default
 
-1. ☑️ Nonempty blocks print in colon-and-indent style. Empty blocks
+1. Nonempty blocks print in colon-and-indent style. Empty blocks
    retain braces. The parser keeps accepting braces. The memo's
    alternative, braces for long or deeply nested blocks, needs a length
    or depth threshold that has not been set; it can be added later

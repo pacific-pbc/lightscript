@@ -132,7 +132,7 @@ fn main[fs, clock, log, task]() -> null | IoError:
   let kind = 0
   while kind < 4:
     line <= guarded(dir, kind)
-    _ <= log.out(line)
+    log(line)
     now kind = kind + 1
   await clock.sleepMs(20)
   after <= descriptors()
@@ -141,9 +141,9 @@ fn main[fs, clock, log, task]() -> null | IoError:
   text = if read is Bytes: read.textLossy() else: "unreadable"
   now s.close()
   _ <= fs.removeTree(dir)
-  _ <= log.out(f'same ${before == after} sentinel ${text}')
-  _ <= log.out(f'before ${before}')
-  _ <= log.out(f'after ${after}')
+  log(f'same ${before == after} sentinel ${text}')
+  log(f'before ${before}')
+  log(f'after ${after}')
   null
 "#;
 

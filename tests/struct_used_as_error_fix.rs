@@ -70,10 +70,10 @@ fn main[log]():
   for line in [\"a 1\", \"b x\", \"c\"]:
     parsed <= parseLine(line)
     if parsed is ParseError:
-      _ <= log.out(f'bad: ${parsed.message}')
+      log(f'bad: ${parsed.message}')
       continue
     sku, qty = parsed!
-    _ <= log.out(f'${sku}=${qty}')
+    log(f'${sku}=${qty}')
 ";
 
 /// The inventory shape: the struct is an error struct, renamed as the

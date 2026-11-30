@@ -178,7 +178,7 @@ fn lsc_fix_sets_aside_a_function_it_does_not_repair_and_fixes_the_rest() {
     let kind = "fn kind(text: str) -> str:\n  doc = json.parse(text)\n  if doc is json.JsonError: return \"bad\"\n  \
                 node = doc.get(doc.root(), \"n\")\n  if node is json.JsonError: return \"never\"\n  \"ok\"\n";
     let main = format!(
-        "import lsc/json\n\n{kind}\nfn two() -> int:\n  2\n\nfn main[log]():\n  x = two()!\n  _ <= log.out(x.text() + kind(\"{{}}\"))\n"
+        "import lsc/json\n\n{kind}\nfn two() -> int:\n  2\n\nfn main[log]():\n  x = two()!\n  log(x.text() + kind(\"{{}}\"))\n"
     );
     let dir = workspace("set-aside", &main);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);

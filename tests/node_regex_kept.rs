@@ -111,32 +111,32 @@ fn grown(p: str) -> int | regex.RegexError:
 
 fn main[log]():
   for text in ["xaab ab b aaa", "xaab ab b aaa", "bab"]:
-    _ <= log.out(shown(regex.compile("(a+)(b*)"), text))
+    log(shown(regex.compile("(a+)(b*)"), text))
   let i = 0
   let matched = 0
   while i < 300:
     r = regex.compile(f'k${i}(x|y)')
     if r is regex.Regex and r.matches(f'..k${i}y'): now matched = matched.add(1, saturate)
     now i = i + 1
-  _ <= log.out(f'matched ${matched}')
-  _ <= log.out(shown(regex.compile("k0(x|y)"), "k0x k0y k1x"))
-  _ <= log.out(shown(regex.compile("k299(x|y)"), "k299x"))
+  log(f'matched ${matched}')
+  log(shown(regex.compile("k0(x|y)"), "k0x k0y k1x"))
+  log(shown(regex.compile("k299(x|y)"), "k299x"))
   for p in ["(a", "a{2,1}", "(a", "[a-"]:
-    _ <= log.out(shown(regex.compile(p), "a"))
+    log(shown(regex.compile(p), "a"))
   for p in ["(q)(r)", "(q)(r)"]:
     n = grown(p) catch -1
-    _ <= log.out(f'grown ${n}')
+    log(f'grown ${n}')
   kept = regex.compile("(q)(r)")
-  if kept is regex.Regex: _ <= log.out(f'kept ${kept.names.length()} ${kept.groupCount()}')
+  if kept is regex.Regex: log(f'kept ${kept.names.length()} ${kept.groupCount()}')
   b = regex.compileBacktracking(raw'(a)\1')
-  if b is regex.BacktrackRegex: _ <= log.out(f'steps ${b.max_steps} ${b.withMaxSteps(5).max_steps}')
+  if b is regex.BacktrackRegex: log(f'steps ${b.max_steps} ${b.withMaxSteps(5).max_steps}')
   c = regex.compileBacktracking(raw'(a)\1')
-  if c is regex.BacktrackRegex: _ <= log.out(f'steps again ${c.max_steps}')
+  if c is regex.BacktrackRegex: log(f'steps again ${c.max_steps}')
   let long = "a"
   while long.length() < 4200:
     now long = long + "b"
   for text in [long + " " + long, long]:
-    _ <= log.out(shown(regex.compile(long), text))
+    log(shown(regex.compile(long), text))
 "#;
 
 /// A program build starts each of the two functions with the lookup and
@@ -168,7 +168,7 @@ fn a_program_keeps_what_regex_compile_returns() {
             && module.contains("function $keepPut(")
             && module.contains("function $keepFlat(")
     );
-    let plain = build_node("plain", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    let plain = build_node("plain", "fn main[log]():\n  log(\"hi\")\n");
     let plain = std::fs::read_to_string(&plain).unwrap();
     assert!(!plain.contains("$keepGet") && !plain.contains("$keptMaps"), "a program without regex keeps");
 }
@@ -208,12 +208,12 @@ fn main[log]():
   let i = 0
   while i < 10:
     r = regex.compile("(?:a{1000}){12}k" + i.text())
-    if r is regex.Regex: _ <= log.out(f'${i} ${r.pattern.length()} ${r.matches("k")}')
+    if r is regex.Regex: log(f'${i} ${r.pattern.length()} ${r.matches("k")}')
     now i = i + 1
   again = regex.compile("(?:a{1000}){12}k0")
-  if again is regex.Regex: _ <= log.out(f'again ${again.matches("a")}')
+  if again is regex.Regex: log(f'again ${again.matches("a")}')
   big = regex.compile("(?:a{1000}){45}x")
-  if big is regex.Regex: _ <= log.out(f'big ${big.matches("x")}')
+  if big is regex.Regex: log(f'big ${big.matches("x")}')
 "#;
 
 /// What the keep holds when the program exits, written to standard error
@@ -282,7 +282,7 @@ fn main[log]():
     s = "z".repeat(100 + k)
     if s.slice(0, 1) is str: now others = others.add(1, saturate)
     now k = k + 1
-  _ <= log.out(f'found ${found}, ${others} others cut')
+  log(f'found ${found}, ${others} others cut')
 "#;
 
 /// Lines added after the module, which write to standard error when the

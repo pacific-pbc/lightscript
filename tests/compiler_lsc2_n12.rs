@@ -24,7 +24,7 @@ use shared_lsc2::{cpu_limit, lsc2};
 /// times what one takes. On Oct 13 on a build host, at load 35, stage 1 built
 /// stage 2 in 55 s and 700 MB, and stage 2 built stage 3 in 64 s and
 /// 1.9 GB. CPU time grows with the host's load, so 300 s failed on busy
-/// hosts while the fixed point held (Nov 6, ☑️ the maintainers' call).
+/// hosts while the fixed point held (Nov 6, the maintainers' call).
 const STAGE_LIMIT: Duration = Duration::from_secs(600);
 
 /// lsc2's `--target` for this host, so that stage 2 runs here: on x86_64
@@ -117,7 +117,7 @@ fn lsc2_builds_itself_to_the_same_bytes() {
 /// stage 1 to.
 fn stage2_commands_run(stage2: &Path, directory: &Path) {
     let file = directory.join("a.lsc");
-    std::fs::write(&file, "fn main[log]():\n  _ <= log.out(\"a\")\n").unwrap();
+    std::fs::write(&file, "fn main[log]():\n  log(\"a\")\n").unwrap();
     let file = file.to_string_lossy().into_owned();
     let folder = directory.to_string_lossy().into_owned();
     for args in [&["msl"][..], &["msl", file.as_str()], &["msl", folder.as_str()], &["msl", "--help"]] {

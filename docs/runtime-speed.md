@@ -20,7 +20,7 @@ ET; benchmark host A, 16 cores; load 0.68 to 1.94; release lsc eb932fb8, main
 slowest is concat at 1.423. Written by the nightly's land step
 (a script in the nightly benchmark).
 
-assort, Nov 26 (written by hand, not by the nightly): the real-world case of fs.readText's one-call open. LightScript assort's `validate` went from 79 ms against Rust's 68 to 59 against 62 with that change and the ab2cb970 libraries, on lsc-0fb1a9c9 (the assort port lane, 1:27 AM ET, a PR host, sides alternated, medians of 15 runs, 1-minute load about 43). `gate --json` 57 against 61 ms, `export` 111 against 119, `render` 53 against 60: faster than Rust on every timed command.
+assort, Nov 26 (written by hand, not by the nightly): the real-world case of fs.readText's one-call open. LightScript assort's `validate` went from 79 ms against Rust's 68 to 59 against 62 with that change and the ab2cb970 libraries, on lsc-0fb1a9c9 (1:27 AM ET, a PR host, sides alternated, medians of 15 runs, 1-minute load about 43). `gate --json` 57 against 61 ms, `export` 111 against 119, `render` 53 against 60: faster than Rust on every timed command.
 
 The Nov 25 nightly (the nightly benchmark run, 2:30 AM
 ET; benchmark host A, 16 cores; load 0.31 to 1.78; release lsc b5137f6a, main
@@ -35,10 +35,10 @@ select_fanin, Nov 24 (written by hand, not by the nightly). It joined compare's 
 1. **Done:**
    - A select answered at once took a full yield every time, where send and receive yield once in 64; a fix took one-worker fan-in from 74.1 to 33.9 ms.
      - Measured on benchmark host B, exclusive, 11 interleaved rounds whose order rotates each round. Both lsc2 builds were from source: base bde7b798, head 7f961d31.
-     - The record is `run2-reprofile-7f961d31-vs-bde7b798/m.txt` lines 27-28, in the lane's private records (`fanin-profile/`).
+     - The record is `run2-reprofile-7f961d31-vs-bde7b798/m.txt` lines 27-28, in private records (`fanin-profile/`).
 2. **Open at this writing, not yet on main:** a change to the select shuffle. It would draw from a per-thread seed rather than one global atomic. Measured at a further 0.926 on one worker (34.6 to 32.1 ms) and 0.898 on default workers (72.9 to 65.4 ms).
    - Measured on benchmark host C, exclusive, with 7 CPUs seen and a load of 0.00 at the start. 11 rounds alternated base and head, with the order flipped each round: base main 7f65003a, head 911adb13. The head's binaries are byte-identical to that change's.
-   - The record is `select-seed/bench5.out` in the lane's private records (its T lines); the medians are of those lines.
+   - The record is `select-seed/bench5.out` in private records (its T lines); the medians are of those lines.
 3. **Placement, decided.** A design decision on spawn placement chose that a woken task joins its waker's worker when its own sleeps. To build next. It holds the profile records.
 4. **Left: zeroing the select's frames** (`rep stosq`, about 57% of `lsc.select`'s own time, about 9 ms on one worker). That figure is the region sum of a perf annotate at 7f961d31 on one worker, benchmark host B. `rep stosq` alone is 43.99%. The record is `fanin-profile/run2-reprofile-7f961d31-vs-bde7b798/perf-annotate-lsc.select-head-1worker.txt` line 107. It was dropped for now on Nov 24, because the stack-reserve check (a guard added after an earlier fix) reads dead frame slots as values. The check is switched on at run time (`LSC_STACK_RESERVE_CHECK`) and linked into every build that has `lsc.select`. So leaving frames unzeroed could hide an overrun from it, and the guard must measure exactly what it measures today.
    - **Audit of the select's four frames (runtime/channels.lsc; `order` in `selectArms`; `waiters` and `keys` in `selectWait`, or in `selectArms` after its first round for up to 4 arms; `claim` in `selectWaitWith`):** each is written before it is read.
@@ -49,7 +49,7 @@ select_fanin, Nov 24 (written by hand, not by the nightly). It joined compare's 
    - **Two ways to take it, if fan-in is still over target after placement.**
      - (a) Make the check a build-time choice, on only in test and `--dev` builds (tests/stack_reserve.rs already builds with `--dev`), then add a select-only unzeroed-frame opt-in. That changes the stack-reserve guard, and a release binary would no longer take `LSC_STACK_RESERVE_CHECK`.
      - (b) Leave it. A partial zero needs an unzeroed frame too, so it doesn't help.
-   - **Moving the frames instead:** moving them into a `@noinline` wait function took one-worker fan-in to 0.758 (34.50 to 26.14 ms), but select_pingpong went to 1.037-1.039, so it was not shipped then; a later change ships it for selects of more than 4 arms; one of up to 4 declares small frames in `selectArms` after its first round. Measured on benchmark host C, exclusive, 7 CPUs seen, load 0.02 at the start, 11 alternating rounds, base main against head c1618bfa. The record is `select-seed/bench4.out` in the lane's private records. `rt.scratch` is zeroed by lsc2 as well, so switching to it changes nothing.
+   - **Moving the frames instead:** moving them into a `@noinline` wait function took one-worker fan-in to 0.758 (34.50 to 26.14 ms), but select_pingpong went to 1.037-1.039, so it was not shipped then; a later change ships it for selects of more than 4 arms; one of up to 4 declares small frames in `selectArms` after its first round. Measured on benchmark host C, exclusive, 7 CPUs seen, load 0.02 at the start, 11 alternating rounds, base main against head c1618bfa. The record is `select-seed/bench4.out` in private records. `rt.scratch` is zeroed by lsc2 as well, so switching to it changes nothing.
 
 The Nov 24 nightly (the nightly benchmark run, 2:30 AM
 ET; benchmark host A, 16 cores; load 0.38 to 1.90; release lsc dfbbe96b, main
@@ -458,11 +458,11 @@ a profile.
    the same cost as `print_write.c`. Buffered output (audit item 18) would
    bring it toward C's 14 ms.
 7. **`.then`** (`then`): 819 ms of wall time and 2,340 ms of CPU, against
-   Go's 284 and 430, so several workers are busy at once. Found Nov 12
-   (the lsc2 speed lane): the continuation started at once, took the
-   receiver's place in its worker's next slot, and sent the receiver to
-   another worker, so the pair crossed threads at each step. With one
-   worker (`LSC_CPU_WORKERS=1`) `then` took 0.52 s, with 14 0.83 s, while
+   Go's 284 and 430, so several workers are busy at once. Found Nov 12:
+   the continuation started at once, took the receiver's place in its
+   worker's next slot, and sent the receiver to another worker, so the
+   pair crossed threads at each step. With one worker
+   (`LSC_CPU_WORKERS=1`) `then` took 0.52 s, with 14 0.83 s, while
    `spawn` stayed at 0.20 s. Since `lsc_task_spawn_then` the continuation
    starts parked on its receiver's task and runs on the worker that ended
    it: CI host C, under a 10-CPU quota and load 13 to 37, `then` 419 ms
@@ -532,8 +532,8 @@ is pinned (`gatePrograms` in the comparison harness's report), so the
 median does not move when a program's time crosses 40 ms. A program
 counts only when all of its lsc and lsc2 runs exited 0 and printed lsc's
 output; otherwise the report names it, and the median is not the gate's
-number. It is measured on an idle host (☑️, the ship-codegen lane's
-lead). `--lsc2` in the efficiency comparison harness computes it
+number. It is measured on an idle host (the maintainers'
+choice). `--lsc2` in the efficiency comparison harness computes it
 ([bench/efficiency/README.md](../bench/efficiency/README.md)), and the
 record keeps it as `lsc2_gate`.
 

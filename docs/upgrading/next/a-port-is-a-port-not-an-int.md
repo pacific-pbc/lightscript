@@ -63,4 +63,4 @@ is meant. `json.decode` of a type that holds lsc/url's `Url` now gives a
 
 Not loud: ☑️ what `print` shows and which numbers `json.decode` accepts
 are values at run time, which no compile error can flag; no consumer
-imports lsc/url (the lead, Nov 6).
+imports lsc/url (the maintainers, Nov 6).

@@ -39,53 +39,53 @@ struct Case {
 const CASES: &[Case] = &[
     Case {
         name: "inline",
-        body: "  old = () => 16\n  _ <= log.out(old())\n",
+        body: "  old = () => 16\n  log(old())\n",
         notes: &[(9, 9, PARENS)],
-        fixed: "  old = => 16\n  _ <= log.out(old())\n",
+        fixed: "  old = => 16\n  log(old())\n",
         prints: &["16"],
     },
     Case {
         name: "block-parens",
-        body: "  twice(): () => _ <= log.out(\"parens\")\n",
+        body: "  twice(): () => log(\"parens\")\n",
         notes: &[(9, 12, BLOCK_PARENS)],
-        fixed: "  twice(): _ <= log.out(\"parens\")\n",
+        fixed: "  twice(): log(\"parens\")\n",
         prints: &["parens", "parens"],
     },
     Case {
         name: "block-arrow",
-        body: "  twice(): => _ <= log.out(\"arrow\")\n",
+        body: "  twice(): => log(\"arrow\")\n",
         notes: &[(9, 12, BLOCK_ARROW)],
-        fixed: "  twice(): _ <= log.out(\"arrow\")\n",
+        fixed: "  twice(): log(\"arrow\")\n",
         prints: &["arrow", "arrow"],
     },
     Case {
         name: "brace-arrow",
-        body: "  twice() { => _ <= log.out(\"brace\") }\n",
+        body: "  twice() { => log(\"brace\") }\n",
         notes: &[(9, 13, BLOCK_ARROW)],
-        fixed: "  twice() { _ <= log.out(\"brace\") }\n",
+        fixed: "  twice() { log(\"brace\") }\n",
         prints: &["brace", "brace"],
     },
     Case {
         name: "brace-parens",
-        body: "  four = value() { () => 4 }\n  _ <= log.out(four)\n",
+        body: "  four = value() { () => 4 }\n  log(four)\n",
         notes: &[(9, 20, BLOCK_PARENS)],
-        fixed: "  four = value() { 4 }\n  _ <= log.out(four)\n",
+        fixed: "  four = value() { 4 }\n  log(four)\n",
         prints: &["4"],
     },
     Case {
         name: "block-parens-lines",
-        body: "  twice(): () =>\n    _ <= log.out(\"lines\")\n",
+        body: "  twice(): () =>\n    log(\"lines\")\n",
         notes: &[(9, 12, BLOCK_PARENS)],
-        fixed: "  twice():\n    _ <= log.out(\"lines\")\n",
+        fixed: "  twice():\n    log(\"lines\")\n",
         prints: &["lines", "lines"],
     },
     // The block's one statement is itself a closure: without the `( )`,
     // its `x =>` would read as the block's parameter.
     Case {
         name: "block-closure-statement",
-        body: "  w = value(): () => x => x + 1\n  _ <= log.out(w(16))\n",
+        body: "  w = value(): () => x => x + 1\n  log(w(16))\n",
         notes: &[(9, 16, BLOCK_PARENS)],
-        fixed: "  w = value(): (x => x + 1)\n  _ <= log.out(w(16))\n",
+        fixed: "  w = value(): (x => x + 1)\n  log(w(16))\n",
         prints: &["17"],
     },
     // A collision: `=> copy` at the start of the line would read the
@@ -93,25 +93,25 @@ const CASES: &[Case] = &[
     // closure its own statement with `( )`.
     Case {
         name: "joins-the-line-above",
-        body: "  k = value():\n    ten = 10\n    copy = ten\n    () => copy\n  _ <= log.out(k())\n",
+        body: "  k = value():\n    ten = 10\n    copy = ten\n    () => copy\n  log(k())\n",
         notes: &[(12, 5, PARENS)],
-        fixed: "  k = value():\n    ten = 10\n    copy = ten\n    (=> copy)\n  _ <= log.out(k())\n",
+        fixed: "  k = value():\n    ten = 10\n    copy = ten\n    (=> copy)\n  log(k())\n",
         prints: &["10"],
     },
     // A block's `() =>` and the closure it holds, each with its note.
     Case {
         name: "block-and-inline",
-        body: "  g = value(): () => () => 10\n  _ <= log.out(g())\n",
+        body: "  g = value(): () => () => 10\n  log(g())\n",
         notes: &[(9, 16, BLOCK_PARENS), (9, 22, PARENS)],
-        fixed: "  g = value(): (=> 10)\n  _ <= log.out(g())\n",
+        fixed: "  g = value(): (=> 10)\n  log(g())\n",
         prints: &["10"],
     },
     // An `// allow:` line (at column 1) names a lint, and a note has none.
     Case {
         name: "allow",
-        body: "// allow: naming\n  old = () => 3\n  _ <= log.out(old())\n",
+        body: "// allow: naming\n  old = () => 3\n  log(old())\n",
         notes: &[(10, 9, PARENS)],
-        fixed: "// allow: naming\n  old = => 3\n  _ <= log.out(old())\n",
+        fixed: "// allow: naming\n  old = => 3\n  log(old())\n",
         prints: &["3"],
     },
 ];
@@ -251,7 +251,7 @@ fn lsc_fmt_keeps_the_old_tokens() {
 #[test]
 fn a_closure_head_still_reads_across_lines() {
     let lsc = Path::new(lsc_test_compiler::path());
-    let source = "fn main[log]():\n  copy = n\n  => n + 1\n  _ <= log.out(copy(5))\n";
+    let source = "fn main[log]():\n  copy = n\n  => n + 1\n  log(copy(5))\n";
     let directory = project("across-lines", source);
     let ran = run(lsc, &directory, &["run", "--dev"]);
     assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
@@ -265,7 +265,7 @@ fn a_closure_head_still_reads_across_lines() {
 /// `HEADER`. Before the fix, lsc2 could not build a block function
 /// that nothing calls ("lsc found no label for a closure's frame"), and
 /// an lsc2 released before it still cannot.
-const COMMENTS: &str = "fn main[log]():\n  later = ( // keep: deferred\n  ) => 42\n  soon = () // why\n    => 7\n  plain = () => 1\n  _ <= log.out(later() + soon() + plain())\n";
+const COMMENTS: &str = "fn main[log]():\n  later = ( // keep: deferred\n  ) => 42\n  soon = () // why\n    => 7\n  plain = () => 1\n  log(later() + soon() + plain())\n";
 
 /// `lsc fix` takes out no comment: an arrow
 /// whose rewrite would delete one stays as written, with its note, and

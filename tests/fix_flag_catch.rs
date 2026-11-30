@@ -181,12 +181,12 @@ fn main[args, log]() -> int in 0..255:
   if parsed is flags.Help:
     return 2
   if parsed is flags.FlagError:
-    _ <= log.err(parsed.message)
+    log.error(parsed.message)
     return 2
-  _ <= log.out(settings(parsed))
-  _ <= log.out(rootOf(parsed))
-  _ <= log.out(shapes(parsed))
-  _ <= log.out(kept(parsed))
+  log(settings(parsed))
+  log(rootOf(parsed))
+  log(shapes(parsed))
+  log(kept(parsed))
   0
 "#;
 

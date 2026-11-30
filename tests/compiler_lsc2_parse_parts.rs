@@ -984,8 +984,7 @@ fn an_error_in_a_later_file_of_a_module_shows_at_its_place() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("parse_parts").join("check-error");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("m")).unwrap();
-    std::fs::write(dir.join("main.lsc"), "import m\n\nfn main[log]():\n  _ <= log.out(f'${m.one()}')\n")
-        .unwrap();
+    std::fs::write(dir.join("main.lsc"), "import m\n\nfn main[log]():\n  log(f'${m.one()}')\n").unwrap();
     std::fs::write(dir.join("m/a.lsc"), "pub fn one() -> int:\n  1\n").unwrap();
     std::fs::write(
         dir.join("m/b.lsc"),
@@ -1016,11 +1015,8 @@ fn a_module_s_later_files_show_their_own_lines() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("parse_parts").join("line-slots");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("m")).unwrap();
-    std::fs::write(
-        dir.join("main.lsc"),
-        "import m\n\nfn main[log]():\n  _ <= log.out(m.fromB())\n  _ <= log.out(m.fromC())\n",
-    )
-    .unwrap();
+    std::fs::write(dir.join("main.lsc"), "import m\n\nfn main[log]():\n  log(m.fromB())\n  log(m.fromC())\n")
+        .unwrap();
     std::fs::write(dir.join("m/a.lsc"), "pub fn one() -> int:\n  1\n\nfn two() -> int:\n  2\n").unwrap();
     std::fs::write(
         dir.join("m/b.lsc"),

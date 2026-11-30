@@ -2,9 +2,9 @@
 //! 1. the vector files against their recorded hashes;
 //! 2. one LightScript program, tests/ed25519/vectors.lsc, built for native
 //!    and for node (plain and under tests/golden_node.rs's poisoned
-//!    prelude), on RFC 8032's, Wycheproof's, speccheck's and foundry's
-//!    vectors: the outputs match line for line, and each line is the
-//!    vector's verdict;
+//!    prelude), on RFC 8032's, Wycheproof's, speccheck's and the private
+//!    implementation's vectors: the outputs match line for line, and each
+//!    line is the vector's verdict;
 //! 3. a generated differential test of mixed-order keys and signatures;
 //! 4. 1,000 random cases, tests/ed25519/random.lsc, on native and node,
 //!    against what Monocypher printed for them;
@@ -42,7 +42,7 @@ const VECTOR_FILES: [(&str, &str); 6] = [
     ("wycheproof-LICENSE", "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"),
     ("speccheck-cases.json", "08e47a36d9aead288664930505584f353fff113ab854f2800db1e4f5b3540450"),
     ("speccheck-LICENSE", "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"),
-    ("foundry-sig-vectors.json", "eefa2fca56d900ff57f19d8e1fe0a6c426122baeb58016eb07b4ded3330e2f3b"),
+    ("foundry-sig-vectors.json", "0dc5a377ff758f53e363a6af9ae0030b73cd0a7f49db055bea18b53fefbfc138"),
 ];
 
 /// speccheck's README row for ed25519-dalek's `verify_strict`, which
@@ -203,7 +203,7 @@ fn speccheck() -> Vec<Case> {
     cases
 }
 
-/// foundry's `sig-vectors.json`: each positive case signed and verified,
+/// The private implementation's `sig-vectors.json`: each positive case signed and verified,
 /// each negative case refused.
 fn foundry() -> Vec<Case> {
     let root = json::parse(&read("foundry-sig-vectors.json")).unwrap();

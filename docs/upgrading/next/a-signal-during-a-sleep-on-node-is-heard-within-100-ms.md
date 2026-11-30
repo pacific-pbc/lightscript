@@ -6,7 +6,7 @@ pr: 25624
 
 # On node, a signal that comes during a sleep is heard within 100 ms
 
-From a follow-up (Nov 25 2026) for the language lead, found in CI triage.
+From a follow-up (Nov 25 2026) for the maintainers, found in CI triage.
 
 1. What changed. On node, the scheduler blocks the thread for a `clock.sleepMs`. Node hands a SIGHUP, SIGINT, SIGTERM or SIGQUIT to the program's listeners only on a turn of its event loop. The scheduler used to go on from the wait at once, so a program whose sleep ended `main` exited 0 with the signal never heard. Now, while one of those signals has a listener, the scheduler cuts the wait into slices of at most 100 ms and goes on after each only once node's loop has polled, so the signal is heard within 100 ms of its coming, whether the sleep began in the program's first run or after a read or write had called back.
 2. What they see.

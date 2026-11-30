@@ -510,7 +510,7 @@ fn exec_needs_its_capabilities_a_wait_and_a_native_target() {
     let cases: [(&str, &str, Option<&str>, &str); 8] = [
         (
             "no-stdio",
-            "fn main[proc, log]():\n  failed <= proc.exec(\"/bin/true\", args: [])\n  _ <= log.err(failed.message)\n",
+            "fn main[proc, log]():\n  failed <= proc.exec(\"/bin/true\", args: [])\n  log.error(failed.message)\n",
             None,
             "`proc.exec` needs `stdio`",
         ),

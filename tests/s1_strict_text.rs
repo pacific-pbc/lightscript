@@ -239,7 +239,7 @@ fn main[args, fs, log]() -> null | IoError:
     path = dir + "/" + n.text() + ".bin"
     whole <= fs.readTextStrict(path)
     replaced <= fs.readTextLossy(path)
-    _ <= log.out(f'${line} text:${data.textLossy().bytes().hex()} ${strict(data.text())} file:${lossy(replaced)} ${read(whole)}')
+    log(f'${line} text:${data.textLossy().bytes().hex()} ${strict(data.text())} file:${lossy(replaced)} ${read(whole)}')
     now n = n.add(1, saturate)
   null
 "#,
@@ -286,16 +286,16 @@ const FIFO: &str = concat!(
   dir = args.list().get(0) ?: ""
   strict <= fs.readTextStrict(dir + "/strict")
   if strict:
-    | is IoError: _ <= log.out(f'strict: ${kindOf(strict)}: ${strict.message}')
-    | else: _ <= log.out("strict: " + strict)
+    | is IoError: log(f'strict: ${kindOf(strict)}: ${strict.message}')
+    | else: log("strict: " + strict)
   lossy <= fs.readTextLossy(dir + "/lossy")
   if lossy:
-    | is IoError: _ <= log.out("lossy: " + lossy.message)
-    | else: _ <= log.out("lossy: " + lossy.bytes().hex())
+    | is IoError: log("lossy: " + lossy.message)
+    | else: log("lossy: " + lossy.bytes().hex())
   good <= fs.readTextStrict(dir + "/good")
   if good:
-    | is IoError: _ <= log.out("good: " + good.message)
-    | else: _ <= log.out("good: " + good)
+    | is IoError: log("good: " + good.message)
+    | else: log("good: " + good)
 "#,
     kind_of!()
 );
@@ -365,12 +365,12 @@ fn main[args, fs, log]() -> null | IoError:
   for path in args.list():
     t <= load(path)
     if t:
-      | is IoError: _ <= log.out(f'${kindOf(t)}: ${t.message}: ${(t.path ?: "") == path}')
-      | is str: _ <= log.out(f'text ${t.trim()}')
+      | is IoError: log(f'${kindOf(t)}: ${t.message}: ${(t.path ?: "") == path}')
+      | is str: log(f'text ${t.trim()}')
     n <= words(path)
-    if n is int: _ <= log.out(f'words ${n}')
+    if n is int: log(f'words ${n}')
   last <= fs.readTextStrict(args.list().get(0) ?: "")
-  _ <= log.out(last!.trim())
+  log(last!.trim())
   null
 "#,
     kind_of!()
@@ -439,15 +439,15 @@ fn main[log]():
     piece = data.slice(i, i.add(1, saturate)) ?: data
     got = now strict.push(piece)
     if got is Utf8Error:
-      _ <= log.out(f'strict: error at ${got.validUpTo}')
+      log(f'strict: error at ${got.validUpTo}')
     else:
-      _ <= log.out(f'strict: [${got}]')
+      log(f'strict: [${got}]')
     now text = text + now lossy.push(piece)
     now i = i.add(1, saturate)
   ended = now strict.finish()
-  if ended is Utf8Error: _ <= log.out(f'finish: error at ${ended.validUpTo}')
+  if ended is Utf8Error: log(f'finish: error at ${ended.validUpTo}')
   last = now lossy.finish()
-  _ <= log.out(text.bytes().hex() + \" \" + last.bytes().hex())
+  log(text.bytes().hex() + \" \" + last.bytes().hex())
 ";
 
 #[test]

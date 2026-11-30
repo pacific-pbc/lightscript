@@ -87,15 +87,15 @@ fn refused(name: &str, source: &str, message: &str, help: Option<&str>) {
 }
 
 const READS: &str = r#"fn show[env, log]() -> null | IoError:
-  _ <= log.out(f'A=${env.get("LSC_EW_A")! ?: "unset"}')
-  _ <= log.out(f'B=${env.get("LSC_EW_B")! ?: "unset"}')
+  log(f'A=${env.get("LSC_EW_A")! ?: "unset"}')
+  log(f'B=${env.get("LSC_EW_B")! ?: "unset"}')
   raw = env.getRaw("LSC_EW_A")
-  _ <= log.out(f'rawA=${raw?.length() ?: -1}')
+  log(f'rawA=${raw?.length() ?: -1}')
   for entry in env.list():
-    if entry.startsWith("LSC_EW_"): _ <= log.out(f'list ${entry}')
-  _ <= log.out(f'home=${env.homeDir()!}')
-  _ <= log.out(f'config=${env.configDir()!}')
-  _ <= log.out(f'temp=${env.tempDir()}')
+    if entry.startsWith("LSC_EW_"): log(f'list ${entry}')
+  log(f'home=${env.homeDir()!}')
+  log(f'config=${env.configDir()!}')
+  log(f'temp=${env.tempDir()}')
   null
 
 fn nested[env, log]() -> null | IoError:
@@ -109,23 +109,23 @@ fn computed[env, log](value: str) -> null | IoError:
   null
 
 fn main[env, log, task]() -> null | IoError:
-  _ <= log.out("-- real")
+  log("-- real")
   a <= show[env, log]()
   a!
-  _ <= log.out("-- with")
+  log("-- with")
   b <= show[env.with(["LSC_EW_A=changed", "HOME=/ew/home", "XDG_CONFIG_HOME=/ew/config", "TMPDIR=/ew/tmp/"]), log]()
   b!
-  _ <= log.out("-- nested")
+  log("-- nested")
   c <= nested[env.with(["LSC_EW_A=outer", "HOME=/ew/outer"]), log]()
   c!
-  _ <= log.out("-- computed")
+  log("-- computed")
   d <= computed[env, log]("made")
   d!
-  _ <= log.out("-- task")
+  log("-- task")
   h = task show[env.with(["LSC_EW_A=task"]), log]()
   e <= h
   e!
-  _ <= log.out("-- after")
+  log("-- after")
   f <= show[env, log]()
   f!
   null
@@ -180,9 +180,9 @@ fn children[env, proc, log](file: str) -> null | IoError:
   )
   p = started!
   status <= p.wait()
-  _ <= log.out(f'start ${status!}')
+  log(f'start ${status!}')
   all <= proc.output("/usr/bin/env", args: [], timeout_ms: 10000, inherit: true)
-  _ <= log.out(f'all ${relevant(all!.stdout)}')
+  log(f'all ${relevant(all!.stdout)}')
   cut <= proc.output(
     "/usr/bin/env"
     args: []
@@ -191,9 +191,9 @@ fn children[env, proc, log](file: str) -> null | IoError:
     unset: ["LSC_EW_Z"]
     env: ["LSC_EW_C=given", "HOME=/given"]
   )
-  _ <= log.out(f'cut ${relevant(cut!.stdout)}')
+  log(f'cut ${relevant(cut!.stdout)}')
   listed <= proc.output("/usr/bin/env", args: [], timeout_ms: 10000, inherit: ["LSC_EW_A", "HOME"])
-  _ <= log.out(f'listed ${listed!.stdout.textLossy()}')
+  log(f'listed ${listed!.stdout.textLossy()}')
   null
 
 fn nested[env, proc, log](file: str) -> null | IoError:
@@ -206,7 +206,7 @@ fn main[env, proc, log, args]() -> null | IoError:
   r <= nested[env.with(["LSC_EW_A=outer", "HOME=/ew/child"]), proc, log](given.get(0) ?: "")
   r!
   real <= proc.output("/usr/bin/env", args: [], timeout_ms: 10000, inherit: true)
-  _ <= log.out(f'real ${relevant(real!.stdout)}')
+  log(f'real ${relevant(real!.stdout)}')
   null
 "#;
 
@@ -241,13 +241,13 @@ const OTHER_PATHS: &str = r#"fn startTo[env, proc, fs.write](file: str) -> null 
 fn mapped[env, proc, log]() -> null | IoError:
   outs = ["LSC_EW_A"].map(name => proc.output("/usr/bin/env", args: [], timeout_ms: 10000, inherit: [name]).await)
   for out in outs:
-    _ <= log.out(f'closure ${out!.stdout.textLossy().trim()}')
+    log(f'closure ${out!.stdout.textLossy().trim()}')
   null
 
 fn nul[env, proc, log]() -> null | IoError:
-  _ <= log.out(f'value ${(env.get("LSC_EW_A")! ?: "").length()}')
+  log(f'value ${(env.get("LSC_EW_A")! ?: "").length()}')
   r <= proc.output("/usr/bin/env", args: [], timeout_ms: 10000, inherit: true)
-  _ <= log.out(f'start fails ${r is IoError}')
+  log(f'start fails ${r is IoError}')
   null
 
 fn nulText() -> str:
@@ -333,22 +333,22 @@ fn flagged[env, proc](flag: bool) -> str | IoError:
 
 fn main[env, proc, log]() -> null | IoError:
   a <= viaInterface[env.with(["LSC_EW_A=iface"]), proc](Child(name: "interface") as Runner)
-  _ <= log.out(a!)
+  log(a!)
   b <= viaBound[env.with(["LSC_EW_A=bound"]), proc](Child(name: "bound"))
-  _ <= log.out(b!)
+  log(b!)
   c <= withChild[env.with(["LSC_EW_A=block"]), proc](): text => "block " + text
-  _ <= log.out(c!)
+  log(c!)
   d = withEnv[env.with(["LSC_EW_A=region"])](): text => "region " + text
-  _ <= log.out(d)
+  log(d)
   let generated = ""
   for v in values[env.with(["LSC_EW_A=generated"])]():
     now generated = generated + v
-  _ <= log.out("generator " + generated)
+  log("generator " + generated)
   flag = env.list().length() >= 0
   e <= flagged[env.with(["LSC_EW_A=flag"]), proc](flag)
-  _ <= log.out(f'flag true ${e!}')
+  log(f'flag true ${e!}')
   f <= flagged[env.with(["LSC_EW_A=flag"]), proc](not flag)
-  _ <= log.out(f'flag false ${f!}')
+  log(f'flag false ${f!}')
   null
 "#;
 
@@ -398,7 +398,7 @@ fn main[env, fs.read, log]():
     m <= r?.missing[fs.read.under(f'/lsc-ew-none-${i}-${pad}')](f'/lsc-ew-none-${i}-${pad}/x')
     if m is bool and m: now gone = gone.add(1, saturate)
     now i = i + 1
-  _ <= log.out(f'done ${n} ${gone}')
+  log(f'done ${n} ${gone}')
 "#;
 
 /// A `?.` call's narrowings run only where its receiver is present, so
@@ -427,14 +427,14 @@ const SERVICE: &str = r#"service HomeReader:
 
 fn ask[env, log](r: HomeReader):
   h <= r.home()
-  _ <= log.out("service " + h)
+  log("service " + h)
 
 fn main[env, log, task]():
   r = HomeReader()
   await ask[env.with(["HOME=/ew/service"]), log](r)
   t = task r.home()
   h <= t
-  _ <= log.out("whole " + h)
+  log("whole " + h)
 "#;
 
 /// A service method that holds `env` gets the caller's value with each
@@ -500,7 +500,7 @@ fn quota[mem]() -> int:
 
 fn main[env, mem, log]():
   _ = quota[mem.split(1024)]()
-  _ <= log.out(lengths(["HOME"]).get(0) ?: -1)
+  log(lengths(["HOME"]).get(0) ?: -1)
 "#;
     let exe = built(&dir, source);
     let out = run(&exe, &[]);
@@ -525,7 +525,7 @@ fn quota[mem]() -> int:
 
 fn main[env, mem, log]():
   _ = quota[mem.split(1024)]()
-  _ <= log.out(values[env.with(["LSC_EW_A=split"])](["LSC_EW_A"]).get(0) ?: "none")
+  log(values[env.with(["LSC_EW_A=split"])](["LSC_EW_A"]).get(0) ?: "none")
 "#;
     let exe = built(&dir, source);
     let out = run(&exe, &[]);
@@ -535,7 +535,7 @@ fn main[env, mem, log]():
 
 fn caller(entries: &str) -> String {
     format!(
-        "fn show[env, log]():\n  _ <= log.out(env.list().length())\n\nfn main[env, log]():\n  await show[env.with({entries}), log]()\n"
+        "fn show[env, log]():\n  log(env.list().length())\n\nfn main[env, log]():\n  await show[env.with({entries}), log]()\n"
     )
 }
 
@@ -563,7 +563,7 @@ fn the_checker_refuses_an_entry_that_is_no_name_and_value() {
 fn the_checker_refuses_entries_that_are_not_written_out() {
     let help = Some("write the entries in the call, as `env.with([\"HOME=/tmp/x\", f'TMPDIR=${dir}'])`");
     let message = "`env.with` takes its entries written out as a list";
-    let listed = "fn show[env, log]():\n  _ <= log.out(env.list().length())\n\nfn main[env, log]():\n  entries = [\"A=1\"]\n  await show[env.with(entries), log]()\n";
+    let listed = "fn show[env, log]():\n  log(env.list().length())\n\nfn main[env, log]():\n  entries = [\"A=1\"]\n  await show[env.with(entries), log]()\n";
     refused("variable", listed, message, help);
     refused("spread", &caller(r#"["A=1", ...["B=2"]]"#), message, help);
     refused(
@@ -585,13 +585,13 @@ fn env_with_needs_the_whole_env_in_a_call_list() {
     );
     refused(
         "not-held",
-        "fn show[env, log]():\n  _ <= log.out(env.list().length())\n\nfn pass_on[log]():\n  await show[env.with([\"A=1\"]), log]()\n\nfn main[log]():\n  await pass_on[log]()\n",
+        "fn show[env, log]():\n  log(env.list().length())\n\nfn pass_on[log]():\n  await show[env.with([\"A=1\"]), log]()\n\nfn main[log]():\n  await pass_on[log]()\n",
         "`pass_on` does not hold `env`",
         None,
     );
     // A `with` of a `with` is a whole `env` too: it compiles.
     let dir = fresh("nested-check");
-    let source = "fn show[env, log]():\n  _ <= log.out(env.list().length())\n\nfn inner[env, log]():\n  await show[env.with([\"A=2\"]), log]()\n\nfn main[env, log]():\n  await inner[env.with([\"A=1\"]), log]()\n";
+    let source = "fn show[env, log]():\n  log(env.list().length())\n\nfn inner[env, log]():\n  await show[env.with([\"A=2\"]), log]()\n\nfn main[env, log]():\n  await inner[env.with([\"A=1\"]), log]()\n";
     std::fs::write(dir.join("main.lsc"), source).unwrap();
     let out = lsc(&dir, &["check", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));

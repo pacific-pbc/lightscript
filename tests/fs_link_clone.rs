@@ -109,7 +109,7 @@ fn main[fs, args, log]() -> null | IoError:
       now got = cloneSplit[fs.read.under(dir + "/r"), fs.write.under(dir + "/w")](a, b).await
     else:
       now got = cloneUnder[fs.read.under(dir), fs.write.under(dir)](a, b).await
-    _ <= log.out(if op.endsWith("-path"): shown(got) + " " + pathOf(got) else: shown(got))
+    log(if op.endsWith("-path"): shown(got) + " " + pathOf(got) else: shown(got))
   null
 "#,
     kind_of!()

@@ -15,7 +15,7 @@ Every P3b statement names `origin <origin>`, the log's origin, and
 `after <index>`, the entry it follows. So the log operator cannot replay an
 old owner-signed statement: a copy of an old unyank after a new yank, or of
 an update A→B after A→B→A, names the wrong predecessor, and every client
-refuses the log (the reviewer and the project lead, in review).
+refuses the log (the reviewer and the maintainers, in review).
 Nor can a statement from one registry verify in another.
 
 Each entry has one byte form: its statement, then its `sig` lines in

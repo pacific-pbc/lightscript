@@ -23,7 +23,7 @@ fn main[args, log]():
   while i < digits.length():
     now v = v.mul(10, wrap).add(uint64(digits[i]).sub(48, wrap), wrap)
     now i = i + 1
-  _ <= log.out(if periodic(v): \"periodic\" else: \"not periodic\")
+  log(if periodic(v): \"periodic\" else: \"not periodic\")
 ";
 
 #[test]

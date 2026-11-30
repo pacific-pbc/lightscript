@@ -33,7 +33,7 @@ fn a_node_build_keeps_the_root_s_and_a_path_dependency_s_licence() {
         "Package(\n  name: \"acme/app\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [Dep(name: \"dep\", path: \"../dep\")]\n)\n",
     );
     write(app.join("LICENSE"), "App licence\n\nCopyright (c) app's authors\n");
-    write(app.join("main.lsc"), "import dep\n\nfn main[log]():\n  _ <= log.out(f'${dep.two()}')\n");
+    write(app.join("main.lsc"), "import dep\n\nfn main[log]():\n  log(f'${dep.two()}')\n");
     let dep = top.join("dep");
     write(
         dep.join("package.lsc"),
@@ -76,7 +76,7 @@ fn a_node_build_keeps_a_registry_and_a_stand_in_dependency_s_licence() {
         top.join("app/package.lsc"),
         "Package(name: \"acme/app\", version: \"0.1.0\", capabilities: [log], registry: \"../reg\", deps: [Dep(name: \"util\", pkg: \"acme/util\", version: \"1.0\")])\n",
     );
-    write(top.join("app/main.lsc"), "import util\n\nfn main[log]():\n  _ <= log.out(f'${util.two()}')\n");
+    write(top.join("app/main.lsc"), "import util\n\nfn main[log]():\n  log(f'${util.two()}')\n");
     let run = |dir: &Path, args: &[&str]| {
         Command::new(lsc_test_compiler::path())
             .current_dir(dir)
@@ -100,7 +100,7 @@ fn a_node_build_keeps_a_registry_and_a_stand_in_dependency_s_licence() {
     let stand = top.join("stand");
     write(stand.join("deps/lsc/greet/greet.lsc"), "pub fn hi() -> str: \"hi\"\n");
     write(stand.join("deps/lsc/LICENSE"), "Stand-in licence\n");
-    write(stand.join("main.lsc"), "import lsc/greet\n\nfn main[log]():\n  _ <= log.out(greet.hi())\n");
+    write(stand.join("main.lsc"), "import lsc/greet\n\nfn main[log]():\n  log(greet.hi())\n");
     let built = run(
         &stand,
         &["build", "--target", "node", "--dep", "lsc=deps/lsc", "--main", "main.lsc", "-o", "out.mjs"],
@@ -129,7 +129,7 @@ fn a_path_dependency_licence_that_is_not_utf8_ships_with_replacement_characters(
         app.join("package.lsc"),
         "Package(\n  name: \"acme/app\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [Dep(name: \"dep\", path: \"../dep\")]\n)\n",
     );
-    write(app.join("main.lsc"), "import dep\n\nfn main[log]():\n  _ <= log.out(f'${dep.two()}')\n");
+    write(app.join("main.lsc"), "import dep\n\nfn main[log]():\n  log(f'${dep.two()}')\n");
     let dep = top.join("dep");
     write(
         dep.join("package.lsc"),
@@ -164,7 +164,7 @@ fn a_registry_licence_that_is_not_utf8_ships_with_replacement_characters() {
         top.join("app/package.lsc"),
         "Package(name: \"acme/app\", version: \"0.1.0\", capabilities: [log], registry: \"../reg\", deps: [Dep(name: \"util\", pkg: \"acme/util\", version: \"1.0\")])\n",
     );
-    write(top.join("app/main.lsc"), "import util\n\nfn main[log]():\n  _ <= log.out(f'${util.two()}')\n");
+    write(top.join("app/main.lsc"), "import util\n\nfn main[log]():\n  log(f'${util.two()}')\n");
     let run = |dir: &Path, args: &[&str]| {
         Command::new(lsc_test_compiler::path())
             .current_dir(dir)

@@ -6,7 +6,7 @@ pr: 6850
 
 # package.lock records a path dependency's tree as zeros, so editing it no longer makes its dependents' locks stale
 
-At the project lead's request (Nov 13).
+At the maintainers' request (Nov 13).
 
 1. What changed. `lsc pkg lock` writes `tree   sha256:` and 64 zeros for
    every `path` dependency, not the hash of its files. `lsc pkg lock
@@ -35,5 +35,5 @@ it.
 
 Not loud: ☑️ a lock is `lsc pkg`'s own file, not a program's source, so
 no compile error can catch it; the first `--check` after upgrading says
-the lock is not current and how to rewrite it (the project lead's
+the lock is not current and how to rewrite it (the maintainers'
 call).

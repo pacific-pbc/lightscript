@@ -52,12 +52,10 @@ fn read(dir: &Path, path: &str) -> String {
     std::fs::read_to_string(dir.join(path)).unwrap()
 }
 
-const BEFORE: &str =
-    "fn shout(s: str): str:\n  s.upper()\n\nfn main[log]():\n  _ <= log.out(shout(\"hello\"))\n";
-const AFTER: &str =
-    "fn shout(s: str) -> str:\n  s.upper()\n\nfn main[log]():\n  _ <= log.out(shout(\"hello\"))\n";
+const BEFORE: &str = "fn shout(s: str): str:\n  s.upper()\n\nfn main[log]():\n  log(shout(\"hello\"))\n";
+const AFTER: &str = "fn shout(s: str) -> str:\n  s.upper()\n\nfn main[log]():\n  log(shout(\"hello\"))\n";
 const DEP: &str = "pub fn shout(s: str): str:\n  head = s.upper()\n  words = head.fields()\n  head\n";
-const APP: &str = "import util\n\nfn main[log]():\n  _ <= log.out(util.shout(\"hello\"))\n";
+const APP: &str = "import util\n\nfn main[log]():\n  log(util.shout(\"hello\"))\n";
 
 #[test]
 fn check_and_no_fix_diagnose_the_header_without_writing() {

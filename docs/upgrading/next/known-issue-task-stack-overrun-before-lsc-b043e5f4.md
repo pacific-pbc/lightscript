@@ -30,7 +30,7 @@ From the fix (merged Nov 24 2026 as 0c5fd5e7) and its follow-up.
    - To check yours, run `lsc --version`, which prints its commit. Then, in a lightscript checkout, run `git merge-base --is-ancestor 0c5fd5e7 <that commit>`. If it fails, your release has the bug.
    - On bare metal (`none-arm64`), take every release as affected, lsc-b043e5f4 and later included (item 3). Its path differs from the hosted one, and was not measured.
 3. Fixed in lsc-b043e5f4 and every later release for hosted targets: Linux and macOS, on x86_64 and arm64. The runtime now does that work on the worker's own stack.
-   - Bare metal (`none-arm64`) still does it on the caller's segment and is not fixed. Its owner is the language team lead, and it gets fixed when a bare-metal program uses tasks. Meanwhile, a bare-metal task whose calls all fit in its first stack segment never takes this path: the runtime only takes or gives back a segment when a call's frame doesn't fit (`stackCall`). How far the bare-metal path overruns has not been measured.
+   - Bare metal (`none-arm64`) still does it on the caller's segment and is not fixed. The maintainers own it, and it gets fixed when a bare-metal program uses tasks. Meanwhile, a bare-metal task whose calls all fit in its first stack segment never takes this path: the runtime only takes or gives back a segment when a call's frame doesn't fit (`stackCall`). How far the bare-metal path overruns has not been measured.
    - On hosted targets, `LSC_STACK_RESERVE_CHECK=1` checks a program's segment calls against the reserve, and stops it if one comes within 256 bytes (tests/stack_reserve.rs).
 4. What to do. Move to lsc-b043e5f4 or later, then rebuild every program that uses tasks: `lsc update`, then rebuild. A program built with an affected release keeps the bug until it is rebuilt. On bare metal, rebuilding does not remove it.
 
@@ -38,4 +38,4 @@ From the fix (merged Nov 24 2026 as 0c5fd5e7) and its follow-up.
 
 Programs built with lsc-b043e5f4 or later for a hosted target no longer overwrite memory below a task's stack segment when a task's stack grows past a segment. Programs built with an affected release (item 2 has the check) can silently overwrite memory, and should be rebuilt.
 
-Not loud: this is a memory-safety fix in the runtime, and a compile error cannot point at a program the old runtime corrupted (☑️ the language team lead asked for the affected releases to be marked).
+Not loud: this is a memory-safety fix in the runtime, and a compile error cannot point at a program the old runtime corrupted (☑️ the maintainers asked for the affected releases to be marked).

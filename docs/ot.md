@@ -1,7 +1,7 @@
 # OT: the tree core of a document app, and its test vectors
 
 The spec and the test vectors for `lsc/ot`, the operational transform (OT)
-core of a document app. The project lead builds the package against the vectors.
+core of a document app. The maintainers build the package against the vectors.
 
 1. The decision, as amended on Sep 30 2026 (item 2.8 below):
    1. Server-ordered OT in the Jupiter family, the method behind Google
@@ -12,7 +12,7 @@ core of a document app. The project lead builds the package against the vectors.
    2. Ops are signed with the existing envelope, and the server refuses
       a second op with a seen id.
 2. Review changed this spec in the second round:
-   1. The project lead: offline edits travel as one batch of separate ops,
+   1. The maintainers: offline edits travel as one batch of separate ops,
       each with its own id and time.
    2. The reviewer: the log keeps what each author signed; the log
       is a hash chain with server-signed heads; a refused id is used up;
@@ -49,7 +49,7 @@ core of a document app. The project lead builds the package against the vectors.
       hash-chained log, signed heads, the key record and rotations; every
       fork proof, the shared-proof rules, the author-fork evidence, the caps
       that do not depend on the op form, and the JSON profile; the reply
-      kinds and error texts. The project lead's amendments to the brief:
+      kinds and error texts. The maintainers' amendments to the brief:
       json1-style move with named results for its conflicts; a stable id in
       each block's props; paths as JSON arrays, never JSONPath strings;
       units and offsets as before inside text; caps in bytes of canonical
@@ -61,7 +61,7 @@ core of a document app. The project lead builds the package against the vectors.
       and a message has a transform budget; a block id the tree ever held
       is never taken again; a client re-bases after every cap refusal.
    10. The third review (the reviewer and
-       the project lead): a transform step costs at least one, and an op on
+       the maintainers): a transform step costs at least one, and an op on
        the wire is not empty; the op cap is summed from sizes the components
        keep; the caps are checked from counts kept as ops apply, not by a
        pass over the tree; a client that drops a refused edit drops its
@@ -2824,7 +2824,7 @@ core of a document app. The project lead builds the package against the vectors.
    5. a rotation by the current key: verified; by a retired key, not
       forward, or rebinding a key: `wrong-server-key`; with a bad
       signature: `bad-signature`;
-   6. The project lead's example: with heads signed up to revision 10, a
+   6. The maintainers' example: with heads signed up to revision 10, a
       rotation to 6f… at revision 5 is `retroactive-rotation`; at revision
       11 it verifies;
    7. a head and a rotation signed for `note-2`: `wrong-document`.
@@ -2947,7 +2947,7 @@ choice would change the vectors.
    an undo of a delete re-inserts under a new id, and a drag done as a
    delete and an insert (Questions for the product owner, item 1) gives the block a new
    id. Comment anchors, links and versions point at ids; paths are
-   addresses at one revision. (the project lead, Sep 30 2026; from review.)
+   addresses at one revision. (the maintainers, Sep 30 2026; from review.)
 3. Ops are json0-style lists of components, each on a JSON array path,
    applied left to right, each in the coordinates the ones before it leave.
    Concatenation composes them. A json1-style single op with pick and drop
@@ -3102,7 +3102,7 @@ choice would change the vectors.
     duplicate names and depth at most 64; Ed25519 verification is strict.
     The profile accepts any RFC 8259 number, and each field's rule decides
     (`bad-component`). The tree's depth cap is the same count. (From
-    review; the project lead, Sep 30 2026.)
+    review; the maintainers, Sep 30 2026.)
 38. A key signs at most one rotation, and a server persists a rotation
     durably before it sends it. (From review.)
 39. A stored record and forgotten set count only for the client that kept
@@ -3121,7 +3121,7 @@ choice would change the vectors.
 42. The Markdown export is one-way and deterministic; the JSON tree is the
     snapshot. A Markdown that reads back is the note layer's.
 43. `prov` is an optional tenth body member, per op, opaque to `lsc/ot`
-    (the project lead's shape).
+    (the maintainers' shape).
     1. Optional, so that a body without it keeps its bytes and its
        `foundry-ot-op-v1\n` domain: every vector and signature made before
        it stays valid. A new prefix or a required member would change them
@@ -3174,7 +3174,7 @@ edits to one note merge.
    without the tombstones a CRDT keeps they do not converge here: Choices,
    item 8 has the two-edit example. Inline nodes, a third option, would
    split the text into leaves at every format edge, and a format against a
-   concurrent insert in the same leaf is the costly case the project lead
+   concurrent insert in the same leaf is the costly case the maintainers
    named.
    1. 🔘 reply "inline units": per-character marks written as runs, the
       team's default, built.
@@ -3227,7 +3227,7 @@ edits to one note merge.
    them: 53 scenarios (32 before), 33 error vectors (17), 30 limit cases
    (12), 7 canonical cases (6), 31 error kinds (25); the other files keep
    their counts. LightScript's `.compare()` on strings is UTF-8 byte order
-   on both targets (the project lead), which is the order mark identities
+   on both targets (the maintainers), which is the order mark identities
    take (Marks, item 4).
 6. Lighter applies, so that the apply budget can grow and an honest batch
    of a thousand keystrokes in a 10,000-unit block fits (The server, item

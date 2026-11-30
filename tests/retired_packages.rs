@@ -165,18 +165,18 @@ fn refusal() -> b64.Base64Error:
 fn main[log]():
   a = "hi".bytes()
   b = "?".bytes()
-  _ <= log.out(b64.encode(a + b))
-  _ <= log.out(b64.encodeUrl(Bytes.fromHex("fbff") ?: Bytes()))
-  _ <= log.out(f'${b64.encode(a)} ${b64.encodeUrl(b)}')
+  log(b64.encode(a + b))
+  log(b64.encodeUrl(Bytes.fromHex("fbff") ?: Bytes()))
+  log(f'${b64.encode(a)} ${b64.encodeUrl(b)}')
   url = b64.decodeUrlLenient("aGk")
-  if url is Bytes: _ <= log.out(url.hex())
+  if url is Bytes: log(url.hex())
   plain = b64.decode("aGk=")
-  if plain is Bytes: _ <= log.out(plain.hex())
+  if plain is Bytes: log(plain.hex())
   got = decoded(" aGk/\n")
-  if got is b64.Base64Error: _ <= log.out(got.message) else: _ <= log.out(got.hex())
+  if got is b64.Base64Error: log(got.message) else: log(got.hex())
   bad = b64.decodeUrl("aGk=")
-  if bad is b64.Base64Error: _ <= log.out(f'${bad.at}: ${bad.message}')
-  _ <= log.out(refusal().message)
+  if bad is b64.Base64Error: log(f'${bad.at}: ${bad.message}')
+  log(refusal().message)
 "#;
 
 /// `CALLS` as `lsc fix` writes it.
@@ -193,18 +193,18 @@ fn refusal() -> ParseError:
 fn main[log]():
   a = "hi".bytes()
   b = "?".bytes()
-  _ <= log.out((a + b).base64())
-  _ <= log.out((Bytes.fromHex("fbff") ?: Bytes()).base64Url())
-  _ <= log.out(f'${a.base64()} ${b.base64Url()}')
+  log((a + b).base64())
+  log((Bytes.fromHex("fbff") ?: Bytes()).base64Url())
+  log(f'${a.base64()} ${b.base64Url()}')
   url = Bytes.fromBase64Url("aGk", lenient: true)
-  if url is Bytes: _ <= log.out(url.hex())
+  if url is Bytes: log(url.hex())
   plain = Bytes.fromBase64("aGk=")
-  if plain is Bytes: _ <= log.out(plain.hex())
+  if plain is Bytes: log(plain.hex())
   got = decoded(" aGk/\n")
-  if got is ParseError: _ <= log.out(got.message) else: _ <= log.out(got.hex())
+  if got is ParseError: log(got.message) else: log(got.hex())
   bad = Bytes.fromBase64Url("aGk=")
-  if bad is ParseError: _ <= log.out(f'${bad.at}: ${bad.message}')
-  _ <= log.out(refusal().message)
+  if bad is ParseError: log(f'${bad.at}: ${bad.message}')
+  log(refusal().message)
 "#;
 
 /// What `CALLS` printed with lsc/base64, and prints once fixed.
@@ -229,14 +229,14 @@ fn lsc_fix_rewrites_each_call_of_lsc_base64() {
          main.lsc:6: `text` -> `text, lenient: true`  [retired-base64]\n\
          main.lsc:9: `fn refusal() -> b64.Base64Error:` -> `fn refusal() -> ParseError:`  [retired-base64]\n\
          main.lsc:10: `b64.Base64Error(at: 1, message: \"made\")` -> `ParseError(at: 1, message: \"made\")`  [retired-base64]\n\
-         main.lsc:15: `_ <= log.out(b64.encode(a + b))` -> `_ <= log.out((a + b).base64())`  [retired-base64]\n\
-         main.lsc:16: `_ <= log.out(b64.encodeUrl(Bytes.fromHex(\"fbff\") ?: Bytes()))` -> `_ <= log.out((Bytes.fromHex(\"fbff\") ?: Bytes()).base64Url())`  [retired-base64]\n\
-         main.lsc:17: `_ <= log.out(f'${b64.encode(a)} ${b64.encodeUrl(b)}')` -> `_ <= log.out(f'${a.base64()} ${b.base64Url()}')`  [retired-base64]\n\
+         main.lsc:15: `log(b64.encode(a + b))` -> `log((a + b).base64())`  [retired-base64]\n\
+         main.lsc:16: `log(b64.encodeUrl(Bytes.fromHex(\"fbff\") ?: Bytes()))` -> `log((Bytes.fromHex(\"fbff\") ?: Bytes()).base64Url())`  [retired-base64]\n\
+         main.lsc:17: `log(f'${b64.encode(a)} ${b64.encodeUrl(b)}')` -> `log(f'${a.base64()} ${b.base64Url()}')`  [retired-base64]\n\
          main.lsc:18: `url = b64.decodeUrlLenient(\"aGk\")` -> `url = Bytes.fromBase64Url(\"aGk\", lenient: true)`  [retired-base64]\n\
          main.lsc:20: `plain = b64.decode(\"aGk=\")` -> `plain = Bytes.fromBase64(\"aGk=\")`  [retired-base64]\n\
-         main.lsc:23: `if got is b64.Base64Error: _ <= log.out(got.message) else: _ <= log.out(got.hex())` -> `if got is ParseError: _ <= log.out(got.message) else: _ <= log.out(got.hex())`  [retired-base64]\n\
+         main.lsc:23: `if got is b64.Base64Error: log(got.message) else: log(got.hex())` -> `if got is ParseError: log(got.message) else: log(got.hex())`  [retired-base64]\n\
          main.lsc:24: `bad = b64.decodeUrl(\"aGk=\")` -> `bad = Bytes.fromBase64Url(\"aGk=\")`  [retired-base64]\n\
-         main.lsc:25: `if bad is b64.Base64Error: _ <= log.out(f'${bad.at}: ${bad.message}')` -> `if bad is ParseError: _ <= log.out(f'${bad.at}: ${bad.message}')`  [retired-base64]\n\
+         main.lsc:25: `if bad is b64.Base64Error: log(f'${bad.at}: ${bad.message}')` -> `if bad is ParseError: log(f'${bad.at}: ${bad.message}')`  [retired-base64]\n\
          lsc fix: retired-base64 at 1 place: lsc/base64's calls are the built-ins' (`base64.encode(b)` is `b.base64()`); its import and dependency go\n\
          lsc fix: would make 14 edits in 1 file; check only, so no files or logs were written\n"
     );
@@ -254,12 +254,12 @@ fn lsc_fix_rewrites_each_call_of_lsc_base64() {
 /// lines.
 #[test]
 fn lsc_fix_rewrites_names_that_braces_bring_in() {
-    let after = "// Braces.\n\nfn first(text: str) -> Bytes | ParseError: Bytes.fromBase64(text)\n\nfn main[log]():\n  back = first(\"aGk\")\n  if back is ParseError: _ <= log.out(back.message)\n";
+    let after = "// Braces.\n\nfn first(text: str) -> Bytes | ParseError: Bytes.fromBase64(text)\n\nfn main[log]():\n  back = first(\"aGk\")\n  if back is ParseError: log(back.message)\n";
     for import in
         ["import lsc/base64.{decode, Base64Error}", "import lsc/base64.{\n  decode,\n  Base64Error,\n}"]
     {
         let before = format!(
-            "// Braces.\n\n{import}\n\nfn first(text: str) -> Bytes | Base64Error: decode(text)\n\nfn main[log]():\n  back = first(\"aGk\")\n  if back is Base64Error: _ <= log.out(back.message)\n"
+            "// Braces.\n\n{import}\n\nfn first(text: str) -> Bytes | Base64Error: decode(text)\n\nfn main[log]():\n  back = first(\"aGk\")\n  if back is Base64Error: log(back.message)\n"
         );
         let dir = workspace("braces", &[("main.lsc", &before)]);
         let fix = lsc(&dir, &["fix", "main.lsc"]);
@@ -275,14 +275,14 @@ fn lsc_fix_rewrites_names_that_braces_bring_in() {
 /// import or a blank first line.
 #[test]
 fn lsc_fix_rewrites_a_call_in_a_file_that_did_not_import_it() {
-    let main = "import lsc/base64\n\nfn main[log]():\n  _ <= log.out(base64.encode(\"hi\".bytes()))\n  _ <= log.out(other())\n";
+    let main = "import lsc/base64\n\nfn main[log]():\n  log(base64.encode(\"hi\".bytes()))\n  log(other())\n";
     let other = "fn other() -> str:\n  base64.encode(\"yo\".bytes())\n";
     let dir = workspace("files", &[("app/main.lsc", main), ("app/other.lsc", other)]);
     let fix = lsc(&dir, &["fix", "app"]);
     assert!(fix.status.success(), "lsc fix: {}", text(&fix.stderr));
     assert_eq!(
         std::fs::read_to_string(dir.join("app/main.lsc")).unwrap(),
-        "fn main[log]():\n  _ <= log.out(\"hi\".bytes().base64())\n  _ <= log.out(other())\n"
+        "fn main[log]():\n  log(\"hi\".bytes().base64())\n  log(other())\n"
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("app/other.lsc")).unwrap(),
@@ -322,9 +322,9 @@ const APP_MAIN: &str = "import base64
 import util
 
 fn main[log]():
-  _ <= log.out(util.shout(base64.encode(\"hi\".bytes())))
+  log(util.shout(base64.encode(\"hi\".bytes())))
   back = base64.decode(\"aGk=\")
-  if back is base64.Base64Error: _ <= log.out(back.message) else: _ <= log.out(back.hex())
+  if back is base64.Base64Error: log(back.message) else: log(back.hex())
 ";
 
 /// `lsc fix` of a package that depends on a copy of lsc/base64 rewrites
@@ -343,9 +343,9 @@ fn lsc_fix_drops_a_dependency_on_a_copy_of_lsc_base64() {
              app/package.lsc: would drop the dependency `base64`\n\
              app/main.lsc:1:  [retired-base64]\n\
              \x20 - import base64\n\
-             app/main.lsc:5: `_ <= log.out(util.shout(base64.encode(\"hi\".bytes())))` -> `_ <= log.out(util.shout(\"hi\".bytes().base64()))`  [retired-base64]\n\
+             app/main.lsc:5: `log(util.shout(base64.encode(\"hi\".bytes())))` -> `log(util.shout(\"hi\".bytes().base64()))`  [retired-base64]\n\
              app/main.lsc:6: `back = base64.decode(\"aGk=\")` -> `back = Bytes.fromBase64(\"aGk=\")`  [retired-base64]\n\
-             app/main.lsc:7: `if back is base64.Base64Error: _ <= log.out(back.message) else: _ <= log.out(back.hex())` -> `if back is ParseError: _ <= log.out(back.message) else: _ <= log.out(back.hex())`  [retired-base64]\n\
+             app/main.lsc:7: `if back is base64.Base64Error: log(back.message) else: log(back.hex())` -> `if back is ParseError: log(back.message) else: log(back.hex())`  [retired-base64]\n\
              {RETIRED}lsc fix: would make 4 edits in 1 file{CHECK_ONLY}\n"
         )
     );
@@ -367,9 +367,9 @@ fn lsc_fix_drops_a_dependency_on_a_copy_of_lsc_base64() {
             "app/main.lsc: fixed\n\
              app/main.lsc:1:  [retired-base64]\n\
              \x20 - import base64\n\
-             app/main.lsc:4: `_ <= log.out(util.shout(base64.encode(\"hi\".bytes())))` -> `_ <= log.out(util.shout(\"hi\".bytes().base64()))`  [retired-base64]\n\
+             app/main.lsc:4: `log(util.shout(base64.encode(\"hi\".bytes())))` -> `log(util.shout(\"hi\".bytes().base64()))`  [retired-base64]\n\
              app/main.lsc:5: `back = base64.decode(\"aGk=\")` -> `back = Bytes.fromBase64(\"aGk=\")`  [retired-base64]\n\
-             app/main.lsc:6: `if back is base64.Base64Error: _ <= log.out(back.message) else: _ <= log.out(back.hex())` -> `if back is ParseError: _ <= log.out(back.message) else: _ <= log.out(back.hex())`  [retired-base64]\n\
+             app/main.lsc:6: `if back is base64.Base64Error: log(back.message) else: log(back.hex())` -> `if back is ParseError: log(back.message) else: log(back.hex())`  [retired-base64]\n\
              {RETIRED}lsc fix: made 4 edits in 1 file\n"
         )
     );
@@ -379,7 +379,7 @@ fn lsc_fix_drops_a_dependency_on_a_copy_of_lsc_base64() {
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("app/main.lsc")).unwrap(),
-        "import util\n\nfn main[log]():\n  _ <= log.out(util.shout(\"hi\".bytes().base64()))\n  back = Bytes.fromBase64(\"aGk=\")\n  if back is ParseError: _ <= log.out(back.message) else: _ <= log.out(back.hex())\n"
+        "import util\n\nfn main[log]():\n  log(util.shout(\"hi\".bytes().base64()))\n  back = Bytes.fromBase64(\"aGk=\")\n  if back is ParseError: log(back.message) else: log(back.hex())\n"
     );
     let lock = lsc(&dir, &["pkg", "lock", "app"]);
     assert!(lock.status.success(), "lsc pkg lock: {}", text(&lock.stderr));
@@ -415,7 +415,7 @@ fn lsc_fix_drops_a_dependency_once_no_module_imports_it() {
         "app/main.lsc: fixed\n\
          app/main.lsc:1:  [retired-base64]\n\
          \x20 - import base64\n\
-         app/main.lsc:4: `_ <= log.out(util.shout(base64.encode(\"hi\".bytes())))` -> `_ <= log.out(util.shout(\"hi\".bytes().base64()))`  [retired-base64]\n"
+         app/main.lsc:4: `log(util.shout(base64.encode(\"hi\".bytes())))` -> `log(util.shout(\"hi\".bytes().base64()))`  [retired-base64]\n"
     ));
     assert_eq!(std::fs::read_to_string(dir.join("app/package.lsc")).unwrap(), APP_MANIFEST);
     std::fs::write(dir.join("app/extra/e.lsc"), extra("3")).unwrap();
@@ -463,7 +463,7 @@ fn lsc_fix_drops_a_dependency_once_no_module_imports_it() {
 /// its use (docs/upgrading/next/builtin-names-reserved.md): the package still gives the digest and the tag.
 #[test]
 fn lib_sha256_works_beside_a_programs_own_hash() {
-    let main = "import lsc/sha256\n\nfn hash(s: str) -> int: s.length()\n\nfn main[log]():\n  _ <= log.out(hash(\"abc\").text())\n  _ <= log.out(sha256.sha256Text(\"abc\"))\n  _ <= log.out(sha256.hmacSha256Hex(\"key\".bytes(), \"The quick brown fox jumps over the lazy dog\".bytes()))\n";
+    let main = "import lsc/sha256\n\nfn hash(s: str) -> int: s.length()\n\nfn main[log]():\n  log(hash(\"abc\").text())\n  log(sha256.sha256Text(\"abc\"))\n  log(sha256.hmacSha256Hex(\"key\".bytes(), \"The quick brown fox jumps over the lazy dog\".bytes()))\n";
     let dir = workspace("own-hash", &[("main.lsc", main)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fixed.status.success(), "lsc fix: {}", text(&fixed.stderr));
@@ -493,7 +493,7 @@ fn merged_error(at: &str) -> String {
 #[test]
 fn lsc_fix_refuses_to_make_base64error_and_parse_error_one_type() {
     const BOTH: &str = "fn both(s: str, n: str) -> int | ParseError | base64.Base64Error:\n  k = int.parse(n)!\n  b = base64.decode(s)!\n  k.add(b.length(), saturate)\n";
-    const MAIN: &str = "fn main[log]():\n  _ <= log.out(say(both(\"aGk=\", \"4\")))\n  _ <= log.out(say(both(\"aGk\", \"4\")))\n  _ <= log.out(say(both(\"aGk=\", \"x\")))\n";
+    const MAIN: &str = "fn main[log]():\n  log(say(both(\"aGk=\", \"4\")))\n  log(say(both(\"aGk\", \"4\")))\n  log(say(both(\"aGk=\", \"x\")))\n";
     let cases = [
         // Told apart by `is` tests, in order.
         (
@@ -514,31 +514,31 @@ fn lsc_fix_refuses_to_make_base64error_and_parse_error_one_type() {
         // A union that no type names: an `if` expression joins the two.
         (
             "joined",
-            "import lsc/base64\n\nfn main[log]():\n  for s in [\"aGk\", \"x\"]:\n    r = if s == \"x\": int.parse(s) else: base64.decode(s)\n    if r is base64.Base64Error: _ <= log.out(\"bad base64\")\n    if r is ParseError: _ <= log.out(\"bad number\")\n".to_string(),
+            "import lsc/base64\n\nfn main[log]():\n  for s in [\"aGk\", \"x\"]:\n    r = if s == \"x\": int.parse(s) else: base64.decode(s)\n    if r is base64.Base64Error: log(\"bad base64\")\n    if r is ParseError: log(\"bad number\")\n".to_string(),
             "5:9",
         ),
         // A generic function given `Base64Error` for its parameter.
         (
             "generic",
-            "import lsc/base64\n\nfn say<E>(r: ParseError | E) -> str:\n  if r is ParseError: return \"bad number\"\n  \"bad base64\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(say(r))\n".to_string(),
+            "import lsc/base64\n\nfn say<E>(r: ParseError | E) -> str:\n  if r is ParseError: return \"bad number\"\n  \"bad base64\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(say(r))\n".to_string(),
             "3:1",
         ),
         // A generic struct's method, for a struct of `Base64Error`.
         (
             "method",
-            "import lsc/base64\n\nstruct Box<E>:\n  v: ParseError | E\n\n  fn say(self) -> str:\n    v = self.v\n    if v is ParseError: return \"bad number\"\n    \"bad base64\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(Box(v: r).say())\n".to_string(),
+            "import lsc/base64\n\nstruct Box<E>:\n  v: ParseError | E\n\n  fn say(self) -> str:\n    v = self.v\n    if v is ParseError: return \"bad number\"\n    \"bad base64\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(Box(v: r).say())\n".to_string(),
             "7:13",
         ),
         // A struct's field that no expression reads: `lsc fix` wrote `ParseError | ParseError | null`.
         (
             "field",
-            "import lsc/base64\n\nstruct Out:\n  e: ParseError | base64.Base64Error | null\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(debugText(Out(e: r)))\n".to_string(),
+            "import lsc/base64\n\nstruct Out:\n  e: ParseError | base64.Base64Error | null\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(debugText(Out(e: r)))\n".to_string(),
             "4:3",
         ),
         // An alias that nothing names.
         (
             "alias",
-            "import lsc/base64\n\ntype Either = ParseError | base64.Base64Error\n\nfn main[log]():\n  _ <= log.out(base64.encode(\"hi\".bytes()))\n".to_string(),
+            "import lsc/base64\n\ntype Either = ParseError | base64.Base64Error\n\nfn main[log]():\n  log(base64.encode(\"hi\".bytes()))\n".to_string(),
             "3:1",
         ),
     ];
@@ -563,7 +563,7 @@ const BUILTIN_NAMES_SUMMARY: &str = "your top-level item or import that takes a 
 /// The program prints what it printed before, natively and on node.
 #[test]
 fn lsc_fix_renames_a_parse_error_that_the_program_declares() {
-    let source = "import lsc/base64\n\nstruct ParseError:\n  line: int\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(r.message) else: _ <= log.out(r.hex())\n  _ <= log.out(ParseError(line: 3).line.text())\n";
+    let source = "import lsc/base64\n\nstruct ParseError:\n  line: int\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(r.message) else: log(r.hex())\n  log(ParseError(line: 3).line.text())\n";
     let dir = workspace("hidden", &[("main.lsc", source)]);
     let out = lsc(&dir, &["fix", "main.lsc"]);
     assert!(out.status.success(), "lsc fix: {}", text(&out.stderr));
@@ -580,7 +580,7 @@ fn lsc_fix_renames_a_parse_error_that_the_program_declares() {
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "struct MyParseError:\n  line: int\n\nfn main[log]():\n  r = Bytes.fromBase64(\"aGk\")\n  if r is ParseError: _ <= log.out(r.message) else: _ <= log.out(r.hex())\n  _ <= log.out(MyParseError(line: 3).line.text())\n"
+        "struct MyParseError:\n  line: int\n\nfn main[log]():\n  r = Bytes.fromBase64(\"aGk\")\n  if r is ParseError: log(r.message) else: log(r.hex())\n  log(MyParseError(line: 3).line.text())\n"
     );
     let node = node_available();
     for target in [&[][..], &["--target", "node"][..]] {
@@ -614,16 +614,16 @@ fn lsc_fix_refuses_a_call_that_the_programs_own_function_would_take() {
             "helper",
             vec![(
                 "main.lsc",
-                "import lsc/base64 as b64\n\nfn base64(b: Bytes) -> str:\n  \"len \" + b.length().text()\n\nfn main[log]():\n  _ <= log.out(b64.encode(\"hello\".bytes()))\n  _ <= log.out(base64(\"hello\".bytes()))\n",
+                "import lsc/base64 as b64\n\nfn base64(b: Bytes) -> str:\n  \"len \" + b.length().text()\n\nfn main[log]():\n  log(b64.encode(\"hello\".bytes()))\n  log(base64(\"hello\".bytes()))\n",
             )],
             "main.lsc",
-            own("7:19", "encode", "base64"),
+            own("7:10", "encode", "base64"),
         ),
         (
             "wrapper",
             vec![(
                 "main.lsc",
-                "import lsc/base64 as b64\n\nfn base64Url(b: Bytes) -> str:\n  s = b64.encodeUrl(b)\n  s.stripSuffix(\"==\") ?: (s.stripSuffix(\"=\") ?: s)\n\nfn main[log]():\n  _ <= log.out(base64Url(\"hi?\".bytes()))\n",
+                "import lsc/base64 as b64\n\nfn base64Url(b: Bytes) -> str:\n  s = b64.encodeUrl(b)\n  s.stripSuffix(\"==\") ?: (s.stripSuffix(\"=\") ?: s)\n\nfn main[log]():\n  log(base64Url(\"hi?\".bytes()))\n",
             )],
             "main.lsc",
             own("4:10", "encodeUrl", "base64Url"),
@@ -633,18 +633,18 @@ fn lsc_fix_refuses_a_call_that_the_programs_own_function_would_take() {
             vec![
                 (
                     "app/main.lsc",
-                    "import lsc/base64 as b64\nimport util.{base64Url}\n\nfn main[log]():\n  _ <= log.out(b64.encodeUrl(\"hi?\".bytes()))\n  _ <= log.out(base64Url(\"hi?\".bytes()))\n",
+                    "import lsc/base64 as b64\nimport util.{base64Url}\n\nfn main[log]():\n  log(b64.encodeUrl(\"hi?\".bytes()))\n  log(base64Url(\"hi?\".bytes()))\n",
                 ),
                 ("app/util/u.lsc", "pub fn base64Url(b: Bytes) -> str:\n  \"u:\" + b.hex()\n"),
             ],
             "app",
-            "app/main.lsc:5:19: error: cannot rewrite this call of lsc/base64's `encodeUrl` as `.base64Url()`: the program's own function `base64Url` takes its receiver too, so the call would be an error; write it by hand\n  help: a built-in method wins over a function of its name in scope that takes its receiver, and the call is an error (docs/upgrading); import `base64Url`'s module by its name rather than with `.{base64Url}`, or rename `base64Url`, then run `lsc fix` again\n".to_string(),
+            "app/main.lsc:5:10: error: cannot rewrite this call of lsc/base64's `encodeUrl` as `.base64Url()`: the program's own function `base64Url` takes its receiver too, so the call would be an error; write it by hand\n  help: a built-in method wins over a function of its name in scope that takes its receiver, and the call is an error (docs/upgrading); import `base64Url`'s module by its name rather than with `.{base64Url}`, or rename `base64Url`, then run `lsc fix` again\n".to_string(),
         ),
         (
             "static",
             vec![(
                 "main.lsc",
-                "import lsc/base64\n\nstruct Codec:\n  n: int\n\n  fn fromBase64(self, s: str) -> Bytes | base64.Base64Error:\n    \"own\".bytes()\n\nfn dec(Bytes: Codec, s: str) -> str:\n  r = base64.decode(s)\n  if r is base64.Base64Error: r.message else: r.hex()\n\nfn main[log]():\n  _ <= log.out(dec(Codec(n: 1), \"aGk=\"))\n",
+                "import lsc/base64\n\nstruct Codec:\n  n: int\n\n  fn fromBase64(self, s: str) -> Bytes | base64.Base64Error:\n    \"own\".bytes()\n\nfn dec(Bytes: Codec, s: str) -> str:\n  r = base64.decode(s)\n  if r is base64.Base64Error: r.message else: r.hex()\n\nfn main[log]():\n  log(dec(Codec(n: 1), \"aGk=\"))\n",
             )],
             "main.lsc",
             "main.lsc:10:13: error: cannot rewrite this call of lsc/base64's `decode` as `Bytes.fromBase64(...)`: here `Bytes` is not the built-in type, and the program's own `Codec.fromBase64` would take that call; write it by hand\n".to_string(),
@@ -663,7 +663,7 @@ fn lsc_fix_refuses_a_call_that_the_programs_own_function_would_take() {
     }
     // Brought in under its module's name, the function takes no method
     // call, and the fix keeps what the program prints.
-    let main = "import lsc/base64 as b64\nimport util\n\nfn main[log]():\n  _ <= log.out(b64.encodeUrl(\"hi?\".bytes()))\n  _ <= log.out(util.base64Url(\"hi?\".bytes()))\n";
+    let main = "import lsc/base64 as b64\nimport util\n\nfn main[log]():\n  log(b64.encodeUrl(\"hi?\".bytes()))\n  log(util.base64Url(\"hi?\".bytes()))\n";
     let dir = workspace(
         "module",
         &[
@@ -675,7 +675,7 @@ fn lsc_fix_refuses_a_call_that_the_programs_own_function_would_take() {
     assert!(fix.status.success(), "lsc fix: {}", text(&fix.stderr));
     assert_eq!(
         std::fs::read_to_string(dir.join("app/main.lsc")).unwrap(),
-        "import util\n\nfn main[log]():\n  _ <= log.out(\"hi?\".bytes().base64Url())\n  _ <= log.out(util.base64Url(\"hi?\".bytes()))\n"
+        "import util\n\nfn main[log]():\n  log(\"hi?\".bytes().base64Url())\n  log(util.base64Url(\"hi?\".bytes()))\n"
     );
     runs(&dir, "app", "aGk_\nu:68693f\n");
 }
@@ -706,35 +706,35 @@ fn lsc_fix_refuses_a_type_test_whose_answer_the_rewrite_would_change() {
     let cases = [
         (
             "generic",
-            "import lsc/base64\n\nfn kind<T>(x: T) -> str:\n  if x is ParseError: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(kind(r))\n  n = int.parse(\"x\")\n  if n is ParseError: _ <= log.out(kind(n))\n".to_string(),
+            "import lsc/base64\n\nfn kind<T>(x: T) -> str:\n  if x is ParseError: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(kind(r))\n  n = int.parse(\"x\")\n  if n is ParseError: log(kind(n))\n".to_string(),
             test("4:8", "ParseError", "Base64Error", "lsc/base64.Base64Error`, in `kind`, where `T` is `lsc/base64.Base64Error"),
         ),
         (
             "method",
-            "import lsc/base64\n\nstruct Box<A>:\n  v: A\n\n  fn kind(self) -> str:\n    if self.v is ParseError: return \"parse\"\n    \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(Box(v: r).kind())\n".to_string(),
+            "import lsc/base64\n\nstruct Box<A>:\n  v: A\n\n  fn kind(self) -> str:\n    if self.v is ParseError: return \"parse\"\n    \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(Box(v: r).kind())\n".to_string(),
             test("7:15", "ParseError", "Base64Error", "lsc/base64.Base64Error`, in `Box`, where `A` is `lsc/base64.Base64Error"),
         ),
         (
             "pipe",
-            "import lsc/base64\n\nfn label<T>(x: T) -> str:\n  if x:\n    | is ParseError: \"parse\"\n    | else: \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(label(r))\n".to_string(),
+            "import lsc/base64\n\nfn label<T>(x: T) -> str:\n  if x:\n    | is ParseError: \"parse\"\n    | else: \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(label(r))\n".to_string(),
             test("5:5", "ParseError", "Base64Error", "lsc/base64.Base64Error`, in `label`, where `T` is `lsc/base64.Base64Error"),
         ),
         (
             "interface",
             format!(
-                "import lsc/base64\n\n{failure}fn which(f: Failure) -> str:\n  if f is ParseError: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(which(r as Failure))\n"
+                "import lsc/base64\n\n{failure}fn which(f: Failure) -> str:\n  if f is ParseError: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(which(r as Failure))\n"
             ),
             test("7:8", "ParseError", "Base64Error", "Failure"),
         ),
         (
             "reverse",
-            "import lsc/base64\n\nfn isB<T>(x: T) -> str:\n  if x is base64.Base64Error: return \"b64\"\n  \"other\"\n\nfn main[log]():\n  n = int.parse(\"x\")\n  if n is ParseError: _ <= log.out(isB(n))\n  _ <= log.out(base64.encode(\"hi\".bytes()))\n".to_string(),
+            "import lsc/base64\n\nfn isB<T>(x: T) -> str:\n  if x is base64.Base64Error: return \"b64\"\n  \"other\"\n\nfn main[log]():\n  n = int.parse(\"x\")\n  if n is ParseError: log(isB(n))\n  log(base64.encode(\"hi\".bytes()))\n".to_string(),
             test("4:8", "Base64Error", "ParseError", "ParseError`, in `isB`, where `T` is `ParseError"),
         ),
         (
             "reverse-interface",
             format!(
-                "import lsc/base64\n\n{failure}fn which(f: Failure) -> str:\n  if f is base64.Base64Error: return \"b64\"\n  \"other\"\n\nfn main[log]():\n  n = int.parse(\"x\")\n  if n is ParseError: _ <= log.out(which(n as Failure))\n  _ <= log.out(base64.encode(\"hi\".bytes()))\n"
+                "import lsc/base64\n\n{failure}fn which(f: Failure) -> str:\n  if f is base64.Base64Error: return \"b64\"\n  \"other\"\n\nfn main[log]():\n  n = int.parse(\"x\")\n  if n is ParseError: log(which(n as Failure))\n  log(base64.encode(\"hi\".bytes()))\n"
             ),
             test("7:8", "Base64Error", "ParseError", "Failure"),
         ),
@@ -750,13 +750,13 @@ fn lsc_fix_refuses_a_type_test_whose_answer_the_rewrite_would_change() {
     }
     // Tests of a union of `Bytes` and a `Base64Error`, and of a number's
     // `ParseError`, beside a generic function given a `Base64Error`.
-    let kept = "import lsc/base64\n\nfn same<T>(x: T) -> T:\n  x\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(same(r).message)\n  if r:\n    | is base64.Base64Error: _ <= log.out(\"bad\")\n    | else: _ <= log.out(\"ok\")\n  n = int.parse(\"x\")\n  if n is ParseError: _ <= log.out(n.message)\n";
+    let kept = "import lsc/base64\n\nfn same<T>(x: T) -> T:\n  x\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(same(r).message)\n  if r:\n    | is base64.Base64Error: log(\"bad\")\n    | else: log(\"ok\")\n  n = int.parse(\"x\")\n  if n is ParseError: log(n.message)\n";
     let dir = workspace("kept", &[("main.lsc", kept)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fix.status.success(), "lsc fix: {}", text(&fix.stderr));
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn same<T>(x: T) -> T:\n  x\n\nfn main[log]():\n  r = Bytes.fromBase64(\"aGk\")\n  if r is ParseError: _ <= log.out(same(r).message)\n  if r:\n    | is ParseError: _ <= log.out(\"bad\")\n    | else: _ <= log.out(\"ok\")\n  n = int.parse(\"x\")\n  if n is ParseError: _ <= log.out(n.message)\n"
+        "fn same<T>(x: T) -> T:\n  x\n\nfn main[log]():\n  r = Bytes.fromBase64(\"aGk\")\n  if r is ParseError: log(same(r).message)\n  if r:\n    | is ParseError: log(\"bad\")\n    | else: log(\"ok\")\n  n = int.parse(\"x\")\n  if n is ParseError: log(n.message)\n"
     );
     runs(&dir, "main.lsc", "the length is not a multiple of 4\nbad\ninvalid int\n");
 }
@@ -808,7 +808,7 @@ fn lsc_fix_refuses_a_test_whose_target_holds_either_type_at_any_depth() {
     let then = |tested: &str, was: &str| {
         format!("this test for `{tested}` would then hold for a value that was a `{was}`")
     };
-    let main_wrap = "fn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(describe(Wrap(e: r)))\n";
+    let main_wrap = "fn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(describe(Wrap(e: r)))\n";
     let cases = [
         (
             "plain",
@@ -825,7 +825,7 @@ fn lsc_fix_refuses_a_test_whose_target_holds_either_type_at_any_depth() {
         (
             "bounded",
             format!(
-                "{WRAP}fn kind<T: Equal>(x: T) -> str:\n  if x is Wrap<ParseError>: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(kind(Wrap(e: r)))\n"
+                "{WRAP}fn kind<T: Equal>(x: T) -> str:\n  if x is Wrap<ParseError>: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(kind(Wrap(e: r)))\n"
             ),
             changed_test(
                 "7:8",
@@ -836,7 +836,7 @@ fn lsc_fix_refuses_a_test_whose_target_holds_either_type_at_any_depth() {
         ),
         (
             "list",
-            "import lsc/base64\n\nfn kind<T>(x: T) -> str:\n  if x is List<ParseError>: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(kind([r]))\n".to_string(),
+            "import lsc/base64\n\nfn kind<T>(x: T) -> str:\n  if x is List<ParseError>: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(kind([r]))\n".to_string(),
             changed_test(
                 "4:8",
                 &then("List<ParseError>", "List<Base64Error>"),
@@ -846,7 +846,7 @@ fn lsc_fix_refuses_a_test_whose_target_holds_either_type_at_any_depth() {
         ),
         (
             "map",
-            "import lsc/base64\n\nfn kind<T>(x: T) -> str:\n  if x is Map<str, ParseError>: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    m: Map<str, base64.Base64Error> = Map(\"a\": r)\n    _ <= log.out(kind(m))\n".to_string(),
+            "import lsc/base64\n\nfn kind<T>(x: T) -> str:\n  if x is Map<str, ParseError>: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    m: Map<str, base64.Base64Error> = Map(\"a\": r)\n    log(kind(m))\n".to_string(),
             changed_test(
                 "4:8",
                 &then("Map<str, ParseError>", "Map<str, Base64Error>"),
@@ -856,7 +856,7 @@ fn lsc_fix_refuses_a_test_whose_target_holds_either_type_at_any_depth() {
         ),
         (
             "tuple",
-            "import lsc/base64\n\nfn kind<T>(x: T) -> str:\n  if x is (ParseError | int, str): return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(kind((r, \"s\")))\n".to_string(),
+            "import lsc/base64\n\nfn kind<T>(x: T) -> str:\n  if x is (ParseError | int, str): return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(kind((r, \"s\")))\n".to_string(),
             changed_test(
                 "4:8",
                 &then("(ParseError | int, str)", "(Base64Error, str)"),
@@ -867,7 +867,7 @@ fn lsc_fix_refuses_a_test_whose_target_holds_either_type_at_any_depth() {
         (
             "nested",
             format!(
-                "{WRAP}fn describe<T>(w: T) -> str:\n  if w is Wrap<List<ParseError>>: return \"parse\"\n  \"base64\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(describe(Wrap(e: [r])))\n"
+                "{WRAP}fn describe<T>(w: T) -> str:\n  if w is Wrap<List<ParseError>>: return \"parse\"\n  \"base64\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(describe(Wrap(e: [r])))\n"
             ),
             changed_test(
                 "7:8",
@@ -891,7 +891,7 @@ fn lsc_fix_refuses_a_test_whose_target_holds_either_type_at_any_depth() {
         (
             "two-generics",
             format!(
-                "{WRAP}fn inner<U>(w: U) -> str:\n  if w is Wrap<ParseError>: return \"parse\"\n  \"other\"\n\nfn outer<T>(x: T) -> str:\n  inner(Wrap(e: x))\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(outer(r))\n"
+                "{WRAP}fn inner<U>(w: U) -> str:\n  if w is Wrap<ParseError>: return \"parse\"\n  \"other\"\n\nfn outer<T>(x: T) -> str:\n  inner(Wrap(e: x))\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(outer(r))\n"
             ),
             changed_test(
                 "7:8",
@@ -902,7 +902,7 @@ fn lsc_fix_refuses_a_test_whose_target_holds_either_type_at_any_depth() {
         ),
         (
             "method",
-            "import lsc/base64\n\nstruct Box<A>:\n  v: A\n\n  fn kind(self) -> str:\n    v = self.v\n    if v is List<ParseError>: return \"parse\"\n    \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(Box(v: [r]).kind())\n".to_string(),
+            "import lsc/base64\n\nstruct Box<A>:\n  v: A\n\n  fn kind(self) -> str:\n    v = self.v\n    if v is List<ParseError>: return \"parse\"\n    \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(Box(v: [r]).kind())\n".to_string(),
             changed_test(
                 "8:10",
                 &then("List<ParseError>", "List<Base64Error>"),
@@ -913,7 +913,7 @@ fn lsc_fix_refuses_a_test_whose_target_holds_either_type_at_any_depth() {
         (
             "reverse",
             format!(
-                "{WRAP}fn kind<T>(x: T) -> str:\n  if x is Wrap<base64.Base64Error>: return \"base64\"\n  \"other\"\n\nfn main[log]():\n  n = int.parse(\"x\")\n  if n is ParseError: _ <= log.out(kind(Wrap(e: n)))\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(kind(Wrap(e: r)))\n"
+                "{WRAP}fn kind<T>(x: T) -> str:\n  if x is Wrap<base64.Base64Error>: return \"base64\"\n  \"other\"\n\nfn main[log]():\n  n = int.parse(\"x\")\n  if n is ParseError: log(kind(Wrap(e: n)))\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(kind(Wrap(e: r)))\n"
             ),
             changed_test(
                 "7:8",
@@ -924,7 +924,7 @@ fn lsc_fix_refuses_a_test_whose_target_holds_either_type_at_any_depth() {
         ),
         (
             "interface",
-            "import lsc/base64\n\ninterface Named:\n  fn name(self) -> str\n\nstruct Wrap<E> impl Named:\n  e: E\n  fn name(self) -> str: \"wrap\"\n\nfn kind(x: Named) -> str:\n  if x is Wrap<ParseError>: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(kind(Wrap(e: r) as Named))\n".to_string(),
+            "import lsc/base64\n\ninterface Named:\n  fn name(self) -> str\n\nstruct Wrap<E> impl Named:\n  e: E\n  fn name(self) -> str: \"wrap\"\n\nfn kind(x: Named) -> str:\n  if x is Wrap<ParseError>: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(kind(Wrap(e: r) as Named))\n".to_string(),
             changed_test("11:8", &then("Wrap<ParseError>", "Wrap<Base64Error>"), "Wrap<Base64Error>", "Named"),
         ),
     ];
@@ -947,7 +947,7 @@ fn lsc_fix_refuses_a_test_whose_target_holds_either_type_at_any_depth() {
     // for its `Wrap<Base64Error>`, a map of a number's errors tested for
     // one, and a `fits` test whose interface wants only `message`.
     let kept = format!(
-        "{WRAP}interface Failure:\n  message: str\n\nfn kind<T>(x: T) -> str:\n  if x is List<base64.Base64Error>: return \"list of base64\"\n  if x is Map<str, ParseError>: return \"map of parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    _ <= log.out(kind([r]))\n    w: Wrap<base64.Base64Error> | int = Wrap(e: r)\n    if w is Wrap<base64.Base64Error>: _ <= log.out(\"wrapped \" + w.e.message)\n  n = int.parse(\"x\")\n  if n is ParseError:\n    m: Map<str, ParseError> = Map(\"n\": n)\n    _ <= log.out(kind(m))\n  if r fits Failure: _ <= log.out(\"fits\") else: _ <= log.out(\"does not fit\")\n"
+        "{WRAP}interface Failure:\n  message: str\n\nfn kind<T>(x: T) -> str:\n  if x is List<base64.Base64Error>: return \"list of base64\"\n  if x is Map<str, ParseError>: return \"map of parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    log(kind([r]))\n    w: Wrap<base64.Base64Error> | int = Wrap(e: r)\n    if w is Wrap<base64.Base64Error>: log(\"wrapped \" + w.e.message)\n  n = int.parse(\"x\")\n  if n is ParseError:\n    m: Map<str, ParseError> = Map(\"n\": n)\n    log(kind(m))\n  if r fits Failure: log(\"fits\") else: log(\"does not fit\")\n"
     );
     let dir = workspace("kept-nested", &[("main.lsc", &kept)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
@@ -1003,7 +1003,7 @@ fn lsc_fix_refuses_a_test_in_an_instance_whose_type_arguments_hold_neither_type(
         (
             "k1-struct",
             format!(
-                "{PAIR}fn outer<T>(x: T, e: base64.Base64Error) -> str:\n  p = Pair(a: x, b: e)\n  if p is Pair<int, ParseError>: return \"int and parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(outer(1, r))\n"
+                "{PAIR}fn outer<T>(x: T, e: base64.Base64Error) -> str:\n  p = Pair(a: x, b: e)\n  if p is Pair<int, ParseError>: return \"int and parse\"\n  \"other\"\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(outer(1, r))\n"
             ),
             changed_test(
                 "9:8",
@@ -1015,7 +1015,7 @@ fn lsc_fix_refuses_a_test_in_an_instance_whose_type_arguments_hold_neither_type(
         ),
         (
             "k5-method",
-            "import lsc/base64\n\nstruct Box<T>:\n  v: T\n\n  fn check(self) -> str:\n    r = base64.decode(\"aGk\")\n    if r is base64.Base64Error:\n      p = (self.v, r)\n      if p is (int, ParseError): return \"int and parse\"\n    \"other\"\n\nfn main[log]():\n  _ <= log.out(Box(v: 1).check())\n".to_string(),
+            "import lsc/base64\n\nstruct Box<T>:\n  v: T\n\n  fn check(self) -> str:\n    r = base64.decode(\"aGk\")\n    if r is base64.Base64Error:\n      p = (self.v, r)\n      if p is (int, ParseError): return \"int and parse\"\n    \"other\"\n\nfn main[log]():\n  log(Box(v: 1).check())\n".to_string(),
             changed_test(
                 "10:12",
                 &then("(int, ParseError)", "(int, Base64Error)"),
@@ -1026,7 +1026,7 @@ fn lsc_fix_refuses_a_test_in_an_instance_whose_type_arguments_hold_neither_type(
         ),
         (
             "k6-not-and-pipe",
-            "import lsc/base64\n\nfn outer<T>(x: T) -> str:\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    xs = [(x, r)]\n    a = if xs is not List<(int, ParseError)>: \"not\" else: \"is\"\n    b = if xs:\n      | is List<(int, ParseError)>: \"list of int and parse\"\n      | else: \"other\"\n    return f'${a} ${b}'\n  \"decoded\"\n\nfn main[log]():\n  _ <= log.out(outer(1))\n".to_string(),
+            "import lsc/base64\n\nfn outer<T>(x: T) -> str:\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    xs = [(x, r)]\n    a = if xs is not List<(int, ParseError)>: \"not\" else: \"is\"\n    b = if xs:\n      | is List<(int, ParseError)>: \"list of int and parse\"\n      | else: \"other\"\n    return f'${a} ${b}'\n  \"decoded\"\n\nfn main[log]():\n  log(outer(1))\n".to_string(),
             changed_test(
                 "7:15",
                 &then("List<(int, ParseError)>", "List<(int in 1..1, Base64Error)>"),
@@ -1038,7 +1038,7 @@ fn lsc_fix_refuses_a_test_in_an_instance_whose_type_arguments_hold_neither_type(
         (
             "k7-reverse",
             format!(
-                "{WRAP}fn outer<T>(x: T) -> str:\n  n = int.parse(\"x\")\n  if n is ParseError:\n    w = Wrap(e: (x, n))\n    if w is Wrap<(int, base64.Base64Error)>: return \"wrapped base64\"\n  \"other\"\n\nfn main[log]():\n  _ <= log.out(outer(1))\n"
+                "{WRAP}fn outer<T>(x: T) -> str:\n  n = int.parse(\"x\")\n  if n is ParseError:\n    w = Wrap(e: (x, n))\n    if w is Wrap<(int, base64.Base64Error)>: return \"wrapped base64\"\n  \"other\"\n\nfn main[log]():\n  log(outer(1))\n"
             ),
             changed_test(
                 "10:10",
@@ -1051,7 +1051,7 @@ fn lsc_fix_refuses_a_test_in_an_instance_whose_type_arguments_hold_neither_type(
         (
             "k8-union",
             format!(
-                "{WRAP}fn inner<U>(w: U) -> str:\n  if w is Wrap<int | ParseError>: return \"wrap of int or parse\"\n  \"other\"\n\nfn outer<T>(x: T) -> str:\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    w: Wrap<T | base64.Base64Error> = Wrap(e: r)\n    return inner(w)\n  \"decoded\"\n\nfn main[log]():\n  _ <= log.out(outer(1))\n"
+                "{WRAP}fn inner<U>(w: U) -> str:\n  if w is Wrap<int | ParseError>: return \"wrap of int or parse\"\n  \"other\"\n\nfn outer<T>(x: T) -> str:\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    w: Wrap<T | base64.Base64Error> = Wrap(e: r)\n    return inner(w)\n  \"decoded\"\n\nfn main[log]():\n  log(outer(1))\n"
             ),
             changed_test(
                 "7:8",
@@ -1064,7 +1064,7 @@ fn lsc_fix_refuses_a_test_in_an_instance_whose_type_arguments_hold_neither_type(
         (
             "k11-two-instances",
             format!(
-                "{PAIR}{outer}fn main[log]():\n  n = int.parse(\"x\")\n  if n is ParseError: _ <= log.out(outer(n))\n  _ <= log.out(outer(1))\n"
+                "{PAIR}{outer}fn main[log]():\n  n = int.parse(\"x\")\n  if n is ParseError: log(outer(n))\n  log(outer(1))\n"
             ),
             changed_test(
                 "11:10",
@@ -1084,7 +1084,7 @@ fn lsc_fix_refuses_a_test_in_an_instance_whose_type_arguments_hold_neither_type(
     }
     // `outer<String>`: a `Pair<String, Base64Error>` is no
     // `Pair<int, ParseError>`, before the rewrite or after.
-    let kept = format!("{PAIR}{outer}fn main[log]():\n  _ <= log.out(outer(\"s\"))\n");
+    let kept = format!("{PAIR}{outer}fn main[log]():\n  log(outer(\"s\"))\n");
     let dir = workspace("kept-instance", &[("main.lsc", &kept)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fix.status.success(), "lsc fix: {}", text(&fix.stderr));
@@ -1109,7 +1109,7 @@ fn lsc_fix_tells_instances_apart_by_their_ranges() {
     let outer = "fn outer<T>(x: T, e: base64.Base64Error) -> str:\n  p = Pair(a: x, b: e)\n  if p is Pair<int in 0..5, ParseError>: return \"small and parse\"\n  \"other\"\n\n";
     let main = |first: &str, second: &str| {
         format!(
-            "{PAIR}{outer}fn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    _ <= log.out(outer({first}, r))\n    _ <= log.out(outer({second}, r))\n"
+            "{PAIR}{outer}fn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    log(outer({first}, r))\n    log(outer({second}, r))\n"
         )
     };
     let refused = changed_test(
@@ -1129,7 +1129,7 @@ fn lsc_fix_tells_instances_apart_by_their_ranges() {
         assert!(out.status.success(), "{}", text(&out.stderr));
         assert_eq!(text(&out.stdout), "small and parse\nother\n");
     }
-    let growing = "import lsc/base64\n\nstruct Box<T>:\n  v: T\n\n  fn pair(self) -> Box<(T, T)>:\n    Box(v: (self.v, self.v))\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(r.message)\n".to_string();
+    let growing = "import lsc/base64\n\nstruct Box<T>:\n  v: T\n\n  fn pair(self) -> Box<(T, T)>:\n    Box(v: (self.v, self.v))\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(r.message)\n".to_string();
     // One level a step, `fn indexed(self) -> Box<(int, T)>`, whose keys
     // grow with the square of the depth.
     let linear = growing
@@ -1160,7 +1160,7 @@ fn lsc_fix_refuses_a_fits_test_whose_answer_the_rewrite_would_change() {
     let cases = [
         (
             "range",
-            "import lsc/base64\n\ninterface HasAt:\n  at: int\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r fits HasAt: _ <= log.out(\"fits\") else: _ <= log.out(\"does not fit\")\n".to_string(),
+            "import lsc/base64\n\ninterface HasAt:\n  at: int\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r fits HasAt: log(\"fits\") else: log(\"does not fit\")\n".to_string(),
             changed_test(
                 "8:8",
                 "this `fits` test for `HasAt` would then fail for a value that was a `Base64Error`",
@@ -1170,7 +1170,7 @@ fn lsc_fix_refuses_a_fits_test_whose_answer_the_rewrite_would_change() {
         ),
         (
             "field",
-            "import lsc/base64\n\nstruct Holder:\n  e: base64.Base64Error\n\ninterface HasE:\n  e: ParseError\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    h: Holder | int = Holder(e: r)\n    if h fits HasE: _ <= log.out(\"fits\") else: _ <= log.out(\"does not fit\")\n".to_string(),
+            "import lsc/base64\n\nstruct Holder:\n  e: base64.Base64Error\n\ninterface HasE:\n  e: ParseError\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    h: Holder | int = Holder(e: r)\n    if h fits HasE: log(\"fits\") else: log(\"does not fit\")\n".to_string(),
             changed_test(
                 "13:10",
                 "this `fits` test for `HasE` may then answer otherwise for a `Holder`",
@@ -1180,7 +1180,7 @@ fn lsc_fix_refuses_a_fits_test_whose_answer_the_rewrite_would_change() {
         ),
         (
             "method",
-            "import lsc/base64\n\nstruct Reporter:\n  n: int\n\n  fn report(self, e: base64.Base64Error) -> str: e.message\n\ninterface Reports:\n  fn report(self, e: ParseError) -> str\n\nfn kind<T>(x: T) -> str:\n  if x fits Reports: return \"reports\"\n  \"other\"\n\nfn main[log]():\n  _ <= log.out(kind(Reporter(n: 1)))\n  _ <= log.out(base64.encode(\"hi\".bytes()))\n".to_string(),
+            "import lsc/base64\n\nstruct Reporter:\n  n: int\n\n  fn report(self, e: base64.Base64Error) -> str: e.message\n\ninterface Reports:\n  fn report(self, e: ParseError) -> str\n\nfn kind<T>(x: T) -> str:\n  if x fits Reports: return \"reports\"\n  \"other\"\n\nfn main[log]():\n  log(kind(Reporter(n: 1)))\n  log(base64.encode(\"hi\".bytes()))\n".to_string(),
             changed_test(
                 "12:8",
                 "this `fits` test for `Reports` may then answer otherwise for a `Reporter`",
@@ -1211,26 +1211,26 @@ fn lsc_fix_names_a_type_whose_rewrite_does_not_check() {
     let cases = [
         (
             "literal",
-            "import lsc/base64\n\nfn mk(at: int) -> base64.Base64Error:\n  base64.Base64Error(at: at, message: \"made\")\n\nfn main[log]():\n  _ <= log.out(mk(3).message)\n",
+            "import lsc/base64\n\nfn mk(at: int) -> base64.Base64Error:\n  base64.Base64Error(at: at, message: \"made\")\n\nfn main[log]():\n  log(mk(3).message)\n",
             typed("4:3"),
             "int in 0..2147483647",
         ),
         (
             "json",
-            "import lsc/base64\nimport lsc/json\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    t = json.encode<base64.Base64Error>(r)\n    _ <= log.out(if t is str: t else: \"?\")\n",
+            "import lsc/base64\nimport lsc/json\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    t = json.encode<base64.Base64Error>(r)\n    log(if t is str: t else: \"?\")\n",
             typed("7:21"),
             "JSON",
         ),
         // A rewritten call on the same line, which the error is not in.
         (
             "beside a call",
-            "import lsc/base64\n\nfn mk(n: int) -> str:\n  e = base64.Base64Error(at: n, message: base64.encode(\"hi\".bytes()))\n  e.message\n\nfn main[log]():\n  _ <= log.out(mk(3))\n",
+            "import lsc/base64\n\nfn mk(n: int) -> str:\n  e = base64.Base64Error(at: n, message: base64.encode(\"hi\".bytes()))\n  e.message\n\nfn main[log]():\n  log(mk(3))\n",
             typed("4:7"),
             "int in 0..2147483647",
         ),
         (
             "untouched",
-            "import lsc/base64\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    mut e = r\n    now e.at = -1\n    _ <= log.out(e.at.text())\n",
+            "import lsc/base64\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error:\n    mut e = r\n    now e.at = -1\n    log(e.at.text())\n",
             "main.lsc:7:16: error: cannot rewrite lsc/base64 in this program: the rewritten program does not check here (".to_string(),
             "int in 0..2147483647",
         ),
@@ -1254,8 +1254,8 @@ fn lsc_fix_names_a_type_whose_rewrite_does_not_check() {
 /// across lines: the comma goes, and each line stays. On one line, the spaces inside the parentheses go too.
 #[test]
 fn lsc_fix_drops_a_comma_after_encodes_argument() {
-    let before = "import lsc/base64\n\nfn main[log]():\n  b = \"hi\".bytes()\n  _ <= log.out(base64.encode(b,))\n  _ <= log.out(base64.encodeUrl(\n    b,\n  ))\n  _ <= log.out(base64.encode( b  ,  ) + base64.encode( b ))\n";
-    let after = "fn main[log]():\n  b = \"hi\".bytes()\n  _ <= log.out(b.base64())\n  _ <= log.out((\n    b\n  ).base64Url())\n  _ <= log.out(b.base64() + b.base64())\n";
+    let before = "import lsc/base64\n\nfn main[log]():\n  b = \"hi\".bytes()\n  log(base64.encode(b,))\n  log(base64.encodeUrl(\n    b,\n  ))\n  log(base64.encode( b  ,  ) + base64.encode( b ))\n";
+    let after = "fn main[log]():\n  b = \"hi\".bytes()\n  log(b.base64())\n  log((\n    b\n  ).base64Url())\n  log(b.base64() + b.base64())\n";
     let dir = workspace("comma", &[("main.lsc", before)]);
     let fix = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fix.status.success(), "lsc fix: {}", text(&fix.stderr));
@@ -1268,7 +1268,7 @@ fn lsc_fix_drops_a_comma_after_encodes_argument() {
 /// rewrites the calls and says to leave the flag out.
 #[test]
 fn a_dep_flag_for_a_copy_of_lsc_base64_is_refused_and_fixed() {
-    let main = "import b64\n\nfn main[log]():\n  _ <= log.out(b64.encode(\"hi\".bytes()))\n  r = b64.decode(\"aGk\")\n  if r is b64.Base64Error: _ <= log.out(r.message)\n";
+    let main = "import b64\n\nfn main[log]():\n  log(b64.encode(\"hi\".bytes()))\n  r = b64.decode(\"aGk\")\n  if r is b64.Base64Error: log(r.message)\n";
     let dir = workspace(
         "dep-flag",
         &[
@@ -1305,15 +1305,15 @@ fn a_dep_flag_for_a_copy_of_lsc_base64_is_refused_and_fixed() {
              main.lsc:1:  [retired-base64]\n\
              \x20 - import b64\n\
              \x20 -\n\
-             main.lsc:2: `_ <= log.out(b64.encode(\"hi\".bytes()))` -> `_ <= log.out(\"hi\".bytes().base64())`  [retired-base64]\n\
+             main.lsc:2: `log(b64.encode(\"hi\".bytes()))` -> `log(\"hi\".bytes().base64())`  [retired-base64]\n\
              main.lsc:3: `r = b64.decode(\"aGk\")` -> `r = Bytes.fromBase64(\"aGk\")`  [retired-base64]\n\
-             main.lsc:4: `if r is b64.Base64Error: _ <= log.out(r.message)` -> `if r is ParseError: _ <= log.out(r.message)`  [retired-base64]\n\
+             main.lsc:4: `if r is b64.Base64Error: log(r.message)` -> `if r is ParseError: log(r.message)`  [retired-base64]\n\
              {RETIRED}lsc fix: made 4 edits in 1 file\n"
         )
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn main[log]():\n  _ <= log.out(\"hi\".bytes().base64())\n  r = Bytes.fromBase64(\"aGk\")\n  if r is ParseError: _ <= log.out(r.message)\n"
+        "fn main[log]():\n  log(\"hi\".bytes().base64())\n  r = Bytes.fromBase64(\"aGk\")\n  if r is ParseError: log(r.message)\n"
     );
     runs(&dir, "main.lsc", "aGk=\nthe length is not a multiple of 4\n");
 }
@@ -1330,7 +1330,7 @@ fn lsc_fix_fails_where_a_dependency_depends_on_lsc_base64() {
                 "app/package.lsc",
                 "Package(name: \"demo/app\", version: \"0.1.0\", capabilities: [log], deps: [Dep(name: \"wrap\", path: \"../wrap\")])\n",
             ),
-            ("app/main.lsc", "import wrap\n\nfn main[log]():\n  _ <= log.out(wrap.shown(\"hi\".bytes()))\n"),
+            ("app/main.lsc", "import wrap\n\nfn main[log]():\n  log(wrap.shown(\"hi\".bytes()))\n"),
             (
                 "wrap/package.lsc",
                 "Package(\n  name: \"demo/wrap\"\n  version: \"0.1.0\"\n  deps: [Dep(name: \"base64\", path: \"../base64\")]\n)\n",
@@ -1387,7 +1387,7 @@ fn lsc_fix_fails_where_a_dep_folder_imports_lsc_base64() {
     const U: &str =
         "import lsc/base64\n\npub fn dec(s: str) -> Bytes | base64.Base64Error: base64.decode(s)\n";
     const V: &str = "import lsc/base64.{encode}\n\npub fn enc(b: Bytes) -> str: encode(b)\n";
-    let main = "import util\n\nfn main[log]():\n  r = util.dec(\"aGk\")\n  if r is Bytes: _ <= log.out(\"bytes\") else: _ <= log.out(\"refused: \" + r.message)\n";
+    let main = "import util\n\nfn main[log]():\n  r = util.dec(\"aGk\")\n  if r is Bytes: log(\"bytes\") else: log(\"refused: \" + r.message)\n";
     let dir = workspace("dep-folder", &[("app/main.lsc", main), ("libs/util/u.lsc", U)]);
     let args = ["--root-only", "--dep", "util=libs/util", "app/main.lsc"];
     let u = "libs/util/u.lsc: would fix (dependency; not written)\n";
@@ -1457,7 +1457,7 @@ fn lsc_fix_fails_where_a_dep_folder_imports_lsc_base64() {
     );
 
     // A program whose generic test the folder's `Base64Error` reaches.
-    let kind = "import util\n\nfn kind<T>(x: T) -> str:\n  if x is ParseError: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = util.dec(\"aGk\")\n  if r is Bytes: _ <= log.out(\"bytes\") else: _ <= log.out(kind(r))\n";
+    let kind = "import util\n\nfn kind<T>(x: T) -> str:\n  if x is ParseError: return \"parse\"\n  \"other\"\n\nfn main[log]():\n  r = util.dec(\"aGk\")\n  if r is Bytes: log(\"bytes\") else: log(kind(r))\n";
     let dir = workspace("dep-folder-test", &[("app/main.lsc", kind), ("libs/util/u.lsc", U)]);
     let out = lsc(&dir, &[&["fix"][..], &args].concat());
     assert!(!out.status.success(), "refused: {}", text(&out.stderr));
@@ -1476,11 +1476,11 @@ fn lsc_fix_fails_where_a_dep_folder_imports_lsc_base64() {
 fn lsc_fix_names_a_call_whose_rewrite_does_not_check() {
     for (source, at) in [
         (
-            "import lsc/base64\n\nfn dec(Bytes: str) -> str:\n  r = base64.decode(Bytes)\n  if r is base64.Base64Error: r.message else: r.hex()\n\nfn main[log]():\n  _ <= log.out(dec(\"aGk=\"))\n",
+            "import lsc/base64\n\nfn dec(Bytes: str) -> str:\n  r = base64.decode(Bytes)\n  if r is base64.Base64Error: r.message else: r.hex()\n\nfn main[log]():\n  log(dec(\"aGk=\"))\n",
             "4:13",
         ),
         (
-            "import lsc/base64\n\nfn dec(Bytes: str) -> str:\n  r: Bytes | base64.Base64Error = base64.decode(Bytes)\n  if r is base64.Base64Error: r.message else: r.hex()\n\nfn main[log]():\n  _ <= log.out(dec(\"aGk=\"))\n",
+            "import lsc/base64\n\nfn dec(Bytes: str) -> str:\n  r: Bytes | base64.Base64Error = base64.decode(Bytes)\n  if r is base64.Base64Error: r.message else: r.hex()\n\nfn main[log]():\n  log(dec(\"aGk=\"))\n",
             "4:41",
         ),
     ] {
@@ -1515,7 +1515,7 @@ fn lsc_fix_rewrites_the_types_of_each_files_own_import() {
     // program's own `Base64Error` is never a `ParseError`.
     const OTHER: &str = "import my/base64\n\nfn kind<T>(e: T) -> str:\n  if e is ParseError: return \"a built-in ParseError\"\n  \"the program's own Base64Error\"\n\nfn describe() -> str:\n  e: base64.Base64Error | int = base64.Base64Error(at: 1, message: base64.tag())\n  kind(e)\n";
     const OTHER_NAMED: &str = "import my/base64.{Base64Error, tag}\n\nfn kind<T>(e: T) -> str:\n  if e is ParseError: return \"a built-in ParseError\"\n  \"the program's own Base64Error\"\n\nfn describe() -> str:\n  e: Base64Error | int = Base64Error(at: 1, message: tag())\n  kind(e)\n";
-    const MAIN_AFTER: &str = "fn main[log]():\n  r = Bytes.fromBase64(\"aGk\")\n  if r is ParseError: _ <= log.out(r.message)\n  _ <= log.out(describe())\n";
+    const MAIN_AFTER: &str = "fn main[log]():\n  r = Bytes.fromBase64(\"aGk\")\n  if r is ParseError: log(r.message)\n  log(describe())\n";
     const LIB_A: &str = "import lsc/base64\n\npub fn go() -> str:\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: return other(r)\n  \"ok\"\n";
     const LIB_B: &str = "// The folder's second file.\nimport lsc/base64\n\nfn other(r: base64.Base64Error) -> str:\n  mut e = r\n  e.at.text()\n";
     let own_module = "the length is not a multiple of 4\nthe program's own Base64Error\n";
@@ -1525,7 +1525,7 @@ fn lsc_fix_rewrites_the_types_of_each_files_own_import() {
             vec![
                 (
                     "app/main.lsc",
-                    "import lsc/base64\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: _ <= log.out(r.message)\n  _ <= log.out(describe())\n",
+                    "import lsc/base64\n\nfn main[log]():\n  r = base64.decode(\"aGk\")\n  if r is base64.Base64Error: log(r.message)\n  log(describe())\n",
                     MAIN_AFTER,
                 ),
                 ("app/other.lsc", OTHER, OTHER),
@@ -1538,7 +1538,7 @@ fn lsc_fix_rewrites_the_types_of_each_files_own_import() {
             vec![
                 (
                     "app/main.lsc",
-                    "import lsc/base64.{decode, Base64Error}\n\nfn main[log]():\n  r = decode(\"aGk\")\n  if r is Base64Error: _ <= log.out(r.message)\n  _ <= log.out(describe())\n",
+                    "import lsc/base64.{decode, Base64Error}\n\nfn main[log]():\n  r = decode(\"aGk\")\n  if r is Base64Error: log(r.message)\n  log(describe())\n",
                     MAIN_AFTER,
                 ),
                 ("app/other.lsc", OTHER_NAMED, OTHER_NAMED),
@@ -1551,8 +1551,8 @@ fn lsc_fix_rewrites_the_types_of_each_files_own_import() {
             vec![
                 (
                     "app/main.lsc",
-                    "import lib2\n\nfn main[log]():\n  _ <= log.out(lib2.go())\n",
-                    "import lib2\n\nfn main[log]():\n  _ <= log.out(lib2.go())\n",
+                    "import lib2\n\nfn main[log]():\n  log(lib2.go())\n",
+                    "import lib2\n\nfn main[log]():\n  log(lib2.go())\n",
                 ),
                 (
                     "app/lib2/a.lsc",
@@ -1572,8 +1572,8 @@ fn lsc_fix_rewrites_the_types_of_each_files_own_import() {
             vec![
                 (
                     "app/main.lsc",
-                    "import lsc/base64.{decode, Base64Error}\n\nfn main[log]():\n  r = decode(\"aGk\")\n  if r is Base64Error: _ <= log.out(other(r))\n",
-                    "fn main[log]():\n  r = Bytes.fromBase64(\"aGk\")\n  if r is ParseError: _ <= log.out(other(r))\n",
+                    "import lsc/base64.{decode, Base64Error}\n\nfn main[log]():\n  r = decode(\"aGk\")\n  if r is Base64Error: log(other(r))\n",
+                    "fn main[log]():\n  r = Bytes.fromBase64(\"aGk\")\n  if r is ParseError: log(other(r))\n",
                 ),
                 (
                     "app/other.lsc",
@@ -1606,7 +1606,7 @@ fn lsc_fix_rewrites_the_types_of_each_files_own_import() {
 #[test]
 fn lsc_fix_leaves_a_programs_own_lsc_base64() {
     const MINE: &str = "pub error struct Base64Error:\n  at: int\n  message: str\n\npub fn encode(b: Bytes) -> str:\n  f'mine: ${b.length()} bytes'\n\npub fn decode(s: str) -> Bytes | Base64Error:\n  Base64Error(at: 0, message: \"mine: \" + s)\n";
-    const MAIN: &str = "import lsc/base64\n\nfn main[log]():\n  _ <= log.out(base64.encode(\"hi\".bytes()))\n  r = base64.decode(\"x\")\n  if r is base64.Base64Error: _ <= log.out(r.message)\n";
+    const MAIN: &str = "import lsc/base64\n\nfn main[log]():\n  log(base64.encode(\"hi\".bytes()))\n  r = base64.decode(\"x\")\n  if r is base64.Base64Error: log(r.message)\n";
     let mine = "mine: 2 bytes\nmine: x\n";
     for (label, files, args) in [
         ("folder", vec![("app/main.lsc", MAIN), ("app/lsc/base64/b.lsc", MINE)], vec!["app"]),
@@ -1640,7 +1640,7 @@ fn lsc_fix_leaves_a_programs_own_lsc_base64() {
     }
 
     // `kind` is generic, so that its test is not N24's.
-    let main = "import lsc/base64\nimport b64\n\nfn kind<T>(e: T) -> str:\n  if e is ParseError: return \"a ParseError\"\n  \"the program's own\"\n\nfn main[log]():\n  _ <= log.out(base64.encode(\"hi\".bytes()))\n  _ <= log.out(kind(base64.Base64Error(at: 1, message: \"x\")))\n  r = b64.decode(\"aGk\")\n  if r is b64.Base64Error: _ <= log.out(r.message)\n";
+    let main = "import lsc/base64\nimport b64\n\nfn kind<T>(e: T) -> str:\n  if e is ParseError: return \"a ParseError\"\n  \"the program's own\"\n\nfn main[log]():\n  log(base64.encode(\"hi\".bytes()))\n  log(kind(base64.Base64Error(at: 1, message: \"x\")))\n  r = b64.decode(\"aGk\")\n  if r is b64.Base64Error: log(r.message)\n";
     let dir = workspace(
         "beside a copy",
         &[
@@ -1674,7 +1674,7 @@ fn lsc_fix_leaves_a_programs_own_lsc_base64() {
 /// rewrite would an edit name none, and lsc has removed only lsc/base64.
 #[test]
 fn two_copies_of_lsc_base64_name_their_one_rule() {
-    let main = "import b64\nimport lsc/base64\n\nfn main[log]():\n  _ <= log.out(b64.encode(\"hi\".bytes()))\n  _ <= log.out(base64.encode(\"yo\".bytes()))\n";
+    let main = "import b64\nimport lsc/base64\n\nfn main[log]():\n  log(b64.encode(\"hi\".bytes()))\n  log(base64.encode(\"yo\".bytes()))\n";
     let dir = workspace(
         "two-copies",
         &[
@@ -1696,8 +1696,8 @@ fn two_copies_of_lsc_base64_name_their_one_rule() {
         edit_heads(&said, "main.lsc"),
         [
             "main.lsc:1:  [retired-base64]",
-            "main.lsc:3: `_ <= log.out(b64.encode(\"hi\".bytes()))` -> `_ <= log.out(\"hi\".bytes().base64())`  [retired-base64]",
-            "main.lsc:4: `_ <= log.out(base64.encode(\"yo\".bytes()))` -> `_ <= log.out(\"yo\".bytes().base64())`  [retired-base64]",
+            "main.lsc:3: `log(b64.encode(\"hi\".bytes()))` -> `log(\"hi\".bytes().base64())`  [retired-base64]",
+            "main.lsc:4: `log(base64.encode(\"yo\".bytes()))` -> `log(\"yo\".bytes().base64())`  [retired-base64]",
         ],
         "{said}"
     );
@@ -1712,7 +1712,7 @@ fn lsc_fix_repairs_retired_base64_in_declared_local_source_folders() {
     const V: &str = "import lsc/base64.{encode}\n\npub fn enc(b: Bytes) -> str: encode(b)\n";
     const FIXED_U: &str = "pub fn dec(s: str) -> Bytes | ParseError: Bytes.fromBase64(s)\n";
     const FIXED_V: &str = "pub fn enc(b: Bytes) -> str: b.base64()\n";
-    let main = "import util\n\nfn main[log]():\n  r = util.dec(\"aGk\")\n  if r is Bytes: _ <= log.out(\"bytes\") else: _ <= log.out(\"refused: \" + r.message)\n";
+    let main = "import util\n\nfn main[log]():\n  r = util.dec(\"aGk\")\n  if r is Bytes: log(\"bytes\") else: log(\"refused: \" + r.message)\n";
     for two_files in [false, true] {
         let mut given = vec![("app/main.lsc", main), ("libs/util/u.lsc", U)];
         if two_files {

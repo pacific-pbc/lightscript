@@ -98,26 +98,26 @@ fn main[fs.read, task, log, args]():
   root = args.list().get(0) ?: \"\"
   jail = root + \"/in\"
   a <= later(jail + \"/a.txt\")
-  _ <= log.out(\"call: \" + a)
+  log(\"call: \" + a)
   b <= later(root + \"/b.txt\")
-  _ <= log.out(\"call: \" + b)
+  log(\"call: \" + b)
   up <= later(jail + \"/../b.txt\")
-  _ <= log.out(\"dot-dot: \" + up)
+  log(\"dot-dot: \" + up)
   t = task later(jail + \"/a.txt\")
   u = task later(root + \"/b.txt\")
-  _ <= log.out(\"task: \" + t.await)
-  _ <= log.out(\"task: \" + u.await)
+  log(\"task: \" + t.await)
+  log(\"task: \" + u.await)
   f = p => later(p).await
-  _ <= log.out(\"closure: \" + f(jail + \"/a.txt\"))
-  _ <= log.out(\"closure: \" + f(root + \"/b.txt\"))
+  log(\"closure: \" + f(jail + \"/a.txt\"))
+  log(\"closure: \" + f(root + \"/b.txt\"))
   r = task relay(jail + \"/a.txt\")
   s = task relay(root + \"/b.txt\")
-  _ <= log.out(\"task in a task: \" + r.await)
-  _ <= log.out(\"task in a task: \" + s.await)
+  log(\"task in a task: \" + r.await)
+  log(\"task in a task: \" + s.await)
   n = task later[fs.read.under(jail + \"/deeper\")](jail + \"/a.txt\")
   m = task later[fs.read.under(jail + \"/deeper\")](jail + \"/deeper/c.txt\")
-  _ <= log.out(\"narrower: \" + n.await)
-  _ <= log.out(\"narrower: \" + m.await)
+  log(\"narrower: \" + n.await)
+  log(\"narrower: \" + m.await)
 ";
 
 /// What `FILES` prints with `main`'s `fs.read` whole.
@@ -178,7 +178,7 @@ fn a_grant_that_main_cannot_take_is_an_error() {
     let writer = "fn main[fs, log]() -> null | IoError:
   await fs.writeText(\"x.txt\", \"x\")!
   r <= fs.readTextStrict(\"x.txt\")
-  _ <= log.out(r!)
+  log(r!)
   null
 ";
     let dir = workspace("errors", &[("files.lsc", FILES), ("writer.lsc", writer)]);
@@ -437,17 +437,17 @@ const OPTIONAL: &str = "fn later[fs.read?](path: str) -> str:
 fn main[fs.read?, task, log, args]():
   root = args.list().get(0) ?: \"\"
   if fs.read != null:
-    _ <= log.out(\"main: present\")
+    log(\"main: present\")
   else:
-    _ <= log.out(\"main: absent\")
+    log(\"main: absent\")
   a <= later(root + \"/in/a.txt\")
-  _ <= log.out(\"call: \" + a)
+  log(\"call: \" + a)
   b <= later(root + \"/b.txt\")
-  _ <= log.out(\"call: \" + b)
+  log(\"call: \" + b)
   t = task later(root + \"/in/a.txt\")
-  _ <= log.out(\"task: \" + t.await)
+  log(\"task: \" + t.await)
   f = p => later(p).await
-  _ <= log.out(\"closure: \" + f(root + \"/b.txt\"))
+  log(\"closure: \" + f(root + \"/b.txt\"))
 ";
 
 /// What `OPTIONAL` prints with `fs.read` whole.
@@ -584,14 +584,14 @@ fn a_net_grant_reaches_its_host_and_port_only() {
     let dial = "fn dial[net, log](port: Port):
   s <= net.connect(\"127.0.0.1\", port, timeout_ms: 5000)
   if s is IoError:
-    _ <= log.out(if s is SandboxError: \"sandbox\" else: s.message)
+    log(if s is SandboxError: \"sandbox\" else: s.message)
     return
-  _ <= log.out(\"connected\")
+  log(\"connected\")
 
 fn main[net, log, args]():
   n = int.parse(args.list().get(0) ?: \"\")
   if n is int and n >= 1 and n <= 65535: await dial(Port(n))
-  else: _ <= log.out(\"no port\")
+  else: log(\"no port\")
 ";
     let dir = workspace("net", &[("dial.lsc", dial)]);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -615,10 +615,10 @@ fn a_proc_grant_starts_its_program_only() {
     let start = "fn started[proc, log](path: str):
   p <= proc.start(path, args: [])
   if p is IoError:
-    _ <= log.out(path + \": \" + (if p is SandboxError: \"sandbox\" else: p.message))
+    log(path + \": \" + (if p is SandboxError: \"sandbox\" else: p.message))
     return
   _ <= p.wait()
-  _ <= log.out(path + \": started\")
+  log(path + \": started\")
 
 fn main[proc, log]():
   await started(\"/bin/echo\")
@@ -643,12 +643,12 @@ fn a_proc_grant_leaves_the_sandbox_warnings_as_they_are() {
     let warn = "fn main[proc, log]():
   grants = proc.grantsOf([\"fs.read\", \"net\", \"proc\"], best_effort: true)
   if grants is IoError:
-    _ <= log.out(grants.message)
+    log(grants.message)
     return
   warnings = proc.sandboxWarnings(grants)
-  _ <= log.out(f'${warnings.length()} warnings')
+  log(f'${warnings.length()} warnings')
   for warning in warnings:
-    _ <= log.out(warning)
+    log(warning)
 ";
     let dir = workspace("warnings", &[("warn.lsc", warn)]);
     let whole = ran(&dir, &words(&granted("run", &["proc", "log"], &["warn.lsc"])));
@@ -774,13 +774,13 @@ fn lsc2_parses_the_grants_once() {
 /// reads would leave it running to `slept`.
 const SIGNALS: &str = "fn main[signals?, log, clock]():
   if signals != null:
-    _ <= log.out(\"ready present\")
+    log(\"ready present\")
     sig <= signals.next()
-    _ <= log.out(\"got \" + (sig ?: \"none\"))
+    log(\"got \" + (sig ?: \"none\"))
     return
-  _ <= log.out(\"ready absent\")
+  log(\"ready absent\")
   await clock.sleepMs(20000)
-  _ <= log.out(\"slept\")
+  log(\"slept\")
 ";
 
 /// `program` started, its first line read, then SIGTERM sent: its exit
@@ -827,16 +827,16 @@ fn an_absent_optional_capability_is_not_set_up_at_startup() {
                 "startup.lsc",
                 "fn main[args?, env?, log]():
   if args != null:
-    _ <= log.out(\"args: \" + (args.list().get(0) ?: \"none\"))
+    log(\"args: \" + (args.list().get(0) ?: \"none\"))
   else:
-    _ <= log.out(\"args: absent\")
+    log(\"args: absent\")
   raw = env?.getRaw(\"PATH\")
   if env is null:
-    _ <= log.out(\"env: absent\")
+    log(\"env: absent\")
   elif raw is Bytes:
-    _ <= log.out(\"env: set\")
+    log(\"env: set\")
   else:
-    _ <= log.out(\"env: unset\")
+    log(\"env: unset\")
 ",
             ),
         ],

@@ -47,5 +47,5 @@ another name, or the same source under `lsc run` (built as `program`),
 is another program.
 
 Not loud: ☑️ the identifier comes from the `-o` name, not the source, so
-no compile error can see it, and the program runs as before (the lead's
-design, Nov 12).
+no compile error can see it, and the program runs as before (the
+maintainers' design, Nov 12).

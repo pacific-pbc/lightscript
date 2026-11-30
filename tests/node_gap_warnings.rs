@@ -25,7 +25,7 @@ const PLAIN: &str = "fn pick(a: bool, b: bool, c: int) -> bool:
   return s
 
 fn main[log]():
-  _ <= log.out(pick(true, true, 4))
+  log(pick(true, true, 4))
 ";
 
 /// `PLAIN` in a program that declares node as a target: the gap is on line 3.
@@ -131,7 +131,7 @@ fn a_program_without_a_targets_line_warns_of_no_gap_and_a_check_for_node_refuses
     // A program is checked as `lsc run --target node` builds it, with no
     // export boundary, but with the rule of a node program, which has no
     // exports: a root `pub fn` is refused as the run refuses it.
-    let size = "fn size(chunk: Bytes) -> int:\n  return chunk.length()\n\nfn main[log]():\n  _ <= log.out(size(\"ab\".bytes()))\n";
+    let size = "fn size(chunk: Bytes) -> int:\n  return chunk.length()\n\nfn main[log]():\n  log(size(\"ab\".bytes()))\n";
     std::fs::write(dir.join("program.lsc"), size).unwrap();
     let node = lsc(&dir, &["check", "--target", "node", "program.lsc"]);
     assert!(node.status.success(), "{}", stderr(&node));
@@ -156,7 +156,7 @@ fn only_the_root_modules_targets_line_counts() {
     let library = PLAIN.split("\nfn main").next().unwrap().replace("fn pick", "pub fn pick");
     std::fs::create_dir_all(dir.join("m/util")).unwrap();
     std::fs::write(dir.join("m/util/u.lsc"), format!("// targets: native, node\n{library}")).unwrap();
-    let main = "import util\n\nfn main[log]():\n  _ <= log.out(util.pick(true, true, 4))\n";
+    let main = "import util\n\nfn main[log]():\n  log(util.pick(true, true, 4))\n";
     std::fs::write(dir.join("m/main.lsc"), main).unwrap();
     let check = lsc(&dir, &["check", "m/main.lsc"]);
     assert!(check.status.success(), "{}", stderr(&check));
@@ -173,7 +173,7 @@ fn the_warning_names_the_file_and_line_of_a_linked_program() {
     let library = gapped();
     let library = library.split("\nfn main").next().unwrap();
     std::fs::write(dir.join("library.lsc"), format!("// The gap is on line 4.\n{library}")).unwrap();
-    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  _ <= log.out(pick(true, false, 4))\n").unwrap();
+    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  log(pick(true, false, 4))\n").unwrap();
     let check = lsc(&dir, &["check", "library.lsc", "main.lsc"]);
     assert!(check.status.success(), "{}", stderr(&check));
     assert_eq!(stderr(&check), format!("library.lsc:4:28: {GAP}\n"));
@@ -187,7 +187,7 @@ fn the_warning_names_the_file_and_line_of_a_linked_program() {
 fn a_native_only_program_and_a_program_node_takes_print_no_warning() {
     let dir = workspace("quiet");
     std::fs::write(dir.join("native.lsc"), format!("// targets: native\n{PLAIN}")).unwrap();
-    std::fs::write(dir.join("plain.lsc"), "fn main[log]():\n  _ <= log.out(1 + 2)\n").unwrap();
+    std::fs::write(dir.join("plain.lsc"), "fn main[log]():\n  log(1 + 2)\n").unwrap();
     for file in ["native.lsc", "plain.lsc"] {
         for command in ["check", "run"] {
             let output = lsc(&dir, &[command, file]);
@@ -220,9 +220,7 @@ fn an_exported_bytes_parameter_is_no_gap_in_a_program() {
     let library = "pub fn size(chunk: Bytes) -> int:\n  return chunk.length()\n";
     std::fs::write(
         dir.join("program.lsc"),
-        format!(
-            "// targets: native, node\n{library}\nfn main[log]():\n  _ <= log.out(size(\"ab\".bytes()))\n"
-        ),
+        format!("// targets: native, node\n{library}\nfn main[log]():\n  log(size(\"ab\".bytes()))\n"),
     )
     .unwrap();
     std::fs::write(dir.join("library.lsc"), library).unwrap();

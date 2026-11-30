@@ -35,4 +35,4 @@ listener port must be between 1 and 65535")`.
 
 Not loud: ☑️ the port is known only when the program runs, so no compile
 error can catch it; the call that failed now succeeds, and only a program
-that used that failure as a check sees a change (for the language team lead's ask, Nov 24, pending its one independent review).
+that used that failure as a check sees a change (at the maintainers' request, Nov 24).

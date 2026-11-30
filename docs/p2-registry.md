@@ -90,7 +90,7 @@ signing, the log, owners and keys are P3.
    registry package; a missing registry or version; two major lines in one
    build.
 
-## Follow-ups (the project lead's review)
+## Follow-ups (the maintainers' review)
 
 1. A visited-only entry must be exactly a version that the build's
    selection reads and does not select, and it carries no capabilities

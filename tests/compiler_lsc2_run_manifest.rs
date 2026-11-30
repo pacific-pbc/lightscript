@@ -250,7 +250,7 @@ fn modified(path: &Path) -> SystemTime {
 }
 
 fn printing(what: &str) -> String {
-    format!("fn main[log]():\n  _ <= log.out(\"{what}\")\n")
+    format!("fn main[log]():\n  log(\"{what}\")\n")
 }
 
 /// A run that is no hit of any kind: its log says neither.
@@ -383,11 +383,11 @@ fn a_granted_run_never_takes_the_manifest_of_other_grants() {
   r <= fs.readTextStrict(\"main.lsc\")
   if r is IoError:
     if r is SandboxError:
-      _ <= log.out(\"refused\")
+      log(\"refused\")
       return
-    _ <= log.out(\"failed: \" + r.message)
+    log(\"failed: \" + r.message)
     return
-  _ <= log.out(\"read\")
+  log(\"read\")
 ",
     );
     case.write("in/a.txt", "a");
@@ -414,7 +414,7 @@ fn a_granted_run_never_takes_the_manifest_of_other_grants() {
 #[test]
 fn a_lowering_switch_never_takes_the_manifest_of_a_run_without_it() {
     let case = Case::new("lowering-switch");
-    case.write("main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    case.write("main.lsc", "fn main[log]():\n  log(\"hi\")\n");
     case.age();
     case.expect(&["main.lsc"], "hi\n", "cache miss");
     case.expect(&["main.lsc"], "hi\n", "manifest hit");
@@ -440,7 +440,7 @@ fn a_lowering_switch_never_takes_the_manifest_of_a_run_without_it() {
 #[test]
 fn a_run_under_a_lowering_switch_never_takes_a_default_builds_executable() {
     let case = Case::new("built-entry-switch");
-    case.write("main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    case.write("main.lsc", "fn main[log]():\n  log(\"hi\")\n");
     case.age();
     let mut build = Command::new(lsc2());
     build.args(["build", "main.lsc", "-o", "out"]);
@@ -503,7 +503,7 @@ fn manifest_hit(said: &str) -> bool {
 #[test]
 fn a_cut_switch_never_takes_the_manifest_of_a_run_without_it() {
     let case = Case::new("cut-switch");
-    case.write("main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    case.write("main.lsc", "fn main[log]():\n  log(\"hi\")\n");
     case.age();
     // A `--dev` run cuts to what it reaches (run.lsc, `reachedOnlyWanted`).
     let dev = ["--dev", "main.lsc"];
@@ -521,7 +521,7 @@ fn a_cut_switch_never_takes_the_manifest_of_a_run_without_it() {
 #[test]
 fn a_build_under_a_lowering_switch_takes_only_a_run_under_it() {
     let case = Case::new("ran-entry-switch");
-    case.write("main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    case.write("main.lsc", "fn main[log]():\n  log(\"hi\")\n");
     case.age();
     let build = |extra: &[(&str, &str)]| {
         let mut command = Command::new(lsc2());
@@ -556,7 +556,7 @@ fn a_build_under_a_lowering_switch_takes_only_a_run_under_it() {
 #[test]
 fn a_verify_run_takes_only_an_entry_made_under_the_same_verify_modes() {
     let case = Case::new("verify-modes");
-    case.write("main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    case.write("main.lsc", "fn main[log]():\n  log(\"hi\")\n");
     case.age();
     assert!(missed(&run_with(&case, &["main.lsc"], &[], "hi\n")));
     assert!(manifest_hit(&run_with(&case, &["main.lsc"], &[], "hi\n")));
@@ -579,7 +579,7 @@ fn a_verify_run_takes_only_an_entry_made_under_the_same_verify_modes() {
 #[test]
 fn a_ci_run_with_a_verify_switch_unset_takes_only_an_entry_made_under_its_verify() {
     let case = Case::new("ci-implicit-verify");
-    case.write("main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    case.write("main.lsc", "fn main[log]():\n  log(\"hi\")\n");
     case.age();
     let mut on: Vec<(&str, &str)> = vec![("CI", "1")];
     for name in IMPLICIT_VERIFY {
@@ -603,7 +603,7 @@ fn a_ci_run_with_a_verify_switch_unset_takes_only_an_entry_made_under_its_verify
 #[test]
 fn a_chained_borrow_mode_takes_only_its_own_entry() {
     let case = Case::new("chained-modes");
-    case.write("main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    case.write("main.lsc", "fn main[log]():\n  log(\"hi\")\n");
     case.age();
     assert!(missed(&run_with(&case, &["main.lsc"], &[], "hi\n")));
     assert!(manifest_hit(&run_with(&case, &["main.lsc"], &[], "hi\n")));
@@ -624,7 +624,7 @@ fn a_chained_borrow_mode_takes_only_its_own_entry() {
 #[test]
 fn a_run_under_the_chained_switch_takes_no_default_build() {
     let case = Case::new("chained-build");
-    case.write("main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    case.write("main.lsc", "fn main[log]():\n  log(\"hi\")\n");
     case.age();
     let mut build = Command::new(lsc2());
     build.args(["build", "main.lsc", "-o", "out"]);
@@ -649,7 +649,7 @@ fn an_edited_baseline_is_not_answered_by_an_old_manifest() {
     let case = Case::new("baseline-edit");
     case.write(
         "main.lsc",
-        "fn frame(name: str) -> str:\n  \"{\\\"name\\\":\" + name + \"}\"\n\nfn main[log]():\n  _ <= log.out(frame(\"1\"))\n",
+        "fn frame(name: str) -> str:\n  \"{\\\"name\\\":\" + name + \"}\"\n\nfn main[log]():\n  log(frame(\"1\"))\n",
     );
     case.write("lsc-baselines.txt", "hand-json main.lsc 1\n");
     case.age();
@@ -702,7 +702,7 @@ fn gate_warns(case: &Case, words: &[&str], file: &str) {
 #[test]
 fn an_edited_baseline_of_a_folder_program_is_not_answered_by_an_old_manifest() {
     let case = Case::new("baseline-folder");
-    case.write("proj/main.lsc", "import util\n\nfn main[log]():\n  _ <= log.out(util.frame(\"1\"))\n");
+    case.write("proj/main.lsc", "import util\n\nfn main[log]():\n  log(util.frame(\"1\"))\n");
     case.write("proj/util/a.lsc", HAND_FRAME);
     case.write("proj/lsc-baselines.txt", "hand-json util/a.lsc 1\n");
     case.age();
@@ -718,7 +718,7 @@ fn an_edited_baseline_of_a_folder_program_is_not_answered_by_an_old_manifest() {
 #[test]
 fn an_edited_nested_baseline_of_a_module_is_not_answered_by_an_old_manifest() {
     let case = Case::new("baseline-nested");
-    case.write("app/main.lsc", "import util\n\nfn main[log]():\n  _ <= log.out(util.frame(\"1\"))\n");
+    case.write("app/main.lsc", "import util\n\nfn main[log]():\n  log(util.frame(\"1\"))\n");
     case.write("app/util/a.lsc", HAND_FRAME);
     case.write("app/util/lsc-baselines.txt", "hand-json a.lsc 1\n");
     case.age();
@@ -739,7 +739,7 @@ fn a_nearer_baseline_added_is_not_answered_by_an_old_manifest() {
     case.write("w/.git/HEAD", "ref: refs/heads/main\n");
     case.write(
         "w/mid/main.lsc",
-        "fn frame(name: str) -> str:\n  \"{\\\"name\\\":\" + name + \"}\"\n\nfn main[log]():\n  _ <= log.out(frame(\"1\"))\n",
+        "fn frame(name: str) -> str:\n  \"{\\\"name\\\":\" + name + \"}\"\n\nfn main[log]():\n  log(frame(\"1\"))\n",
     );
     case.write("w/lsc-baselines.txt", "hand-json mid/main.lsc 1\n");
     case.age();
@@ -764,7 +764,7 @@ fn a_git_made_between_a_dependency_and_its_baseline_is_not_answered_by_an_old_ma
     case.write("w/.git/HEAD", "ref: refs/heads/main\n");
     case.write("w/lsc-baselines.txt", "hand-json libs/h/h.lsc 1\n");
     case.write("w/libs/h/h.lsc", HAND_FRAME);
-    case.write("w/app/main.lsc", "import h\n\nfn main[log]():\n  _ <= log.out(h.frame(\"1\"))\n");
+    case.write("w/app/main.lsc", "import h\n\nfn main[log]():\n  log(h.frame(\"1\"))\n");
     case.age();
     let on = [("LSC_HAND_JSON", "on")];
     let words = ["--dep", "h=w/libs/h", "w/app/main.lsc"];
@@ -781,7 +781,7 @@ fn a_git_made_between_a_dependency_and_its_baseline_is_not_answered_by_an_old_ma
 #[test]
 fn a_verify_mode_never_takes_a_default_builds_executable() {
     let case = Case::new("verify-build");
-    case.write("main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    case.write("main.lsc", "fn main[log]():\n  log(\"hi\")\n");
     case.age();
     let build = |extra: &[(&str, &str)]| {
         let mut command = Command::new(lsc2());
@@ -801,7 +801,7 @@ fn a_verify_mode_never_takes_a_default_builds_executable() {
     assert!(said.contains("lsc build: cache miss"), "a verify build took a default build's entry:\n{said}");
     // Then, in a fresh cache, a verify run after a default build.
     let other = Case::new("verify-build-run");
-    other.write("main.lsc", "fn main[log]():\n  _ <= log.out(\"hi\")\n");
+    other.write("main.lsc", "fn main[log]():\n  log(\"hi\")\n");
     other.age();
     let mut command = Command::new(lsc2());
     command.args(["build", "main.lsc", "-o", "out"]);
@@ -880,7 +880,7 @@ fn a_link_that_now_leads_where_it_cannot_be_read_is_no_hit() {
 #[test]
 fn a_change_to_a_linked_programs_files_or_folders_is_a_miss() {
     let case = Case::new("linked");
-    case.write("app/main.lsc", "import util\n\nfn main[log]():\n  _ <= log.out(util.greet())\n");
+    case.write("app/main.lsc", "import util\n\nfn main[log]():\n  log(util.greet())\n");
     case.write("app/util/a.lsc", "pub fn greet() -> str:\n  \"one\"\n");
     let words = ["app/main.lsc"];
     case.age();
@@ -957,7 +957,7 @@ fn a_change_to_a_linked_programs_files_or_folders_is_a_miss() {
     case.expect(&words, "two\n", "cache hit");
     case.expect(&words, "two\n", "manifest hit");
     // A `--dep` dependency, edited.
-    case.write("app2/main.lsc", "import helper\n\nfn main[log]():\n  _ <= log.out(helper.nine().text())\n");
+    case.write("app2/main.lsc", "import helper\n\nfn main[log]():\n  log(helper.nine().text())\n");
     let dep_words = ["--dep", "helper=helper", "app2/main.lsc"];
     case.expect(&dep_words, "9\n", "cache miss");
     case.expect(&dep_words, "9\n", "manifest hit");
@@ -1027,7 +1027,7 @@ fn a_manifest_asks_of_the_sources_in_folders_the_load_read() {
     // In a folder of its own, as the linked test's program is: the folder
     // that holds the program's is watched, and `work`'s parent gets the
     // cache folder.
-    case.write("app/main.lsc", "import util\n\nfn main[log]():\n  _ <= log.out(util.greet())\n");
+    case.write("app/main.lsc", "import util\n\nfn main[log]():\n  log(util.greet())\n");
     case.write("app/util/a.lsc", "pub fn greet() -> str:\n  \"one\"\n");
     case.write("app/util/n.node.lsc", "pub fn onNode() -> int:\n  1\n");
     case.write("app/other/z.lsc", "pub fn z() -> int:\n  0\n");
@@ -1071,7 +1071,7 @@ fn a_dependency_or_module_reached_through_a_link_that_moves_is_a_miss() {
     case.write("v2/child/keep.txt", "");
     case.write("v2/helper/helper.lsc", "pub fn which() -> int:\n  2\n");
     case.write("app/deps.lsc", "[\n  Dep(name: \"helper\", path: \"../via/../helper\")\n]\n");
-    case.write("app/main.lsc", "import helper\n\nfn main[log]():\n  _ <= log.out(helper.which().text())\n");
+    case.write("app/main.lsc", "import helper\n\nfn main[log]():\n  log(helper.which().text())\n");
     case.link("via", "v1/child");
     case.age();
     let words = ["app/main.lsc"];
@@ -1089,7 +1089,7 @@ fn a_dependency_or_module_reached_through_a_link_that_moves_is_a_miss() {
     // link to the same file and one more, which the module now holds.
     case.write("h/a.lsc", "pub fn one() -> int:\n  1\n");
     case.link("h/alias", ".");
-    case.write("app2/main.lsc", "import h/alias\n\nfn main[log]():\n  _ <= log.out(alias.one().text())\n");
+    case.write("app2/main.lsc", "import h/alias\n\nfn main[log]():\n  log(alias.one().text())\n");
     aged(&case.path("h"));
     let alias_words = ["--dep", "h=h", "app2/main.lsc"];
     case.expect(&alias_words, "1\n", "cache miss");
@@ -1162,7 +1162,7 @@ fn a_folder_a_repository_names_that_now_has_another_real_path_is_a_miss_of_the_e
 fn real_path_move(case: &Case, git: &str, moved: &str) {
     case.write("v1/dep/h.lsc", "pub fn which() -> int:\n  1\n");
     case.link("alias", "v1");
-    case.write("app/main.lsc", "import h\n\nfn main[log]():\n  _ <= log.out(h.which().text())\n");
+    case.write("app/main.lsc", "import h\n\nfn main[log]():\n  log(h.which().text())\n");
     if !git.is_empty() {
         std::fs::create_dir_all(case.path(git)).unwrap();
     }
@@ -1188,7 +1188,7 @@ fn a_git_made_above_a_program_is_a_miss_and_a_write_inside_it_is_not() {
     case.write("dep/h.lsc", "pub error struct Bad:\n  n: int\n\npub fn fails() -> int | Bad:\n  Bad(n: 1)\n");
     case.write(
         "app/main.lsc",
-        "import h\n\nfn main[log]():\n  r = h.fails()\n  if r is h.Bad:\n    for place in r.trace(): _ <= log.out(place)\n",
+        "import h\n\nfn main[log]():\n  r = h.fails()\n  if r is h.Bad:\n    for place in r.trace(): log(place)\n",
     );
     case.age();
     let words = ["--dep", "h=dep", "app/main.lsc"];
@@ -1273,7 +1273,7 @@ fn verify_catches_the_edit_the_states_cannot_see() {
 /// `LSC_CHECK_CACHE`, are read before any hit: one that is not a mode is refused on a manifest hit and on a hit
 /// of the slow way, as a miss's build refuses it, and `off` or `verify`
 /// runs without the run cache, so the build the run makes honours it
-/// (run.lsc, `runCacheModes` ☑️). Such a run neither reads nor writes the
+/// (run.lsc, `runCacheModes`). Such a run neither reads nor writes the
 /// cache: the next run without them hits as before.
 #[test]
 fn a_cache_mode_is_read_before_any_hit() {
@@ -1377,7 +1377,7 @@ fn a_dependency_file_named_like_the_run_s_own_is_still_asked_of() {
     let dep_text = dep.to_str().unwrap().to_string();
     let inner = dep_text.trim_start_matches('/');
     let entry = format!("{inner}/main.lsc");
-    case.write(&entry, "import h\n\nfn main[log]():\n  _ <= log.out(h.one().text())\n");
+    case.write(&entry, "import h\n\nfn main[log]():\n  log(h.one().text())\n");
     case.age();
     let dep_flag = format!("h={dep_text}");
     let shown = format!(".//{entry}");
@@ -1428,7 +1428,7 @@ fn a_name_off_every_module_path_still_hits_and_one_on_a_path_is_a_miss() {
     let case = Case::new("paths");
     let dir = case_dir(&case);
     let _removed = Removed(dir);
-    case.write("app/main.lsc", "import deep/inner\n\nfn main[log]():\n  _ <= log.out(inner.say())\n");
+    case.write("app/main.lsc", "import deep/inner\n\nfn main[log]():\n  log(inner.say())\n");
     case.write("app/deep/inner/a.lsc", "pub fn say() -> str:\n  \"one\"\n");
     case.write("app/deep/other/b.lsc", "pub fn b() -> int:\n  0\n");
     case.write("app/off/c.lsc", "pub fn c() -> int:\n  0\n");
@@ -1546,13 +1546,13 @@ fn every_path_the_load_probes_in_the_work_folder_is_one_the_manifest_lists() {
     let fixtures: [Fixture; 5] = [
         (
             "lone",
-            &[("app/main.lsc", "fn main[log]():\n  _ <= log.out(\"one\")\n"), ("app/off/c.lsc", "")],
+            &[("app/main.lsc", "fn main[log]():\n  log(\"one\")\n"), ("app/off/c.lsc", "")],
             &["app/main.lsc"],
         ),
         (
             "folder",
             &[
-                ("app/main.lsc", "import deep/inner\n\nfn main[log]():\n  _ <= log.out(inner.say())\n"),
+                ("app/main.lsc", "import deep/inner\n\nfn main[log]():\n  log(inner.say())\n"),
                 ("app/deep/inner/a.lsc", "pub fn say() -> str:\n  \"one\"\n"),
                 ("app/deep/other/b.lsc", "pub fn b() -> int:\n  0\n"),
                 ("app/off/c.lsc", "pub fn c() -> int:\n  0\n"),
@@ -1562,7 +1562,7 @@ fn every_path_the_load_probes_in_the_work_folder_is_one_the_manifest_lists() {
         (
             "dep",
             &[
-                ("app/main.lsc", "import helper\n\nfn main[log]():\n  _ <= log.out(helper.say())\n"),
+                ("app/main.lsc", "import helper\n\nfn main[log]():\n  log(helper.say())\n"),
                 ("helper/helper.lsc", "pub fn say() -> str:\n  \"one\"\n"),
                 ("helper/off/c.lsc", "pub fn c() -> int:\n  0\n"),
             ],
@@ -1572,7 +1572,7 @@ fn every_path_the_load_probes_in_the_work_folder_is_one_the_manifest_lists() {
             "deps-list",
             &[
                 ("app/deps.lsc", "[\n  Dep(name: \"helper\", path: \"../helper\")\n]\n"),
-                ("app/main.lsc", "import helper\n\nfn main[log]():\n  _ <= log.out(helper.say())\n"),
+                ("app/main.lsc", "import helper\n\nfn main[log]():\n  log(helper.say())\n"),
                 ("helper/helper.lsc", "pub fn say() -> str:\n  \"one\"\n"),
                 ("helper/off/c.lsc", "pub fn c() -> int:\n  0\n"),
             ],
@@ -1585,7 +1585,7 @@ fn every_path_the_load_probes_in_the_work_folder_is_one_the_manifest_lists() {
             "lone-listing",
             &[
                 ("app/deps.lsc", "[\n  Dep(name: \"helper\", path: \"../helper\")\n]\n"),
-                ("app/main.lsc", "fn main[log]():\n  _ <= log.out(\"one\")\n"),
+                ("app/main.lsc", "fn main[log]():\n  log(\"one\")\n"),
                 ("helper/helper.lsc", "pub fn say() -> str:\n  \"one\"\n"),
                 ("helper/off/c.lsc", "pub fn c() -> int:\n  0\n"),
             ],

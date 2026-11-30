@@ -210,7 +210,7 @@ fn main[log, listen, random]() -> null | testing.Failure | IoError:
   if bound is Listener:
     let c = bound
     now c.close()
-  _ <= log.out(\"free ports ok\")
+  log(\"free ports ok\")
   null
 ";
 
@@ -250,10 +250,10 @@ fn the_free_port_helpers_bind_below_the_ephemeral_range() {
 const FAILING: &str = "import lsc/testing
 
 fn main[log]() -> null | testing.Failure:
-  _ <= log.out(\"checking\")
+  log(\"checking\")
   testing.expectEqual(2 + 2, 4)!
   testing.expectEqual([\"a\", \"b\\tc\"], [\"a\", \"b c\"])!
-  _ <= log.out(\"not reached\")
+  log(\"not reached\")
   null
 ";
 
@@ -403,8 +403,8 @@ fn caller_locations_name_each_file_of_a_program_on_native_and_node() {
         "import checks
 
 fn main[log]():
-  _ <= log.out(checks.place())
-  _ <= log.out(checks.inner())
+  log(checks.place())
+  log(checks.inner())
 ",
     );
     write(
@@ -437,7 +437,7 @@ fn describe(p: Point) -> str:
   \"point \" + debugText(p)
 
 fn main[log]():
-  _ <= log.out(describe(Point(x: 3, tags: [\"a\"])))
+  log(describe(Point(x: 3, tags: [\"a\"])))
 ",
     );
     let run = same_on_native_and_node(&directory, "main.lsc", false);

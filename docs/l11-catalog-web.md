@@ -2,7 +2,7 @@
 
 Catalog's versions, deprecation and cost-based rate limits, as `lsc/web`
 middleware (docs/l10-web.md, "Middleware"), in `lib/catalog_web/`. The
-package holds no capability. The calls are ☑️ in
+package holds no capability. The calls are in
 a web-framework design decision (C5 and C6), from
 the Catalog standard's sections 6 and 7.
 

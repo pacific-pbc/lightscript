@@ -33,7 +33,7 @@ fn blanked(name: &str, text: &str) -> String {
 /// break, stays where it was.
 #[test]
 fn comments_and_docstrings_become_spaces() {
-    let text = "#!/usr/bin/env -S lsc run\n# a hash comment\n// a slash comment\n'''A docstring.'''\nfn f() -> int:\n  ###\n  inside a block\n  ###\n  1  # trailing\n\n/// A doc.\nfn main[log]():\n  _ <= log.out(f())\n";
+    let text = "#!/usr/bin/env -S lsc run\n# a hash comment\n// a slash comment\n'''A docstring.'''\nfn f() -> int:\n  ###\n  inside a block\n  ###\n  1  # trailing\n\n/// A doc.\nfn main[log]():\n  log(f())\n";
     let out = blanked("forms", text);
     assert_eq!(out.lines().count(), text.lines().count(), "{out}");
     assert_eq!(out.len(), text.len(), "{out}");
@@ -53,13 +53,13 @@ fn comments_and_docstrings_become_spaces() {
 /// clock-cache case).
 #[test]
 fn a_multiline_string_keeps_its_hash_and_slash_lines() {
-    let text = "fn main[log]():\n  s = \"\n    # not a comment\n    // nor this\n    '''\n    ###\n    \"\n  _ <= log.out(s)  # a comment\n";
+    let text = "fn main[log]():\n  s = \"\n    # not a comment\n    // nor this\n    '''\n    ###\n    \"\n  log(s)  # a comment\n";
     let out = blanked("multiline", text);
     assert!(out.contains("    # not a comment\n"), "{out}");
     assert!(out.contains("    // nor this\n"), "{out}");
     assert!(out.contains("    '''\n"), "{out}");
     assert!(out.contains("    ###\n"), "{out}");
-    assert!(out.contains("  _ <= log.out(s)"), "{out}");
+    assert!(out.contains("  log(s)"), "{out}");
     assert!(!out.contains("# a comment"), "{out}");
 }
 
@@ -68,13 +68,13 @@ fn a_multiline_string_keeps_its_hash_and_slash_lines() {
 /// with `#` (a clock-cache case).
 #[test]
 fn a_raw_string_closes_by_its_hash_count() {
-    let text = "fn main[log]():\n  a = raw##'raw#'x'# # still the string'##  # a comment\n  b = raw##'\n    raw#'x'# and more\n    # inside the raw string\n    '##\n  # after it, a comment\n  _ <= log.out(a + b)\n";
+    let text = "fn main[log]():\n  a = raw##'raw#'x'# # still the string'##  # a comment\n  b = raw##'\n    raw#'x'# and more\n    # inside the raw string\n    '##\n  # after it, a comment\n  log(a + b)\n";
     let out = blanked("raw", text);
     assert!(out.contains("a = raw##'raw#'x'# # still the string'##"), "{out}");
     assert!(!out.contains("# a comment"), "{out}");
     assert!(out.contains("    raw#'x'# and more\n    # inside the raw string\n    '##"), "{out}");
     assert!(!out.contains("after it, a comment"), "{out}");
-    assert!(out.contains("  _ <= log.out(a + b)"), "{out}");
+    assert!(out.contains("  log(a + b)"), "{out}");
 }
 
 /// Over every `.lsc` file of the compiler and of tests/programs, `lsc code`

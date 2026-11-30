@@ -2,7 +2,7 @@
 
 This design follows the tentative ruling in the
 GPU-compute-as-a-runtime-capability design,
-with the project lead's corrections. A `gpu` function is
+with the maintainers' corrections. A `gpu` function is
 a kernel: a LightScript function in a checked subset, which a GPU runs once
 per thread. It is also an ordinary function, and its CPU build is the
 reference and the fallback.
@@ -36,12 +36,12 @@ direct call of a `gpu fn` on the CPU stay on every target.
 2. Any `gpu` function takes parameters valid in the subset. A function used
    as a dispatch entry point takes the thread index first, typed exactly
    `uint32`; G1 checks that at the dispatch site, so helpers are exempt
-   (the project lead).
+   (the maintainers).
 3. `GpuBuffer<T>` is a buffer that the GPU reads or writes.
    1. `T` is `uint8`, `float32`, `int32`, `uint32`, `int64` or `uint64`,
       written as one of those names: `` a `GpuBuffer` holds `uint8`,
       `float32`, `int32`, `uint32`, `int64` or `uint64`, not `int8` ``.
-      G4 adds `uint8`, whose MSL type is `uchar` (the project lead, Oct 2
+      G4 adds `uint8`, whose MSL type is `uchar` (the maintainers, Oct 2
       2026).
    2. In a `gpu` function, only a parameter's whole type may be
       `GpuBuffer<T>`, written by that name, not through an alias. Anywhere
@@ -170,7 +170,7 @@ functions only. Each rule has its own error, and each error has a case in
 
 ### Threads do not share writes
 
-Ruled by the project lead, Oct 2 2026. The CPU build runs a kernel's
+Ruled by the maintainers, Oct 2 2026. The CPU build runs a kernel's
 threads one after another, in index order; the GPU runs them at once. If
 two threads touch one element of a `mut` buffer, the two builds can give
 different answers. So the checker proves that no two threads do. The pass
@@ -195,7 +195,7 @@ is `Races` in `src/check/gpu.rs`, and it runs after the other subset rules.
    owns slots `iK` to `iK + K - 1` of each `mut` buffer, for that buffer's
    one `K`. Two strides on one buffer race: `out.set(i, ..)` beside
    `out.set(i.to(int64, wrap) * 2, ..)` has threads 2 and 1 both reach
-   element 2 (the engineering reviewer and the project lead). Otherwise:
+   element 2 (the engineering reviewer and the maintainers). Otherwise:
    `` `out` is indexed with stride 1 here and stride 2 at line N: index a
    `mut` buffer with one stride ``.
 2. No wrap. Whatever mode `*` or `+` is written with, `s * K + c` must not
@@ -320,7 +320,7 @@ is `Races` in `src/check/gpu.rs`, and it runs after the other subset rules.
       nothing and takes a full-range `uint32` thread index first. The
       thread index is bound to `[[thread_position_in_grid]]`. `pub` is
       module visibility, not a dispatch marker, so a `pub` helper does not
-      become a kernel (the project lead).
+      become a kernel (the maintainers).
    2. Every `gpu` function is also an MSL function named `lsc_fn_<name>`,
       which other `gpu` functions call. A call that passes a `mut`
       argument runs as its own statement, so calls run in the CPU build's
@@ -432,7 +432,7 @@ Built in G0 c. The pass is `src/lower_gpu.rs`: it runs after the check, on
 
 ## Calling a kernel from ordinary code
 
-Built in G0 c, as the project lead ruled.
+Built in G0 c, as the maintainers ruled.
 
 1. Ordinary (non-`gpu`) code runs a kernel's CPU build by calling its entry
    point directly, once per thread index, with plain lists:
@@ -488,7 +488,7 @@ Built in G0 c, as the project lead ruled.
 
 ## Running a kernel on the GPU (G1)
 
-Ruled by the project lead, the language owner, and the engineering reviewer,
+Ruled by the maintainers, the language owner, and the engineering reviewer,
 Oct 2 2026. G1 a builds this section in the checker. G1 b added
 `src/runtime-gpu.m` and the code generation (the design's "G1
 split"), natively on macOS. The no-C work deleted both, so every target
@@ -512,13 +512,13 @@ refuses it until the GPU milestone (item 7). The runtime's rules are in
       A value that the checker cannot prove in its range is the ordinary
       error: ``cannot prove that the value fits in `int in
       1..17179869184`: it is in 0..0``.
-   5. A narrowing never widens (the project lead). Each field's
+   5. A narrowing never widens (the maintainers). Each field's
       value is the smaller of the request and the holder's value, and a
       larger request is clamped, not refused, because the holder's value
       is known only at run time. Nested narrowings take the smaller value
       at each step.
    6. `maxBytes` bounds the total size of the live buffers made through
-      one `gpu`, not each buffer alone (the project lead, Oct 2 2026). An
+      one `gpu`, not each buffer alone (the maintainers, Oct 2 2026). An
       upload or `zeros` that would take the total past it is
       `GpuError("out of memory budget")`, which G1 b enforces.
       1. A buffer counts `n * sizeof(T)` bytes from its upload or `zeros`
@@ -533,7 +533,7 @@ refuses it until the GPU milestone (item 7). The runtime's rules are in
       1. The wait includes a kernel's first compile, which `maxMs` counts
          but cannot cut short. A run whose compile ends past its deadline
          gives `GpuError("timed out")` before anything is dispatched
-         (the project lead and the engineering reviewer, Oct 3 2026).
+         (the maintainers and the engineering reviewer, Oct 3 2026).
       2. The compile runs without the runtime's lock, so other runs,
          uploads and downloads do not wait behind it. Two runs that compile
          one kernel at once each compile it, and one result is kept.
@@ -550,7 +550,7 @@ refuses it until the GPU milestone (item 7). The runtime's rules are in
    `Stream` or a `Process` (M8).
    1. `T` is `uint8`, `float32`, `int32`, `uint32`, `int64` or `uint64`.
       The host holds a `GpuBuffer<uint8>`'s contents as `Bytes`, never as
-      `List<uint8>` (G4, the project lead, Oct 2 2026): see item 3.
+      `List<uint8>` (G4, the maintainers, Oct 2 2026): see item 3.
    2. Copying a handle copies the handle: the copies name the same memory.
       A handle can be a parameter, a result, a local, a struct field or a
       list element.
@@ -582,7 +582,7 @@ refuses it until the GPU milestone (item 7). The runtime's rules are in
       error of item 2.1.
       1. G4: `bytes: Bytes` gives `GpuBuffer<uint8> | GpuError`. A
          `List<uint8>` is an error: `` `gpu.upload` takes `Bytes` for a
-         `GpuBuffer<uint8>`, not `List<uint8>` `` (the project lead, Oct 2
+         `GpuBuffer<uint8>`, not `List<uint8>` `` (the maintainers, Oct 2
          2026).
    2. `out: GpuBuffer<float32> | GpuError <= gpu.zeros(n)`: a zero-filled
       buffer of `n` elements.
@@ -601,15 +601,15 @@ refuses it until the GPU milestone (item 7). The runtime's rules are in
       3. `n` is any integer. A length outside 0 to 2^31 - 1, or over the
          budget, is a `GpuError`.
       4. G4: `out: GpuBuffer<uint8> | GpuError <= gpu.zeros(n)` works the
-         same way (the project lead, Oct 2 2026).
+         same way (the maintainers, Oct 2 2026).
    3. `xs <= buffer.download()` gives `List<T> | GpuError`, a copy of the
       buffer. Without `<=`: `` `download` waits for the GPU; write `xs <=
       buffer.download()` ``.
       1. G4: on a `GpuBuffer<uint8>` it gives `Bytes | GpuError`
-         (the project lead, Oct 2 2026).
+         (the maintainers, Oct 2 2026).
    4. G3: `r <= buffer.upload(xs)` gives `null | GpuError`. It replaces
       the contents of an existing buffer with `xs`, so a program can reuse
-      its buffers from one frame to the next (the project lead, Oct 2
+      its buffers from one frame to the next (the maintainers, Oct 2
       2026). `gpu.upload(xs)` makes a new buffer; `buffer.upload(xs)` and
       `download` are the pair on a buffer.
       1. `xs` is a `List<T>` with the buffer's `T`. Otherwise: ``
@@ -617,7 +617,7 @@ refuses it until the GPU milestone (item 7). The runtime's rules are in
          `List<int32>` ``. G4: on a `GpuBuffer<uint8>`, `xs` is `Bytes`
          only, with the same length rule and exclusive mark; a
          `List<uint8>` is `` `upload` on a `GpuBuffer<uint8>` takes
-         `Bytes`, not `List<uint8>` `` (the project lead, Oct 2 2026).
+         `Bytes`, not `List<uint8>` `` (the maintainers, Oct 2 2026).
       2. A list of another length is `GpuError("upload size differs from
          the buffer")`. There is no offset form in G3.
       3. The upload is exclusive: while it copies, every `gpu.run` that
@@ -815,7 +815,7 @@ kernel names and wire layout.
       is a 16-byte zero-filled allocation, with a length of 0 elements.
    3. `sizeof(T)` is 1 for `uint8`, 4 for `float32`, `int32` and `uint32`,
       and 8 for `int64` and `uint64`. The runtime refuses any other size:
-      "a GPU buffer element is 1, 4 or 8 bytes" (G4, the project lead,
+      "a GPU buffer element is 1, 4 or 8 bytes" (G4, the maintainers,
       Oct 2 2026).
    4. G4: `Bytes` and a list are both one runtime buffer and a length, so
       a `GpuBuffer<uint8>`'s upload and download copy its bytes as they
@@ -883,7 +883,7 @@ kernel names and wire layout.
       too.
    4. If the command buffer completes while the timeout is being taken,
       the run gives its real result instead.
-7. Waiting (the project lead's correction 5).
+7. Waiting (the maintainers' correction 5).
    1. `gpu.run` parks the task in `lsc_io_poll_wait` (`runtime-io.c`), an
       I/O request that the readiness thread checks on each pass: it calls
       `lsc_gpu_run_done`, one atomic load, and wakes the task when it says

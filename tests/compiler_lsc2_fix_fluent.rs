@@ -166,13 +166,13 @@ fn isTest(xs: List<int>) -> int | null:
 
 fn main[log]():
   ps = [P(k: 1, name: \"a\"), P(k: 3, name: \"b\"), P(k: 2, name: \"c\"), P(k: 3, name: \"d\")]
-  _ <= log.out(flat([[1], [2, 3]]).length())
-  _ <= log.out(pushed([[1], [2, 3]]).length())
-  _ <= log.out(best(ps)?.name ?: \"none\")
-  _ <= log.out(least(ps)?.name ?: \"none\")
-  _ <= log.out(keyed(ps)?.name ?: \"none\")
-  _ <= log.out(isTest([3, 9, 2, 9]) ?: 0)
-  _ <= log.out(best([])?.name ?: \"none\")
+  log(flat([[1], [2, 3]]).length())
+  log(pushed([[1], [2, 3]]).length())
+  log(best(ps)?.name ?: \"none\")
+  log(least(ps)?.name ?: \"none\")
+  log(keyed(ps)?.name ?: \"none\")
+  log(isTest([3, 9, 2, 9]) ?: 0)
+  log(best([])?.name ?: \"none\")
 ";
 
 /// `REWRITES` once `lsc fix --fluent` has run.
@@ -206,13 +206,13 @@ fn isTest(xs: List<int>) -> int | null:
 
 fn main[log]():
   ps = [P(k: 1, name: \"a\"), P(k: 3, name: \"b\"), P(k: 2, name: \"c\"), P(k: 3, name: \"d\")]
-  _ <= log.out(flat([[1], [2, 3]]).length())
-  _ <= log.out(pushed([[1], [2, 3]]).length())
-  _ <= log.out(best(ps)?.name ?: \"none\")
-  _ <= log.out(least(ps)?.name ?: \"none\")
-  _ <= log.out(keyed(ps)?.name ?: \"none\")
-  _ <= log.out(isTest([3, 9, 2, 9]) ?: 0)
-  _ <= log.out(best([])?.name ?: \"none\")
+  log(flat([[1], [2, 3]]).length())
+  log(pushed([[1], [2, 3]]).length())
+  log(best(ps)?.name ?: \"none\")
+  log(least(ps)?.name ?: \"none\")
+  log(keyed(ps)?.name ?: \"none\")
+  log(isTest([3, 9, 2, 9]) ?: 0)
+  log(best([])?.name ?: \"none\")
 ";
 
 #[test]
@@ -351,8 +351,8 @@ fn again(xss: List<List<int>>) -> List<int>:
   out
 
 fn main[log]():
-  _ <= log.out(more([[1], [2, 3]]).length())
-  _ <= log.out(again([[1, 2], [3]]).get(0) ?: -1)
+  log(more([[1], [2, 3]]).length())
+  log(again([[1, 2], [3]]).get(0) ?: -1)
 ";
 
 const KEPT: &str = "fn more(xss: List<List<int>>) -> List<int>:
@@ -370,8 +370,8 @@ fn again(xss: List<List<int>>) -> List<int>:
   out
 
 fn main[log]():
-  _ <= log.out(more([[1], [2, 3]]).length())
-  _ <= log.out(again([[1, 2], [3]]).get(0) ?: -1)
+  log(more([[1], [2, 3]]).length())
+  log(again([[1, 2], [3]]).get(0) ?: -1)
 ";
 
 #[test]
@@ -484,13 +484,13 @@ fn pick(items: List<Item>) -> Item | null:
 fn seen[log](items: List<Item>) -> Item | null:
   let best: Item | null = null
   for x in items:
-    _ <= log.out(f'seen ${x.name}')
+    _ = noted(x)
     if best == null or x.n > best.n:
       now best = x
   best
 
 fn start[log]() -> int:
-  _ <= log.out(\"start\")
+  log(\"start\")
   0
 
 fn started[log](items: List<Item>) -> Item | null:
@@ -546,25 +546,29 @@ fn mostAdded(items: List<Adder>, saturate: int) -> Adder | null:
   best
 
 fn main[log]():
-  _ <= log.out(floats([-0.0, 0.0]) ?: 9.0)
-  _ <= log.out(floats([1.0, float64.nan]) ?: 9.0)
-  _ <= log.out(longest([\"\"]) ?: \"null\")
-  _ <= log.out(byScore([\"a\", \"bb\"]) ?: \"null\")
-  _ <= log.out(lastTie([\"aa\", \"bb\"]) ?: \"null\")
-  _ <= log.out(withBreak([1, 200, 3]) ?: 0)
+  log(floats([-0.0, 0.0]) ?: 9.0)
+  log(floats([1.0, float64.nan]) ?: 9.0)
+  log(longest([\"\"]) ?: \"null\")
+  log(byScore([\"a\", \"bb\"]) ?: \"null\")
+  log(lastTie([\"aa\", \"bb\"]) ?: \"null\")
+  log(withBreak([1, 200, 3]) ?: 0)
   r = withBang([1, 2])
-  if r is int: _ <= log.out(r)
-  _ <= log.out(keyAfter([\"a\", \"bbb\"]))
-  _ <= log.out(evens([[1], [2, 3]]).length())
+  if r is int: log(r)
+  log(keyAfter([\"a\", \"bbb\"]))
+  log(evens([[1], [2, 3]]).length())
   items = [Item(n: 5, m: 0, name: \"a\"), Item(n: 3, m: 0, name: \"b\")]
-  _ <= log.out(pick(items)?.name ?: \"null\")
+  log(pick(items)?.name ?: \"null\")
   seen_best <= seen(items)
-  _ <= log.out(seen_best?.name ?: \"null\")
+  log(seen_best?.name ?: \"null\")
   started_best <= started(items)
-  _ <= log.out(started_best?.name ?: \"null\")
-  _ <= log.out(commented([1, 2]).length())
-  _ <= log.out(longestSpinner([Spinner(n: 7, name: \"only\")])?.name ?: \"null\")
-  _ <= log.out(mostAdded([Adder(n: 7, name: \"only\")], 0)?.name ?: \"null\")
+  log(started_best?.name ?: \"null\")
+  log(commented([1, 2]).length())
+  log(longestSpinner([Spinner(n: 7, name: \"only\")])?.name ?: \"null\")
+  log(mostAdded([Adder(n: 7, name: \"only\")], 0)?.name ?: \"null\")
+
+fn noted[log](x: Item) -> str:
+  log(f'seen ${x.name}')
+  x.name
 ";
 
 #[test]
@@ -573,7 +577,9 @@ fn fluent_leaves_each_case_with_its_condition() {
     // What each loop gives, which a helper would not always give: the
     // loop keeps -0.0 of [-0.0, 0.0], 1.0 of [1.0, nan], and null for
     // `longest([""])`, and the last of two tied keys; `pick` keeps `b`,
-    // where `maxBy(x => x.n)` keeps `a`, and `seen` and `started` log;
+    // where `maxBy(x => x.n)` keeps `a`, and `seen` and `started` log
+    // (`seen` through `noted`, whose result it binds to `_` before its
+    // test: a log line is no binding, so the `_` note needs one);
     // `longestSpinner` and `mostAdded` end, where `maxBy` would not.
     let before = ran(&directory, "b.lsc");
     assert_eq!(
@@ -627,7 +633,10 @@ lsc fix --fluent: `lsc fix --fluent --check` names each place it left and why
 
 /// A key whose closure would capture a `let` binding, which is dropped, and
 /// an element binding whose written type is wider than the helper's result,
-/// which the rewrite keeps.
+/// which the rewrite keeps. `main` logs with `log.info`: a bare `log(x)`
+/// links even a lone file (modules.lsc, `linksAlone`), so `lsc fix --fluent`
+/// would check the rewrite linked, whose note quotes the error's place and
+/// help too (fix_fluent.lsc, `flCheck`).
 const DROPS: &str = "struct P:
   k: int
   name: str
@@ -651,9 +660,9 @@ fn top(ps: List<P>) -> P | str | null:
   best
 
 fn main[log]():
-  _ <= log.out(nearest([5, 1, 3], 0) ?: -1)
+  log.info(nearest([5, 1, 3], 0) ?: -1)
   t = top([P(k: 1, name: \"a\"), P(k: 2, name: \"b\")])
-  if t is P: _ <= log.out(t.name)
+  if t is P: log.info(t.name)
 ";
 
 /// `DROPS` once `lsc fix --fluent` has run.
@@ -675,9 +684,9 @@ fn top(ps: List<P>) -> P | str | null:
   best
 
 fn main[log]():
-  _ <= log.out(nearest([5, 1, 3], 0) ?: -1)
+  log.info(nearest([5, 1, 3], 0) ?: -1)
   t = top([P(k: 1, name: \"a\"), P(k: 2, name: \"b\")])
-  if t is P: _ <= log.out(t.name)
+  if t is P: log.info(t.name)
 ";
 
 #[test]
@@ -750,11 +759,11 @@ fn labels(ps: List<P>) -> List<str>:
 
 fn main[log]():
   ps = [P(k: 2, name: \"b\"), P(k: 1, name: \"z\"), P(k: 1, name: \"a\")]
-  _ <= log.out(names(ps).join(\",\"))
-  _ <= log.out(doubled([1, 2, 3]).map(n => n.text()).join(\",\"))
-  _ <= log.out(pairs([1, 2]).length())
-  _ <= log.out(earliest(ps)?.name ?: \"none\")
-  _ <= log.out(labels(ps).join(\",\"))
+  log(names(ps).join(\",\"))
+  log(doubled([1, 2, 3]).map(n => n.text()).join(\",\"))
+  log(pairs([1, 2]).length())
+  log(earliest(ps)?.name ?: \"none\")
+  log(labels(ps).join(\",\"))
 ";
 
 /// `MAPS` once `lsc fix --fluent` has run.
@@ -787,11 +796,11 @@ fn labels(ps: List<P>) -> List<str>:
 
 fn main[log]():
   ps = [P(k: 2, name: \"b\"), P(k: 1, name: \"z\"), P(k: 1, name: \"a\")]
-  _ <= log.out(names(ps).join(\",\"))
-  _ <= log.out(doubled([1, 2, 3]).map(n => n.text()).join(\",\"))
-  _ <= log.out(pairs([1, 2]).length())
-  _ <= log.out(earliest(ps)?.name ?: \"none\")
-  _ <= log.out(labels(ps).join(\",\"))
+  log(names(ps).join(\",\"))
+  log(doubled([1, 2, 3]).map(n => n.text()).join(\",\"))
+  log(pairs([1, 2]).length())
+  log(earliest(ps)?.name ?: \"none\")
+  log(labels(ps).join(\",\"))
 ";
 
 #[test]
@@ -849,7 +858,7 @@ lsc fix --fluent: `lsc fix --fluent --check` names each place it left and why
 /// each element, in order, as the loop did.
 #[test]
 fn fluent_rewrites_an_element_that_waits() {
-    let waits = "fn twice[log](x: int) -> List<int>:\n  _ <= log.out(x)\n  [x, x]\n\nfn main[log]():\n  let out: List<int> = []\n  for x in [1, 2]:\n    now out = out.concat(twice(x).await)\n  _ <= log.out(out.length())\n";
+    let waits = "fn twice[log](x: int) -> List<int>:\n  log(x)\n  [x, x]\n\nfn main[log]():\n  let out: List<int> = []\n  for x in [1, 2]:\n    now out = out.concat(twice(x).await)\n  log(out.length())\n";
     let directory = project("waits", &[("w.lsc", waits)]);
     let before = ran(&directory, "w.lsc");
     assert_eq!(before, "1\n2\n4\n");
@@ -864,7 +873,7 @@ fn fluent_rewrites_an_element_that_waits() {
     assert_eq!(fixed.status, Some(0), "{}", fixed.stderr);
     assert_eq!(
         read(&directory, "w.lsc"),
-        "fn twice[log](x: int) -> List<int>:\n  _ <= log.out(x)\n  [x, x]\n\nfn main[log]():\n  out = [1, 2].flatMap(x => twice(x).await)\n  _ <= log.out(out.length())\n"
+        "fn twice[log](x: int) -> List<int>:\n  log(x)\n  [x, x]\n\nfn main[log]():\n  out = [1, 2].flatMap(x => twice(x).await)\n  log(out.length())\n"
     );
     assert_eq!(ran(&directory, "w.lsc"), before);
     let _ = std::fs::remove_dir_all(&directory);
@@ -872,7 +881,8 @@ fn fluent_rewrites_an_element_that_waits() {
 
 #[test]
 fn fluent_rewrites_a_module_of_a_folder() {
-    let main = "import words\n\nfn main[log]():\n  _ <= log.out(words.longest([\"a\", \"bbb\", \"cc\"]) ?: \"none\")\n";
+    let main =
+        "import words\n\nfn main[log]():\n  log(words.longest([\"a\", \"bbb\", \"cc\"]) ?: \"none\")\n";
     let words = "pub fn longest(xs: List<str>) -> str | null:\n  let best: str | null = null\n  for x in xs:\n    if best == null or x.length() > best.length():\n      now best = x\n  best\n";
     let directory = project("module", &[("app/main.lsc", main), ("app/words/words.lsc", words)]);
     let check = printed(shipped(), &directory, &["fix", "--fluent", "--check", "app"]);

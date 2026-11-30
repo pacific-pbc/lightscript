@@ -98,7 +98,7 @@ fn main[fs.read, args, log]() -> null | IoError:
       now found = fs.diskSpace(path).await
     else:
       now found = spaceUnder[fs.read.under(dir)](path).await
-    _ <= log.out(shown(found))
+    log(shown(found))
   null
 "#,
     kind_of!()
@@ -371,24 +371,24 @@ fn main[fs, args, log, clock]():
   d = args.list().get(0) ?: return
   a <= fs.open(d + "/db", write: true, create: true)
   if a is IoError:
-    _ <= log.out("open: " + a.message)
+    log("open: " + a.message)
     return
   got <= a.lock(100, 1, shared: false)
   if got is IoError:
-    _ <= log.out("lock: " + got.message)
+    log("lock: " + got.message)
     return
   let i = 0
   while i < 3000:
     space <= fs.diskSpace(d + "/db")
     folder <= fs.diskSpace(d)
     if space is IoError:
-      _ <= log.out("diskSpace failed: " + space.message)
+      log("diskSpace failed: " + space.message)
       return
     if folder is IoError:
-      _ <= log.out("diskSpace failed: " + folder.message)
+      log("diskSpace failed: " + folder.message)
       return
     now i = i.add(1, saturate)
-  _ <= log.out("held " + got.text())
+  log("held " + got.text())
   <= waitFor(d + "/go")
   now a.close()
 "#;
@@ -396,15 +396,15 @@ fn main[fs, args, log, clock]():
   d = args.list().get(0) ?: return
   f <= fs.open(d + "/db", write: true)
   if f is IoError:
-    _ <= log.out("open: " + f.message)
+    log("open: " + f.message)
     return
   got <= f.lock(100, 1, shared: false)
   if got is IoError:
-    _ <= log.out("lock: " + got.message)
+    log("lock: " + got.message)
     return
   if got:
     _ <= f.unlock(100, 1)
-  _ <= log.out(got.text())
+  log(got.text())
   now f.close()
 "#;
     std::fs::write(root.join("holder.lsc"), holder).unwrap();

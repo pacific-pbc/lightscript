@@ -3002,7 +3002,7 @@ fn write_canonical_vectors() {
         canonical_case("message-batch", "message", message),
         canonical_case("rotation", "rotate", rotate),
     ];
-    let description = "The exact bytes that are hashed or signed (docs/ot.md, Canonical bytes): a domain prefix, then the RFC 8785 JCS text of the value. bytes is the whole input as a string, prefix and newline included; sha256 is its digest in lowercase hex. The after values here are placeholders of the right form; in a real batch each is the digest of the op body before it. foundryos-id's signature vectors sign exactly these bytes.";
+    let description = "The exact bytes that are hashed or signed (docs/ot.md, Canonical bytes): a domain prefix, then the RFC 8785 JCS text of the value. bytes is the whole input as a string, prefix and newline included; sha256 is its digest in lowercase hex. The after values here are placeholders of the right form; in a real batch each is the digest of the op body before it. A host signer's signature vectors sign exactly these bytes.";
     let text = format!(
         "{{\n  \"cases\": {},\n  \"description\": {},\n  \"v\": 1\n}}\n",
         lines(&cases, "  "),

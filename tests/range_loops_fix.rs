@@ -43,56 +43,56 @@ struct Case {
 const CASES: &[Case] = &[
     Case {
         name: "bare",
-        main: "fn main[log]():\n  for i in 0..3:\n    _ <= log.out(i)\n",
-        fixed: "fn main[log]():\n  for i in 0.until(3):\n    _ <= log.out(i)\n",
+        main: "fn main[log]():\n  for i in 0..3:\n    log(i)\n",
+        fixed: "fn main[log]():\n  for i in 0.until(3):\n    log(i)\n",
         prints: "0\n1\n2",
     },
     Case {
         name: "exclusive",
-        main: "fn main[log]():\n  n = 3\n  for i in 1..<n:\n    _ <= log.out(i)\n",
-        fixed: "fn main[log]():\n  n = 3\n  for i in 1.until(n):\n    _ <= log.out(i)\n",
+        main: "fn main[log]():\n  n = 3\n  for i in 1..<n:\n    log(i)\n",
+        fixed: "fn main[log]():\n  n = 3\n  for i in 1.until(n):\n    log(i)\n",
         prints: "1\n2",
     },
     Case {
         name: "inclusive",
-        main: "fn main[log]():\n  n = 3\n  for i in 1..=n:\n    _ <= log.out(i)\n",
-        fixed: "fn main[log]():\n  n = 3\n  for i in 1.through(n):\n    _ <= log.out(i)\n",
+        main: "fn main[log]():\n  n = 3\n  for i in 1..=n:\n    log(i)\n",
+        fixed: "fn main[log]():\n  n = 3\n  for i in 1.through(n):\n    log(i)\n",
         prints: "1\n2\n3",
     },
     Case {
         name: "underscore",
-        main: "fn main[log]():\n  let k = 0\n  for _ in 0..4:\n    now k = k + 1\n  _ <= log.out(k)\n",
-        fixed: "fn main[log]():\n  let k = 0\n  for _ in 0.until(4):\n    now k = k + 1\n  _ <= log.out(k)\n",
+        main: "fn main[log]():\n  let k = 0\n  for _ in 0..4:\n    now k = k + 1\n  log(k)\n",
+        fixed: "fn main[log]():\n  let k = 0\n  for _ in 0.until(4):\n    now k = k + 1\n  log(k)\n",
         prints: "4",
     },
     Case {
         name: "comprehension",
-        main: "fn main[log]():\n  pids = [for i in 0..3: 300000 + i]\n  _ <= log.out(pids.map(p => p.text()).join(\" \"))\n",
-        fixed: "fn main[log]():\n  pids = [for i in 0.until(3): 300000 + i]\n  _ <= log.out(pids.map(p => p.text()).join(\" \"))\n",
+        main: "fn main[log]():\n  pids = [for i in 0..3: 300000 + i]\n  log(pids.map(p => p.text()).join(\" \"))\n",
+        fixed: "fn main[log]():\n  pids = [for i in 0.until(3): 300000 + i]\n  log(pids.map(p => p.text()).join(\" \"))\n",
         prints: "300000 300001 300002",
     },
     Case {
         name: "sum-start",
-        main: "fn main[log]():\n  a = 1\n  for i in a + 1..5:\n    _ <= log.out(i)\n",
-        fixed: "fn main[log]():\n  a = 1\n  for i in (a + 1).until(5):\n    _ <= log.out(i)\n",
+        main: "fn main[log]():\n  a = 1\n  for i in a + 1..5:\n    log(i)\n",
+        fixed: "fn main[log]():\n  a = 1\n  for i in (a + 1).until(5):\n    log(i)\n",
         prints: "2\n3\n4",
     },
     Case {
         name: "parenthesized-start",
-        main: "fn main[log]():\n  a = 1\n  for i in (a + 1)..4:\n    _ <= log.out(i)\n",
-        fixed: "fn main[log]():\n  a = 1\n  for i in (a + 1).until(4):\n    _ <= log.out(i)\n",
+        main: "fn main[log]():\n  a = 1\n  for i in (a + 1)..4:\n    log(i)\n",
+        fixed: "fn main[log]():\n  a = 1\n  for i in (a + 1).until(4):\n    log(i)\n",
         prints: "2\n3",
     },
     Case {
         name: "negative-start",
-        main: "fn main[log]():\n  for i in -1..1:\n    _ <= log.out(i)\n",
-        fixed: "fn main[log]():\n  for i in (-1).until(1):\n    _ <= log.out(i)\n",
+        main: "fn main[log]():\n  for i in -1..1:\n    log(i)\n",
+        fixed: "fn main[log]():\n  for i in (-1).until(1):\n    log(i)\n",
         prints: "-1\n0",
     },
     Case {
         name: "call-end",
-        main: "fn main[log]():\n  xs = [5, 6]\n  for i in 0..xs.length():\n    _ <= log.out(xs[i])\n",
-        fixed: "fn main[log]():\n  xs = [5, 6]\n  for i in 0.until(xs.length()):\n    _ <= log.out(xs[i])\n",
+        main: "fn main[log]():\n  xs = [5, 6]\n  for i in 0..xs.length():\n    log(xs[i])\n",
+        fixed: "fn main[log]():\n  xs = [5, 6]\n  for i in 0.until(xs.length()):\n    log(xs[i])\n",
         prints: "5\n6",
     },
 ];
@@ -164,7 +164,7 @@ fn lsc_fix_writes_range_loops() {
 #[test]
 fn lsc_fix_leaves_other_dots() {
     let lsc = Path::new(lsc_test_compiler::path());
-    let main = "fn main[log]():\n  x = 0..3\n  _ <= log.out(x)\n";
+    let main = "fn main[log]():\n  x = 0..3\n  log(x)\n";
     let directory = project("not-a-head", main);
     let check = run(lsc, &directory, &["check"]);
     let said = text(&check);
@@ -183,8 +183,8 @@ fn lsc_fix_leaves_other_dots() {
 #[test]
 fn lsc_fix_keeps_a_programs_own_indices() {
     let lsc = Path::new(lsc_test_compiler::path());
-    let main = "fn indices(xs: List<int>) -> List<int>:\n  [for x in xs: x + 0]\n\nfn main[log]():\n  xs = [5, 6]\n  for i in xs.indices():\n    _ <= log.out(i)\n";
-    let fixed = "fn indices(xs: List<int>) -> List<int>:\n  [for x in xs: x + 0]\n\nfn main[log]():\n  xs = [5, 6]\n  for i in indices(xs):\n    _ <= log.out(i)\n";
+    let main = "fn indices(xs: List<int>) -> List<int>:\n  [for x in xs: x + 0]\n\nfn main[log]():\n  xs = [5, 6]\n  for i in xs.indices():\n    log(i)\n";
+    let fixed = "fn indices(xs: List<int>) -> List<int>:\n  [for x in xs: x + 0]\n\nfn main[log]():\n  xs = [5, 6]\n  for i in indices(xs):\n    log(i)\n";
     let directory = project("own-indices", main);
     let check = run(lsc, &directory, &["check"]);
     let said = text(&check);

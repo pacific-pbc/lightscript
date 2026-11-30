@@ -747,7 +747,7 @@ fn a_root_item_of_a_built_in_name_beside_a_module_that_names_the_built_in() {
     runs_in("root-timed-out", &dir, "2\nx\n");
 }
 
-/// A folder joined into several programs, as foundry's `lsc check lib
+/// A folder joined into several programs, as a downstream project's `lsc check lib
 /// tests/prefill.lsc`: the first program's `lsc fix` renames the folder's
 /// item and that program's uses, and another program's bare uses of the
 /// old name are then an error, since they may mean either. `lsc fix` of
@@ -1314,9 +1314,8 @@ fn a_nest_of_closures_beside_a_function_of_their_name_checks_in_time() {
         ("at_a_branch", "fn get(xs: Set<int>, s: str) -> int: 0\n", &branched),
         ("at_a_literal", "struct Config:\n  n: int\n\nfn get(c: Config, s: int) -> int: 0\n", &literal),
     ] {
-        let main = format!(
-            "fn main[log]():\n  xs = [0, 1]\n  flag = xs.length() > 1\n  _ <= log.out({inner}.text())\n"
-        );
+        let main =
+            format!("fn main[log]():\n  xs = [0, 1]\n  flag = xs.length() > 1\n  log({inner}.text())\n");
         // CPU time, user plus system, of `lsc check` and what it reaps
         // (tests/cpu_limit, `run_timed`): a 60 s limit by the clock failed
         // on loaded CI hosts, where the tests beside a check stretch its
@@ -1386,17 +1385,17 @@ fn a_nest_beside_the_programs_function_checks_in_linear_time() {
         (
             "chain",
             "fn get(m: Map<str, int>, k: str) -> int: 0\n",
-            format!("fn main[log]():\n  xs = {list}\n  _ <= log.out({chain} ?: 0)\n"),
+            format!("fn main[log]():\n  xs = {list}\n  log({chain} ?: 0)\n"),
         ),
         (
             "literal",
             "fn get(xs: List<str>, s: int) -> int: 0\n",
-            format!("fn main[log]():\n  xs = [0, 1]\n  _ <= log.out({literal})\n"),
+            format!("fn main[log]():\n  xs = [0, 1]\n  log({literal})\n"),
         ),
         (
             "branched",
             "fn get(xs: Set<int>, s: str) -> int: 0\n",
-            format!("fn main[log]():\n  xs = [0, 1]\n  _ <= log.out({branched})\n"),
+            format!("fn main[log]():\n  xs = [0, 1]\n  log({branched})\n"),
         ),
     ];
     for (name, function, main) in cases {
@@ -1437,7 +1436,7 @@ fn a_nest_beside_the_programs_function_checks_in_linear_time() {
 /// the same file's line both times, so the count is one place.
 #[test]
 fn a_folder_s_rename_counts_one_place() {
-    let a = "fn main[log](): _ <= log.out(within(2).text())\n";
+    let a = "fn main[log](): log(within(2).text())\n";
     let b = "fn within(n: int) -> int: n.add(1, saturate)\n";
     let dir = workspace("folder-place", &[("app/a.lsc", a), ("app/b.lsc", b)]);
     let output = lsc(&dir, &["fix", "app"]);
@@ -1466,7 +1465,7 @@ fn a_failed_rename_link_leaves_its_module_and_the_rest_is_fixed() {
     // whatever that file becomes.
     let crypto =
         "pub fn shared(scalar: Bytes, u: Bytes) -> Bytes | null:\n  crypto.engineX25519(scalar, u)\n";
-    let main = "fn stamp() -> int:\n  clock.monoMs()\n\nfn main[log, clock]():\n  _ <= log.out(stamp())\n";
+    let main = "fn stamp() -> int:\n  clock.monoMs()\n\nfn main[log, clock]():\n  log(stamp())\n";
     let extra = "fn within(n: int) -> bool:\n  n < 1\n";
     let dir = workspace(
         "rename-link-left",
@@ -1501,7 +1500,7 @@ fn a_failed_rename_link_leaves_its_module_and_the_rest_is_fixed() {
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("app/main.lsc")).unwrap(),
-        "fn stamp[clock]() -> int:\n  clock.monoMs()\n\nfn main[log, clock]():\n  _ <= log.out(stamp())\n",
+        "fn stamp[clock]() -> int:\n  clock.monoMs()\n\nfn main[log, clock]():\n  log(stamp())\n",
         "{err}"
     );
     assert_eq!(std::fs::read_to_string(dir.join("app/carried/extra.lsc")).unwrap(), extra);
@@ -1527,7 +1526,7 @@ fn an_unreached_module_whose_rename_link_fails_is_left() {
                 "app/package.lsc",
                 "Package(name: \"demo/app\", version: \"0.1.0\", capabilities: [log], deps: [Dep(name: \"dep\", path: \"../dep\")])\n",
             ),
-            ("app/main.lsc", "fn main[log](): _ <= log.out(\"hi\")\n"),
+            ("app/main.lsc", "fn main[log](): log(\"hi\")\n"),
             ("app/extra/extra.lsc", extra),
             ("dep/package.lsc", "Package(name: \"demo/dep\", version: \"0.1.0\")\n"),
             ("dep/dep.lsc", dep),

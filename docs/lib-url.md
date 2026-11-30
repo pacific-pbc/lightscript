@@ -54,8 +54,8 @@ parsing (three copies in one downstream project).
 A refusal is the built-in `ParseError(message, at)` (S1-01), with `at` a
 byte offset into the text; the package had its own `UrlError(at, message)`
 until the November 2026 stdlib merge, before any release carried it, and
-the lead's ruling keeps it so (docs/reference.md, "Built-in errors"). Each
-message says what to write instead:
+the maintainers' ruling keeps it so (docs/reference.md, "Built-in
+errors"). Each message says what to write instead:
 
 1. no scheme: "`example.com/x` has no scheme: write a whole URL, as in
    `https://example.com/`, or resolve it against one with

@@ -589,7 +589,7 @@ fn a_prod_build_takes_a_registry_type_in_a_returned_union() {
             ("app/package.lsc", &app_manifest("Dep(name: \"shape\", pkg: \"lsc/shape\", version: \"1.0\")")),
             (
                 "app/main.lsc",
-                "import shape\n\nfn main[log]():\n  r = shape.check(4)\n  if r is int: _ <= log.out(r)\n",
+                "import shape\n\nfn main[log]():\n  r = shape.check(4)\n  if r is int: log(r)\n",
             ),
         ],
     );
@@ -631,7 +631,7 @@ fn zero_line_published(name: &str) -> Workspace {
             ("app/package.lsc", &app_manifest("Dep(name: \"shape\", pkg: \"lsc/shape\", version: \"0.1\")")),
             (
                 "app/main.lsc",
-                "import shape\n\nfn main[log]():\n  _ <= log.out(shape.labelled(4).text)\n  _ <= log.out(shape.sized(5).n)\n",
+                "import shape\n\nfn main[log]():\n  log(shape.labelled(4).text)\n  log(shape.sized(5).n)\n",
             ),
         ],
     );
@@ -755,7 +755,7 @@ fn deps_published(name: &str) -> Workspace {
             ("app/deps.lsc", DEPS_LSC),
             (
                 "app/main.lsc",
-                "import greet\nimport lsc/json\nimport shout\n\nfn main[log]():\n  name = greet.named(\"{\\\"name\\\": \\\"ada\\\"}\")\n  if name is json.JsonError:\n    _ <= log.out(name.message)\n    return\n  _ <= log.out(shout.shout(name))\n  _ <= log.out(greet.sized(5).n)\n",
+                "import greet\nimport lsc/json\nimport shout\n\nfn main[log]():\n  name = greet.named(\"{\\\"name\\\": \\\"ada\\\"}\")\n  if name is json.JsonError:\n    log(name.message)\n    return\n  log(shout.shout(name))\n  log(greet.sized(5).n)\n",
             ),
         ],
     );
@@ -906,7 +906,7 @@ fn a_package_with_an_lsc_row_still_sees_the_other_carried_packages() {
 /// carried `lsc/json` and in the stand-in `lsc/json` 0.2.0 published here,
 /// whose `quote` says it is the row's, so the output shows which one a
 /// build took.
-const LSC_ROW_MAIN: &str = "import lsc/json\n\nfn main[log]():\n  _ <= log.out(json.quote(\"a\"))\n";
+const LSC_ROW_MAIN: &str = "import lsc/json\n\nfn main[log]():\n  log(json.quote(\"a\"))\n";
 
 /// A workspace with a stand-in `lsc/json` 0.2.0 and 1.0.0, and
 /// `lsc/greeting` 0.1.0, which lsc does not carry, published in `reg`.
@@ -977,7 +977,7 @@ fn inside_a_package_import_lsc_x_names_its_lsc_x_row() {
     lsc_row_tool(
         &w,
         "Dep(name: \"jsonrow\", pkg: \"lsc/json\", version: \"0.2\")",
-        "import jsonrow\n\nfn main[log]():\n  _ <= log.out(jsonrow.quote(\"a\"))\n",
+        "import jsonrow\n\nfn main[log]():\n  log(jsonrow.quote(\"a\"))\n",
     );
     assert_eq!(w.ok(&["run", "--dev", "tool"]), "row 0.2:a\n");
     // A row moved to another line, then dropped: each build takes what the
@@ -992,7 +992,7 @@ fn inside_a_package_import_lsc_x_names_its_lsc_x_row() {
     lsc_row_tool(
         &w,
         "Dep(name: \"greet\", pkg: \"lsc/greeting\", version: \"0.1\")",
-        "import lsc/greeting\n\nfn main[log]():\n  _ <= log.out(greeting.hi())\n",
+        "import lsc/greeting\n\nfn main[log]():\n  log(greeting.hi())\n",
     );
     w.ok(&["pkg", "lock", "tool"]);
     assert_eq!(w.ok(&["run", "--dev", "tool"]), "hi from the row\n");
@@ -1042,7 +1042,7 @@ fn an_lsc_row_wins_over_the_packages_own_folder_and_a_releases_row_is_not_warned
     lsc_row_tool(
         &w,
         "Dep(name: \"usesjson\", pkg: \"pacific/usesjson\", version: \"0.1\")",
-        "import usesjson\n\nfn main[log]():\n  _ <= log.out(usesjson.q())\n",
+        "import usesjson\n\nfn main[log]():\n  log(usesjson.q())\n",
     );
     w.ok(&["pkg", "lock", "tool"]);
     let consumer = w.lsc(&["check", "tool"]);
@@ -1283,7 +1283,7 @@ fn publish_drops_a_known_surface_from_the_released_manifest() {
     lsc_row_tool(
         &w,
         "Dep(name: \"kept\", pkg: \"pacific/kept\", version: \"0.1\")",
-        "import kept\n\nfn main[log]():\n  _ <= log.out(kept.q())\n",
+        "import kept\n\nfn main[log]():\n  log(kept.q())\n",
     );
     w.ok(&["pkg", "lock", "tool"]);
     assert_eq!(w.ok(&["run", "--dev", "tool"]), "row 0.2:a\n");
@@ -1316,7 +1316,7 @@ fn a_rows_type_passed_to_a_carried_package_is_a_type_error() {
     lsc_row_tool(
         &w,
         "Dep(name: \"json\", pkg: \"lsc/json\", version: \"0.4\"), Dep(name: \"take\", path: \"deps/take\")",
-        "import lsc/json\nimport take\n\nfn main[log]():\n  n = take.size(json.make())\n  _ <= log.out(f'${n}')\n",
+        "import lsc/json\nimport take\n\nfn main[log]():\n  n = take.size(json.make())\n  log(f'${n}')\n",
     );
     w.ok(&["pkg", "lock", "tool"]);
     let checked = w.lsc(&["check", "tool"]);
@@ -1443,7 +1443,7 @@ fn a_path_dependency_of_a_package_lsc_program_sees_carried_lsc() {
             ),
             (
                 "app/main.lsc",
-                "import names\n\nfn main[log]():\n  _ <= log.out(names.first(\"{\\\"name\\\": \\\"ada\\\"}\"))\n",
+                "import names\n\nfn main[log]():\n  log(names.first(\"{\\\"name\\\": \\\"ada\\\"}\"))\n",
             ),
             ("names/package.lsc", &manifest("pacific/names", "0.1.0", "", "")),
             (
@@ -1503,7 +1503,7 @@ fn self_named(name: &str, widget_deps: &str, extra: &[(&str, &str)]) -> Workspac
     files.extend_from_slice(extra);
     let app = app_manifest("Dep(name: \"widget\", pkg: \"acme/widget\", version: \"0.1\")");
     files.push(("app/package.lsc", &app));
-    files.push(("app/main.lsc", "import widget\n\nfn main[log](): _ <= log.out(widget.one())\n"));
+    files.push(("app/main.lsc", "import widget\n\nfn main[log](): log(widget.one())\n"));
     Workspace::new(name, &files)
 }
 
@@ -1532,7 +1532,7 @@ fn a_package_imports_its_own_folder_by_its_own_name() {
         "[\n  Registry(at: \"../reg\")\n  Dep(name: \"w\", pkg: \"acme/widget\", version: \"0.1\")\n]\n",
     )
     .unwrap();
-    std::fs::write(w.path("app2/main.lsc"), "import w\n\nfn main[log](): _ <= log.out(w.one())\n").unwrap();
+    std::fs::write(w.path("app2/main.lsc"), "import w\n\nfn main[log](): log(w.one())\n").unwrap();
     w.ok(&["pkg", "lock", "app2"]);
     assert_eq!(w.ok(&["run", "--dev", "app2"]), "1\n");
 }
@@ -1580,7 +1580,7 @@ fn a_deps_lsc_dependency_named_like_a_release_wins_over_its_own_name() {
         "[\n  Registry(at: \"../reg\")\n  Dep(name: \"w\", pkg: \"acme/widget\", version: \"0.1\")\n  Dep(name: \"widget\", path: \"../local/widget\")\n]\n",
     )
     .unwrap();
-    std::fs::write(w.path("app2/main.lsc"), "import w\n\nfn main[log](): _ <= log.out(w.one())\n").unwrap();
+    std::fs::write(w.path("app2/main.lsc"), "import w\n\nfn main[log](): log(w.one())\n").unwrap();
     w.ok(&["pkg", "lock", "app2"]);
     assert_eq!(w.ok(&["run", "--dev", "app2"]), "3\n");
 }
@@ -1646,8 +1646,7 @@ fn a_package_imports_its_root_by_its_own_name() {
         "",
         &[("src/widget/top/top.lsc", "import widget\n\npub fn two() -> int: widget.one() + 1\n")],
     );
-    std::fs::write(w.path("app/main.lsc"), "import widget/top\n\nfn main[log](): _ <= log.out(top.two())\n")
-        .unwrap();
+    std::fs::write(w.path("app/main.lsc"), "import widget/top\n\nfn main[log](): log(top.two())\n").unwrap();
     w.ok(&["pkg", "lock", "src/widget"]);
     w.ok(&["pkg", "publish", "--registry", "reg", "src/widget"]);
     // The consumer's build reads the folder `top` and its `import widget`.

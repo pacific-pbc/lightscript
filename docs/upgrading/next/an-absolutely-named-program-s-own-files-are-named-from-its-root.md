@@ -30,7 +30,7 @@ A test that matches `callerLocation()` text of a program `lsc build` built
 from an absolute path now sees the path from the program's root.
 
 Not loud: the text is a string at run time, so no compile error can see
-it. ☑️ The language lead, Nov 27 2026: an upgrade note,
+it. ☑️ The maintainers, Nov 27 2026: an upgrade note,
 not loud: only callerLocation of an absolutely named lsc build program
 changes, to its root-relative name; no program stops building, as for
 an earlier like change.

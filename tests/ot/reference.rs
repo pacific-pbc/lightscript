@@ -2323,7 +2323,7 @@ pub struct BatchOp {
     pub time: u64,
     /// Whether the op's signature verifies under the key bound to the
     /// author. This crate has no Ed25519, so the flag stands in for the
-    /// check `foundryos-id` performs (docs/ot.md, "Signing").
+    /// check a host signer performs (docs/ot.md, "Signing").
     pub sig_valid: bool,
 }
 

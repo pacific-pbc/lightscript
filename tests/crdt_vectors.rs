@@ -398,9 +398,9 @@ fn replica_names_order_by_utf8_bytes() {
     assert!(id("\u{ff5e}") < id("\u{1f600}"));
 }
 
-// Foundry's fork vectors (lib/crdt/tests/fork-vectors.json: the `forks`,
-// `multi_version`, `cuts`, `poison_cut` and `rejects` sections of
-// crates/foundryos-id/tests/vectors/op.json at commit 44a9777e, signatures
+// A private implementation's fork vectors
+// (lib/crdt/tests/fork-vectors.json: the `forks`, `multi_version`, `cuts`,
+// `poison_cut` and `rejects` sections of its op vectors, signatures
 // dropped), checked against the reference `resolve_fork`, `fork_proof`,
 // `cut_of` and `rejected_by_cuts`. lib/crdt/tests/main.lsc checks
 // `lsc/crdt` against the same file.

@@ -135,9 +135,8 @@ fn show(output: &Output) -> String {
 
 /// A program lsc2 builds, and one that exits 2 itself.
 fn write_plain(dir: &Path) {
-    std::fs::write(dir.join("hello.lsc"), "fn main[log]():\n  _ <= log.out(\"hello\")\n").unwrap();
-    std::fs::write(dir.join("two.lsc"), "fn main[log]() -> int in 0..255:\n  _ <= log.out(\"ran\")\n  2\n")
-        .unwrap();
+    std::fs::write(dir.join("hello.lsc"), "fn main[log]():\n  log(\"hello\")\n").unwrap();
+    std::fs::write(dir.join("two.lsc"), "fn main[log]() -> int in 0..255:\n  log(\"ran\")\n  2\n").unwrap();
 }
 
 /// The first program of tests/compiler_lsc2/unmatched whose native build
@@ -283,8 +282,7 @@ fn commands_lsc2_lacks_and_the_switches() {
         }
     }
     // A `--stamp` stays lsc2's too, which takes it as lsc does.
-    std::fs::write(dir.join("stamp.lsc"), "fn main[log]():\n  _ <= log.out(build.get(\"k\") ?: \"none\")\n")
-        .unwrap();
+    std::fs::write(dir.join("stamp.lsc"), "fn main[log]():\n  log(build.get(\"k\") ?: \"none\")\n").unwrap();
     let stamped = run(&dir, "lsc", &["build", "--stamp", "k=v", "stamp.lsc", "-o", "stamped"], &[]);
     assert!(stamped.status.success(), "{}", show(&stamped));
     assert!(!names_the_rust_lsc(&stamped), "{}", show(&stamped));
@@ -314,13 +312,13 @@ fn bare(test: &str) -> PathBuf {
 /// block lsc2's `fix` does not rewrite yet.
 fn write_asides(dir: &Path) {
     std::fs::create_dir_all(dir.join("bad")).unwrap();
-    std::fs::write(dir.join("bad/main.lsc"), b"fn main[log]():\n  _ <= log.out(\"\xff\")\n").unwrap();
+    std::fs::write(dir.join("bad/main.lsc"), b"fn main[log]():\n  log(\"\xff\")\n").unwrap();
     let setuid = dir.join("setuid.lsc");
-    std::fs::write(&setuid, "fn main[log]():\n    _ <= log.out(\"x\")\n").unwrap();
+    std::fs::write(&setuid, "fn main[log]():\n    log(\"x\")\n").unwrap();
     std::fs::set_permissions(&setuid, std::fs::Permissions::from_mode(0o4755)).unwrap();
     std::fs::write(
         dir.join("desc.lsc"),
-        "describe \"d\":\n  it \"x\":\n    pass\n\nfn main[log]():\n  _ <= log.out(\"x\")\n",
+        "describe \"d\":\n  it \"x\":\n    pass\n\nfn main[log]():\n  log(\"x\")\n",
     )
     .unwrap();
 }
@@ -538,7 +536,7 @@ fn a_run_or_test_that_stands_aside_is_an_error_where_no_rust_lsc_takes_it() {
     let suite = dir.join("suite");
     std::fs::create_dir_all(suite.join("tests")).unwrap();
     std::fs::copy(dir.join("bad/main.lsc"), suite.join("tests/main.lsc")).unwrap();
-    std::fs::write(suite.join("test_plain.lsc"), "fn main[log]():\n  _ <= log.out(\"plain\")\n").unwrap();
+    std::fs::write(suite.join("test_plain.lsc"), "fn main[log]():\n  log(\"plain\")\n").unwrap();
     let error = "error: suite/tests: lsc does not support a source that is not UTF-8 yet";
     for extra in [&[][..], &[("LSC_COMPILER", "lsc")]] {
         let tested = run(&dir, "lsc", &["test", "suite"], extra);
@@ -584,7 +582,7 @@ fn lsc2_under_another_name_stays_strict() {
 /// handed to the Rust lsc: a closure in a block function's body whose
 /// copies in two regions carry different capability values, since one
 /// caller holds `fs` whole and the other narrowed (compiler/lsc2/bind.lsc, `regionClosing`).
-const BLOCK_GAP: &str = "fn later[fs.read](path: str) -> str:\n  r <= fs.readTextStrict(path)\n  if r is IoError: return \"missing\"\n  \"read \" + r\n\nfn eachRead[fs.read](paths: List<str>, body: (str) -> unit):\n  read = p => later(p).await\n  for p in paths:\n    body(read(p))\n\nfn jailed[fs.read, log]():\n  await eachRead([\"/lsc2-gap-none/a\"]): text =>\n    _ <= log.out(\"jailed: \" + text)\n\nfn main[fs, log]():\n  await eachRead([\"/lsc2-gap-none/b\"]): text =>\n    _ <= log.out(\"main: \" + text)\n  await jailed[fs.read.under(\"/lsc2-gap-none\"), log]()\n";
+const BLOCK_GAP: &str = "fn later[fs.read](path: str) -> str:\n  r <= fs.readTextStrict(path)\n  if r is IoError: return \"missing\"\n  \"read \" + r\n\nfn eachRead[fs.read](paths: List<str>, body: (str) -> unit):\n  read = p => later(p).await\n  for p in paths:\n    body(read(p))\n\nfn jailed[fs.read, log]():\n  await eachRead([\"/lsc2-gap-none/a\"]): text =>\n    log(\"jailed: \" + text)\n\nfn main[fs, log]():\n  await eachRead([\"/lsc2-gap-none/b\"]): text =>\n    log(\"main: \" + text)\n  await jailed[fs.read.under(\"/lsc2-gap-none\"), log]()\n";
 
 /// The block-call program that once was handed to the Rust lsc at its gap is lsc2's own now: the front door builds and runs it with lsc2,
 /// and never starts an `lsc-rust` beside it. The one refusal left at
@@ -695,9 +693,9 @@ const GRANTED_READER: &str = "fn shown[fs.read](path: str) -> str:
 
 fn main[fs.read, log]():
   a <= shown(\"in/a.txt\")
-  _ <= log.out(a)
+  log(a)
   b <= shown(\"b.txt\")
-  _ <= log.out(b)
+  log(b)
 ";
 
 /// `--grant` through the front door (tests/launch_grants.rs runs the `lsc` under test, whose

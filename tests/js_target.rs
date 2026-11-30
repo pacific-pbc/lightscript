@@ -569,7 +569,7 @@ fn a_proven_bytes_index_reads_the_typed_array() {
         &source,
         "fn first(b: Bytes) -> int:\n  if b.length() > 0: return int(b[0])\n  0\n\n\
          fn main[log]():\n  t = \"hi\".bytes()\n  let r = \"ok\".bytes()\n  \
-         if t.length() > 1 and r.length() > 0: _ <= log.out(f'${first(t)} ${t[1]} ${r[0]}')\n",
+         if t.length() > 1 and r.length() > 0: log(f'${first(t)} ${t[1]} ${r[0]}')\n",
     )
     .unwrap();
     let out = dir.join("main");
@@ -603,7 +603,7 @@ fn a_string_literals_bytes_are_built_by_one_helper_per_text() {
         &source,
         "fn main[log, args]():\n  a = \"key\".bytes()\n  b = \"key\".bytes()\n  c = \"group\".bytes()\n  \
          who = args.list().get(0) ?: \"x\"\n  d = who.bytes()\n  \
-         _ <= log.out(a.hex() + b.hex() + c.hex() + d.hex())\n",
+         log(a.hex() + b.hex() + c.hex() + d.hex())\n",
     )
     .unwrap();
     let out = dir.join("main");
@@ -646,7 +646,7 @@ fn a_returned_struct_moves_a_local_list_it_names_once() {
         "struct One:\n  xs: List<int>\n\nstruct Two:\n  a: List<int>\n  b: List<int>\n\n\
          fn one(n: int) -> One:\n  mut moved_list: List<int> = []\n  now moved_list.push(n)\n  One(xs: moved_list)\n\n\
          fn two(n: int) -> Two:\n  mut twice_list: List<int> = []\n  now twice_list.push(n)\n  return Two(a: twice_list, b: twice_list)\n\n\
-         fn main[log]():\n  _ <= log.out(f'${one(1).xs.length()} ${two(2).b.length()}')\n",
+         fn main[log]():\n  log(f'${one(1).xs.length()} ${two(2).b.length()}')\n",
     )
     .unwrap();
     let out = dir.join("main");
@@ -695,7 +695,7 @@ fn a_range_typed_parameter_and_result_are_numbers_unless_switched_off() {
         &source,
         "fn bump(x: int in 0..1000) -> int in 0..1001:\n  x + 1\n\n\
          fn wide(a: int in 0..134217727, b: int in 0..134217727) -> int:\n  a * b\n\n\
-         fn main[log]():\n  _ <= log.out(f'${bump(7)} ${wide(3, 4)}')\n",
+         fn main[log]():\n  log(f'${bump(7)} ${wide(3, 4)}')\n",
     )
     .unwrap();
     for (value, numbers) in [(None, true), (Some("on"), true), (Some("off"), false)] {
@@ -716,6 +716,78 @@ fn a_range_typed_parameter_and_result_are_numbers_unless_switched_off() {
         };
         assert_eq!(text(&run.stdout).trim(), "8 12", "{value:?}: {}", text(&run.stderr));
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `x.add(y, mode)`, `sub` and `mul` whose result range fits a JS number
+/// are a `number` on the node target (js_gen.lsc, `JsGen.safe`'s `Arith`
+/// case): the step is computed on numbers and written as it is, where it
+/// was made a `bigint` and a `number` again (`$Number($BigInt(...))`), and
+/// a second step chained on it ran on `bigint`s. `LSC_JS_NUMBER_INTS=off`
+/// writes the `bigint` steps of before. Narrow types (`int8`, `uint16`)
+/// and a `bigint` receiver keep their forms. Each function's value, at the
+/// edges of its range and where `saturate` and `wrap` meet the type's
+/// bounds, is the same on node, with the switch either way, and natively.
+#[test]
+fn an_arith_step_with_a_mode_is_a_number_when_its_range_fits_unless_switched_off() {
+    let dir = scratch("number-ints-arith");
+    let source = dir.join("main.lsc");
+    std::fs::write(
+        &source,
+        "type Span = int in -1..9007199254740990\n\n\
+         fn up(x: Span) -> int in 0..9007199254740991:\n  x.add(1, saturate)\n\n\
+         fn down(x: Span) -> int in -2..9007199254740989:\n  x.sub(1, saturate)\n\n\
+         fn twice(x: int in 0..1000000) -> int in 0..2000000:\n  x.mul(2, saturate)\n\n\
+         fn chain(x: int in 0..1000) -> int in 0..1002:\n  x.add(1, saturate).add(1, saturate)\n\n\
+         fn sat8(x: int8, y: int8) -> int8:\n  x.add(y, saturate)\n\n\
+         fn wrap16(x: uint16, y: uint16) -> uint16:\n  x.add(y, wrap)\n\n\
+         fn small(x: int) -> int in 0..10:\n  if x >= 0 and x <= 9: x.add(1, saturate) else: 0\n\n\
+         fn main[log]():\n\
+         \x20 _ <= log.out(f'${up(-1)} ${up(9007199254740990)} ${down(-1)} ${down(9007199254740990)}')\n\
+         \x20 _ <= log.out(f'${twice(1000000)} ${chain(1000)} ${sat8(100, 100)} ${sat8(-100, -100)}')\n\
+         \x20 _ <= log.out(f'${wrap16(65535, 2)} ${small(9)} ${small(-5)}')\n",
+    )
+    .unwrap();
+    let expected = "0 9007199254740991 -2 9007199254740989\n2000000 1002 127 -128\n1 10 0";
+    let body = |module: &str, name: &str| -> String {
+        let f =
+            module.split(&format!("function $f_{name}(")).nth(1).unwrap_or_else(|| panic!("no `$f_{name}`"));
+        f.split("\n}\n").next().unwrap().to_string()
+    };
+    for (value, numbers) in [(None, true), (Some("on"), true), (Some("off"), false)] {
+        let module = number_ints_build(&dir, &source, false, value);
+        let steps = [
+            ("up", "return ($v_x + 1);", "return ($v_x + 1n);"),
+            ("down", "return ($v_x - 1);", "return ($v_x - 1n);"),
+            ("twice", "return ($v_x * 2 + 0);", "return ($v_x * 2n);"),
+            ("chain", "return (($v_x + 1) + 1);", "return (($v_x + 1n) + 1n);"),
+        ];
+        for (name, on, off) in steps {
+            let f = body(&module, name);
+            let want = if numbers { on } else { off };
+            assert!(f.contains(want), "{value:?}: `{name}` does not read `{want}`:\n{f}");
+            assert!(
+                !f.contains("$BigInt(") && !f.contains("$Number("),
+                "{value:?}: a conversion in `{name}`:\n{f}"
+            );
+        }
+        // Narrow types were numbers already; a `bigint` receiver converts its result once.
+        assert!(body(&module, "sat8").contains("$clamp(($v_x + $v_y), (-128), 127)"), "{value:?}:\n{module}");
+        assert!(body(&module, "wrap16").contains("(($v_x + $v_y) & 65535)"), "{value:?}:\n{module}");
+        let small = body(&module, "small");
+        let small_step = if numbers { "return $Number(($v_x + 1n));" } else { "return ($v_x + 1n);" };
+        assert!(small.contains(small_step), "{value:?}: small:\n{small}");
+        let Ok(run) = Command::new("node").arg(dir.join("main.mjs")).output() else {
+            assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+            continue;
+        };
+        assert_eq!(text(&run.stdout).trim(), expected, "{value:?}: {}", text(&run.stderr));
+    }
+    let native = dir.join("native");
+    let built = lsc(&["build", source.to_str().unwrap(), "-o", native.to_str().unwrap()]);
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    let run = Command::new(&native).output().unwrap();
+    assert_eq!(text(&run.stdout).trim(), expected, "native: {}", text(&run.stderr));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -886,7 +958,7 @@ fn a_build_that_wont_ship_checks_a_proven_bytes_index() {
     std::fs::create_dir_all(&program).unwrap();
     std::fs::write(
         program.join("main.lsc"),
-        format!("{lib}\nfn main[log]():\n  _ <= log.out(f'${{first(\"hi\".bytes())}}')\n"),
+        format!("{lib}\nfn main[log]():\n  log(f'${{first(\"hi\".bytes())}}')\n"),
     )
     .unwrap();
     let plain = dir.join("plain");

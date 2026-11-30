@@ -44,11 +44,11 @@ const ACCOUNTS_FILE: &str = "fn accountsFile() -> Addr:\n  // \"/etc/passwd\", N
 const PROBE: &str = "fn attempt[fs.write, log](path: str) -> null:
   wrote <= fs.writeText(path, \"planted\")
   if wrote is PermissionError:
-    _ <= log.out(\"refused\")
+    log(\"refused\")
   elif wrote is IoError:
-    _ <= log.out(\"other: \" + wrote.message)
+    log(\"other: \" + wrote.message)
   else:
-    _ <= log.out(\"wrote\")
+    log(\"wrote\")
   null
 
 fn main[proc, args, fs.write, stdio, log]() -> null | IoError:
@@ -61,9 +61,9 @@ fn main[proc, args, fs.write, stdio, log]() -> null | IoError:
   if first == \"child-make\":
     made <= fs.makeDirs(words.get(2) ?: \"\")
     if made is PermissionError:
-      _ <= log.out(\"refused\")
+      log(\"refused\")
     elif made is IoError:
-      _ <= log.out(\"other: \" + made.message)
+      log(\"other: \" + made.message)
     else:
       await attempt(target)
     return null
@@ -73,8 +73,8 @@ fn main[proc, args, fs.write, stdio, log]() -> null | IoError:
   child_args = if folder != \"\": [\"child-make\", target, folder] else: [\"child\", target]
   started <= proc.start(first, args: child_args, terminal: true, confine: grants)
   if started is IoError:
-    _ <= log.out(f'other ${started is OtherIoError}')
-    _ <= log.out(started.message)
+    log(f'other ${started is OtherIoError}')
+    log(started.message)
   else:
     _ <= started.wait()
   null

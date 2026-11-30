@@ -18,9 +18,9 @@ use std::process::{Command, Output};
 const LISTS: &str = "fn main[fs, log]() -> int in 0..255 | IoError:
   r <= fs.list(\".\")
   names = r!
-  _ <= log.out(names.length())
+  log(names.length())
   for name in names:
-    _ <= log.out(name)
+    log(name)
   0
 ";
 
@@ -104,7 +104,7 @@ fn an_empty_or_relative_tmpdir_runs_from_a_read_only_folder() {
 
 /// Prints the path of the program that runs: the build or the node script.
 const WHERE: &str = "fn main[args, log]() -> null:
-  _ <= log.out(args.executable() ?: \"none\")
+  log(args.executable() ?: \"none\")
 ";
 
 /// The run folder that holds `printed`, the program a run started: a

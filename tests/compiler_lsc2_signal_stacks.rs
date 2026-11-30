@@ -48,10 +48,10 @@ fn deep[mem](n: int in 0..400) -> int:
   if n == 0: mem.stackBudget() else: deep(n - 1).add(0, saturate)
 
 fn main[log, mem, task]():
-  _ <= log.out(f'root ${mem.stackBudget()}')
+  log(f'root ${mem.stackBudget()}')
   grown = task(stack: 4096) deep(400)
   found <= grown
-  _ <= log.out(f'deep ${found}')
+  log(f'deep ${found}')
 ";
 
 /// The probe, added to the copy of runtime/tasks.lsc, which exports it as

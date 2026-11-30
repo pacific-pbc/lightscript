@@ -42,13 +42,10 @@ fn workspace(name: &str) -> PathBuf {
     std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::os::unix::fs::symlink(&fake, dir.join("linked").join(PICKER)).unwrap();
-    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  _ <= log.out(\"hi\")\n").unwrap();
-    std::fs::write(dir.join("bad.lsc"), "fn main[log]():\n  _ <= log.out(nope)\n").unwrap();
-    std::fs::write(
-        dir.join("count/cpus.lsc"),
-        "fn main[env, log]():\n  _ <= log.out(env.cpuCount().text())\n",
-    )
-    .unwrap();
+    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  log(\"hi\")\n").unwrap();
+    std::fs::write(dir.join("bad.lsc"), "fn main[log]():\n  log(nope)\n").unwrap();
+    std::fs::write(dir.join("count/cpus.lsc"), "fn main[env, log]():\n  log(env.cpuCount().text())\n")
+        .unwrap();
     std::fs::write(dir.join("cpus"), "0-3\n").unwrap();
     dir
 }

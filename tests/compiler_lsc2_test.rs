@@ -1355,7 +1355,7 @@ fn file_times_counts_a_failure_for_each_file_run_that_failed() {
     std::fs::create_dir_all(tree.join("blocks")).unwrap();
     std::fs::write(
         tree.join("blocks/a.test.lsc"),
-        "describe \"a\" [log, proc]:\n  it \"says its counts, then dies\":\n    _ <= log.out(\"1 passed, 0 failed\")\n    _ <= proc.output(\"/bin/kill\", args: [\"-s\", \"KILL\", proc.selfPid().text()], timeout_ms: 5000)\n",
+        "describe \"a\" [log, proc]:\n  it \"says its counts, then dies\":\n    log(\"1 passed, 0 failed\")\n    _ <= proc.output(\"/bin/kill\", args: [\"-s\", \"KILL\", proc.selfPid().text()], timeout_ms: 5000)\n",
     )
     .unwrap();
     std::fs::write(
@@ -2510,8 +2510,7 @@ fn files_at_once_only_where_the_folder_asks_and_the_switch_allows() {
     let shared = dir.join("tmp");
     std::fs::create_dir_all(tree.join("blocks")).unwrap();
     std::fs::create_dir_all(&shared).unwrap();
-    let says =
-        "describe \"t\" [env, log]:\n  it \"says its tmp\":\n    _ <= log.out(\"tmp=\" + env.tempDir())\n";
+    let says = "describe \"t\" [env, log]:\n  it \"says its tmp\":\n    log(\"tmp=\" + env.tempDir())\n";
     std::fs::write(tree.join("blocks/a.test.lsc"), says).unwrap();
     std::fs::write(tree.join("blocks/b.test.lsc"), says.replace("\"t\"", "\"u\"")).unwrap();
     let home = dir.join("cache");

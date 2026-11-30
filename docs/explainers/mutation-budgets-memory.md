@@ -166,7 +166,7 @@ fn depth(node: Node, left: int in 0..64) -> int:
 4. Cost: every collection in business code carries a maximum, even
    where none is natural.
 
-## ☑️ Option 2 (tentative default): static where provable; explicit or last-resort elsewhere
+## Option 2 (tentative default): static where provable; explicit or last-resort elsewhere
 
 ```lsc
 struct Line:
@@ -290,7 +290,7 @@ fn main():
 3. Fast, with no hidden costs. But lifetimes and borrow errors reach
    ordinary business code.
 
-## ☑️ Option 3 (tentative default): mutable value semantics, with an explicit `Shared`
+## Option 3 (tentative default): mutable value semantics, with an explicit `Shared`
 
 The current example uses `Order` from section 1 above. `Shared` remains a
 tentative extension, outside this example.

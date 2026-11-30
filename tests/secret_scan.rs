@@ -1301,11 +1301,11 @@ fn a_hex_digest_is_no_card_on_standard_error() {
     let mut source = String::from("fn main[log]():\n");
     let mut want = String::new();
     for line in &digests {
-        source.push_str(&format!("  _ <= log.err({})\n", literal(line)));
+        source.push_str(&format!("  log.error({})\n", literal(line)));
         want.push_str(&format!("{line}\n"));
     }
     for (line, wanted) in &glued {
-        source.push_str(&format!("  _ <= log.err({})\n", literal(line)));
+        source.push_str(&format!("  log.error({})\n", literal(line)));
         want.push_str(&format!("{wanted}\n"));
     }
     let (status, _, native) = routed("hex-digest", &source, true, false);
@@ -1346,7 +1346,7 @@ fn a_sha_is_no_card_on_every_standard_error_path() {
     let mut source = String::from("fn main[log, stdio]():\n");
     let mut want = String::new();
     let mut add = |line: &str, wanted: &str| {
-        source.push_str(&format!("  _ <= log.err({})\n", literal(line)));
+        source.push_str(&format!("  log.error({})\n", literal(line)));
         source.push_str(&format!("  _ <= log.errBytes({}.bytes())\n", literal(&format!("{line}\n"))));
         source.push_str(&format!("  _ <= stdio.error.write({}.bytes())\n", literal(&format!("{line}\n"))));
         want.push_str(&format!("{wanted}\n{wanted}\n{wanted}\n"));
@@ -1390,7 +1390,7 @@ fn an_id_after_a_four_digit_group_is_no_card_on_standard_error() {
     let mut source = String::from("fn main[log]():\n");
     let mut want = String::new();
     for (line, wanted) in &lines {
-        source.push_str(&format!("  _ <= log.err({})\n", literal(line)));
+        source.push_str(&format!("  log.error({})\n", literal(line)));
         want.push_str(&format!("{wanted}\n"));
     }
     let (status, _, native) = routed("id-after-group", &source, true, false);
@@ -1512,12 +1512,12 @@ fn corpus_program(texts: &[String]) -> String {
 fn both[log](t: str):
   found = scrub.find(t.bytes())
   for m in found:
-    _ <= log.out(f'probe pat ${m.start} ${m.end} ${m.kind}')
-  _ <= log.out(f'probe pats ${found.length()}')
+    log(f'probe pat ${m.start} ${m.end} ${m.kind}')
+  log(f'probe pats ${found.length()}')
   s = scrub.text(t)
-  _ <= log.out(f'text ${s.bytes().length()}')
+  log(f'text ${s.bytes().length()}')
   _ <= log.outBytes(s.bytes())
-  _ <= log.out(\"\")
+  log(\"\")
   _ <= log.errBytes((\"PAT:\" + t).bytes())
   _ <= log.errBytes((\"SCRUB:\" + t).bytes())
 
@@ -1741,7 +1741,7 @@ fn adversarial(needles: &str, text: &str) -> String {
 {text}
   _ <= log.errBytes((\"RUNS:\" + t).bytes())
   _ <= log.errBytes((\"FIRST:\" + t).bytes())
-  _ <= log.out(f'length ${{t.bytes().length()}}')
+  log(f'length ${{t.bytes().length()}}')
 "
     )
 }
@@ -2578,7 +2578,7 @@ fn cut_view_key_source() -> String {
     let mut source = String::from("fn main[log]():\n");
     source.push_str(&register_line(&v));
     source.push_str(&format!("  _ <= log.errBytes({}.bytes())\n", literal(&line)));
-    source.push_str("  _ <= log.out(\"MARK\")\n");
+    source.push_str("  log(\"MARK\")\n");
     source
 }
 
@@ -2631,7 +2631,7 @@ fn release_order_source() -> String {
         "  _ <= log.errBytes({}.bytes())\n",
         literal(&format!("{{\"{}\": {value}\n", ["access", "_token"].concat()))
     ));
-    source.push_str("  _ <= log.out(\"MARK\")\n");
+    source.push_str("  log(\"MARK\")\n");
     source
 }
 
@@ -2693,7 +2693,7 @@ fn a_cut_reads_a_short_value_with_its_closing_quote() {
     let p = format!("{q}{}{q}:{q}", ["id", "_token"].concat());
     let text = format!("{p}{}x{q}", format!("\\\\{p}").repeat(1000));
     assert_eq!(&text[4095..4099], "\\\\\\\"");
-    let source = format!("fn main[log]():\n  _ <= log.err({})\n", literal(&text));
+    let source = format!("fn main[log]():\n  log.error({})\n", literal(&text));
     let want = format!("{text}\n");
     let (_, _, native) = routed("cut-short-value", &source, true, false);
     assert_eq!(String::from_utf8_lossy(&native), want, "native");
@@ -2764,11 +2764,8 @@ fn a_key_opening_inside_a_key_cut_at_its_limit_is_held() {
     let begin = |label: &str| format!("-----BEGIN {label} PRIVATE KEY-----");
     let outer = format!("{}\nabc", begin("X"));
     let inner = format!("{}\nFake0\\n-----END RSA PRIVATE KEY-----\\n{}", begin("RSA"), "y".repeat(9000));
-    let source = format!(
-        "fn main[log]():\n  _ <= log.err({})\n  _ <= log.err({})\n",
-        literal(&outer),
-        literal(&inner)
-    );
+    let source =
+        format!("fn main[log]():\n  log.error({})\n  log.error({})\n", literal(&outer), literal(&inner));
     // The whole text: the outer key from 0 and the inner from 34, each to
     // its 8 KiB, so 8,226 bytes covered and 878 left of the 9,104.
     assert_eq!(outer.len() + 1 + inner.len(), 9104);
@@ -2812,7 +2809,7 @@ fn a_key_behind_a_chain_inside_a_key_cut_at_its_limit_is_held() {
     let mut source = String::from("fn main[log]():\n");
     let mut whole = String::new();
     for t in &texts {
-        source.push_str(&format!("  _ <= log.err({})\n", literal(t)));
+        source.push_str(&format!("  log.error({})\n", literal(t)));
         whole.push_str(t);
         whole.push('\n');
     }
@@ -3329,8 +3326,8 @@ fn a_refused_node_build_publishes_nothing_and_keeps_the_old_set() {
     let mut source = String::from("fn main[log]():\n");
     source.push_str(&register_line(&key));
     source.push_str(&register_line(&refused));
-    source.push_str(&format!("  _ <= log.err({})\n", literal(&format!("old {key} new {refused} end"))));
-    source.push_str("  _ <= log.out(\"after\")\n");
+    source.push_str(&format!("  log.error({})\n", literal(&format!("old {key} new {refused} end"))));
+    source.push_str("  log(\"after\")\n");
     let source = with_registry(&source);
     const BUILD: &str = "function $scrubAutomaton(needles) {\n";
     const FAULT: &str = "let $scrubTestBuilds = 0;\nfunction $scrubAutomaton(needles) {\n  if (++$scrubTestBuilds >= 2) throw new RangeError(\"test: the build is refused\");\n";
@@ -4349,10 +4346,10 @@ fn standard_error_program(key: &str, token: &str) -> String {
     let mut source = String::from("fn main[log]():\n");
     source.push_str(&register_line(key));
     for line in [
-        format!("  _ <= log.err({})\n", literal(&format!("one {key} two"))),
+        format!("  log.error({})\n", literal(&format!("one {key} two"))),
         format!("  _ <= log.errBytes({}.bytes())\n", literal(&format!("split {first}"))),
         format!("  _ <= log.errBytes({}.bytes())\n", literal(&format!("{second} end\n"))),
-        format!("  _ <= log.err({})\n", literal(&format!("token {token} here"))),
+        format!("  log.error({})\n", literal(&format!("token {token} here"))),
         format!("  _ <= log.errBytes({}.bytes())\n", literal(&format!("tail {key}"))),
     ] {
         source.push_str(&line);
@@ -4390,7 +4387,7 @@ fn standard_output_refuses_a_registered_value_and_runs_no_patterns() {
     let (key, token) = (made_up_key(), made_up_token());
     // Nothing registered: standard output passes a token shape unchanged.
     let source = format!(
-        "fn main[log]():\n  _ <= log.outBytes(\"partial \".bytes())\n  _ <= log.out({})\n",
+        "fn main[log]():\n  _ <= log.outBytes(\"partial \".bytes())\n  log({})\n",
         literal(&format!("then {token}"))
     );
     let (_, stdout, _) = routed("routes-out-empty", &source, true, false);
@@ -4398,10 +4395,10 @@ fn standard_output_refuses_a_registered_value_and_runs_no_patterns() {
     // Registered: the line that holds it is refused whole.
     let mut source = String::from("fn main[log]():\n");
     source.push_str(&register_line(&key));
-    source.push_str("  _ <= log.out(\"before\")\n");
-    source.push_str(&format!("  _ <= log.out({})\n", literal(&format!("leak {key}"))));
-    source.push_str(&format!("  _ <= log.out({})\n", literal(&format!("token {token}"))));
-    source.push_str("  _ <= log.out(\"after\")\n");
+    source.push_str("  log(\"before\")\n");
+    source.push_str(&format!("  log({})\n", literal(&format!("leak {key}"))));
+    source.push_str(&format!("  log({})\n", literal(&format!("token {token}"))));
+    source.push_str("  log(\"after\")\n");
     let (_, stdout, _) = routed("routes-out", &source, true, false);
     assert_eq!(String::from_utf8(stdout).unwrap(), format!("before\ntoken {token}\nafter\n"));
 }
@@ -4569,7 +4566,7 @@ fn stream_program(key: &str) -> (String, String) {
     source.push_str(&format!("  _ <= stdio.error.write({}.bytes())\n", literal(&format!("{second} end\n"))));
     source.push_str(&format!("  long = \"x\".repeat(8185) + {k} + \"y\".repeat(20000) + \"\\n\"\n"));
     source.push_str("  _ <= stdio.error.write(long.bytes())\n");
-    source.push_str("  _ <= log.err(\"after\")\n");
+    source.push_str("  log.error(\"after\")\n");
     let raw = format!(
         "{}split {key} end\n{}{}{}\nafter\n",
         format!("{}{key}{}\n", "a".repeat(5000), "b".repeat(3000)).repeat(60),
@@ -4608,7 +4605,7 @@ fn timed_program(key: &str) -> (String, String) {
         literal(key)
     ));
     source.push_str("  _ <= stdio.error.write(big.bytes(), timeout_ms: 1)\n");
-    source.push_str("  _ <= log.err(\"after\")\n");
+    source.push_str("  log.error(\"after\")\n");
     let redacted = format!("{}(secret){}\n", "a".repeat(100), "b".repeat(pad)).repeat(100);
     (source, redacted)
 }
@@ -4684,7 +4681,7 @@ fn stdin_source(key: &str) -> String {
     source.push_str("  h = task late()\n");
     source.push_str("  three <= stdio.input.read(max: 2)\n");
     source.push_str("  done <= h\n");
-    source.push_str("  _ <= log.err(f'done ${done}')\n");
+    source.push_str("  log.error(f'done ${done}')\n");
     source
 }
 
@@ -4785,7 +4782,7 @@ fn exec_source(key: &str) -> String {
     source.push_str(&register_line(key));
     source.push_str("  _ <= log.errBytes(\"held-x\".bytes())\n");
     source.push_str("  ran <= proc.exec(\"/bin/true\", args: [])\n");
-    source.push_str("  _ <= log.out(\"exec: \" + ran.message)\n");
+    source.push_str("  log(\"exec: \" + ran.message)\n");
     source
 }
 
@@ -4821,7 +4818,7 @@ fn exec_after_held_out_source(key: &str, held: &str) -> String {
     source.push_str(&register_line(key));
     source.push_str(&format!("  _ <= log.outBytes({}.bytes())\n", literal(held)));
     source.push_str("  ran <= proc.exec(\"/bin/true\", args: [])\n");
-    source.push_str("  _ <= log.err(\"exec: \" + ran.message)\n");
+    source.push_str("  log.error(\"exec: \" + ran.message)\n");
     source
 }
 
@@ -4884,21 +4881,21 @@ fn a_failed_release_before_exec_returns_the_error() {
 fn cancelled_exec_source(key: &str, full: bool) -> String {
     let mut source = String::new();
     if !full {
-        source.push_str("fn holder[log]() -> int:\n  _ <= log.out(\"held-mutex\")\n  0\n\n");
+        source.push_str("fn holder[log]() -> int:\n  log(\"held-mutex\")\n  0\n\n");
     }
     source.push_str("fn execer[log, proc, stdio]() -> int:\n");
     if full {
         source.push_str("  _ <= stdio.output.write(\"zz\\nheld-y\".bytes(), timeout_ms: 1)\n");
     }
     source.push_str("  ran <= proc.exec(\"/bin/echo\", args: [\"replaced\"])\n");
-    source.push_str("  _ <= log.err(\"exec: \" + ran.message)\n  0\n\n");
+    source.push_str("  log.error(\"exec: \" + ran.message)\n  0\n\n");
     source.push_str("fn main[log, proc, stdio, clock, task]():\n");
     source.push_str(&register_line(key));
     if !full {
         source.push_str("  held = task holder()\n  await clock.sleepMs(200)\n");
     }
     source.push_str(
-        "  h = task execer()\n  await clock.sleepMs(500)\n  r <= h.cancel()\n  _ <= log.err(\"cancelled\")\n",
+        "  h = task execer()\n  await clock.sleepMs(500)\n  r <= h.cancel()\n  log.error(\"cancelled\")\n",
     );
     if !full {
         source.push_str("  q <= held.cancel()\n");
@@ -4969,7 +4966,7 @@ const MUTANT_EXEC_STOP_BLANKET: Mutant = &[(
     "  releaseBefore(2, noDeadline(), false, job, failed)\n  if stopAsked(job) and failed.load(int) == 0: failed.store(int, 1)\n",
 )];
 
-const STOPPED_EXEC_GOES_AHEAD: &str = "fn sleeper[log, proc, clock, stdio]() -> int:\n  start = clock.monoMs()\n  let spins = 0\n  while clock.monoMs() < start + 1500:\n    now spins = spins.add(1, saturate)\n  ran <= proc.exec(\"/bin/echo\", args: [\"replaced\"])\n  _ <= log.err(\"exec: \" + ran.message)\n  0\n\nfn main[log, proc, clock, task, stdio]():\n";
+const STOPPED_EXEC_GOES_AHEAD: &str = "fn sleeper[log, proc, clock, stdio]() -> int:\n  start = clock.monoMs()\n  let spins = 0\n  while clock.monoMs() < start + 1500:\n    now spins = spins.add(1, saturate)\n  ran <= proc.exec(\"/bin/echo\", args: [\"replaced\"])\n  log.error(\"exec: \" + ran.message)\n  0\n\nfn main[log, proc, clock, task, stdio]():\n";
 
 #[test]
 fn a_stop_that_leaves_nothing_unwritten_lets_the_exec_go_ahead() {
@@ -4977,7 +4974,7 @@ fn a_stop_that_leaves_nothing_unwritten_lets_the_exec_go_ahead() {
     let mut source = String::from(STOPPED_EXEC_GOES_AHEAD);
     source.push_str(&register_line(&key));
     source.push_str("  h = task sleeper()\n  await clock.sleepMs(300)\n  r <= h.cancel()\n");
-    source.push_str("  await clock.sleepMs(1500)\n  _ <= log.err(\"main-end\")\n");
+    source.push_str("  await clock.sleepMs(1500)\n  log.error(\"main-end\")\n");
     let (status, stdout, stderr) = ran_with(&built("stopped-exec-goes-ahead", &source, true), Stdio::piped());
     let text = String::from_utf8_lossy(&stderr).into_owned();
     assert_eq!((status, stdout.as_slice()), (Some(0), b"replaced\n".as_slice()), "{text}");
@@ -5020,9 +5017,9 @@ fn stream_refusal_exec_source(key: &str, how: &str) -> String {
             source.push_str("  wrote <= w.flush()\n");
         }
     }
-    source.push_str("  if wrote is IoError: _ <= log.err(\"refused\")\n");
+    source.push_str("  if wrote is IoError: log.error(\"refused\")\n");
     source.push_str("  ran <= proc.exec(\"/bin/true\", args: [])\n");
-    source.push_str("  _ <= log.err(\"exec: \" + ran.message)\n");
+    source.push_str("  log.error(\"exec: \" + ran.message)\n");
     source
 }
 
@@ -5078,7 +5075,7 @@ fn an_exec_after_a_whole_line_needs_no_owed_buffer() {
     source.push_str(&register_line(&key));
     source.push_str("  print(\"line\")\n");
     source.push_str("  ran <= proc.exec(\"/bin/echo\", args: [\"replaced\"])\n");
-    source.push_str("  _ <= log.err(\"exec: \" + ran.message)\n");
+    source.push_str("  log.error(\"exec: \" + ran.message)\n");
     let compiler = mutant_compiler("owed-refused-exec", OWED_REFUSED, Hook::Routes);
     let out = built_with(&compiler, "owed-refused-exec", &source);
     let (status, stdout, stderr) = ran_with(&out, Stdio::piped());
@@ -5113,7 +5110,7 @@ fn a_refusal_recorded_before_exec_fails_the_exec() {
     source.push_str(&register_line(&key));
     source.push_str(&format!("  print({})\n", literal(&format!("leak {key}"))));
     source.push_str("  ran <= proc.exec(\"/bin/true\", args: [])\n");
-    source.push_str("  _ <= log.err(\"exec: \" + ran.message)\n");
+    source.push_str("  log.error(\"exec: \" + ran.message)\n");
     let (status, stdout, stderr) = routed("exec-recorded-refusal", &source, true, false);
     let text = String::from_utf8(stderr).unwrap();
     assert!(no_window(&stdout, &key), "{text}");
@@ -5491,7 +5488,7 @@ fn pem_case(key: &str) -> (String, String) {
         format!("{d}END {label}{d}"),
         "after".into(),
     ] {
-        source.push_str(&format!("  _ <= log.err({})\n", literal(&line)));
+        source.push_str(&format!("  log.error({})\n", literal(&line)));
     }
     (source, body)
 }
@@ -5645,7 +5642,7 @@ fn touching_values_source() -> (String, String) {
     source.push_str(&register_line(&second));
     source.push_str(&format!("  _ <= log.outBytes(({} + {}).bytes())\n", literal(&first), literal(&second)));
     source.push_str("  _ <= stdio.output.write(\"stream-after\\n\".bytes())\n");
-    source.push_str("  _ <= log.outBytes(\"!\".repeat(8200).bytes())\n  _ <= log.out(\"end\")\n");
+    source.push_str("  _ <= log.outBytes(\"!\".repeat(8200).bytes())\n  log(\"end\")\n");
     (source, second)
 }
 
@@ -6137,7 +6134,7 @@ fn a_refused_registry_scan_writes_nothing() {
 #[test]
 fn a_refused_buffer_allocation_writes_nothing_and_the_program_goes_on() {
     let compiler = mutant_compiler("buffers-refused", BUFFERS_REFUSED, Hook::Routes);
-    let source = "fn main[log]():\n  _ <= log.err(\"hello\")\n  print(\"done\")\n";
+    let source = "fn main[log]():\n  log.error(\"hello\")\n  print(\"done\")\n";
     let out = built_with(&compiler, "routes-buffers-refused", source);
     let (_, stdout, stderr) = ran_with(&out, Stdio::piped());
     assert_eq!(String::from_utf8(stdout).unwrap(), "done\n");
@@ -6479,7 +6476,7 @@ fn after_a_failed_standard_output_write_nothing_more_goes_out() {
     source.push_str("  _ <= log.errBytes(\"BRK:0\".bytes())\n");
     source.push_str(&out("lost\n"));
     source.push_str("  r <= log.outBytes(\"after\\n\".bytes())\n");
-    source.push_str("  if r is IoError:\n    _ <= log.err(\"after: error\")\n");
+    source.push_str("  if r is IoError:\n    log.error(\"after: error\")\n");
     let compiler = mutant_compiler("fail-once-out-after", FAIL_ONCE_OUT, Hook::Routes);
     let (status, stdout, stderr) =
         ran_with(&built_with(&compiler, "r-fail-once-out", &source), Stdio::piped());
@@ -6940,14 +6937,14 @@ fn with_the_switch_off_each_route_writes_its_bytes_unchanged() {
     source.push_str(&register_line(&key));
     for line in [
         format!("  print({})\n", literal(&format!("print {key}"))),
-        format!("  _ <= log.out({})\n", literal(&format!("out {token}"))),
+        format!("  log({})\n", literal(&format!("out {token}"))),
         format!("  _ <= log.outBytes({}.bytes())\n", literal(&format!("outBytes {key}\n"))),
-        format!("  _ <= log.err({})\n", literal(&format!("err {token}"))),
+        format!("  log.error({})\n", literal(&format!("err {token}"))),
         format!("  _ <= log.errBytes({}.bytes())\n", literal(&format!("FAT:fatal {token}\n"))),
         format!("  _ <= log.errBytes({}.bytes())\n", literal(&format!("HLD:held {key}\n"))),
         format!("  _ <= log.errBytes({}.bytes())\n", literal(&format!("OUT:write {key}\n"))),
         format!("  _ <= stdio.error.write({}.bytes())\n", literal(&format!("stream {key}\n"))),
-        format!("  _ <= log.debug({})\n", literal(&format!("debug {token}"))),
+        format!("  log.debug({})\n", literal(&format!("debug {token}"))),
     ] {
         source.push_str(&line);
     }
@@ -7082,7 +7079,7 @@ fn each_route_mutant_is_caught() {
         "buffers-unchecked",
         Box::leak(unchecked.into_boxed_slice()),
         Hook::Routes,
-        "fn main[log]():\n  _ <= log.err(\"hello\")\n  print(\"done\")\n",
+        "fn main[log]():\n  log.error(\"hello\")\n  print(\"done\")\n",
         &|_, out, err| out == b"done\n" && !String::from_utf8_lossy(err).contains("hello"),
     );
     // The note: its writes taken off the choke point (only where
@@ -7175,7 +7172,7 @@ fn stdout_stream_source(key: &str, register: bool) -> String {
         "  leaked <= stdio.output.write({}.bytes())\n",
         literal(&format!("leak {key}\n"))
     ));
-    source.push_str("  if leaked is IoError: _ <= log.err(\"refused\")\n");
+    source.push_str("  if leaked is IoError: log.error(\"refused\")\n");
     source.push_str("  _ <= stdio.output.write(\"plain\\n\".bytes())\n");
     source
 }
@@ -7211,11 +7208,11 @@ fn flush_refusal_source(key: &str) -> String {
     source.push_str("  w = stdio.output.writer()\n");
     source.push_str(&format!("  _ <= w.write({}.bytes())\n", literal(&format!("leak {key}"))));
     source.push_str("  flushed <= w.flush()\n");
-    source.push_str("  if flushed is IoError: _ <= log.err(\"flush refused\")\n");
+    source.push_str("  if flushed is IoError: log.error(\"flush refused\")\n");
     source.push_str("  later <= w.write(\"after\\n\".bytes())\n");
-    source.push_str("  if later is IoError: _ <= log.err(\"write failed\")\n");
+    source.push_str("  if later is IoError: log.error(\"write failed\")\n");
     source.push_str("  again <= w.flush()\n");
-    source.push_str("  if again is IoError: _ <= log.err(\"flush failed\")\n");
+    source.push_str("  if again is IoError: log.error(\"flush failed\")\n");
     source
 }
 
@@ -7246,7 +7243,7 @@ fn read_secret_source(key: &str) -> String {
     source.push_str("  h = task late()\n");
     source.push_str("  line <= stdio.readSecret(\"secret> \")\n");
     source.push_str("  done <= h\n");
-    source.push_str("  _ <= log.err(f'done ${done}')\n");
+    source.push_str("  log.error(f'done ${done}')\n");
     source
 }
 
@@ -7328,7 +7325,7 @@ fn read_secret_releases_the_held_lines_and_counts_its_reader() {
 /// run of stdio_terminal found the terminal left with echo and
 /// canonical input off after a SIGHUP, and "interrupted" on standard output
 /// before ^C's SIGINT ended the program.
-const SECRET_SIGNAL_SOURCE: &str = "fn main[log, stdio]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"error: \" + s.message)\n  else:\n    _ <= log.out(\"read\")\n";
+const SECRET_SIGNAL_SOURCE: &str = "fn main[log, stdio]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"error: \" + s.message)\n  else:\n    log(\"read\")\n";
 
 /// `out` in `script`'s terminal, through `sh`, then the shell's report of
 /// its status and the terminal's settings (`stty -a`): with `hangup`, the
@@ -7452,7 +7449,7 @@ fn a_secret_read_under_a_caught_signal_restores_the_terminal_and_says_nothing() 
 /// lives: the child's life sets SIGINT to ignore over the cleanup thread's
 /// action, so the signal ends nothing, and the read returns "interrupted"
 /// (docs/reference.md, Terminals).
-const SECRET_CHILD_SOURCE: &str = "fn main[log, fs, proc, stdio]() -> null | IoError:\n  written <= fs.writeText(\"kept.txt\", \"x\")!\n  c = fs.removeOnExit(\"kept.txt\")!\n  p <= proc.start(\"/bin/sleep\", args: [\"3\"], terminal: true)\n  if p is IoError: return p\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"error: \" + s.message)\n  null\n";
+const SECRET_CHILD_SOURCE: &str = "fn main[log, fs, proc, stdio]() -> null | IoError:\n  written <= fs.writeText(\"kept.txt\", \"x\")!\n  c = fs.removeOnExit(\"kept.txt\")!\n  p <= proc.start(\"/bin/sleep\", args: [\"3\"], terminal: true)\n  if p is IoError: return p\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"error: \" + s.message)\n  null\n";
 
 #[test]
 fn a_secret_reads_ctrl_c_beside_a_terminal_child_is_interrupted() {
@@ -7631,7 +7628,7 @@ fn a_macos_program_links_the_routes() {
     let program = dir.join("main.lsc");
     std::fs::write(
         &program,
-        "error struct Oops:\n  message: str\n\nfn main[log]() -> null | Oops:\n  _ <= log.errBytes(\"partial \".bytes())\n  _ <= log.err(\"line\")\n  Oops(message: \"x\")\n",
+        "error struct Oops:\n  message: str\n\nfn main[log]() -> null | Oops:\n  _ <= log.errBytes(\"partial \".bytes())\n  log.error(\"line\")\n  Oops(message: \"x\")\n",
     )
     .unwrap();
     let made = Command::new(routes_compiler(true))
@@ -7785,7 +7782,7 @@ fn chunk_reader_source(key: &str) -> String {
             literal(key)
         ));
     }
-    source.push_str("  _ <= log.err(\"written\")\n  done <= h\n");
+    source.push_str("  log.error(\"written\")\n  done <= h\n");
     source
 }
 
@@ -7979,7 +7976,7 @@ fn timed_read_source(key: &str) -> String {
     source.push_str(&register_line(key));
     source.push_str(STALLED_WRITER_START);
     source.push_str("  got <= stdio.input.read(max: 1, timeout_ms: 500)\n");
-    source.push_str("  _ <= log.err(\"read returned\")\n");
+    source.push_str("  log.error(\"read returned\")\n");
     source.push_str(STALLED_WRITER_END);
     source
 }
@@ -8012,7 +8009,7 @@ fn gave_up_start_source(key: &str) -> String {
         "  _ <= stdio.output.write((\"z\".repeat(399) + \"\\n\").repeat(1000).bytes(), timeout_ms: 1)\n",
     );
     source.push_str("  p <= proc.start(\"/bin/true\", args: [])\n  if p is IoError: return p\n");
-    source.push_str("  _ <= log.err(\"started\")\n  null\n");
+    source.push_str("  log.error(\"started\")\n  null\n");
     source
 }
 
@@ -8048,7 +8045,7 @@ fn gave_up_read_source(key: &str) -> String {
         "  _ <= stdio.output.write((\"z\".repeat(399) + \"\\n\").repeat(1000).bytes(), timeout_ms: 1)\n",
     );
     source.push_str("  got <= stdio.input.read(max: 1)\n  if got is IoError: return got\n");
-    source.push_str("  _ <= log.err(\"read\")\n  null\n");
+    source.push_str("  log.error(\"read\")\n  null\n");
     source
 }
 
@@ -8101,10 +8098,10 @@ fn an_untimed_read_of_a_descriptor_whose_write_gave_up_returns_at_once() {
 /// `releaseForStart`). A service once could not start its
 /// watchdog's kill child while its --json result's write blocked so.
 fn busy_stdout_start_source() -> String {
-    let mut source = String::from("fn big[log]():\n  _ <= log.out(\"Q\".repeat(1000000))\n\n");
+    let mut source = String::from("fn big[log]():\n  log(\"Q\".repeat(1000000))\n\n");
     source.push_str("fn main[log, proc, clock, task]():\n  h = task big()\n  await clock.sleepMs(200)\n");
     source.push_str("  p <= proc.start(\"/bin/true\", args: [])\n  if p is Process:\n    code <= p.wait()\n");
-    source.push_str("    _ <= log.err(\"started\")\n  await h\n");
+    source.push_str("    log.error(\"started\")\n  await h\n");
     source
 }
 
@@ -8138,10 +8135,10 @@ fn a_child_start_waits_for_no_other_tasks_blocked_stdout_write() {
 /// and the start shows on standard output (`releaseStartOf` takes each
 /// descriptor's mutex with one try, stderr's as stdout's).
 fn busy_stderr_start_source() -> String {
-    let mut source = String::from("fn big[log]():\n  _ <= log.err(\"Q\".repeat(1000000))\n\n");
+    let mut source = String::from("fn big[log]():\n  log.error(\"Q\".repeat(1000000))\n\n");
     source.push_str("fn main[log, proc, clock, task]():\n  h = task big()\n  await clock.sleepMs(200)\n");
     source.push_str("  p <= proc.start(\"/bin/true\", args: [])\n  if p is Process:\n    code <= p.wait()\n");
-    source.push_str("    _ <= log.out(\"started\")\n  await h\n");
+    source.push_str("    log(\"started\")\n  await h\n");
     source
 }
 
@@ -8204,7 +8201,9 @@ fn cancelled_flush_source(key: &str) -> String {
         "fn flusher[stdio]() -> int:\n  _ <= stdio.output.write((\"z\".repeat(399) + \"\\n\").repeat(1000).bytes(), timeout_ms: 1)\n  w = stdio.output.writer()\n  _ <= w.write(\"partial\".bytes())\n  _ <= w.flush()\n  0\n\nfn main[log, stdio, clock, task]():\n",
     );
     source.push_str(&register_line(key));
-    source.push_str("  h = task flusher()\n  await clock.sleepMs(500)\n  r <= h.cancel()\n  _ <= log.err(\"cancelled\")\n");
+    source.push_str(
+        "  h = task flusher()\n  await clock.sleepMs(500)\n  r <= h.cancel()\n  log.error(\"cancelled\")\n",
+    );
     source
 }
 
@@ -8224,7 +8223,7 @@ fn a_cancelled_flush_against_a_full_pipe_ends() {
 fn cancelled_close_source(key: &str, holder: bool) -> String {
     let mut source = String::new();
     if holder {
-        source.push_str("fn holder[log]() -> int:\n  _ <= log.out(\"held-mutex\")\n  0\n\n");
+        source.push_str("fn holder[log]() -> int:\n  log(\"held-mutex\")\n  0\n\n");
         source.push_str("fn closer[stdio]() -> int:\n");
     } else {
         // "zz" goes to the owed output, which the full pipe can't take;
@@ -8242,7 +8241,7 @@ fn cancelled_close_source(key: &str, holder: bool) -> String {
         source.push_str("  held = task holder()\n  await clock.sleepMs(200)\n");
     }
     source.push_str(
-        "  h = task closer()\n  await clock.sleepMs(500)\n  r <= h.cancel()\n  _ <= log.err(\"cancelled\")\n",
+        "  h = task closer()\n  await clock.sleepMs(500)\n  r <= h.cancel()\n  log.error(\"cancelled\")\n",
     );
     if holder {
         source.push_str("  q <= held.cancel()\n");
@@ -8395,7 +8394,7 @@ fn failed_flush_source(key: &str) -> String {
     let mut source = String::from("fn main[log, stdio]():\n");
     source.push_str(&register_line(key));
     source.push_str("  w = stdio.output.writer()\n  _ <= w.write(\"short\".bytes())\n  r <= w.flush()\n");
-    source.push_str("  if r is IoError: _ <= log.err(\"flush failed: \" + r.message)\n");
+    source.push_str("  if r is IoError: log.error(\"flush failed: \" + r.message)\n");
     source
 }
 
@@ -8646,7 +8645,7 @@ fn boundary_source(pre: &str) -> String {
     }
     source.push_str(pre);
     for (line, _) in &cases {
-        source.push_str(&format!("  _ <= log.err({})\n", literal(line)));
+        source.push_str(&format!("  log.error({})\n", literal(line)));
     }
     with_registry(&source)
 }
@@ -8845,7 +8844,7 @@ fn on_node_the_written_text_matches_native_at_the_fixpoint() {
         for r in &registered {
             source.push_str(&register_line(r));
         }
-        source.push_str(&format!("  _ <= log.err({})\n", literal(&text)));
+        source.push_str(&format!("  log.error({})\n", literal(&text)));
         let (_, _, stderr) =
             node_routed(&format!("node-union-{i}"), &with_registry(&source), true, false, &[]);
         let got = String::from_utf8_lossy(&stderr).into_owned();
@@ -9074,7 +9073,7 @@ fn alloc_fail_run(name: &str, mutant: &[(&str, &str)]) -> (Option<i32>, String, 
     let mut source = String::from("fn main[log]():\n");
     source.push_str(&register_line(&value));
     source.push_str(&format!("  _ <= log.errBytes({}.bytes())\n", literal(&format!("held {value} tail\n"))));
-    source.push_str("  _ <= log.err(\"after\")\n");
+    source.push_str("  log.error(\"after\")\n");
     let throw = (
         "function $scrubRender(d, n, stretches, spans) {\n",
         "function $scrubRender(d, n, stretches, spans) {\n  if (globalThis.__scrubFailedOnce !== true) {\n    globalThis.__scrubFailedOnce = true;\n    throw new RangeError(\"made-up allocation failure\");\n  }\n",
@@ -9152,8 +9151,8 @@ fn stream_take_fails(name: &str, mutant: &[(&str, &str)]) -> (Option<i32>, Strin
         "  r <= stdio.error.write({}.bytes())\n",
         literal(&format!("held {value} tail\n"))
     ));
-    source.push_str("  _ <= log.out(if r is IoError: \"write: error\" else: \"write: done\")\n");
-    source.push_str("  _ <= log.err(\"after\")\n");
+    source.push_str("  log(if r is IoError: \"write: error\" else: \"write: done\")\n");
+    source.push_str("  log.error(\"after\")\n");
     let throw = (
         "function $scrubRender(d, n, stretches, spans) {\n",
         "function $scrubRender(d, n, stretches, spans) {\n  if (globalThis.__scrubFailedOnce !== true) {\n    globalThis.__scrubFailedOnce = true;\n    throw new RangeError(\"made-up allocation failure\");\n  }\n",
@@ -9196,7 +9195,7 @@ fn on_node_a_check_match_takes_in_the_marks_it_touches() {
     for r in &registered {
         source.push_str(&register_line(r));
     }
-    source.push_str(&format!("  _ <= log.err({})\n", literal(&text)));
+    source.push_str(&format!("  log.error({})\n", literal(&text)));
     let source = with_registry(&source);
     let (_, _, stderr) = node_routed("node-check-touch", &source, true, false, &[]);
     assert_eq!(String::from_utf8_lossy(&stderr), "x (secret) y\n");
@@ -9256,7 +9255,7 @@ fn take_fail_program(
 fn take_fail_case(case: &str) -> (Option<i32>, String, Vec<u8>, Vec<String>) {
     let one = format!("{}{}", made_up_run(9, 40), "x7");
     let two = format!("{}{}", made_up_run(11, 40), "y8");
-    let answer = "  _ <= log.out(if r is IoError: \"write: error\" else: \"write: done\")\n";
+    let answer = "  log(if r is IoError: \"write: error\" else: \"write: done\")\n";
     let body = match case {
         "split" => {
             let pad = "p".repeat(4090 - one.len() - 1);
@@ -9985,7 +9984,7 @@ fn on_node_raw_print_reuses_its_view_until_the_buffer_grows() {
     ];
     let mut source = "fn main[log]():\n".to_string();
     for line in &lines {
-        source.push_str(&format!("  _ <= log.out({line:?})\n"));
+        source.push_str(&format!("  log({line:?})\n"));
     }
     source.push_str("  _ <= log.outBytes(\"bytes\".bytes())\n");
     let expected = format!("{}\nbytes", lines.join("\n"));
@@ -11490,7 +11489,7 @@ fn ran_on_one_worker(compiler: &Path, name: &str, source: &str) -> (Option<i32>,
 
 /// A one-worker program that makes no blocking call, its prints all on
 /// `lineTry`'s fast path.
-const NO_BLOCKING_CALL: &str = "fn main[log]():\n  _ <= log.out(\"done\")\n";
+const NO_BLOCKING_CALL: &str = "fn main[log]():\n  log(\"done\")\n";
 
 /// With the switch off, a program that made no
 /// blocking call starts no I/O thread at its exit, as on main: the exit
@@ -11505,7 +11504,7 @@ fn with_the_switch_off_an_exit_starts_no_io_thread() {
     let compiler = probed_home("home-no-io-thread", false, refused, Hook::Routes);
     let (status, stdout, stderr) = ran_on_one_worker(&compiler, "no-io-exit", NO_BLOCKING_CALL);
     assert_eq!((status, stdout.as_str(), stderr.as_str()), (Some(0), "done\n", ""));
-    let key = "fn main[log]():\n  key = crypto.x25519PublicKey(Bytes(size: 32, fill: uint8(9)))\n  _ <= log.out(f'key: ${key is Bytes}')\n";
+    let key = "fn main[log]():\n  key = crypto.x25519PublicKey(Bytes(size: 32, fill: uint8(9)))\n  log(f'key: ${key is Bytes}')\n";
     let (status, _, stderr) = ran_on_one_worker(&compiler, "no-io-key", key);
     assert_eq!(status, Some(1), "{stderr}");
     assert!(stderr.starts_with("lsc: cannot start a thread: "), "the refused start is live: {stderr}");
@@ -11545,7 +11544,7 @@ const EXIT_ALWAYS_HOPS: (&str, &str, &str) =
 /// exit-always-hops each stop it.
 #[test]
 fn with_the_switch_on_a_program_that_only_prints_starts_no_io_thread() {
-    let source = "fn main[log]():\n  _ <= log.out(\"done\")\n  _ <= log.err(\"also\")\n";
+    let source = "fn main[log]():\n  log(\"done\")\n  log.error(\"also\")\n";
     let refused: Mutant = &[IO_THREADS_REFUSED];
     let compiler = probed_home("home-no-io-thread-on", true, refused, Hook::Routes);
     let (status, stdout, stderr) = ran_on_one_worker(&compiler, "no-io-on", source);
@@ -11607,7 +11606,7 @@ unsafe extern "C" {
 #[cfg(target_os = "linux")]
 fn too_big_for_the_pipe_source(key: &str) -> String {
     let mut source = String::from(
-        "fn flood[log, task](ch: Channel<int>):\n  _ <= log.outBytes(\"x\".repeat(3500).bytes())\n  _ <= ch.send(1)\n  _ <= log.out(\"y\".repeat(1000))\n  now ch.close()\n\nfn report[log, task](ch: Channel<int>):\n  while v <:= ch.receive():\n    let i = 0\n    while i < 100:\n      _ <= log.err(f'alive ${i}')\n      now i = i + 1\n\nfn main[log, task]():\n",
+        "fn flood[log, task](ch: Channel<int>):\n  _ <= log.outBytes(\"x\".repeat(3500).bytes())\n  _ <= ch.send(1)\n  log(\"y\".repeat(1000))\n  now ch.close()\n\nfn report[log, task](ch: Channel<int>):\n  while v <:= ch.receive():\n    let i = 0\n    while i < 100:\n      log.error(f'alive ${i}')\n      now i = i + 1\n\nfn main[log, task]():\n",
     );
     source.push_str(&register_line(key));
     source.push_str(
@@ -12266,7 +12265,7 @@ fn canary_programs() -> Vec<(String, String, bool)> {
     out.push((
         "stdout-empty".into(),
         format!(
-            "fn main[log]():\n  _ <= log.outBytes(\"partial \".bytes())\n  _ <= log.out({})\n",
+            "fn main[log]():\n  _ <= log.outBytes(\"partial \".bytes())\n  log({})\n",
             literal(&format!("then {token}"))
         ),
         false,
@@ -12274,7 +12273,7 @@ fn canary_programs() -> Vec<(String, String, bool)> {
     let mut source = String::from("fn main[log]():\n");
     source.push_str(&register_line(&key));
     for line in ["before".to_string(), format!("leak {key}"), format!("token {token}"), "after".into()] {
-        source.push_str(&format!("  _ <= log.out({})\n", literal(&line)));
+        source.push_str(&format!("  log({})\n", literal(&line)));
     }
     source.push_str(&format!("  _ <= log.outBytes({}.bytes())\n", literal(&format!("tail {key}"))));
     out.push(("stdout-refused".into(), source, false));
@@ -12332,7 +12331,7 @@ fn canary_programs() -> Vec<(String, String, bool)> {
         "  _ <= stdio.output.write((\"safe-first\\n\" + \"s\".repeat(3000) + \"\\n\" + \"u\".repeat(2000) + {} + \"t\".repeat(5000) + \"\\nlater-clean\\n\").bytes())\n",
         literal(&format!("leak {key}\n"))
     ));
-    source.push_str("  _ <= log.out(\"after\")\n");
+    source.push_str("  log(\"after\")\n");
     out.push(("multi-buffer-refusal".into(), source, false));
     // A Stream's writes, and a Writer's, to both descriptors.
     let (stream, _) = stream_program(&key);
@@ -12357,7 +12356,7 @@ fn canary_programs() -> Vec<(String, String, bool)> {
     source.push_str(&register_line(&key));
     // Every entry: native carries PEM rule v2 since 32454bf4.
     for (i, text) in corpus().iter().enumerate() {
-        source.push_str(&format!("  _ <= log.err({})\n", literal(text)));
+        source.push_str(&format!("  log.error({})\n", literal(text)));
         source.push_str(&format!("  _ <= log.errBytes({}.bytes())\n", literal(&format!("{i} {key} "))));
         source.push_str(&format!("  _ <= log.errBytes({}.bytes())\n", literal(&format!("{text}\n"))));
     }
@@ -12867,7 +12866,7 @@ fn node_flush_source(key: &str) -> String {
     source.push_str("  _ <= log.errBytes(\"flushed-part \".bytes())\n");
     source.push_str("  _ <= w.flush()\n");
     source.push_str("  _ <= log.errBytes(\"dropped-tail \".bytes())\n");
-    source.push_str("  _ <= log.out(f'${\"ab\".repeat(1500000000).length()}')\n");
+    source.push_str("  log(f'${\"ab\".repeat(1500000000).length()}')\n");
     source
 }
 
@@ -13050,22 +13049,22 @@ fn canary_source(key: &str) -> String {
     let mut source = String::from("fn main[log, stdio]():\n");
     source.push_str(&register_line(key));
     source.push_str(&format!("  out <= log.out({})\n", literal(&format!("leak {key}"))));
-    source.push_str("  if out is SecretInOutputError: _ <= log.err(f'log.out: ${out.message}')\n");
-    source.push_str(&format!("  _ <= log.err({})\n", literal(&format!("err {key}"))));
+    source.push_str("  if out is SecretInOutputError: log.error(f'log.out: ${out.message}')\n");
+    source.push_str(&format!("  log.error({})\n", literal(&format!("err {key}"))));
     source.push_str(&format!("  s = Secret({})\n", literal(key)));
     source.push_str("  wrote <= log.outSecret(s)\n");
-    source.push_str("  if wrote is IoError: _ <= log.err(\"outSecret failed\")\n");
+    source.push_str("  if wrote is IoError: log.error(\"outSecret failed\")\n");
     source.push_str(&format!("  b = Secret({}.bytes())\n", literal(&format!("bytes {key}\n"))));
     source.push_str("  wb <= stdio.output.writeSecret(b)\n");
-    source.push_str("  if wb is IoError: _ <= log.err(\"writeSecret failed\")\n");
+    source.push_str("  if wb is IoError: log.error(\"writeSecret failed\")\n");
     source
         .push_str(&format!("  st <= stdio.output.write({}.bytes())\n", literal(&format!("stream {key}\n"))));
-    source.push_str("  if st is SecretInOutputError: _ <= log.err(\"stream: SecretInOutputError\")\n");
+    source.push_str("  if st is SecretInOutputError: log.error(\"stream: SecretInOutputError\")\n");
     source.push_str("  w = stdio.output.writer()\n");
     source.push_str(&format!("  _ <= w.write({}.bytes())\n", literal(&format!("writer {key}"))));
     source.push_str("  flushed <= w.flush()\n");
-    source.push_str("  if flushed is SecretInOutputError: _ <= log.err(\"flush: SecretInOutputError\")\n");
-    source.push_str("  _ <= log.out(\"after\")\n");
+    source.push_str("  if flushed is SecretInOutputError: log.error(\"flush: SecretInOutputError\")\n");
+    source.push_str("  log(\"after\")\n");
     source
 }
 
@@ -13101,7 +13100,7 @@ fn canary_held_source(key: &str) -> String {
     source.push_str(&format!("  _ <= log.outBytes({}.bytes())\n", literal(&format!("held {key} "))));
     source.push_str(&format!("  s = Secret({})\n", literal(key)));
     source.push_str("  wrote <= log.outSecret(s)\n");
-    source.push_str("  if wrote is SecretInOutputError: _ <= log.err(\"outSecret: SecretInOutputError\")\n");
+    source.push_str("  if wrote is SecretInOutputError: log.error(\"outSecret: SecretInOutputError\")\n");
     source.push_str("  _ <= log.outBytes(\"password=\".bytes())\n");
     source.push_str("  _ <= log.outSecret(s)\n");
     source
@@ -13144,7 +13143,7 @@ fn a_registered_canary_is_refused_on_stdout_redacted_on_stderr_and_written_by_ou
 fn the_shipped_build_scrubs_standard_error() {
     let token = made_up_token();
     let source = format!(
-        "fn main[log]():\n  _ <= log.err({})\n  _ <= log.out({})\n",
+        "fn main[log]():\n  log.error({})\n  log({})\n",
         literal(&format!("token {token} here")),
         literal(&format!("out {token}"))
     );
@@ -13280,7 +13279,8 @@ fn on_node_the_fatal_path_ends_with_standard_error_full() {
 // A library build's standard error (jsgen-runtime-library.js,
 // `$scrubLibraryText` and `$scrubLibraryBytes`): each `log.err` and
 // `log.errBytes` call scanned whole with the patterns; `log.out` unchanged.
-const SCRUB_LIBRARY: &str = "pub fn warn[log](s: str):\n  _ <= log.err(s)\n  _ <= log.errBytes((s + \"\\n\").bytes())\n  _ <= log.out(s)\n";
+const SCRUB_LIBRARY: &str =
+    "pub fn warn[log](s: str):\n  log.error(s)\n  _ <= log.errBytes((s + \"\\n\").bytes())\n  log(s)\n";
 const SCRUB_HOST: &str =
     "import * as m from \"./lib.mjs\";\nm.warn(m.caps({ log: true }), process.argv[2]);\n";
 
@@ -13441,8 +13441,8 @@ fn close_program(key: &str) -> String {
     let token = made_up_token();
     let mut source = String::from("fn main[log, stdio]():\n");
     source.push_str(&register_line(key));
-    source.push_str("  _ <= log.out(\"out-line\")\n");
-    source.push_str("  _ <= log.err(\"err-line\")\n");
+    source.push_str("  log(\"out-line\")\n");
+    source.push_str("  log.error(\"err-line\")\n");
     source.push_str("  _ <= log.outBytes(\"out-tail \".bytes())\n");
     // The held tail is scanned at its release: the token comes out as its
     // mark.
@@ -14963,8 +14963,8 @@ fn refused_long_line_source(key: &str, over_cut: bool) -> String {
     };
     let mut source = String::from("fn main[log]():\n");
     source.push_str(&register_line(key));
-    source.push_str(&format!("  _ <= log.out({})\n", literal(&text)));
-    source.push_str("  _ <= log.out(\"next\")\n");
+    source.push_str(&format!("  log({})\n", literal(&text)));
+    source.push_str("  log(\"next\")\n");
     source
 }
 
@@ -15003,7 +15003,7 @@ fn stalled_attempt_source(key: &str) -> String {
         "  _ <= stdio.output.write((\"z\".repeat(399) + \"\\n\").repeat(1000).bytes(), timeout_ms: 1)\n",
     );
     source.push_str("  await clock.sleepMs(200)\n");
-    source.push_str("  _ <= log.err(\"alive\")\n");
+    source.push_str("  log.error(\"alive\")\n");
     source.push_str("  _ <= log.errBytes(\"RDR:-\".bytes())\n");
     source
 }
@@ -15417,7 +15417,7 @@ fn unlock_refusal_source(key: &str) -> String {
     source.push_str("  _ <= log.errBytes(\"RDR:+\".bytes())\n");
     source.push_str(&format!("  r <= log.outBytes({}.bytes())\n", literal(&format!("v {key}"))));
     source.push_str("  _ <= log.errBytes(\"RDR:-\".bytes())\n");
-    source.push_str("  r!\n  _ <= log.err(\"not refused\")\n  null\n");
+    source.push_str("  r!\n  log.error(\"not refused\")\n  null\n");
     source
 }
 
@@ -15559,7 +15559,7 @@ fn close_source(key: &str) -> String {
     source.push_str(&register_line(key));
     source.push_str("  _ <= stdio.error.write(\"tail before close\".bytes())\n");
     source.push_str("  let s = stdio.error\n  now s.close()\n");
-    source.push_str("  _ <= log.out(\"after\")\n");
+    source.push_str("  log(\"after\")\n");
     source
 }
 
@@ -16039,7 +16039,7 @@ fn failed_write_with_refusal_source(key: &str) -> String {
     source.push_str("  _ <= log.errBytes(\"RDR:+\".bytes())\n");
     source.push_str(&format!("  r <= log.outBytes({}.bytes())\n", literal(&format!("x\nv {key}"))));
     source.push_str("  _ <= log.errBytes(\"RDR:-\".bytes())\n");
-    source.push_str("  if r is IoError:\n    _ <= log.err(\"the write failed\")\n");
+    source.push_str("  if r is IoError:\n    log.error(\"the write failed\")\n");
     source
 }
 
@@ -16097,7 +16097,7 @@ fn sequence_end_source(key: &str) -> String {
     source.push_str("  _ <= log.errBytes(\"RDR:+\".bytes())\n");
     source.push_str(&format!("  _ <= log.outBytes({}.bytes())\n", literal(&format!("leak {key}"))));
     source.push_str("  _ <= log.errBytes(\"RDR:-\".bytes())\n");
-    source.push_str("  _ <= log.out(\"after\")\n");
+    source.push_str("  log(\"after\")\n");
     source
 }
 
@@ -16159,7 +16159,7 @@ fn sequence_end_stderr_source(key: &str) -> String {
         literal(&format!("HLD:{}\tacct", "service-"))
     ));
     source.push_str("  _ <= log.errBytes(\"RDR:-\".bytes())\n");
-    source.push_str("  _ <= log.out(\"after\")\n");
+    source.push_str("  log(\"after\")\n");
     source
 }
 
@@ -16216,15 +16216,15 @@ fn async_program(key: &str) -> String {
     );
     source.push_str(&register_line(key));
     source.push_str("  c1 <= within(ms: 300, writeBig(100000))\n");
-    source.push_str("  _ <= log.out(if c1 is TimedOutError: \"cancelled\" else: \"not cancelled\")\n");
+    source.push_str("  log(if c1 is TimedOutError: \"cancelled\" else: \"not cancelled\")\n");
     source.push_str("  h = task writeBig(300)\n");
     source.push_str("  await clock.sleepMs(50)\n");
-    source.push_str("  _ <= log.out(\"progress\")\n");
+    source.push_str("  log(\"progress\")\n");
     source.push_str("  got <= h\n");
-    source.push_str("  _ <= log.out(f'deadline: ${got}')\n");
+    source.push_str("  log(f'deadline: ${got}')\n");
     source.push_str("  c2 <= within(ms: 300, writeBig(100000))\n");
-    source.push_str("  _ <= log.out(if c2 is TimedOutError: \"cancelled\" else: \"not cancelled\")\n");
-    source.push_str("  _ <= log.out(\"done\")\n");
+    source.push_str("  log(if c2 is TimedOutError: \"cancelled\" else: \"not cancelled\")\n");
+    source.push_str("  log(\"done\")\n");
     source
 }
 
@@ -16301,7 +16301,7 @@ fn node_signal_source(key: &str, cleanup: bool) -> String {
         "  _ <= log.errBytes({}.bytes())\n",
         literal(&format!("before-signal {} ", made_up_token()))
     ));
-    source.push_str("  _ <= log.out(\"ready\")\n");
+    source.push_str("  log(\"ready\")\n");
     // A wait on node's event loop, not a sleep: a 4 MB standard output
     // write that the test, which stops reading at "ready", never drains. On
     // node a signal during a sleep is handled when the sleep ends (a known gap).
@@ -16397,9 +16397,9 @@ fn on_node_a_program_that_takes_the_signal_keeps_its_held_line() {
     let mut source = String::from("fn main[log, clock, signals]() -> null | IoError:\n");
     source.push_str(&register_line(&made_up_key()));
     source.push_str("  _ <= log.errBytes(\"held-line \".bytes())\n");
-    source.push_str("  _ <= log.out(\"ready\")\n");
+    source.push_str("  log(\"ready\")\n");
     source.push_str("  got <= signals.next()\n");
-    source.push_str("  _ <= log.out(\"took it\")\n");
+    source.push_str("  log(\"took it\")\n");
     source.push_str("  await clock.sleepMs(1000)\n");
     source.push_str("  null\n");
     let module = node_module("node-signal-taken", &with_registry(&source), true, &[]);
@@ -16458,7 +16458,7 @@ fn on_node_a_signal_ends_the_program_with_a_full_unread_pipe() {
     source.push_str("fn main[log, stdio, clock, task]():\n");
     source.push_str(&register_line(&made_up_key()));
     source.push_str("  h = task big()\n  await clock.sleepMs(50)\n  _ <= log.errBytes(\"held \".bytes())\n");
-    source.push_str("  _ <= log.out(\"ready\")\n  await clock.sleepMs(30000)\n  await h\n");
+    source.push_str("  log(\"ready\")\n  await clock.sleepMs(30000)\n  await h\n");
     let module = node_module("node-signal-unread", &with_registry(&source), true, &[]);
     let mut child = node_command(&module)
         .stdin(Stdio::null())
@@ -16540,7 +16540,7 @@ fn on_node_one_queue_orders_writes_across_the_first_registration() {
     let mut source = big_writer('A', "output");
     source.push_str("fn main[log, stdio, clock, task]():\n  h = task big()\n  await clock.sleepMs(50)\n");
     source.push_str(&register_line(&key));
-    source.push_str("  _ <= log.out(\"after-registration\")\n  await h\n");
+    source.push_str("  log(\"after-registration\")\n  await h\n");
     let module = node_module("node-order-registration", &with_registry(&source), true, &[]);
     let (status, out, _) = held_pipes(&module, 400);
     let mut want = expected_big('A');
@@ -16593,7 +16593,7 @@ fn on_node_a_signal_drains_the_queue_then_the_held_tail() {
     source.push_str("fn main[log, stdio, clock, task]():\n");
     source.push_str(&register_line(&key));
     source.push_str("  h = task big()\n  await clock.sleepMs(50)\n");
-    source.push_str("  _ <= log.errBytes(\"held-tail \".bytes())\n  _ <= log.out(\"ready\")\n");
+    source.push_str("  _ <= log.errBytes(\"held-tail \".bytes())\n  log(\"ready\")\n");
     source.push_str("  await clock.sleepMs(30000)\n  await h\n");
     let module = node_module("node-signal-queue", &with_registry(&source), true, &[NODE_SIGNAL_PROBE]);
     // node itself, so the signal goes straight to it and standard error's
@@ -16670,7 +16670,7 @@ fn on_node_a_close_keeps_the_descriptor_until_the_queue_drains() {
     source.push_str(&register_line(&key));
     source.push_str("  h = task big()\n  await clock.sleepMs(50)\n");
     source.push_str("  _ <= log.errBytes(\"close-tail \".bytes())\n  now stdio.error.close()\n");
-    source.push_str("  _ <= log.err(\"after-close\")\n  await h\n");
+    source.push_str("  log.error(\"after-close\")\n  await h\n");
     let module = node_module("node-close-queue", &with_registry(&source), true, &[]);
     let (_, _, err) = held_pipes(&module, 400);
     let mut want = vec![b'Q'; 200000];
@@ -16692,7 +16692,7 @@ fn on_node_the_exit_status_waits_for_the_queue() {
     source.push_str(&register_line(&key));
     source.push_str("  h = task big()\n  await clock.sleepMs(50)\n");
     source.push_str(
-        "  _ <= log.outBytes(\"S\".repeat(200000).bytes())\n  await h\n  _ <= log.err(\"returned\")\n",
+        "  _ <= log.outBytes(\"S\".repeat(200000).bytes())\n  await h\n  log.error(\"returned\")\n",
     );
     let module = node_module("node-exit-queue", &with_registry(&source), true, &[]);
     let mut child = node_command(&module)
@@ -16726,7 +16726,7 @@ fn flush_waits(name: &str, mutant: &[(&str, &str)]) -> bool {
     source.push_str("fn main[log, stdio, clock, task]():\n");
     source.push_str(&register_line(&key));
     source.push_str("  h = task big()\n  await clock.sleepMs(50)\n  _ <= log.errBytes(\"held-line \".bytes())\n  w = stdio.error.writer()\n");
-    source.push_str("  _ <= w.flush()\n  _ <= log.out(\"flushed\")\n  await h\n");
+    source.push_str("  _ <= w.flush()\n  log(\"flushed\")\n  await h\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let mut child = node_command(&module)
         .stdin(Stdio::null())
@@ -16766,11 +16766,11 @@ fn flush_gets_queued_failure(name: &str, mutant: &[(&str, &str)]) -> (bool, Stri
     let mut source = String::from("fn main[log, stdio]():\n");
     source.push_str(&register_line(&key));
     source.push_str(
-        "  _ <= log.outBytes((\"Q\".repeat(199999) + \"\\n\").bytes())\n  _ <= log.err(\"flushing\")\n",
+        "  _ <= log.outBytes((\"Q\".repeat(199999) + \"\\n\").bytes())\n  log.error(\"flushing\")\n",
     );
     source.push_str("  w = stdio.output.writer()\n  r <= w.flush()\n");
     source.push_str(
-        "  if r is IoError: _ <= log.err(\"flush failed: \" + r.message)\n  _ <= log.err(\"flush done\")\n",
+        "  if r is IoError: log.error(\"flush failed: \" + r.message)\n  log.error(\"flush done\")\n",
     );
     let module = node_module(name, &with_registry(&source), true, mutant);
     let mut child = node_command(&module)
@@ -16851,11 +16851,11 @@ fn flush_path_run(name: &str, source: &str, mutant: &[(&str, &str)], read_after:
 /// `on_node_both_descriptors_flushes_get_their_queued_failures`.
 #[test]
 fn on_node_every_flush_path_gets_an_earlier_queued_failure() {
-    let report = "  r <= w.flush()\n  if r is IoError: _ <= log.err(\"flush failed: \" + r.message)\n  _ <= log.err(\"flush done\")\n";
+    let report = "  r <= w.flush()\n  if r is IoError: log.error(\"flush failed: \" + r.message)\n  log.error(\"flush done\")\n";
     // (a)
     let mut above = big_writer('A', "output");
     above.push_str("fn main[log, stdio, clock, task]():\n");
-    above.push_str("  h = task big()\n  await clock.sleepMs(50)\n  _ <= log.err(\"flushing\")\n  w = stdio.output.writer()\n");
+    above.push_str("  h = task big()\n  await clock.sleepMs(50)\n  log.error(\"flushing\")\n  w = stdio.output.writer()\n");
     above.push_str(report);
     above.push_str("  await h\n");
     // (c)
@@ -16864,7 +16864,7 @@ fn on_node_every_flush_path_gets_an_earlier_queued_failure() {
     // released bytes queue behind the full pipe, and the flush releases the
     // held bytes as its own write.
     own.push_str("  _ <= log.outBytes(\"C\".repeat(200000).bytes())\n");
-    own.push_str("  _ <= log.err(\"flushing\")\n  w = stdio.output.writer()\n");
+    own.push_str("  log.error(\"flushing\")\n  w = stdio.output.writer()\n");
     own.push_str(report);
     let inject = (
         "      n = $fsWriteSync(op.qFd, op.qView, op.qAt, op.qEnd - op.qAt, null);",
@@ -17032,7 +17032,7 @@ fn stopped_writer_count(name: &str, mutant: &[(&str, &str)]) -> usize {
         "fn stopped[stdio]():\n  w = stdio.error.writer()\n  _ <= w.write((\"W\".repeat(1000000) + \"\\n\").bytes())\n  _ <= w.flush()\n\nfn main[log, stdio, clock, task]():\n",
     );
     source.push_str(&register_line(&made_up_key()));
-    source.push_str("  c <= within(ms: 200, stopped())\n  _ <= log.out(\"stopped\")\n");
+    source.push_str("  c <= within(ms: 200, stopped())\n  log(\"stopped\")\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let mut child = node_command(&module)
         .stdin(Stdio::null())
@@ -17087,8 +17087,8 @@ fn bounded_lines(name: &str, mutant: &[(&str, &str)]) -> (bool, Option<u64>, boo
 fn bounded_lines_within(name: &str, mutant: &[(&str, &str)], seconds: u64) -> (bool, Option<u64>, bool) {
     let mut source = String::from("fn main[log, clock]():\n");
     source.push_str(&register_line(&made_up_key()));
-    source.push_str("  let i = 0\n  while i < 20000:\n    _ <= log.err(\"a line of standard error that nobody reads, padded out to about a hundred bytes\")\n    now i = i + 1\n");
-    source.push_str("  _ <= log.out(\"past-the-lines\")\n  await clock.sleepMs(30000)\n");
+    source.push_str("  let i = 0\n  while i < 20000:\n    log.error(\"a line of standard error that nobody reads, padded out to about a hundred bytes\")\n    now i = i + 1\n");
+    source.push_str("  log(\"past-the-lines\")\n  await clock.sleepMs(30000)\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let (unread, writer) = std::os::unix::net::UnixStream::pair().unwrap();
     writer.set_nonblocking(true).unwrap();
@@ -17170,9 +17170,9 @@ fn on_node_print_and_log_with_no_stream_write_are_bounded_and_heed_sigterm() {
 fn listeners_back(name: &str, mutant: &[(&str, &str)]) -> (bool, bool, String) {
     let mut source = String::from("fn main[log, clock]():\n");
     source.push_str(&register_line(&made_up_key()));
-    source.push_str("  _ <= log.out(\"started\")\n");
-    source.push_str("  let i = 0\n  while i < 20000:\n    _ <= log.err(\"a line of standard error that nobody reads at first, padded out to a hundred\")\n    now i = i + 1\n");
-    source.push_str("  _ <= log.errBytes(\"held-after-drain \".bytes())\n  _ <= log.out(\"ready\")\n  busy = clock.nowMs() + 4000\n  while clock.nowMs() < busy:\n    pass\n");
+    source.push_str("  log(\"started\")\n");
+    source.push_str("  let i = 0\n  while i < 20000:\n    log.error(\"a line of standard error that nobody reads at first, padded out to a hundred\")\n    now i = i + 1\n");
+    source.push_str("  _ <= log.errBytes(\"held-after-drain \".bytes())\n  log(\"ready\")\n  busy = clock.nowMs() + 4000\n  while clock.nowMs() < busy:\n    pass\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
     writer.set_nonblocking(true).unwrap();
@@ -17292,7 +17292,7 @@ fn stopped_flush_ends_behind(
     ));
     source.push_str("fn main[log, stdio, clock, task]():\n");
     source.push_str(&register_line(&made_up_key()));
-    source.push_str("  h = task big()\n  await clock.sleepMs(50)\n  c <= within(ms: 200, flusher())\n  _ <= log.out(\"joined\")\n  await h\n");
+    source.push_str("  h = task big()\n  await clock.sleepMs(50)\n  c <= within(ms: 200, flusher())\n  log(\"joined\")\n  await h\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let mut child = node_command(&module)
         .stdin(Stdio::null())
@@ -17474,7 +17474,9 @@ fn other_writer_flushes(name: &str, mutant: &[(&str, &str)]) -> bool {
     source.push_str(
         "    w = p.stdin.writer()\n    _ <= w.write(\"to-the-child\\n\".bytes())\n    _ <= w.flush()\n",
     );
-    source.push_str("    _ <= log.out(\"child-writer-flushed\")\n    await h\n    now p.stdin.close()\n    code <= p.wait()\n");
+    source.push_str(
+        "    log(\"child-writer-flushed\")\n    await h\n    now p.stdin.close()\n    code <= p.wait()\n",
+    );
     let module = node_module(name, &with_registry(&source), true, mutant);
     let (shown, err) = shows_while_stderr_stalls(&module, "child-writer-flushed", 5);
     shown && err == expected_big('N')
@@ -17521,7 +17523,7 @@ fn stopped_start_starts_nothing(name: &str, mutant: &[(&str, &str)], expect_star
     source.push_str("fn main[log, stdio, proc, clock, task, fs]():\n");
     source.push_str(&register_line(&made_up_key()));
     source.push_str("  h = task big()\n  await clock.sleepMs(50)\n  c <= within(ms: 200, starter())\n");
-    source.push_str("  _ <= log.out(\"start-stopped\")\n  await h\n");
+    source.push_str("  log(\"start-stopped\")\n  await h\n");
     if expect_start {
         source.push_str("  let tries = 0\n  while tries < 1500:\n    seen <= fs.exists(\"started\")\n    if seen is bool and seen:\n      now tries = 1500\n    else:\n      await clock.sleepMs(20)\n      now tries = tries + 1\n");
     } else {
@@ -17563,8 +17565,8 @@ fn lines_behind_a_stream_write(name: &str, mutant: &[(&str, &str)]) -> (bool, Ve
     source.push_str(&register_line(&made_up_key()));
     source.push_str("  h = task big()\n  await clock.sleepMs(50)\n");
     // 20,000 lines of 89 bytes: 1,780,000 bytes, over five times the bound.
-    source.push_str("  let i = 0\n  while i < 20000:\n    _ <= log.out(\"a printed line queued behind the Stream write, padded out to one hundred bytes here.....\")\n    now i = i + 1\n");
-    source.push_str("  _ <= log.err(\"logged-past-the-bound\")\n  await h\n");
+    source.push_str("  let i = 0\n  while i < 20000:\n    log(\"a printed line queued behind the Stream write, padded out to one hundred bytes here.....\")\n    now i = i + 1\n");
+    source.push_str("  log.error(\"logged-past-the-bound\")\n  await h\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let (out_socket, out_writer) = std::os::unix::net::UnixStream::pair().unwrap();
     out_writer.set_nonblocking(true).unwrap();
@@ -17620,7 +17622,7 @@ fn empty_write_flushes(name: &str, mutant: &[(&str, &str)]) -> bool {
     let mut source = String::from("fn main[log, stdio, clock]():\n");
     source.push_str(&register_line(&made_up_key()));
     source.push_str("  _ <= log.errBytes(\"held-line \".bytes())\n  _ <= stdio.error.write(\"\".bytes())\n");
-    source.push_str("  _ <= log.out(\"after-flush\")\n  await clock.sleepMs(3000)\n");
+    source.push_str("  log(\"after-flush\")\n  await clock.sleepMs(3000)\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let mut child = node_direct(&module)
         .stdin(Stdio::null())
@@ -17656,9 +17658,7 @@ fn empty_write_times_out(name: &str, mutant: &[(&str, &str)]) -> bool {
     source.push_str("fn main[log, stdio, clock, task]():\n");
     source.push_str(&register_line(&made_up_key()));
     source.push_str("  h = task big()\n  await clock.sleepMs(50)\n  r <= stdio.error.write(\"\".bytes(), timeout_ms: 300)\n");
-    source.push_str(
-        "  _ <= log.out(if r is IoError: f'flush: ${r.message}' else: \"flush: done\")\n  await h\n",
-    );
+    source.push_str("  log(if r is IoError: f'flush: ${r.message}' else: \"flush: done\")\n  await h\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let (shown, _) = shows_while_stderr_stalls(&module, "flush: timed out", 5);
     shown
@@ -17693,7 +17693,7 @@ fn chunked_write_whole(name: &str, mutant: &[(&str, &str)]) -> (bool, String) {
         literal(&"x".repeat(4090)),
         literal(&format!("{key} tail"))
     ));
-    source.push_str("  _ <= log.out(\"written\")\n  await h\n");
+    source.push_str("  log(\"written\")\n  await h\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let mut child = node_direct(&module)
         .stdin(Stdio::piped())
@@ -17771,8 +17771,8 @@ fn parked_write_at_close(name: &str, mutant: &[(&str, &str)]) -> (String, Vec<u8
     source.push_str(
         "  h = task big()\n  await clock.sleepMs(50)\n  p = task parked()\n  await clock.sleepMs(50)\n",
     );
-    source.push_str("  now stdio.error.close()\n  _ <= log.out(\"closed\")\n  got <= p\n");
-    source.push_str("  _ <= log.out(f'parked: ${got}')\n  await h\n");
+    source.push_str("  now stdio.error.close()\n  log(\"closed\")\n  got <= p\n");
+    source.push_str("  log(f'parked: ${got}')\n  await h\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let (shown, out, err) = stderr_stalled_until(&module, "closed\n", 60);
     let out = String::from_utf8_lossy(&out).into_owned();
@@ -17811,10 +17811,8 @@ fn watches_after_ended_flushes(name: &str, stall: usize, body: &str, mutant: &[(
     source.push_str("fn main[log, stdio, clock, task]():\n");
     source.push_str("  h = task big()\n  await clock.sleepMs(50)\n");
     source.push_str(&format!("  let i = 0\n  while i < 200:\n{body}    now i = i + 1\n"));
-    source.push_str("  _ <= log.out(\"looped\")\n  w = stdio.error.writer()\n  r <= w.flush()\n");
-    source.push_str(
-        "  if r is IoError: _ <= log.out(\"flush failed\")\n  _ <= log.out(\"flush done\")\n  await h\n",
-    );
+    source.push_str("  log(\"looped\")\n  w = stdio.error.writer()\n  r <= w.flush()\n");
+    source.push_str("  if r is IoError: log(\"flush failed\")\n  log(\"flush done\")\n  await h\n");
     let mut patches: Vec<(&str, &str)> = vec![(
         "function $scrubWatchBegin(t, slot) {\n",
         "function $scrubWatchBegin(t, slot) {\n  if ($scrubWatches.length > 8) process.stdout.write(\"watches-grew\\n\");\n",
@@ -17918,9 +17916,9 @@ fn watches_after_closed_flushes(name: &str, mutant: &[(&str, &str)]) -> String {
     source.push_str("fn main[log, stdio, clock, task]():\n");
     source.push_str("  h = task big()\n  await clock.sleepMs(50)\n");
     source.push_str("  mut flushes: List<Task<str>> = []\n  let i = 0\n  while i < 200:\n    now flushes.push(task flushErr())\n    now i = i + 1\n");
-    source.push_str("  await clock.sleepMs(50)\n  _ <= log.out(\"parked\")\n  now stdio.error.close()\n");
+    source.push_str("  await clock.sleepMs(50)\n  log(\"parked\")\n  now stdio.error.close()\n");
     source.push_str("  let failed = 0\n  for f in flushes:\n    got <= f\n    if got == \"failed\": now failed = failed + 1\n");
-    source.push_str("  _ <= log.out(f'failed: ${failed}')\n  w = stdio.output.writer()\n  _ <= w.flush()\n  _ <= log.out(\"done\")\n  await h\n");
+    source.push_str("  log(f'failed: ${failed}')\n  w = stdio.output.writer()\n  _ <= w.flush()\n  log(\"done\")\n  await h\n");
     let mut patches: Vec<(&str, &str)> = vec![(
         "function $scrubWatchBegin(t, slot) {\n",
         "function $scrubWatchBegin(t, slot) {\n  if (slot === 0 && $scrubWatches.length > 8) process.stdout.write(\"watches-grew\\n\");\n",
@@ -17983,10 +17981,9 @@ fn watches_after_refused_flushes(name: &str, read_out: bool, mutant: &[(&str, &s
         "  let i = 0\n  while i < 200:\n    _ <= stdio.output.write({}.bytes())\n    t = task flushOut()\n    await t\n    now i = i + 1\n",
         literal(&format!("held {key}"))
     ));
-    source.push_str("  _ <= log.err(\"looped\")\n  w = stdio.output.writer()\n  r <= w.flush()\n");
-    source.push_str(
-        "  if r is IoError: _ <= log.err(\"flush failed\")\n  _ <= log.err(\"flush done\")\n  await h\n",
-    );
+    source.push_str("  log.error(\"looped\")\n  w = stdio.output.writer()\n  r <= w.flush()\n");
+    source
+        .push_str("  if r is IoError: log.error(\"flush failed\")\n  log.error(\"flush done\")\n  await h\n");
     let mut patches: Vec<(&str, &str)> = vec![(
         "function $scrubWatchBegin(t, slot) {\n",
         "function $scrubWatchBegin(t, slot) {\n  if ($scrubWatches.length > 8) process.stderr.write(\"watches-grew\\n\");\n",
@@ -18096,7 +18093,7 @@ fn rss_after_parked_writes(name: &str, mutant: &[(&str, &str)]) -> Option<u64> {
     source.push_str(&register_line(&made_up_key()));
     source.push_str("  h = task big()\n  await clock.sleepMs(50)\n  chunk = \"m\".repeat(1000000).bytes()\n");
     source.push_str("  let i = 0\n  while i < 300:\n    r <= stdio.error.write(chunk, timeout_ms: 1)\n    c <= within(ms: 1, writeIt(chunk))\n    now i = i + 1\n");
-    source.push_str("  _ <= log.out(\"looped\")\n  await clock.sleepMs(5000)\n  await h\n");
+    source.push_str("  log(\"looped\")\n  await clock.sleepMs(5000)\n  await h\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let mut child = node_direct(&module)
         .stdin(Stdio::null())
@@ -18150,7 +18147,7 @@ fn exit_note_heeds_sigterm(name: &str, mutant: &[(&str, &str)]) -> (bool, bool) 
     let key = made_up_key();
     let mut source = String::from("fn main[log]():\n");
     source.push_str(&register_line(&key));
-    source.push_str(&format!("  _ <= log.out(\"X\".repeat({LINE}))\n"));
+    source.push_str(&format!("  log(\"X\".repeat({LINE}))\n"));
     source.push_str(&format!("  _ <= log.outBytes({}.bytes())\n", literal(&format!("leak {key}"))));
     let module = node_module(name, &with_registry(&source), true, mutant);
     let (unread, writer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -18298,13 +18295,13 @@ fn empty_write_over_the_bound_times_out(name: &str, mutant: &[(&str, &str)]) -> 
     );
     source.push_str("fn flush[log, stdio]():\n");
     source.push_str("  r <= stdio.error.write(\"\".bytes(), timeout_ms: 1500)\n");
-    source.push_str("  _ <= log.out(if r is IoError: f'flush: ${r.message}' else: \"flush: done\")\n\n");
+    source.push_str("  log(if r is IoError: f'flush: ${r.message}' else: \"flush: done\")\n\n");
     source.push_str("fn main[log, stdio, clock, task]():\n");
     source.push_str(&register_line(&made_up_key()));
     source.push_str(
         "  h = task big()\n  await clock.sleepMs(50)\n  g = task second()\n  await clock.sleepMs(50)\n",
     );
-    source.push_str("  f = task flush()\n  await clock.sleepMs(50)\n  _ <= log.out(\"parked\")\n");
+    source.push_str("  f = task flush()\n  await clock.sleepMs(50)\n  log(\"parked\")\n");
     source.push_str("  await f\n  await h\n  await g\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -18418,7 +18415,9 @@ fn parked_write_behind_a_drain_after(
     );
     source.push_str("fn main[log, stdio, clock, task]():\n");
     source.push_str(&register_line(&key));
-    source.push_str("  _ <= log.out(\"a-line\")\n  h = task b()\n  await clock.sleepMs(100)\n  _ <= log.out(\"after-line\")\n  await h\n");
+    source.push_str(
+        "  log(\"a-line\")\n  h = task b()\n  await clock.sleepMs(100)\n  log(\"after-line\")\n  await h\n",
+    );
     let mut patches = vec![("const $scrubQueueBound = (8192 + 4096) * 25;", "const $scrubQueueBound = 1;")];
     patches.extend_from_slice(mutant);
     let module = node_module(name, &with_registry(&source), true, &patches);
@@ -18556,7 +18555,7 @@ fn on_node_the_timer_probe_checks_all_array_indices_without_reading_them() {
 function $scrubAfterCallback() {
 "#;
     let hook = ("function $scrubAfterCallback() {\n", probe);
-    let source = "fn main[log]():\n  _ <= log.out(\"ok\")\n";
+    let source = "fn main[log]():\n  log(\"ok\")\n";
     let (status, stdout, stderr) = node_ran(&node_module("node-timer-index-names", source, true, &[hook]));
     assert_eq!((status, stdout.as_str(), stderr.as_str()), (Some(0), "ok\n", ""));
     let enumerable_only = (
@@ -18591,7 +18590,9 @@ fn signal_ends_on_a_full_blocking_pipe(name: &str, mutant: &[(&str, &str)]) -> b
     use std::io::Write as _;
     let mut source = String::from("fn main[log, clock]():\n");
     source.push_str(&register_line(&made_up_key()));
-    source.push_str("  _ <= log.out(\"queued-line\")\n  _ <= log.errBytes(\"held \".bytes())\n  await clock.sleepMs(30000)\n");
+    source.push_str(
+        "  log(\"queued-line\")\n  _ <= log.errBytes(\"held \".bytes())\n  await clock.sleepMs(30000)\n",
+    );
     let mut patches = vec![("    void $process.stderr;\n", "")];
     patches.extend_from_slice(mutant);
     let module = node_module(name, &with_registry(&source), true, &patches);
@@ -18665,27 +18666,23 @@ fn on_node_a_signal_ends_the_program_on_a_full_blocking_pipe() {
 fn release_at_a_read_keeps_its_deadline(name: &str, kind: &str, mutant: &[(&str, &str)]) -> String {
     use std::io::Write as _;
     let mut source =
-        String::from("fn ticker[log, clock]():\n  await clock.sleepMs(100)\n  _ <= log.err(\"tick\")\n\n");
+        String::from("fn ticker[log, clock]():\n  await clock.sleepMs(100)\n  log.error(\"tick\")\n\n");
     source.push_str("fn reader[stdio]() -> int:\n  got <= stdio.input.read(max: 1)\n  0\n\n");
     source.push_str(
         "fn slowReader[stdio]() -> int:\n  got <= stdio.input.read(max: 1, timeout_ms: 60000)\n  0\n\n",
     );
     source.push_str("fn main[log, stdio, clock, task]():\n");
     source.push_str(&register_line(&made_up_key()));
-    source.push_str(
-        "  _ <= log.out(\"a-line\")\n  _ <= log.outBytes(\"held-tail \".bytes())\n  h = task ticker()\n",
-    );
+    source.push_str("  log(\"a-line\")\n  _ <= log.outBytes(\"held-tail \".bytes())\n  h = task ticker()\n");
     match kind {
         "timed" => {
             source.push_str("  r <= stdio.input.read(max: 1, timeout_ms: 600)\n");
-            source.push_str("  _ <= log.err(if r is IoError: f'read: ${r.message}' else: \"read: data\")\n");
+            source.push_str("  log.error(if r is IoError: f'read: ${r.message}' else: \"read: data\")\n");
         }
-        "stopped" => source.push_str("  c <= within(ms: 600, reader())\n  _ <= log.err(\"read: stopped\")\n"),
-        "nested" => {
-            source.push_str("  c <= within(ms: 100, slowReader())\n  _ <= log.err(\"read: stopped\")\n")
-        }
+        "stopped" => source.push_str("  c <= within(ms: 600, reader())\n  log.error(\"read: stopped\")\n"),
+        "nested" => source.push_str("  c <= within(ms: 100, slowReader())\n  log.error(\"read: stopped\")\n"),
         _ => source.push_str(
-            "  c <= within(ms: 100, within(ms: 60000, slowReader()))\n  _ <= log.err(\"read: stopped\")\n",
+            "  c <= within(ms: 100, within(ms: 60000, slowReader()))\n  log.error(\"read: stopped\")\n",
         ),
     }
     source.push_str("  await h\n");
@@ -18781,7 +18778,7 @@ fn releases_are_bounded(name: &str, eof: bool, mutant: &[(&str, &str)]) -> (bool
     source.push_str(&register_line(&made_up_key()));
     let read = if eof { "stdio.input.read(max: 1)" } else { "stdio.input.read(max: 1, timeout_ms: 5)" };
     source.push_str(&format!(
-        "  let i = 0\n  while i < 300:\n    _ <= log.errBytes(\"x\".repeat(2000).bytes())\n    got <= {read}\n    now i = i + 1\n  _ <= log.out(\"looped\")\n"
+        "  let i = 0\n  while i < 300:\n    _ <= log.errBytes(\"x\".repeat(2000).bytes())\n    got <= {read}\n    now i = i + 1\n  log(\"looped\")\n"
     ));
     let (from, to) = drop_hook(1);
     let mut patches = vec![(from, to.as_str())];
@@ -18833,11 +18830,13 @@ fn on_node_releases_at_stdin_reads_count_toward_the_bound() {
 fn writes_after_a_signal_drop(name: &str, mutant: &[(&str, &str)]) -> (bool, bool) {
     use std::io::Write as _;
     let mut source = String::from(
-        "fn logger[log, clock]():\n  while true:\n    _ <= log.out(\"a logged line while the signal ends the program\")\n    await clock.sleepMs(1)\n\n",
+        "fn logger[log, clock]():\n  while true:\n    log(\"a logged line while the signal ends the program\")\n    await clock.sleepMs(1)\n\n",
     );
     source.push_str("fn main[log, clock, task]():\n");
     source.push_str(&register_line(&made_up_key()));
-    source.push_str("  _ <= log.out(\"queued-line\")\n  _ <= log.errBytes(\"held \".bytes())\n  h = task logger()\n  await h\n");
+    source.push_str(
+        "  log(\"queued-line\")\n  _ <= log.errBytes(\"held \".bytes())\n  h = task logger()\n  await h\n",
+    );
     let (from, to) = drop_hook(2);
     let mut patches = vec![(from, to.as_str())];
     patches.extend_from_slice(mutant);
@@ -19097,7 +19096,7 @@ fn drained_after_stopped_flushes(name: &str, mutant: &[(&str, &str)]) -> usize {
     source.push_str("fn flusher[stdio]():\n  w = stdio.error.writer()\n  _ <= w.flush()\n\n");
     source.push_str("fn main[log, stdio, clock, task]():\n");
     source.push_str(&register_line(&made_up_key()));
-    source.push_str("  h = task big()\n  await clock.sleepMs(50)\n  let i = 0\n  while i < 50:\n    c <= within(ms: 20, flusher())\n    now i = i + 1\n  _ <= log.out(\"stopped-all\")\n  await h\n");
+    source.push_str("  h = task big()\n  await clock.sleepMs(50)\n  let i = 0\n  while i < 50:\n    c <= within(ms: 20, flusher())\n    now i = i + 1\n  log(\"stopped-all\")\n  await h\n");
     let mut patches = vec![(
         "    const waiting = $scrubDrained;\n",
         "    const waiting = $scrubDrained;\n    if (waiting.length > 0) $fsWriteSync(2, \"DRAINED \" + waiting.length + \"\\n\");\n",
@@ -19180,11 +19179,11 @@ fn stderr_flush_fails(name: &str, mutant: &[(&str, &str)]) -> String {
     source.push_str(&register_line(&made_up_key()));
     source
         .push_str("  _ <= log.errBytes(\"partial\".bytes())\n  w = stdio.error.writer()\n  r <= w.flush()\n");
-    source.push_str("  _ <= log.out(if r is IoError: \"flush failed\" else: \"flush ok\")\n");
+    source.push_str("  log(if r is IoError: \"flush failed\" else: \"flush ok\")\n");
     source.push_str("  later <= w.write(\"after\\n\".bytes())\n");
-    source.push_str("  _ <= log.out(if later is IoError: \"write failed\" else: \"write ok\")\n");
+    source.push_str("  log(if later is IoError: \"write failed\" else: \"write ok\")\n");
     source.push_str("  again <= w.flush()\n");
-    source.push_str("  _ <= log.out(if again is IoError: \"flush again failed\" else: \"flush again ok\")\n");
+    source.push_str("  log(if again is IoError: \"flush again failed\" else: \"flush again ok\")\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
     let ran = node_command(&module).stdin(Stdio::null()).stderr(Stdio::from(full)).checked_output();
@@ -19223,8 +19222,8 @@ fn idle_wait_releases_at_sigterm(name: &str, mutant: &[(&str, &str)]) -> (bool, 
     // 307,200, whatever the socket took, and more than a Unix socket's
     // default send buffer (about 208 KiB on Linux), so some queue. Over the
     // bound the drain would hold `ready` back, and the test fail.
-    source.push_str("  let i = 0\n  while i < 3000:\n    _ <= log.err(\"a line of standard error queued under the bound, padded out to about a hundred b\")\n    now i = i + 1\n");
-    source.push_str("  _ <= log.errBytes(\"held-at-term \".bytes())\n  _ <= log.out(\"ready\")\n");
+    source.push_str("  let i = 0\n  while i < 3000:\n    log.error(\"a line of standard error queued under the bound, padded out to about a hundred b\")\n    now i = i + 1\n");
+    source.push_str("  _ <= log.errBytes(\"held-at-term \".bytes())\n  log(\"ready\")\n");
     let module = node_module(name, &with_registry(&source), true, mutant);
     let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
     writer.set_nonblocking(true).unwrap();
@@ -19603,17 +19602,17 @@ fn streamed(chunks: List<Bytes>) -> List<scrub.StreamMatch>:
 fn each[log](i: int, t: str):
   b = t.bytes()
   for m in scrub.find(b):
-    _ <= log.out(f'whole ${i} ${m.kind} ${m.start} ${m.end}')
+    log(f'whole ${i} ${m.kind} ${m.start} ${m.end}')
   let k = 0
   while k <= b.length():
     first = b.slice(0, k) ?: Bytes()
     rest = b.slice(k, b.length()) ?: Bytes()
     for m in streamed([first, rest]):
-      _ <= log.out(f'split ${i} ${k} ${m.kind} ${m.start} ${m.end}')
-    _ <= log.out(f'split ${i} ${k} end')
+      log(f'split ${i} ${k} ${m.kind} ${m.start} ${m.end}')
+    log(f'split ${i} ${k} end')
     now k = k.add(1, saturate)
   s = scrub.text(t)
-  _ <= log.out(f'idem ${i} ${s == scrub.text(s)}')
+  log(f'idem ${i} ${s == scrub.text(s)}')
 
 fn main[log]():
 ",
@@ -20248,7 +20247,7 @@ fn a_write_the_scrub_could_not_scan_is_io_failed_on_both_descriptors() {
 fn unscanned_alone_source(key: &str, out: bool) -> String {
     let mut source = String::from("fn main[log]():\n");
     source.push_str(&register_line(key));
-    source.push_str(if out { "  _ <= log.out(\"plain\")\n" } else { "  _ <= log.err(\"hello\")\n" });
+    source.push_str(if out { "  log(\"plain\")\n" } else { "  log.error(\"hello\")\n" });
     source
 }
 
@@ -20372,7 +20371,7 @@ fn a_standard_output_sequence_end_that_could_not_scan_sets_the_exit_status() {
 /// `stdio.error` give "I/O failed", not `SecretInOutputError`.
 #[test]
 fn on_node_a_refused_standard_error_write_is_io_failed() {
-    let source = "fn kind(r: null | IoError) -> str:\n  if r is SecretInOutputError: return \"secret\"\n  if r is IoError: return r.message\n  \"ok\"\n\nfn main[log, stdio]():\n  e <= log.err(\"hello\")\n  t <= stdio.error.write(\"stream-err\\n\".bytes())\n  _ <= log.out(f'${kind(e)}|${kind(t)}')\n";
+    let source = "fn kind(r: null | IoError) -> str:\n  if r is SecretInOutputError: return \"secret\"\n  if r is IoError: return r.message\n  \"ok\"\n\nfn main[log, stdio]():\n  e <= log.err(\"hello\")\n  t <= stdio.error.write(\"stream-err\\n\".bytes())\n  log(f'${kind(e)}|${kind(t)}')\n";
     let hook = (
         "function $scrubWrite(fd, u8, offset, length, writer, ends) {\n",
         "function $scrubWrite(fd, u8, offset, length, writer, ends) {\n  if (fd === 2) return $scrubRefused;\n",
@@ -20399,7 +20398,7 @@ fn on_node_a_refused_standard_error_write_is_io_failed() {
 /// descriptors.
 #[test]
 fn on_node_a_refused_standard_error_flush_is_io_failed() {
-    let source = "fn kind(r: null | IoError) -> str:\n  if r is SecretInOutputError: return \"secret\"\n  if r is IoError: return r.message\n  \"ok\"\n\nfn main[log, stdio]():\n  _ <= stdio.error.write(\"held\".bytes())\n  t <= stdio.error.write(\"\".bytes())\n  w = stdio.error.writer()\n  _ <= w.write(\"partial\".bytes())\n  f <= w.flush()\n  _ <= log.out(f'${kind(t)}|${kind(f)}')\n";
+    let source = "fn kind(r: null | IoError) -> str:\n  if r is SecretInOutputError: return \"secret\"\n  if r is IoError: return r.message\n  \"ok\"\n\nfn main[log, stdio]():\n  _ <= stdio.error.write(\"held\".bytes())\n  t <= stdio.error.write(\"\".bytes())\n  w = stdio.error.writer()\n  _ <= w.write(\"partial\".bytes())\n  f <= w.flush()\n  log(f'${kind(t)}|${kind(f)}')\n";
     let hook = (
         "function $scrubReleaseHeld(fd, writer) {\n",
         "function $scrubReleaseHeld(fd, writer) {\n  if (fd === 2) return $scrubRefused;\n",
@@ -20469,7 +20468,7 @@ fn zero_read_source(key: &str, timeout: i32) -> String {
     source.push_str(&register_line(key));
     source.push_str("  _ <= log.errBytes(\"prompt> \".bytes())\n");
     source.push_str(&format!("  got <= stdio.input.read(max: 1, timeout_ms: {timeout})\n"));
-    source.push_str("  _ <= log.out(\"after\")\n");
+    source.push_str("  log(\"after\")\n");
     source.push_str("  await clock.sleepMs(3000)\n");
     source
 }
@@ -20540,7 +20539,7 @@ fn blocked_read_source(key: &str, timeout: i32) -> String {
     source.push_str("  started = clock.monoNs()\n");
     source.push_str(&format!("  got <= stdio.input.read(max: 1, timeout_ms: {timeout})\n"));
     source.push_str("  spent = clock.monoNs().sub(started, saturate) / 1000000\n");
-    source.push_str("  _ <= log.err(f'spent ${spent} ms')\n");
+    source.push_str("  log.error(f'spent ${spent} ms')\n");
     source.push_str(STALLED_WRITER_END);
     source
 }
@@ -20620,7 +20619,7 @@ fn cancelled_read_source(key: &str, timeout: Option<i32>) -> String {
     source.push_str(&register_line(key));
     source.push_str(STALLED_WRITER_START);
     source.push_str(
-        "  h = task reader()\n  await clock.sleepMs(300)\n  r <= h.cancel()\n  _ <= log.err(\"cancelled\")\n",
+        "  h = task reader()\n  await clock.sleepMs(300)\n  r <= h.cancel()\n  log.error(\"cancelled\")\n",
     );
     source.push_str(STALLED_WRITER_END);
     source
@@ -20658,7 +20657,7 @@ fn cancelled_start_source(key: &str) -> String {
     source.push_str(&register_line(key));
     source.push_str(STALLED_WRITER_START);
     source.push_str(
-        "  h = task starter()\n  await clock.sleepMs(300)\n  r <= h.cancel()\n  _ <= log.err(\"cancelled\")\n",
+        "  h = task starter()\n  await clock.sleepMs(300)\n  r <= h.cancel()\n  log.error(\"cancelled\")\n",
     );
     source.push_str(STALLED_WRITER_END);
     source
@@ -20669,13 +20668,13 @@ fn cancelled_start_source(key: &str) -> String {
 /// for room in a pipe nobody reads; `main` cancels the read 300 ms in.
 fn cancelled_mutex_wait_source(key: &str) -> String {
     let mut source = String::from(
-        "fn writer[log]() -> int:\n  _ <= log.out((\"z\".repeat(399) + \"\\n\").repeat(1000))\n  0\n\nfn reader[stdio]() -> int:\n  got <= stdio.input.read(max: 1)\n  0\n\nfn main[log, stdio, clock, task]():\n",
+        "fn writer[log]() -> int:\n  log((\"z\".repeat(399) + \"\\n\").repeat(1000))\n  0\n\nfn reader[stdio]() -> int:\n  got <= stdio.input.read(max: 1)\n  0\n\nfn main[log, stdio, clock, task]():\n",
     );
     source.push_str(&register_line(key));
     source.push_str(
         "  w = task writer()\n  await clock.sleepMs(300)\n  h = task reader()\n  await clock.sleepMs(300)\n",
     );
-    source.push_str("  r <= h.cancel()\n  _ <= log.err(\"cancelled\")\n  q <= w.cancel()\n");
+    source.push_str("  r <= h.cancel()\n  log.error(\"cancelled\")\n  q <= w.cancel()\n");
     source
 }
 
@@ -20892,7 +20891,7 @@ fn interleaved_flags_source(key: &str) -> String {
         "  _ <= stdio.error.write((\"z\".repeat(399) + \"\\n\").repeat(1000).bytes(), timeout_ms: 300)\n",
     );
     source.push_str("  spent = clock.monoNs().sub(started, saturate) / 1000000\n");
-    source.push_str("  _ <= log.out(f'spent ${spent} ms')\n  r <= h\n");
+    source.push_str("  log(f'spent ${spent} ms')\n  r <= h\n");
     source
 }
 
@@ -21005,8 +21004,7 @@ fn print_waiting_source(key: &str) -> String {
     source.push_str(
         "  _ <= log.errBytes(\"held\".bytes())\n  h = task starter()\n  await clock.sleepMs(100)\n",
     );
-    source
-        .push_str("  _ <= stdio.error.write(\"streamed\\n\".bytes())\n  r <= h\n  _ <= log.out(\"done\")\n");
+    source.push_str("  _ <= stdio.error.write(\"streamed\\n\".bytes())\n  r <= h\n  log(\"done\")\n");
     source
 }
 
@@ -21216,9 +21214,9 @@ fn mixed_route_cut_source() -> String {
     let first = format!("abc1!\n{}{}", "DEf2@".repeat(1636), "x".repeat(6));
     assert_eq!(first.len(), 8192);
     source.push_str(&format!("  r <= log.outBytes({}.bytes())\n", literal(&first)));
-    source.push_str("  if r is IoError: _ <= log.err(\"refused\")\n");
+    source.push_str("  if r is IoError: log.error(\"refused\")\n");
     source.push_str("  w <= stdio.output.write(\"xxxxxx\".bytes())\n");
-    source.push_str("  if w is IoError: _ <= log.err(\"stream: \" + w.message)\n");
+    source.push_str("  if w is IoError: log.error(\"stream: \" + w.message)\n");
     source
 }
 
@@ -21301,11 +21299,11 @@ fn probe_unlocked() -> Vec<(&'static str, &'static str, &'static str)> {
 /// for the file `go` and then starts a `terminal:` child, whose life sets
 /// SIGINT to ignore; it lives 15 s, past the hook's window, so no reap
 /// gives the cleanup thread's action back before the kill.
-const SECRET_CHILD_START_SOURCE: &str = "fn starter[fs, proc, clock, stdio, log]() -> int:\n  let waiting = true\n  while waiting:\n    got <= fs.readBytes(\"go\")\n    if got is IoError:\n      await clock.sleepMs(20)\n    else:\n      now waiting = false\n  _ <= log.err(\"child-starting\")\n  p <= proc.start(\"/bin/sleep\", args: [\"15\"], terminal: true)\n  if p is IoError: return 1\n  _ <= log.err(\"child-started\")\n  0\n\nfn main[log, fs, proc, stdio, clock, task]() -> null | IoError:\n  written <= fs.writeText(\"kept.txt\", \"x\")!\n  c = fs.removeOnExit(\"kept.txt\")!\n  h = task starter()\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"error: \" + s.message)\n  r <= h\n  null\n";
+const SECRET_CHILD_START_SOURCE: &str = "fn starter[fs, proc, clock, stdio, log]() -> int:\n  let waiting = true\n  while waiting:\n    got <= fs.readBytes(\"go\")\n    if got is IoError:\n      await clock.sleepMs(20)\n    else:\n      now waiting = false\n  log.error(\"child-starting\")\n  p <= proc.start(\"/bin/sleep\", args: [\"15\"], terminal: true)\n  if p is IoError: return 1\n  log.error(\"child-started\")\n  0\n\nfn main[log, fs, proc, stdio, clock, task]() -> null | IoError:\n  written <= fs.writeText(\"kept.txt\", \"x\")!\n  c = fs.removeOnExit(\"kept.txt\")!\n  h = task starter()\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"error: \" + s.message)\n  r <= h\n  null\n";
 
 /// A ^C at a secret read, with a cleanup registered, beside a
 /// `terminal:` child that ends once the file `go` is there.
-const SECRET_CHILD_REAP_SOURCE: &str = "fn main[log, fs, proc, stdio]() -> null | IoError:\n  written <= fs.writeText(\"kept.txt\", \"x\")!\n  c = fs.removeOnExit(\"kept.txt\")!\n  p <= proc.start(\"/bin/sh\", args: [\"-c\", \"while [ ! -e go ]; do sleep 0.05; done\"], terminal: true)\n  if p is IoError: return p\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"error: \" + s.message)\n  null\n";
+const SECRET_CHILD_REAP_SOURCE: &str = "fn main[log, fs, proc, stdio]() -> null | IoError:\n  written <= fs.writeText(\"kept.txt\", \"x\")!\n  c = fs.removeOnExit(\"kept.txt\")!\n  p <= proc.start(\"/bin/sh\", args: [\"-c\", \"while [ ! -e go ]; do sleep 0.05; done\"], terminal: true)\n  if p is IoError: return p\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"error: \" + s.message)\n  null\n";
 
 /// `SECRET_CHILD_REAP_SOURCE` for the probe-unlocked mutant: after the
 /// read returns, main waits for the cleanup thread's run of the list (the
@@ -21320,7 +21318,7 @@ const SECRET_CHILD_REAP_SOURCE: &str = "fn main[log, fs, proc, stdio]() -> null 
 /// cap only bounds a run where no SIGINT reached that thread, which then
 /// ends 0 and fails the mutant's check: a slow host can't fail a
 /// correct build here, since the correct build runs the source above.
-const SECRET_CHILD_REAP_AWAIT_SOURCE: &str = "fn main[log, fs, proc, stdio, clock]() -> null | IoError:\n  written <= fs.writeText(\"kept.txt\", \"x\")!\n  c = fs.removeOnExit(\"kept.txt\")!\n  p <= proc.start(\"/bin/sh\", args: [\"-c\", \"while [ ! -e go ]; do sleep 0.05; done\"], terminal: true)\n  if p is IoError: return p\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"error: \" + s.message)\n  let tries = 0\n  while tries < 500:\n    kept <= fs.exists(\"kept.txt\")\n    if kept is bool and not kept:\n      now tries = 501\n    else:\n      await clock.sleepMs(20)\n      now tries = tries + 1\n  if tries == 500:\n    _ <= log.out(\"kept-stayed\")\n  null\n";
+const SECRET_CHILD_REAP_AWAIT_SOURCE: &str = "fn main[log, fs, proc, stdio, clock]() -> null | IoError:\n  written <= fs.writeText(\"kept.txt\", \"x\")!\n  c = fs.removeOnExit(\"kept.txt\")!\n  p <= proc.start(\"/bin/sh\", args: [\"-c\", \"while [ ! -e go ]; do sleep 0.05; done\"], terminal: true)\n  if p is IoError: return p\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"error: \" + s.message)\n  let tries = 0\n  while tries < 500:\n    kept <= fs.exists(\"kept.txt\")\n    if kept is bool and not kept:\n      now tries = 501\n    else:\n      await clock.sleepMs(20)\n      now tries = tries + 1\n  if tries == 500:\n    log(\"kept-stayed\")\n  null\n";
 
 #[test]
 fn a_secret_reads_ctrl_c_and_a_terminal_childs_start_or_reap_are_one_step() {
@@ -21613,7 +21611,7 @@ const SLOW_END_1500: (&str, &str, &str) = (
 /// A secret read 1,500 ms in, so a SIGHUP a second in comes first. The
 /// partial line it holds on standard error first starts the cleanup
 /// thread (`catchStart`), which takes the SIGHUP.
-const SECRET_LATE_SOURCE: &str = "fn main[log, stdio, clock]():\n  _ <= log.errBytes(\"late \".bytes())\n  await clock.sleepMs(1500)\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"error: \" + s.message)\n  else:\n    _ <= log.out(\"read\")\n";
+const SECRET_LATE_SOURCE: &str = "fn main[log, stdio, clock]():\n  _ <= log.errBytes(\"late \".bytes())\n  await clock.sleepMs(1500)\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"error: \" + s.message)\n  else:\n    log(\"read\")\n";
 
 #[test]
 fn no_secret_read_makes_the_terminal_quiet_after_the_cleanup_threads_restore() {
@@ -21979,7 +21977,7 @@ fn held_read_source(key: &str) -> String {
     source.push_str("  started = clock.monoNs()\n");
     source.push_str("  got <= stdio.input.read(max: 1, timeout_ms: 1000)\n");
     source.push_str("  spent = clock.monoNs().sub(started, saturate) / 1000000\n");
-    source.push_str("  _ <= log.err(f'spent ${spent} ms')\n");
+    source.push_str("  log.error(f'spent ${spent} ms')\n");
     source
 }
 
@@ -22233,7 +22231,7 @@ fn a_sigint_delivered_after_the_reads_wait_still_ends_the_program_beside_a_child
 /// `SECRET_CHILD_START_SOURCE`, but the `terminal:` child lives 200 ms and
 /// the task waits for it, so its reap (`terminalLeave`) comes while the
 /// ^C's SIGINT is still pending.
-const SECRET_CHILD_LIFE_SOURCE: &str = "fn starter[fs, proc, clock, stdio, log]() -> int:\n  let waiting = true\n  while waiting:\n    got <= fs.readBytes(\"go\")\n    if got is IoError:\n      await clock.sleepMs(20)\n    else:\n      now waiting = false\n  p <= proc.start(\"/bin/sleep\", args: [\"0.2\"], terminal: true)\n  if p is IoError: return 1\n  _ <= p.wait(timeout_ms: 5000)\n  await clock.sleepMs(200)\n  _ <= log.err(\"child-ended\")\n  0\n\nfn main[log, fs, proc, stdio, clock, task]() -> null | IoError:\n  written <= fs.writeText(\"kept.txt\", \"x\")!\n  c = fs.removeOnExit(\"kept.txt\")!\n  h = task starter()\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"error: \" + s.message)\n  r <= h\n  null\n";
+const SECRET_CHILD_LIFE_SOURCE: &str = "fn starter[fs, proc, clock, stdio, log]() -> int:\n  let waiting = true\n  while waiting:\n    got <= fs.readBytes(\"go\")\n    if got is IoError:\n      await clock.sleepMs(20)\n    else:\n      now waiting = false\n  p <= proc.start(\"/bin/sleep\", args: [\"0.2\"], terminal: true)\n  if p is IoError: return 1\n  _ <= p.wait(timeout_ms: 5000)\n  await clock.sleepMs(200)\n  log.error(\"child-ended\")\n  0\n\nfn main[log, fs, proc, stdio, clock, task]() -> null | IoError:\n  written <= fs.writeText(\"kept.txt\", \"x\")!\n  c = fs.removeOnExit(\"kept.txt\")!\n  h = task starter()\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"error: \" + s.message)\n  r <= h\n  null\n";
 
 /// A follow-up: a SIGINT whose delivery is held past
 /// a `terminal:` child's whole life, after the read's mark: the child's
@@ -22282,7 +22280,7 @@ fn a_sigint_held_past_a_terminal_childs_whole_life_still_ends_the_program() {
 /// runs in the shell's foreground (`foreground_quit_run`): a background
 /// job of a shell without job control starts with SIGQUIT ignored, and
 /// then no read takes it over.
-const SECRET_TAKEOVER_SOURCE: &str = "fn kid[proc, stdio]() -> int:\n  p <= proc.start(\"/bin/sleep\", args: [\"0.6\"], terminal: true)\n  if p is IoError: return 1\n  _ <= p.wait(timeout_ms: 5000)\n  0\n\nfn main[log, proc, stdio, clock, task]():\n  h = task kid()\n  await clock.sleepMs(200)\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"error: \" + s.message)\n  r <= h\n";
+const SECRET_TAKEOVER_SOURCE: &str = "fn kid[proc, stdio]() -> int:\n  p <= proc.start(\"/bin/sleep\", args: [\"0.6\"], terminal: true)\n  if p is IoError: return 1\n  _ <= p.wait(timeout_ms: 5000)\n  0\n\nfn main[log, proc, stdio, clock, task]():\n  h = task kid()\n  await clock.sleepMs(200)\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"error: \" + s.message)\n  r <= h\n";
 
 /// In `script`'s terminal, as `background_secret_run`: the control job
 /// under `set -m` and `stty tostop`, which must stop; then, with job
@@ -22596,7 +22594,7 @@ fn a_late_release_of_many_pieces_makes_one_attempt_in_all() {
 /// standard error, the terminal, and ends the program by SIGKILL. (A
 /// string past 2^31 bytes is no use here: its line goes out before the
 /// stop, in the foreground.)
-const FATAL_DURING_SECRET_SOURCE: &str = "fn hog[clock]() -> int:\n  await clock.sleepMs(1500)\n  print(\"ab\".repeat(50000000).length())\n  0\n\nfn main[log, stdio, clock, task]() -> null | IoError:\n  h = task hog()\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"error: \" + s.message)\n  r <= h\n  null\n";
+const FATAL_DURING_SECRET_SOURCE: &str = "fn hog[clock]() -> int:\n  await clock.sleepMs(1500)\n  print(\"ab\".repeat(50000000).length())\n  0\n\nfn main[log, stdio, clock, task]() -> null | IoError:\n  h = task hog()\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"error: \" + s.message)\n  r <= h\n  null\n";
 
 /// `built_with`, with a heap budget of 16 MiB.
 fn built_with_memory(compiler: &Path, name: &str, source: &str) -> PathBuf {
@@ -22710,8 +22708,8 @@ fn clock_read_source(key: &str) -> String {
     source.push_str(&register_line(key));
     source.push_str("  _ <= log.outBytes(\"held-line\".bytes())\n");
     source.push_str("  got <= stdio.input.read(max: 1, timeout_ms: 1000)\n");
-    source.push_str("  if got is IoError:\n    _ <= log.err(\"read: \" + got.message)\n");
-    source.push_str("  else:\n    _ <= log.err(\"read: no error\")\n");
+    source.push_str("  if got is IoError:\n    log.error(\"read: \" + got.message)\n");
+    source.push_str("  else:\n    log.error(\"read: no error\")\n");
     source.push_str(
         "  let waiting = true\n  while waiting:\n    g <= fs.readBytes(\"go\")\n    if g is IoError:\n      await clock.sleepMs(20)\n    else:\n      now waiting = false\n",
     );
@@ -22895,8 +22893,8 @@ fn clock_lost_source(key: &str) -> String {
     source.push_str("  h = task blocker()\n  await clock.sleepMs(200)\n");
     source.push_str("  _ <= log.errBytes(\"held-tail-q7\".bytes())\n");
     source.push_str("  got <= stdio.input.read(max: 1, timeout_ms: 5000)\n");
-    source.push_str("  if got is IoError:\n    _ <= log.err(\"read: \" + got.message)\n");
-    source.push_str("  else:\n    _ <= log.err(\"read: no error\")\n");
+    source.push_str("  if got is IoError:\n    log.error(\"read: \" + got.message)\n");
+    source.push_str("  else:\n    log.error(\"read: no error\")\n");
     source.push_str("  r <= h\n");
     source
 }
@@ -23061,8 +23059,8 @@ fn owed_and_held_source(key: &str) -> String {
         "  _ <= stdio.error.write(((\"z\".repeat(399) + \"\\n\").repeat(166) + \"held-q7\").bytes(), timeout_ms: 1)\n",
     );
     source.push_str("  got <= stdio.input.read(max: 1, timeout_ms: 5000)\n");
-    source.push_str("  if got is IoError:\n    _ <= log.out(\"read: \" + got.message)\n");
-    source.push_str("  else:\n    _ <= log.out(\"read: no error\")\n");
+    source.push_str("  if got is IoError:\n    log(\"read: \" + got.message)\n");
+    source.push_str("  else:\n    log(\"read: no error\")\n");
     source.push_str("  await clock.sleepMs(1000)\n");
     source
 }
@@ -23074,8 +23072,8 @@ fn held_only_source(key: &str) -> String {
     source.push_str(&register_line(key));
     source.push_str("  _ <= log.errBytes(\"held-c9\".bytes())\n");
     source.push_str("  got <= stdio.input.read(max: 1, timeout_ms: 5000)\n");
-    source.push_str("  if got is IoError:\n    _ <= log.out(\"read: \" + got.message)\n");
-    source.push_str("  else:\n    _ <= log.out(\"read: no error\")\n");
+    source.push_str("  if got is IoError:\n    log(\"read: \" + got.message)\n");
+    source.push_str("  else:\n    log(\"read: no error\")\n");
     source.push_str("  await clock.sleepMs(1000)\n");
     source
 }
@@ -23235,8 +23233,8 @@ fn owing_source_then(key: &str, after: &str) -> String {
     source.push_str(&register_line(key));
     source.push_str("  _ <= stdio.error.write(\"line-a\\nheld-q7\".bytes(), timeout_ms: 50)\n");
     source.push_str("  got <= stdio.input.read(max: 1, timeout_ms: 5000)\n");
-    source.push_str("  if got is IoError:\n    _ <= log.out(\"read: \" + got.message)\n");
-    source.push_str("  else:\n    _ <= log.out(\"read: no error\")\n");
+    source.push_str("  if got is IoError:\n    log(\"read: \" + got.message)\n");
+    source.push_str("  else:\n    log(\"read: no error\")\n");
     source.push_str(after);
     source
 }
@@ -23609,7 +23607,7 @@ fn restore_fails(count: u32) -> Vec<(&'static str, &'static str, &'static str)> 
 /// with a `terminal:` child, `/bin/stty -ixon` on the program's terminal,
 /// between the third and the fourth, then `proc.exec` of `/bin/echo
 /// exec-ran`.
-const FOUR_READS_SOURCE: &str = "fn main[log, stdio, proc]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"first: \" + s.message)\n  else:\n    _ <= log.out(\"first: read\")\n  t <= stdio.readSecret(\"Again: \")\n  if t is IoError:\n    _ <= log.out(\"second: \" + t.message)\n  else:\n    _ <= log.out(\"second: read\")\n  u <= stdio.readSecret(\"Last: \")\n  if u is IoError:\n    _ <= log.out(\"third: \" + u.message)\n  else:\n    _ <= log.out(\"third: read\")\n  c <= proc.start(\"/bin/stty\", args: [\"-ixon\"], terminal: true)\n  if c is IoError:\n    _ <= log.out(\"stty: \" + c.message)\n  else:\n    _ <= c.wait(timeout_ms: 5000)\n  v <= stdio.readSecret(\"More: \")\n  if v is IoError:\n    _ <= log.out(\"fourth: \" + v.message)\n  else:\n    _ <= log.out(\"fourth: read\")\n  ran <= proc.exec(\"/bin/echo\", args: [\"exec-ran\"])\n  _ <= log.out(\"exec: \" + ran.message)\n";
+const FOUR_READS_SOURCE: &str = "fn main[log, stdio, proc]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"first: \" + s.message)\n  else:\n    log(\"first: read\")\n  t <= stdio.readSecret(\"Again: \")\n  if t is IoError:\n    log(\"second: \" + t.message)\n  else:\n    log(\"second: read\")\n  u <= stdio.readSecret(\"Last: \")\n  if u is IoError:\n    log(\"third: \" + u.message)\n  else:\n    log(\"third: read\")\n  c <= proc.start(\"/bin/stty\", args: [\"-ixon\"], terminal: true)\n  if c is IoError:\n    log(\"stty: \" + c.message)\n  else:\n    _ <= c.wait(timeout_ms: 5000)\n  v <= stdio.readSecret(\"More: \")\n  if v is IoError:\n    log(\"fourth: \" + v.message)\n  else:\n    log(\"fourth: read\")\n  ran <= proc.exec(\"/bin/echo\", args: [\"exec-ran\"])\n  log(\"exec: \" + ran.message)\n";
 
 /// `out` in `script`'s terminal, in the foreground, which starts with
 /// `ixon` on: `one` and Return at the first prompt, `two` and ^C at the
@@ -23776,7 +23774,7 @@ fn a_restore_that_fails_frees_the_slot_and_the_next_read_restores_the_kept_setti
 /// One secret read, its answer on standard output (never the value), then
 /// at once `proc.exec` of `/bin/stty -a`, which shows the settings the new
 /// program gets.
-const READ_THEN_EXEC_SOURCE: &str = "fn main[log, stdio, proc]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"first: \" + s.message)\n  else:\n    _ <= log.out(\"first: read\")\n  ran <= proc.exec(\"/bin/stty\", args: [\"-a\"])\n  _ <= log.out(\"exec: \" + ran.message)\n";
+const READ_THEN_EXEC_SOURCE: &str = "fn main[log, stdio, proc]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"first: \" + s.message)\n  else:\n    log(\"first: read\")\n  ran <= proc.exec(\"/bin/stty\", args: [\"-a\"])\n  log(\"exec: \" + ran.message)\n";
 
 /// Whether the exec ran `stty -a` with echo and canonical input on: the
 /// shell's `stty -a` after it shows the same settings, so both lists of
@@ -23880,7 +23878,7 @@ fn an_exec_after_a_failed_restore_puts_the_kept_settings_back_first() {
 /// One secret read, then `proc.exec` of `./noexec`, a file without the
 /// execute bit, which fails; then a `terminal:` child, `/bin/stty -ixon`,
 /// and a second read. Each answer on standard output, never the value.
-const EXEC_FAILS_SOURCE: &str = "fn main[log, stdio, proc]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"first: \" + s.message)\n  else:\n    _ <= log.out(\"first: read\")\n  ran <= proc.exec(\"./noexec\", args: [])\n  _ <= log.out(\"exec: \" + ran.message)\n  c <= proc.start(\"/bin/stty\", args: [\"-ixon\"], terminal: true)\n  if c is IoError:\n    _ <= log.out(\"stty: \" + c.message)\n  else:\n    _ <= c.wait(timeout_ms: 5000)\n  t <= stdio.readSecret(\"More: \")\n  if t is IoError:\n    _ <= log.out(\"second: \" + t.message)\n  else:\n    _ <= log.out(\"second: read\")\n";
+const EXEC_FAILS_SOURCE: &str = "fn main[log, stdio, proc]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"first: \" + s.message)\n  else:\n    log(\"first: read\")\n  ran <= proc.exec(\"./noexec\", args: [])\n  log(\"exec: \" + ran.message)\n  c <= proc.start(\"/bin/stty\", args: [\"-ixon\"], terminal: true)\n  if c is IoError:\n    log(\"stty: \" + c.message)\n  else:\n    _ <= c.wait(timeout_ms: 5000)\n  t <= stdio.readSecret(\"More: \")\n  if t is IoError:\n    log(\"second: \" + t.message)\n  else:\n    log(\"second: read\")\n";
 
 /// `out` in `script`'s terminal, in the foreground, which starts with
 /// `ixon` on, beside `noexec`, a file without the execute bit: `one` and
@@ -24076,7 +24074,7 @@ fn mask_probes(ttou_blocked: bool, mutant: Option<(&'static str, &'static str, &
 /// One secret read, then `proc.exec` of `./noexec`, a file without the
 /// execute bit, which fails, so the program goes on and the failed exec's
 /// mask can be reported.
-const READ_THEN_FAILING_EXEC_SOURCE: &str = "fn main[log, stdio, proc]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    _ <= log.out(\"first: \" + s.message)\n  else:\n    _ <= log.out(\"first: read\")\n  ran <= proc.exec(\"./noexec\", args: [])\n  _ <= log.out(\"exec: \" + ran.message)\n";
+const READ_THEN_FAILING_EXEC_SOURCE: &str = "fn main[log, stdio, proc]():\n  s <= stdio.readSecret(\"Password: \")\n  if s is IoError:\n    log(\"first: \" + s.message)\n  else:\n    log(\"first: read\")\n  ran <= proc.exec(\"./noexec\", args: [])\n  log(\"exec: \" + ran.message)\n";
 
 /// `out`, beside a `noexec` without the execute bit, through
 /// `typed_line_run`.
@@ -24170,10 +24168,10 @@ fn an_exec_retry_gives_back_the_threads_signal_mask() {
 fn named_stream_source(key: &str) -> String {
     let mut source = String::from("fn main[log, stdio, proc, clock]():\n");
     source.push_str(&register_line(key));
-    source.push_str("  if stdio.output.isTerminal(): _ <= log.err(\"tty\")\n");
+    source.push_str("  if stdio.output.isTerminal(): log.error(\"tty\")\n");
     source.push_str("  _ <= log.outBytes(\"held-out\".bytes())\n");
     source.push_str("  p <= proc.start(\"/bin/true\", args: [])\n");
-    source.push_str("  _ <= log.err(\"waiting\")\n  await clock.sleepMs(3000)\n");
+    source.push_str("  log.error(\"waiting\")\n  await clock.sleepMs(3000)\n");
     source
 }
 
@@ -24259,7 +24257,7 @@ fn refused_at_unlock_too_source(key: &str) -> String {
     source.push_str("  _ <= log.errBytes(\"RDR:+\".bytes())\n");
     source.push_str(&format!("  r <= log.outBytes({}.bytes())\n", literal(&format!("{key}\n{key}"))));
     source.push_str("  _ <= log.errBytes(\"RDR:-\".bytes())\n");
-    source.push_str("  if r is IoError:\n    _ <= log.err(\"the write was refused\")\n");
+    source.push_str("  if r is IoError:\n    log.error(\"the write was refused\")\n");
     source
 }
 
@@ -24329,7 +24327,7 @@ fn bench_source(case: &str) -> String {
             s.push_str("  let i = 0\n  while i < 200000:\n    print(line(i))\n    now i = i.add(1, saturate)\n");
         }
         "err" => s.push_str(
-            "  let i = 0\n  while i < 200000:\n    _ <= log.err(line(i))\n    now i = i.add(1, saturate)\n",
+            "  let i = 0\n  while i < 200000:\n    log.error(line(i))\n    now i = i.add(1, saturate)\n",
         ),
         _ => panic!("{case}"),
     }
@@ -24402,7 +24400,7 @@ fn begin_cut_bench() {
     assert_eq!(text.len(), 8192);
     assert!(!text.contains("END"));
     let source = format!(
-        "fn main[log]():\n  b = {}.bytes()\n  let i = 0\n  while i < 100:\n    _ <= log.errBytes(b)\n    now i = i.add(1, saturate)\n  _ <= log.err(\"\")\n",
+        "fn main[log]():\n  b = {}.bytes()\n  let i = 0\n  while i < 100:\n    _ <= log.errBytes(b)\n    now i = i.add(1, saturate)\n  log.error(\"\")\n",
         literal(&text)
     );
     for target in ["native", "node"] {
@@ -24442,7 +24440,7 @@ fn begin_cut_bench() {
 
 #[test]
 fn node_same_label_inner_key_probe_avoids_suffix_rescans() {
-    let source = "fn main[log]():\n  _ <= log.err(\"\")\n";
+    let source = "fn main[log]():\n  log.error(\"\")\n";
     let module = node_module(
         "same-label-probe-work",
         source,

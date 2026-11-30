@@ -1654,7 +1654,7 @@ fn run_unresolved(program: &[&Path], root: &Path, stdin: &std::fs::File, unresol
 
 /// The two guards on a link that changed after it was read, made
 /// certain by test hooks, natively and on node:
-/// 1. ☑️ The opened descriptor's own /proc/self/fd link is read again, and
+/// 1. The opened descriptor's own /proc/self/fd link is read again, and
 ///    an object with a path is never stated through (ELOOP). Standard input
 ///    is a deleted file, so `/proc/self/fd/0`'s text is `<path> (deleted)`:
 ///    the walk finds nothing there ("not found"). Native's hook
@@ -1760,16 +1760,16 @@ const REFUSED: &str = "\
 fn read[fs.read, log](label: str, path: str):
   b <= fs.readBytes(path)
   if b is IoError:
-    _ <= log.out(label + \" read: \" + b.message)
+    log(label + \" read: \" + b.message)
     return
-  _ <= log.out(label + \" read: \" + b.length().text() + \" bytes\")
+  log(label + \" read: \" + b.length().text() + \" bytes\")
 
 fn info[fs.read, log](label: str, path: str):
   i <= fs.info(path)
   if i is IoError:
-    _ <= log.out(label + \" info: \" + i.message)
+    log(label + \" info: \" + i.message)
     return
-  _ <= log.out(label + \" info: \" + i.kind)
+  log(label + \" info: \" + i.kind)
 
 fn main[args, fs, log]():
   root = args.list().get(0) ?: \"\"

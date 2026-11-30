@@ -23,9 +23,9 @@ fn far(data: Bytes, u: uint32) -> int:
   int(data.get(int(u)) ?: 9) + int(u) + 1
 
 fn main[log]():
-  _ <= log.out(sum(\"hello world\".bytes(), [1, 2, 3]))
-  _ <= log.out(far(\"abc\".bytes(), 4294967295))
-  _ <= log.out(far(\"abc\".bytes(), 2))
+  log(sum(\"hello world\".bytes(), [1, 2, 3]))
+  log(far(\"abc\".bytes(), 4294967295))
+  log(far(\"abc\".bytes(), 2))
 ";
 
 fn lsc(directory: &PathBuf, arguments: &[&str]) -> String {

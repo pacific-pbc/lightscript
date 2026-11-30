@@ -81,7 +81,7 @@ fn main[task, log]():
     v2 <= h2
     v3 <= h3
     now got = v0.bitXor(v1).bitXor(v2).bitXor(v3)
-  _ <= log.out(f'same=${expected == got}')
+  log(f'same=${expected == got}')
 "#;
 
 fn build_and_run(dir: &std::path::Path, name: &str, flags: &[&str]) {
@@ -152,7 +152,7 @@ fn main[task, clock, cpu, log]():
     t0 <= g0
     t1 <= g1
     now held = overlap(t0, t1)
-  _ <= log.out(f'preempted=${free} held=${held}')
+  log(f'preempted=${free} held=${held}')
 "#;
 
 /// The check of `PREEMPT_SOURCE`: built `flags` way, run on one CPU

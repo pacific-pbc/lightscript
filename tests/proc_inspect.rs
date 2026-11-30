@@ -170,7 +170,7 @@ fn inspect[proc.inspect, log](label: str, pid: int):
   shownArgs = if a is IoError: shown(a) else: \"ok\"
   shownCwd = if c is IoError: shown(c) else: \"ok\"
   shownFiles = if f is IoError: shown(f) else: \"ok\"
-  _ <= log.out(f'${label}=${shownArgs} ${shownCwd} ${shownFiles}')
+  log(f'${label}=${shownArgs} ${shownCwd} ${shownFiles}')
 ";
 
 /// The odd arguments part 1's shell gets after its script and `$0`, and
@@ -193,7 +193,7 @@ fn main[proc, log, clock, args]() -> int in 0..255:
     cwd: dir
   )
   if child is IoError:
-    _ <= log.out(\"start=\" + shown(child))
+    log(\"start=\" + shown(child))
     return 2
   // The shell opens fd 7 once it runs: wait for it, up to 10 s.
   let open = false
@@ -204,25 +204,25 @@ fn main[proc, log, clock, args]() -> int in 0..255:
     now tries = tries.add(1, saturate)
     got <= proc.files(child.pid)
     if got is IoError:
-      _ <= log.out(\"files=\" + shown(got))
+      log(\"files=\" + shown(got))
       break
     now listed = got
     for f in listed:
       if f.fd == 7: now open = true
   for f in listed:
     if f.fd == 7 or f.fd == 0:
-      _ <= log.out(f'fd${f.fd}=${f.kind} ${f.path ?: \"null\"}')
+      log(f'fd${f.fd}=${f.kind} ${f.path ?: \"null\"}')
   a <= proc.args(child.pid)
   if a is IoError:
-    _ <= log.out(\"args=\" + shown(a))
+    log(\"args=\" + shown(a))
   else:
-    _ <= log.out(f'argc=${a.length()}')
+    log(f'argc=${a.length()}')
     for arg in a:
-      _ <= log.out(\"arg=\" + escaped(arg) + \"|\")
+      log(\"arg=\" + escaped(arg) + \"|\")
   c <= proc.cwd(child.pid)
-  _ <= log.out(\"cwd=\" + (if c is IoError: shown(c) else: c))
+  log(\"cwd=\" + (if c is IoError: shown(c) else: c))
   own <= proc.cwd(proc.selfPid())
-  _ <= log.out(\"own=\" + (if own is IoError: shown(own) else: own))
+  log(\"own=\" + (if own is IoError: shown(own) else: own))
   await inspect(\"missing\", 2147483000)
   await inspect(\"init\", 1)
   now child.kill(force: true)
@@ -287,11 +287,11 @@ const NOT_UTF8: &str = "fn shown(e: IoError) -> str:
 fn main[proc, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 0
   a <= proc.args(pid)
-  _ <= log.out(\"args=\" + (if a is IoError: shown(a) else: f'${a.length()}'))
+  log(\"args=\" + (if a is IoError: shown(a) else: f'${a.length()}'))
   c <= proc.cwd(pid)
-  _ <= log.out(\"cwd=\" + (if c is IoError: shown(c) else: c))
+  log(\"cwd=\" + (if c is IoError: shown(c) else: c))
   f <= proc.files(pid)
-  _ <= log.out(\"files=\" + (if f is IoError: shown(f) else: f'${f.length()}'))
+  log(\"files=\" + (if f is IoError: shown(f) else: f'${f.length()}'))
 ";
 
 /// Part 3: bytes that are not UTF-8 fail the read with
@@ -348,11 +348,11 @@ const ARGS_ONLY: &str = "fn main[proc, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 0
   a <= proc.args(pid)
   if a is IoError:
-    _ <= log.out(\"args=\" + a.message)
+    log(\"args=\" + a.message)
     return
-  _ <= log.out(f'argc=${a.length()}')
+  log(f'argc=${a.length()}')
   for arg in a:
-    _ <= log.out(\"arg=\" + arg + \"|\")
+    log(\"arg=\" + arg + \"|\")
 ";
 
 #[test]
@@ -388,10 +388,10 @@ const KINDS: &str = "fn main[proc, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 0
   f <= proc.files(pid)
   if f is IoError:
-    _ <= log.out(\"files=\" + f.message)
+    log(\"files=\" + f.message)
     return
   for one in f:
-    _ <= log.out(f'fd=${one.fd} ${one.kind} ${one.path ?: \"null\"}')
+    log(f'fd=${one.fd} ${one.kind} ${one.path ?: \"null\"}')
 ";
 
 /// A Python child holding a Unix socket pair and, on Linux, a memfd and
@@ -462,7 +462,7 @@ fn main[proc, log, args]():
   for word in args.list():
     pid = int.parse(word) catch 0
     a <= proc.args(pid)
-    _ <= log.out(f'args${pid}=' + (if a is IoError: shown(a) else: f'${a.length()}'))
+    log(f'args${pid}=' + (if a is IoError: shown(a) else: f'${a.length()}'))
 ";
 
 #[test]
@@ -515,7 +515,7 @@ fn a_thread_is_no_process_and_kernel_threads_and_zombies_have_no_arguments() {
 /// account must still refuse it.
 const OVERFLOW: &str = "fn peek[proc.inspect, log](pid: int):
   a <= proc.args(pid)
-  _ <= log.out(\"args=\" + (if a is SandboxError: \"sandbox\" elif a is IoError: a.message else: \"read\"))
+  log(\"args=\" + (if a is SandboxError: \"sandbox\" elif a is IoError: a.message else: \"read\"))
 
 fn main[proc, log, args]():
   name = args.list().get(0) ?: \"\"
@@ -558,15 +558,15 @@ const BIG: &str = "fn main[proc, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 0
   a <= proc.args(pid)
   if a is TooLargeError:
-    _ <= log.out(\"args=tooLarge\")
+    log(\"args=tooLarge\")
     return
   if a is IoError:
-    _ <= log.out(\"args=\" + a.message)
+    log(\"args=\" + a.message)
     return
   let leaked = false
   for arg in a:
     if arg.contains(\"sentinel\"): now leaked = true
-  _ <= log.out(f'args=${a.length()} leaked=${leaked}')
+  log(f'args=${a.length()} leaked=${leaked}')
 ";
 
 #[test]
@@ -805,7 +805,7 @@ fn account_names_that_are_not_exact_match_no_narrowing() {
 fn facts[log](kind0: str) -> ReadFacts:
   got = factsOf(Bytes.fromHex(kind0) ?: Bytes(), 0, Bytes.fromHex(\"{hex}\") ?: Bytes())
   if got is ReadFacts: return got
-  _ <= log.out(\"facts: \" + got.message)
+  log(\"facts: \" + got.message)
   ReadFacts(os: 0, boot_ns: 0, own_uid: -1, own_name: null, own_exact: null, users: [\"!\"], names: Map<int, str>(), exact: Map<int, str>())
 
 fn info(uid: int in 0..4294967295, user: str | null) -> ProcInfo:
@@ -814,20 +814,20 @@ fn info(uid: int in 0..4294967295, user: str | null) -> ProcInfo:
 fn main[log]():
   fffd = \"acct\\u{{fffd}}\"
   a <= facts(\"{a}\")
-  _ <= log.out(f'show 1001=${{readUserName(a, 1001) ?: \"null\"}} 1002=${{readUserName(a, 1002) ?: \"null\"}} 1006=${{readUserName(a, 1006) ?: \"null\"}}')
-  _ <= log.out(f'inspect fffd: 1001=${{inspectAllowed(a, [1001], -1)}} 1002=${{inspectAllowed(a, [1002], -1)}} 1006=${{inspectAllowed(a, [1006], -1)}} known=${{inspectKnown(a, fffd)}}')
-  _ <= log.out(f'read fffd: 1001=${{readAllowed(a, info(1001, readUserName(a, 1001)), -1)}} 1002=${{readAllowed(a, info(1002, readUserName(a, 1002)), -1)}} 1006=${{readAllowed(a, info(1006, readUserName(a, 1006)), -1)}}')
+  log(f'show 1001=${{readUserName(a, 1001) ?: \"null\"}} 1002=${{readUserName(a, 1002) ?: \"null\"}} 1006=${{readUserName(a, 1006) ?: \"null\"}}')
+  log(f'inspect fffd: 1001=${{inspectAllowed(a, [1001], -1)}} 1002=${{inspectAllowed(a, [1002], -1)}} 1006=${{inspectAllowed(a, [1006], -1)}} known=${{inspectKnown(a, fffd)}}')
+  log(f'read fffd: 1001=${{readAllowed(a, info(1001, readUserName(a, 1001)), -1)}} 1002=${{readAllowed(a, info(1002, readUserName(a, 1002)), -1)}} 1006=${{readAllowed(a, info(1006, readUserName(a, 1006)), -1)}}')
   b <= facts(\"{b}\")
-  _ <= log.out(f'inspect builder: 1004=${{inspectAllowed(b, [1004], -1)}} 1005=${{inspectAllowed(b, [1005], -1)}} known=${{inspectKnown(b, \"builder\")}} read=${{readAllowed(b, info(1004, \"builder\"), -1)}}')
+  log(f'inspect builder: 1004=${{inspectAllowed(b, [1004], -1)}} 1005=${{inspectAllowed(b, [1005], -1)}} known=${{inspectKnown(b, \"builder\")}} read=${{readAllowed(b, info(1004, \"builder\"), -1)}}')
   c <= facts(\"{c}\")
   d <= facts(\"{d}\")
-  _ <= log.out(f'first line decides: builder2=${{inspectAllowed(c, [1005], -1)}} own=${{inspectAllowed(d, [1005], -1)}} known=${{inspectKnown(c, \"builder2\")}}')
+  log(f'first line decides: builder2=${{inspectAllowed(c, [1005], -1)}} own=${{inspectAllowed(d, [1005], -1)}} known=${{inspectKnown(c, \"builder2\")}}')
   e <= facts(\"{e}\")
-  _ <= log.out(f'own exact: inspect=${{inspectAllowed(e, [1007], -1)}} known=${{inspectKnown(e, \"solo\")}} read=${{readAllowed(e, info(1007, readUserName(e, 1007)), -1)}}')
-  _ <= log.out(f'every id: all=${{inspectAllowed(b, [1004, 1004, 1004, 1004], -1)}} first=${{inspectAllowed(b, [1002, 1004, 1004, 1004], -1)}} second=${{inspectAllowed(b, [1004, 1002, 1004, 1004], -1)}} third=${{inspectAllowed(b, [1004, 1004, 1001, 1004], -1)}} last=${{inspectAllowed(b, [1004, 1004, 1004, 1005], -1)}}')
+  log(f'own exact: inspect=${{inspectAllowed(e, [1007], -1)}} known=${{inspectKnown(e, \"solo\")}} read=${{readAllowed(e, info(1007, readUserName(e, 1007)), -1)}}')
+  log(f'every id: all=${{inspectAllowed(b, [1004, 1004, 1004, 1004], -1)}} first=${{inspectAllowed(b, [1002, 1004, 1004, 1004], -1)}} second=${{inspectAllowed(b, [1004, 1002, 1004, 1004], -1)}} third=${{inspectAllowed(b, [1004, 1004, 1001, 1004], -1)}} last=${{inspectAllowed(b, [1004, 1004, 1004, 1005], -1)}}')
   h <= facts(\"{g}\")
-  _ <= log.out(f'overflow: plain=${{inspectAllowed(h, [65534, 65534, 65534, 65534], -1)}} nobody=${{inspectAllowed(h, [65534, 65534, 65534, 65534], 65534)}} one=${{inspectAllowed(b, [1004, 1004, 1004, 1004], 1004)}} other=${{inspectAllowed(b, [1004, 1004, 1004, 1004], 65534)}}')
-  _ <= log.out(f'read overflow: plain=${{readAllowed(h, info(65534, \"nobody\"), -1)}} nobody=${{readAllowed(h, info(65534, \"nobody\"), 65534)}} one=${{readAllowed(b, info(1004, \"builder\"), 1004)}} other=${{readAllowed(b, info(1004, \"builder\"), 65534)}}')
+  log(f'overflow: plain=${{inspectAllowed(h, [65534, 65534, 65534, 65534], -1)}} nobody=${{inspectAllowed(h, [65534, 65534, 65534, 65534], 65534)}} one=${{inspectAllowed(b, [1004, 1004, 1004, 1004], 1004)}} other=${{inspectAllowed(b, [1004, 1004, 1004, 1004], 65534)}}')
+  log(f'read overflow: plain=${{readAllowed(h, info(65534, \"nobody\"), -1)}} nobody=${{readAllowed(h, info(65534, \"nobody\"), 65534)}} one=${{readAllowed(b, info(1004, \"builder\"), 1004)}} other=${{readAllowed(b, info(1004, \"builder\"), 65534)}}')
 "
     );
     let dir = fresh("exact-names");
@@ -865,7 +865,7 @@ fn shown(raw: str) -> str:
 
 fn main[log]():
   for raw in [\"\", \"x\", \"-1\", \"65534\\n\", \" 42 \"]:
-    _ <= log.out(shown(raw))
+    log(shown(raw))
 "
     );
     let dir = fresh("overflow-parse");
@@ -882,13 +882,13 @@ fn main[log]():
 const LONG: &str = "fn main[proc, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 0
   c <= proc.cwd(pid)
-  _ <= log.out(\"cwd=\" + (if c is InvalidDataError: \"unconfirmed\" elif c is IoError: \"error: \" + c.message else: c))
+  log(\"cwd=\" + (if c is InvalidDataError: \"unconfirmed\" elif c is IoError: \"error: \" + c.message else: c))
   f <= proc.files(pid)
   if f is IoError:
-    _ <= log.out(\"files=error: \" + f.message)
+    log(\"files=error: \" + f.message)
   else:
     for one in f:
-      if one.fd == 7: _ <= log.out(f'fd7=${one.kind} ${one.path ?: \"null\"}')
+      if one.fd == 7: log(f'fd7=${one.kind} ${one.path ?: \"null\"}')
 ";
 
 #[test]
@@ -1016,7 +1016,7 @@ fn main[proc, env, log, clock, args]() -> int in 0..255:
   // run passes `id -un`), else this account's as `env.userName()` finds
   // it.
   name = args.list().get(0) ?: (env.userName() ?: \"\")
-  _ <= log.out(\"user=\" + name)
+  log(\"user=\" + name)
   child <= proc.start(\"/bin/sleep\", args: [\"30\"])
   if child is IoError: return 2
   await clock.sleepMs(200)
@@ -1166,7 +1166,7 @@ fn node_refuses_inspecting_a_process() {
         let source = format!(
             "fn main[proc, log]():
   r <= {call}
-  if r is IoError: _ <= log.out(r.message)
+  if r is IoError: log(r.message)
 "
         );
         std::fs::write(dir.join("main.lsc"), &source).unwrap();
@@ -1181,7 +1181,7 @@ fn node_refuses_inspecting_a_process() {
     // A `main` that lists `proc.inspect` and calls none of them builds and
     // runs on node: its value is only passed along.
     let source = "fn peek[proc.inspect, log]():
-  _ <= log.out(\"peek\")
+  log(\"peek\")
 
 fn main[proc.inspect, log]():
   await peek()
@@ -1200,9 +1200,9 @@ fn main[proc.inspect, log]():
 const GRANTED: &str = "fn main[proc.inspect, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 1
   a <= proc.args(pid)
-  _ <= log.out(\"args=\" + (if a is SandboxError: \"sandbox\" elif a is UnsupportedError: \"unsupported\" elif a is IoError: a.message else: \"found\"))
+  log(\"args=\" + (if a is SandboxError: \"sandbox\" elif a is UnsupportedError: \"unsupported\" elif a is IoError: a.message else: \"found\"))
   c <= proc.cwd(pid)
-  _ <= log.out(\"cwd=\" + (if c is SandboxError: \"sandbox\" elif c is UnsupportedError: \"unsupported\" elif c is IoError: c.message else: \"found\"))
+  log(\"cwd=\" + (if c is SandboxError: \"sandbox\" elif c is UnsupportedError: \"unsupported\" elif c is IoError: c.message else: \"found\"))
 ";
 
 #[test]
@@ -1231,10 +1231,10 @@ fn a_launch_grant_narrows_mains_proc_inspect() {
 const SANDBOXED: &str = "fn main[proc.inspect, log, args]():
   pid = int.parse(args.list().get(0) ?: \"\") catch 1
   a <= proc.args(pid)
-  if a is PermissionError: _ <= log.out(\"args=refused\")
-  elif a is NotFoundError: _ <= log.out(\"args=hidden\")
-  elif a is IoError: _ <= log.out(\"args=error: \" + a.message)
-  else: _ <= log.out(\"args=read\")
+  if a is PermissionError: log(\"args=refused\")
+  elif a is NotFoundError: log(\"args=hidden\")
+  elif a is IoError: log(\"args=error: \" + a.message)
+  else: log(\"args=read\")
 ";
 
 /// Part 7: under `lsc run --os-sandbox`, `proc.inspect` has no

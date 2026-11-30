@@ -60,21 +60,21 @@ fn main[log]():
   mut xs = [1]
   mut seen = Set<int>()
   for n in gen.merged(mut xs, mut seen):
-    _ <= log.out(n)
-  _ <= log.out(f'${xs.length()} ${seen.length()}')
+    log(n)
+  log(f'${xs.length()} ${seen.length()}')
   mut t = gen.Tally(tally: 1)
   for s in gen.counted(mut t):
-    _ <= log.out(s)
-  _ <= log.out(t.tally)
+    log(s)
+  log(t.tally)
   for n in gen.doubled(mut xs):
-    _ <= log.out(n)
+    log(n)
   for n in gen.sizes(mut xs):
-    _ <= log.out(n)
-  _ <= log.out(xs.length())
+    log(n)
+  log(xs.length())
   mut c = Count(n: 0)
   for n in now c.ticks():
-    _ <= log.out(n)
-  _ <= log.out(c.n)
+    log(n)
+  log(c.n)
 ";
 
 const GEN: &str = "pub struct Tally:
@@ -120,21 +120,21 @@ fn main[log]():
   mut xs = [1]
   mut seen = Set<int>()
   for n in gen.merged(xs, seen):
-    _ <= log.out(n)
-  _ <= log.out(f'${xs.length()} ${seen.length()}')
+    log(n)
+  log(f'${xs.length()} ${seen.length()}')
   mut t = gen.Tally(tally: 1)
   for s in gen.counted(t):
-    _ <= log.out(s)
-  _ <= log.out(t.tally)
+    log(s)
+  log(t.tally)
   for n in gen.doubled(xs):
-    _ <= log.out(n)
+    log(n)
   for n in gen.sizes(xs):
-    _ <= log.out(n)
-  _ <= log.out(xs.length())
+    log(n)
+  log(xs.length())
   mut c = Count(n: 0)
   for n in c.ticks():
-    _ <= log.out(n)
-  _ <= log.out(c.n)
+    log(n)
+  log(c.n)
 ";
 
 const GEN_FIXED: &str = "pub struct Tally:
@@ -229,8 +229,8 @@ fn a_body_on_its_signature_line_goes_on_lines_of_its_own() {
 fn main[log]():
   mut xs = [1, 2]
   for n in drained(mut xs):
-    _ <= log.out(n)
-  _ <= log.out(xs.length())
+    log(n)
+  log(xs.length())
 ";
     let dir = workspace("inline", &[("main.lsc", source)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
@@ -254,8 +254,8 @@ fn main[log]():
 fn main[log]():
   mut xs = [1, 2]
   for n in drained(xs):
-    _ <= log.out(n)
-  _ <= log.out(xs.length())
+    log(n)
+  log(xs.length())
 "
     );
     let run = lsc(&dir, &["run", "main.lsc"]);
@@ -278,8 +278,8 @@ fn grown(mut xs: List<int>) -> Seq<int>:
 fn main[log]():
   mut xs = [1]
   for n in grown(mut xs):
-    _ <= log.out(n)
-  _ <= log.out(xs.length())
+    log(n)
+  log(xs.length())
 ";
     let dir = workspace("passed-on", &[("main.lsc", source)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
@@ -297,8 +297,8 @@ fn grown(xs: List<int>) -> Seq<int>:
 fn main[log]():
   mut xs = [1]
   for n in grown(xs):
-    _ <= log.out(n)
-  _ <= log.out(xs.length())
+    log(n)
+  log(xs.length())
 "
     );
     let run = lsc(&dir, &["run", "main.lsc"]);
@@ -310,13 +310,13 @@ fn main[log]():
 /// one kind of line ending.
 #[test]
 fn a_crlf_file_keeps_its_line_endings() {
-    let source = "fn drained(mut xs: List<int>) -> Seq<int>:\r\n  now xs.push(1)\r\n  yield xs.length()\r\n\r\nfn main[log]():\r\n  mut xs = [1, 2]\r\n  for n in drained(mut xs):\r\n    _ <= log.out(n)\r\n  _ <= log.out(xs.length())\r\n";
+    let source = "fn drained(mut xs: List<int>) -> Seq<int>:\r\n  now xs.push(1)\r\n  yield xs.length()\r\n\r\nfn main[log]():\r\n  mut xs = [1, 2]\r\n  for n in drained(mut xs):\r\n    log(n)\r\n  log(xs.length())\r\n";
     let dir = workspace("crlf", &[("main.lsc", source)]);
     let fixed = lsc(&dir, &["fix", "main.lsc"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
     assert_eq!(
         read(&dir, "main.lsc"),
-        "fn drained(xs: List<int>) -> Seq<int>:\r\n  mut xs_copy = xs\r\n  now xs_copy.push(1)\r\n  yield xs_copy.length()\r\n\r\nfn main[log]():\r\n  mut xs = [1, 2]\r\n  for n in drained(xs):\r\n    _ <= log.out(n)\r\n  _ <= log.out(xs.length())\r\n"
+        "fn drained(xs: List<int>) -> Seq<int>:\r\n  mut xs_copy = xs\r\n  now xs_copy.push(1)\r\n  yield xs_copy.length()\r\n\r\nfn main[log]():\r\n  mut xs = [1, 2]\r\n  for n in drained(xs):\r\n    log(n)\r\n  log(xs.length())\r\n"
     );
 }
 

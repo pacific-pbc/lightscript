@@ -3,7 +3,7 @@
 A web framework in LightScript, in `lib/web/`: a router, middleware,
 RFC 9457 problems, and one set of operation handlers served two ways, as
 HTTP JSON at `/api` and as MCP tools at `/mcp`. It runs over `lsc/http` on
-native and node. The design and its ☑️ calls are in
+native and node. The design and its calls are in
 the web-framework design.
 
 ## Takeaways

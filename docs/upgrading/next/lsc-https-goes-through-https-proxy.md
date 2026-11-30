@@ -8,7 +8,7 @@ pr: 8623
 
 From the https-proxy change. It is for a planned network mode of
 a sandboxed box, not built yet, in which a program in the box reaches
-only a proxy outside it (the project lead).
+only a proxy outside it (the maintainers).
 
 1. What changed. `https.fetch` and `https.connect` read `https_proxy`,
    then `HTTPS_PROXY`: the first that is set and not empty, lowercase
@@ -86,5 +86,5 @@ must connect straight.
 
 Not loud: ☑️ whether a proxy is used depends on the environment the
 program runs in, which no compile error can see, and with neither
-variable set nothing changes (the project lead's
+variable set nothing changes (the maintainers'
 route 1 to a network mode for a sandboxed box, planned, Nov 15).

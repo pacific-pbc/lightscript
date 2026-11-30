@@ -173,13 +173,13 @@ fn main[proc, clock, task, log]() -> null | IoError:
     _ <= h.cancel()
     return null
   p = got
-  _ <= log.out(f'pid=${{p.pid}}')
+  log(f'pid=${{p.pid}}')
   begun = clock.monoNs()
   _ <= h.cancel()
   status <= p.wait()
   ended = clock.monoNs()
-  _ <= log.out(f'status=${{status!}}')
-  _ <= log.out(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
+  log(f'status=${{status!}}')
+  log(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
   null
 "#
     )
@@ -262,7 +262,7 @@ fn a_child_reaped_during_the_grace_is_never_signalled_again() {
         return;
     }
     let source = stopped_program(TRAPS_TERM, ", stop_grace_ms: 1500")
-        .replace("  _ <= log.out(f'elapsed_ms=", "  await clock.sleepMs(2500)\n  _ <= log.out(f'elapsed_ms=");
+        .replace("  log(f'elapsed_ms=", "  await clock.sleepMs(2500)\n  log(f'elapsed_ms=");
     let dir = fresh("reaped");
     let exe = built(&dir, &source);
     let log = dir.join("strace.log");
@@ -315,13 +315,13 @@ fn main[proc, clock, task, log]() -> null | IoError:
     if decoded is str: now t = decoded
   pids = t.trim().split(" ")
   grandchild = pids.get(1) ?: ""
-  _ <= log.out(f'grandchild=${{grandchild}}')
+  log(f'grandchild=${{grandchild}}')
   _ <= h.cancel()
   status <= p.wait()
-  _ <= log.out(f'status=${{status!}}')
+  log(f'status=${{status!}}')
   await clock.sleepMs({check_ms})
   runs <= alive(grandchild)
-  _ <= log.out(f'grandchild_runs=${{runs}}')
+  log(f'grandchild_runs=${{runs}}')
   if runs: _ <= proc.output("/bin/sh", args: ["-c", "kill -9 " + grandchild], timeout_ms: 5000)
   null
 "#
@@ -378,11 +378,11 @@ fn main[proc, clock, task, log]() -> null | IoError:
     return null
   pids = got.trim().split(" ")
   grandchild = pids.get(1) ?: ""
-  _ <= log.out(f'grandchild=${{grandchild}}')
+  log(f'grandchild=${{grandchild}}')
   _ <= h.cancel()
   await clock.sleepMs(2500)
   runs <= alive(grandchild)
-  _ <= log.out(f'grandchild_runs=${{runs}}')
+  log(f'grandchild_runs=${{runs}}')
   if runs: _ <= proc.output("/bin/sh", args: ["-c", "kill -9 " + grandchild], timeout_ms: 5000)
   null
 "#
@@ -417,8 +417,8 @@ fn main[proc, clock, log]() -> null | IoError:
   if r is IoError: now kind = "other"
   if r is TooLargeError: now kind = "too_large"
   if r is TimedOutError: now kind = "timed_out"
-  _ <= log.out(f'kind=${{kind}}')
-  _ <= log.out(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
+  log(f'kind=${{kind}}')
+  log(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
   null
 "#
     )
@@ -457,12 +457,12 @@ fn main[proc, clock, log]() -> null | IoError:
   r <= proc.output("/bin/sh", args: ["-c", "echo out; echo err >&2; exit 4"]{labels})
   ended = clock.monoNs()
   if r is IoError:
-    _ <= log.out("kind=error")
+    log("kind=error")
     return null
-  _ <= log.out(f'status=${{r.status}}')
-  _ <= log.out(f'out=${{r.stdout.textLossy().trim()}}|${{r.stdout.length()}}')
-  _ <= log.out(f'err=${{r.stderr.textLossy().trim()}}|${{r.stderr.length()}}')
-  _ <= log.out(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
+  log(f'status=${{r.status}}')
+  log(f'out=${{r.stdout.textLossy().trim()}}|${{r.stdout.length()}}')
+  log(f'err=${{r.stderr.textLossy().trim()}}|${{r.stderr.length()}}')
+  log(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
   null
 "#
         );
@@ -527,7 +527,7 @@ fn main[proc, clock, task, log]():
   h = task call()
   await clock.sleepMs(500)
   r <= h.cancel()
-  _ <= log.out(f'cancelled=${{r is CancelledError}}')
+  log(f'cancelled=${{r is CancelledError}}')
   await clock.sleepMs(1500)
 "#
     );
@@ -575,8 +575,8 @@ fn main[proc, clock, log]() -> null | IoError:
   begun = clock.monoNs()
   r <= proc.output("/bin/sh", args: ["-c", {script:?}], input: big, timeout_ms: 300, stop_grace_ms: 4000)
   ended = clock.monoNs()
-  _ <= log.out(f'timed_out=${{r is TimedOutError}}')
-  _ <= log.out(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
+  log(f'timed_out=${{r is TimedOutError}}')
+  log(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
   null
 "#
     );
@@ -608,14 +608,14 @@ fn main[proc, clock, task, log]():
   h = task call()
   await clock.sleepMs(1500)
   r <= h.cancel()
-  _ <= log.out(f'cancelled=${{r is CancelledError}}')
+  log(f'cancelled=${{r is CancelledError}}')
   await clock.sleepMs(1300)
   early <= proc.output("/bin/sh", args: ["-c", "kill -0 $(cat pid) 2>/dev/null"], timeout_ms: 5000)
-  _ <= log.out(f'early_runs=${{early is ProcessOutput and early.status == 0}}')
+  log(f'early_runs=${{early is ProcessOutput and early.status == 0}}')
   await clock.sleepMs(1200)
   alive <= proc.output("/bin/sh", args: ["-c", "kill -0 $(cat pid) 2>/dev/null"], timeout_ms: 5000)
   runs = alive is ProcessOutput and alive.status == 0
-  _ <= log.out(f'runs=${{runs}}')
+  log(f'runs=${{runs}}')
   if runs: _ <= proc.output("/bin/sh", args: ["-c", "kill -9 $(cat pid)"], timeout_ms: 5000)
 "#
     );
@@ -654,11 +654,11 @@ fn main[proc, clock, log]() -> null | IoError:
   begun = clock.monoNs()
   r <= proc.output("/bin/sh", args: ["-c", {script:?}], group: true, timeout_ms: 300, stop_grace_ms: 1500)
   ended = clock.monoNs()
-  _ <= log.out(f'timed_out=${{r is TimedOutError}}')
-  _ <= log.out(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
+  log(f'timed_out=${{r is TimedOutError}}')
+  log(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
   alive <= proc.output("/bin/sh", args: ["-c", "i=0; while kill -0 $(cat gc) 2>/dev/null; do i=$((i+1)); [ $i -ge 40 ] && exit 0; sleep 0.05; done; exit 1"], timeout_ms: 5000)
   runs = alive is ProcessOutput and alive.status == 0
-  _ <= log.out(f'runs=${{runs}}')
+  log(f'runs=${{runs}}')
   if runs: _ <= proc.output("/bin/sh", args: ["-c", "kill -9 $(cat gc)"], timeout_ms: 5000)
   null
 "#
@@ -705,12 +705,12 @@ fn main[proc, clock, task, log]():
   now p.kill(force: false)
   await clock.sleepMs(500)
   r <= h.cancel()
-  _ <= log.out(f'cancelled=${{r is CancelledError}}')
+  log(f'cancelled=${{r is CancelledError}}')
   status <= p.wait()
   if status is int:
-    _ <= log.out(f'status=${{status}}')
+    log(f'status=${{status}}')
   else:
-    _ <= log.out("status=error")
+    log("status=error")
   await clock.sleepMs(300)
 "#
     );
@@ -785,24 +785,24 @@ fn a_grace_the_start_cannot_hold_starts_nothing() {
 fn tryStart[proc, log](grace: int, detach: bool, contain: bool):
   p <= proc.start("/bin/sh", args: ["-c", "echo started > started"], detach: detach, contain: contain, stop_grace_ms: grace)
   if p is InvalidError:
-    _ <= log.out("invalid " + p.message)
+    log("invalid " + p.message)
   elif p is UnsupportedError:
-    _ <= log.out("unsupported " + p.message)
+    log("unsupported " + p.message)
   elif p is IoError:
-    _ <= log.out("other " + p.message)
+    log("other " + p.message)
   else:
-    _ <= log.out("started")
+    log("started")
 
 fn tryOutput[proc, log](grace: int, contain: bool):
   o <= proc.output("/bin/sh", args: ["-c", "echo started > started"], timeout_ms: 5000, contain: contain, stop_grace_ms: grace)
   if o is InvalidError:
-    _ <= log.out("output invalid " + o.message)
+    log("output invalid " + o.message)
   elif o is UnsupportedError:
-    _ <= log.out("output unsupported " + o.message)
+    log("output unsupported " + o.message)
   elif o is IoError:
-    _ <= log.out("output other " + o.message)
+    log("output other " + o.message)
   else:
-    _ <= log.out("output ran")
+    log("output ran")
 
 fn main[proc, log]():
   await tryStart(600001, false, false)
@@ -940,12 +940,12 @@ fn main[proc, clock, task, log]() -> null | IoError:
   mut input = Bytes.withCapacity(16)
   now input.push(120)
   start = clock.monoNs().sub(1000000000, saturate)
-{call}  _ <= log.out(f'timed_out=${{fed is TimedOutError}}')
+{call}  log(f'timed_out=${{fed is TimedOutError}}')
   status <= p.wait(timeout_ms: 10000)
   if status is int:
-    _ <= log.out(f'status=${{status}}')
+    log(f'status=${{status}}')
   else:
-    _ <= log.out("status=running")
+    log("status=running")
     now p.kill(force: true)
 {join}  null
 "#
@@ -999,14 +999,14 @@ fn main[proc, clock, task, log]():
   now p.killGroup(force: false)
   await clock.sleepMs(500)
   r <= h.cancel()
-  _ <= log.out(f'cancelled=${{r is CancelledError}}')
+  log(f'cancelled=${{r is CancelledError}}')
   await clock.sleepMs(1300)
   early <= p.wait(timeout_ms: 50)
-  _ <= log.out(f'early_runs=${{early is TimedOutError}}')
+  log(f'early_runs=${{early is TimedOutError}}')
   await clock.sleepMs(1700)
   late <= p.wait(timeout_ms: 50)
   runs = late is TimedOutError
-  _ <= log.out(f'runs=${{runs}}')
+  log(f'runs=${{runs}}')
   if runs: now p.killGroup(force: true)
 "#
     );
@@ -1060,7 +1060,7 @@ fn pause[proc, log](seconds: str):
   if seconds == "0": return
   s <= proc.start("/bin/sleep", args: [seconds])
   if s is IoError:
-    _ <= log.out("pause_failed=" + s.message)
+    log("pause_failed=" + s.message)
     return
   _ <= s.wait()
 
@@ -1078,12 +1078,12 @@ fn main[proc, clock, task, log]():
   await pause({between:?})
   await pause({after:?})
   r <= h.cancel()
-  _ <= log.out(f'cancelled=${{r is CancelledError}}')
+  log(f'cancelled=${{r is CancelledError}}')
   status <= p.wait()
   if status is int:
-    _ <= log.out(f'status=${{status}}')
+    log(f'status=${{status}}')
   else:
-    _ <= log.out("status=error")
+    log("status=error")
 "#
         );
         let dir = fresh(&format!("clock-term-{mode}"));
@@ -1196,15 +1196,15 @@ fn main[proc, clock, task, log]() -> null | IoError:
   stopper = task graceStop(p, stops, begins, false, 3000)
   start = clock.monoNs().sub(5000000000, saturate)
   got <= drainGraced(p.stdout, start, 300, 1000000, 3000, stops, begins, faults)
-  _ <= log.out(f'timed_out=${{got is TimedOutError}}')
+  log(f'timed_out=${{got is TimedOutError}}')
   now p.stdout.close()
   now stops.close()
   await stopper
   status <= p.wait(timeout_ms: 10000)
   if status is int:
-    _ <= log.out(f'status=${{status}}')
+    log(f'status=${{status}}')
   else:
-    _ <= log.out("status=running")
+    log("status=running")
     now p.kill(force: true)
   null
 "#
@@ -1261,8 +1261,8 @@ fn main[proc, clock, log]() -> null | IoError:
 {fill}  begun = clock.monoNs()
   r <= proc.output("/bin/sh", args: ["-c", {script:?}]{label}, timeout_ms: 20000, max_bytes: 1000, stop_grace_ms: 1000)
   ended = clock.monoNs()
-  _ <= log.out(f'too_large=${{r is TooLargeError}}')
-  _ <= log.out(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
+  log(f'too_large=${{r is TooLargeError}}')
+  log(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
   null
 "#
         );
@@ -1304,8 +1304,8 @@ fn main[proc, clock, log]() -> null | IoError:
     if r is ProcessOutput: now kind = "ok"
     if r is TimedOutError: now kind = "timed_out"
     now kinds = f'${kinds}${kind},'
-  _ <= log.out(f'kinds=${kinds}')
-  _ <= log.out(f'elapsed_ms=${worst}')
+  log(f'kinds=${kinds}')
+  log(f'elapsed_ms=${worst}')
   null
 "#;
     let dir = fresh("term-races-exit");
@@ -1365,18 +1365,18 @@ fn main[proc, clock, task, log]():
     return
   p = got
   {before}r <= h.cancel()
-  _ <= log.out(f'cancelled=${{r is CancelledError}}')
+  log(f'cancelled=${{r is CancelledError}}')
   await clock.sleepMs(300)
   {kill}
   await clock.sleepMs(600)
   {kill}
   early <= p.wait(timeout_ms: 50)
-  _ <= log.out(f'early_runs=${{early is TimedOutError}}')
+  log(f'early_runs=${{early is TimedOutError}}')
   status <= p.wait(timeout_ms: 5000)
   if status is int:
-    _ <= log.out(f'status=${{status}}')
+    log(f'status=${{status}}')
   else:
-    _ <= log.out("status=running")
+    log("status=running")
     now p.killGroup(force: true)
     now p.kill(force: true)
 "#
@@ -1440,7 +1440,7 @@ fn watch[log](stops: Channel<int>, faults: Channel<IoError>):
     if first is IoError: now seen = "other"
     if first is TimedOutError: now seen = "timed_out"
     if first is TooLargeError: now seen = "too_large"
-  _ <= log.out("seen=" + seen)
+  log("seen=" + seen)
 
 fn main[proc, clock, task, log]() -> null | IoError:
   started <= proc.start("/bin/sh", args: ["-c", {script:?}])
@@ -1499,11 +1499,11 @@ fn main[proc, clock, log]() -> null | IoError:
   await graceEscalate(p, {group}, 1000, begun)
   ended = clock.monoNs()
   status <= p.wait(timeout_ms: 5000)
-  _ <= log.out(f'elapsed_ms=${{ended.sub(base_ns, saturate) / 1000000}}')
+  log(f'elapsed_ms=${{ended.sub(base_ns, saturate) / 1000000}}')
   if status is int:
-    _ <= log.out(f'status=${{status}}')
+    log(f'status=${{status}}')
   else:
-    _ <= log.out("status=running")
+    log("status=running")
     now p.kill(force: true)
   null
 "#
@@ -1540,8 +1540,8 @@ fn main[proc, clock, log]() -> null | IoError:
   if r is ProcessOutput: now kind = "ok"
   if r is TimedOutError: now kind = "timed_out"
   if r is TooLargeError: now kind = "too_large"
-  _ <= log.out(f'kind=${{kind}}')
-  _ <= log.out(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
+  log(f'kind=${{kind}}')
+  log(f'elapsed_ms=${{ended.sub(begun, saturate) / 1000000}}')
   null
 "#
         );
@@ -2115,12 +2115,12 @@ fn main[fs, proc, clock, log]():
   held <= pidfds()
   await clock.sleepMs(1800)
   after <= pidfds()
-  _ <= log.out(f'started=${started}')
-  _ <= log.out(f'before=${before}')
-  _ <= log.out(f'held=${held}')
-  _ <= log.out(f'after=${after}')
+  log(f'started=${started}')
+  log(f'before=${before}')
+  log(f'held=${held}')
+  log(f'after=${after}')
   waited <= waitedMs()
-  _ <= log.out(f'waited_ms=${waited}')
+  log(f'waited_ms=${waited}')
 "#;
     let dir = fresh("stale-watch");
     let src = dir.join("main.lsc");

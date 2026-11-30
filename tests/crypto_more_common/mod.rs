@@ -37,19 +37,19 @@ fn maybe(n: int) -> str | null:
   null
 
 fn main[log]():
-  _ <= log.out(myHash(\"a\"))
-  _ <= log.out(common.myHash(\"b\"))
-  _ <= log.out(common.uses())
-  _ <= log.out(ids.make())
-  _ <= log.out(sha.sha256Hex(\"abc\".bytes()).slice(0, 8) ?: \"\")
-  _ <= log.out(size(\"four\"))
+  log(myHash(\"a\"))
+  log(common.myHash(\"b\"))
+  log(common.uses())
+  log(ids.make())
+  log(sha.sha256Hex(\"abc\".bytes()).slice(0, 8) ?: \"\")
+  log(size(\"four\"))
   e = Entry(hash: \"h1\", uuid: 7)
-  _ <= log.out(e.hash.length().add(e.uuid, saturate))
+  log(e.hash.length().add(e.uuid, saturate))
   for hkdf in [\"a\", \"bb\"]:
-    _ <= log.out(hkdf.length())
+    log(hkdf.length())
   lens = [\"x\", \"yyy\"].map(hkdf => hkdf.length())
-  _ <= log.out(lens.length())
-  if hkdf := maybe(1): _ <= log.out(hkdf.length())
+  log(lens.length())
+  if hkdf := maybe(1): log(hkdf.length())
 ",
     ),
     (
@@ -107,12 +107,12 @@ fn finish(xs: List<int>) -> int:
 fn main[log]():
   mut h = hash.sha256()
   now h.update(\"ab\".bytes())
-  _ <= log.out(h.finish().hex().slice(0, 8) ?: \"\")
-  _ <= log.out([1, 2].finish())
-  _ <= log.out(work.run())
+  log(h.finish().hex().slice(0, 8) ?: \"\")
+  log([1, 2].finish())
+  log(work.run())
   mut seen = Map<Point, int>()
   now seen[Point(x: 1)] = 2
-  _ <= log.out(seen.get(Point(x: 1)) ?: 0)
+  log(seen.get(Point(x: 1)) ?: 0)
 ",
     ),
     (
@@ -153,9 +153,9 @@ pub const MILLION: &str = "fn main[log]():
     now short.update(piece)
     now middle.update(piece)
     now k = k + 1
-  _ <= log.out(long.finish().hex())
-  _ <= log.out(short.finish().hex())
-  _ <= log.out(middle.finish().hex())
+  log(long.finish().hex())
+  log(short.finish().hex())
+  log(middle.finish().hex())
 ";
 
 pub const MILLION_PRINT: &str = "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b\ncdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0\n9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985\n";
@@ -170,7 +170,7 @@ pub const LENGTHS: &str = "fn main[log]():
     now i = i + 1
   let n = 0
   while n <= 300:
-    _ <= log.out(hash.sha256(data.slice(0, n) ?: data).finish().hex())
+    log(hash.sha256(data.slice(0, n) ?: data).finish().hex())
     now n = n + 1
 ";
 
@@ -221,9 +221,9 @@ fn either(n: int in 0..100) -> hash.Sha256 | Bytes:
 fn main[log]():
   for n in [0, 1, 55, 56, 57, 63, 64, 65, 111, 112, 113, 127, 128, 129, 1000, 16383, 16384, 16385, 65535, 65536, 65537, 200000]:
     b = run(n, 3)
-    _ <= log.out(f'${n} ${hash.sha256(b).finish().hex()} ${hash.sha512(b).finish().hex()}')
+    log(f'${n} ${hash.sha256(b).finish().hex()} ${hash.sha512(b).finish().hex()}')
   for text in [\"\", \"abc\", \"héllo ✓ 😀\"]:
-    _ <= log.out(f'${hash.sha256(text.bytes()).finish().hex()} ${hmac.sha512(text.bytes(), text.bytes()).hex()}')
+    log(f'${hash.sha256(text.bytes()).finish().hex()} ${hmac.sha512(text.bytes(), text.bytes()).hex()}')
   total = run(300000, 5)
   for size in [1, 3, 63, 64, 65, 127, 128, 129, 1000, 4096, 65536, 70000, 300000]:
     mut short = hash.sha256()
@@ -240,17 +240,17 @@ fn main[log]():
       now at = end
       now k = k.add(1, saturate)
       if k == 15 or k == 16 or k == 17 or k == 33: now along.push(short.finish().hex().slice(0, 16) ?: \"\")
-    _ <= log.out(f'${size} ${short.finish().hex()} ${long.finish().hex()} ${along.join(\",\")}')
+    log(f'${size} ${short.finish().hex()} ${long.finish().hex()} ${along.join(\",\")}')
   mut a = hash.sha256(\"ab\".bytes())
   b = a
   now a.update(\"c\".bytes())
-  _ <= log.out(a.finish().hex())
-  _ <= log.out(b.finish().hex())
-  _ <= log.out(a.finish().hex())
+  log(a.finish().hex())
+  log(b.finish().hex())
+  log(a.finish().hex())
   mut c = b
   now c.update(\"x\".bytes())
-  _ <= log.out(c.finish().hex())
-  _ <= log.out(b.finish().hex())
+  log(c.finish().hex())
+  log(b.finish().hex())
   mut d = hash.sha512()
   let i = 0
   while i < 40:
@@ -260,19 +260,19 @@ fn main[log]():
   f = d
   now d.update(\"left\".bytes())
   now e.update(\"right\".bytes())
-  _ <= log.out(d.finish().hex())
-  _ <= log.out(e.finish().hex())
-  _ <= log.out(f.finish().hex())
+  log(d.finish().hex())
+  log(e.finish().hex())
+  log(f.finish().hex())
   now d.update(\"more\".bytes())
-  _ <= log.out(d.finish().hex())
+  log(d.finish().hex())
   mut g = hash.sha256()
   let j = 0
   while j < 50:
     now g.update(Bytes.withCapacity(0))
     now j = j + 1
-  _ <= log.out(g.finish().hex())
+  log(g.finish().hex())
   now g.update(\"abc\".bytes())
-  _ <= log.out(g.finish().hex())
+  log(g.finish().hex())
   mut buf = run(10, 9)
   mut h = hash.sha256(buf)
   now buf.push(1)
@@ -280,21 +280,21 @@ fn main[log]():
   now buf.clear()
   now buf.append(run(5, 4))
   now h.update(buf)
-  _ <= log.out(h.finish().hex())
+  log(h.finish().hex())
   mut held = Held(label: \"s\", h: hash.sha512())
   mut inner = held.h
   now inner.update(\"abc\".bytes())
   now held.h = inner
-  _ <= log.out(held.label + \" \" + held.h.finish().hex())
+  log(held.label + \" \" + held.h.finish().hex())
   list = [hash.sha256(), hash.sha256(\"z\".bytes())]
   mut first = list[0]
   now first.update(\"q\".bytes())
-  _ <= log.out(first.finish().hex())
-  _ <= log.out(list[0].finish().hex())
-  _ <= log.out(list[1].finish().hex())
+  log(first.finish().hex())
+  log(list[0].finish().hex())
+  log(list[1].finish().hex())
   mut fed = hash.sha256()
   feed(mut fed, run(70, 1), 20)
-  _ <= log.out(fed.finish().hex())
+  log(fed.finish().hex())
   mut base = hash.sha512(run(100, 1))
   now base.update(run(30, 2))
   mut tags: List<str> = []
@@ -307,27 +307,27 @@ fn main[log]():
     now copy.update(run(5, 4))
     now tags.push(copy.finish().hex().slice(0, 16) ?: \"\")
     now r = r + 1
-  _ <= log.out(base.finish().hex() + \" \" + tags.join(\",\"))
+  log(base.finish().hex() + \" \" + tags.join(\",\"))
   later = base
   now base.update(run(70000, 5))
-  _ <= log.out(base.finish().hex() + \" \" + later.finish().hex())
+  log(base.finish().hex() + \" \" + later.finish().hex())
   x = either(5)
-  if x is hash.Sha256: _ <= log.out(\"hasher \" + x.finish().hex())
+  if x is hash.Sha256: log(\"hasher \" + x.finish().hex())
   y = either(0)
-  if y is Bytes: _ <= log.out(\"bytes \" + y.hex())
+  if y is Bytes: log(\"bytes \" + y.hex())
   for kn in [0, 1, 31, 32, 63, 64, 65, 127, 128, 129, 200, 1000]:
     key = run(kn, 11)
     for mn in [0, 1, 64, 1000, 100000]:
       message = run(mn, 13)
-      _ <= log.out(f'${kn} ${mn} ${hmac.sha256(key, message).hex()} ${hmac.sha512(key, message).hex()}')
+      log(f'${kn} ${mn} ${hmac.sha256(key, message).hex()} ${hmac.sha512(key, message).hex()}')
     tag = hmac.sha256(key, \"m\".bytes())
     long_tag = hmac.sha512(key, \"m\".bytes())
-    _ <= log.out(f'${hmac.verify(key, \"m\".bytes(), tag)} ${hmac.verify(key, \"n\".bytes(), tag)} ${hmac.verify(key, \"m\".bytes(), long_tag)}')
+    log(f'${hmac.verify(key, \"m\".bytes(), tag)} ${hmac.verify(key, \"n\".bytes(), tag)} ${hmac.verify(key, \"m\".bytes(), long_tag)}')
   for length in [1, 32, 33, 64, 8160]:
     if length >= 1 and length <= 8160:
       okm = hkdf.sha256(run(22, 1), Bytes.withCapacity(0), run(10, 2), length)
       head = okm.slice(0, 32) ?: okm
-      _ <= log.out(f'${length} ${okm.length()} ${head.hex()} ${hash.sha256(okm).finish().hex()}')
+      log(f'${length} ${okm.length()} ${head.hex()} ${hash.sha256(okm).finish().hex()}')
 "
 }
 
@@ -397,7 +397,7 @@ pub fn library_main() -> String {
     library()
         + "
 fn main[log]():
-  _ <= log.out(digests())
-  _ <= log.out(copies())
+  log(digests())
+  log(copies())
 "
 }

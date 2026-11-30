@@ -40,4 +40,4 @@ other instances than the paint holds (next release).
 Not loud: ☑️ the paint is HTML a server sends and the drop happens in
 the browser at mount, which no compile error can reach; the drop keeps
 typed text from reaching another instance's field (the security
-lead's item 3).
+review's item 3).

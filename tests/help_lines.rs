@@ -141,7 +141,7 @@ fn errors_print_their_help_lines() {
         let stderr = String::from_utf8_lossy(&check.stderr);
         let printed: Vec<&str> = stderr.lines().filter_map(|l| l.strip_prefix("  help: ")).collect();
         // What a writer reads names no compiler internal: not lsc2, not the
-        // Rust lsc (the language lead; a release replay of
+        // Rust lsc (the maintainers; a release replay of
         // lsc-3b079823 found 42 failed builds whose stand-aside named lsc2).
         if let Some(word) = internal_name(&stderr) {
             failures.push(format!("{}: stderr names `{word}`:\n{stderr}", path.display()));
@@ -531,7 +531,7 @@ fn one_file_of_a_folder_is_told_to_check_the_folder() {
 /// names `lsc fix`, but which lsc2's `fix` reads as one it can't repair
 /// (compiler/lsc2/fix_repairs.lsc, `fxUnrepaired`), fails here by name
 /// rather than standing aside quietly, as the held-capability and wait
-/// lines did on Nov 21 (the language lead). Its result need not
+/// lines did on Nov 21 (the maintainers). Its result need not
 /// be the `.fixed.lsc` twin's text. `meant_to_stay` names the programs
 /// whose help names `lsc fix` but which `lsc fix` alone can't make check
 /// clean: those whose help says it leaves a choice to you, and those with

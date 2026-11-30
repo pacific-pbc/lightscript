@@ -158,14 +158,14 @@ fn main[log]():
   k = Bytes.fromHex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4") ?: Bytes.withCapacity(0)
   u = Bytes.fromHex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c") ?: Bytes.withCapacity(0)
   out = tls.x25519(k, u)
-  if out is tls.X25519Error: _ <= log.out(out.message) else: _ <= log.out(out.hex())
+  if out is tls.X25519Error: log(out.message) else: log(out.hex())
   secret = Bytes.fromHex("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5") ?: Bytes.withCapacity(0)
-  _ <= log.out(tls.nextTrafficSecret(secret).hex())
+  log(tls.nextTrafficSecret(secret).hex())
 "#;
 
 /// lsc/tls declares no capability, as it did when parts 1 and 2 shipped
 /// in the 2026-11 release, so a program that depends on it with no grant
-/// still locks, builds and runs (the lead's ruling 5: no existing program
+/// still locks, builds and runs (the maintainers' ruling 5: no existing program
 /// may break). The TLS client, which draws its keys with `random`, is the
 /// package lsc/tls_client (docs/l8-tls.md, part 4, "Review, round 3").
 /// The wants are RFC 7748 section 5.2's first vector and lib/tls/tests'
@@ -228,7 +228,7 @@ fn main[log]() -> null | tls.KeyScheduleError:
   handshake = tls.handshakeSecrets(k, k)!
   app = tls.appSecrets(handshake.master, k)!
   keys = tls.trafficKeys(tls.nextTrafficSecret(app.client), 16)!
-  _ <= log.out(tls.finishedData(handshake.client, keys.key)!.hex())
+  log(tls.finishedData(handshake.client, keys.key)!.hex())
   null
 ";
 

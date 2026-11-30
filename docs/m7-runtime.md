@@ -251,7 +251,7 @@ self-reference shutdown, deadlock diagnostics and output flushing, and repeated
 task recursion to depth 160,000 under a 16 MiB stack budget. Compiler fixtures
 cover same-service calls, `ChannelClosed` results, and the channel capacity limit.
 
-For the runtime-measurement task (owner: the project lead), the review fixes of its pull request were verified
+For the runtime-measurement task (owner: the maintainers), the review fixes of its pull request were verified
 on macOS arm64 on September 26, 2026. A Rust driver used `getrusage(RUSAGE_CHILDREN)`
 around the same one-second FIFO program, with the default heap and stack budgets:
 

@@ -47,7 +47,7 @@ fn main[fs, log, args]() -> null | IoError:
     path = list.get(i) ?: ""
     whole <= readOne[fs.read](path)
     narrowed <= readOne[fs.read.under(dir)](path)
-    _ <= log.out(path + " | whole: " + whole + " | narrowed: " + narrowed)
+    log(path + " | whole: " + whole + " | narrowed: " + narrowed)
     now i = i + 1
   null
 "#;
@@ -190,14 +190,14 @@ const NAMES_PROGRAM: &str = r#"fn main[fs, log, args]() -> null | IoError:
   names <= fs.list(".")
   for name in names!:
     got <= fs.readTextStrict(name)
-    _ <= log.out("list " + name + " | " + (if got is IoError: "error: " + got.message else: "ok " + got.length().text()))
+    log("list " + name + " | " + (if got is IoError: "error: " + got.message else: "ok " + got.length().text()))
   for pair in args.list():
     parts = pair.split("|")
     path = (parts.get(0) ?: "") + "\u{0}" + (parts.get(1) ?: "")
     got <= fs.readTextStrict(path)
-    _ <= log.out("nul " + pair + " | " + (if got is IoError: "error: " + got.message else: "ok"))
+    log("nul " + pair + " | " + (if got is IoError: "error: " + got.message else: "ok"))
   empty <= fs.readTextStrict("")
-  _ <= log.out("empty | " + (if empty is IoError: "error: " + empty.message else: "ok"))
+  log("empty | " + (if empty is IoError: "error: " + empty.message else: "ok"))
   null
 "#;
 

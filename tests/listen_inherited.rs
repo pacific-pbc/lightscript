@@ -101,9 +101,9 @@ fn take[listen, net](name: str) -> Listener | IoError:
 
 fn shown[log](label: str, r: Listener | IoError) -> Listener | null:
   if r is IoError:
-    _ <= log.out(f'${label} error ${kindOf(r)} ${r.message}')
+    log(f'${label} error ${kindOf(r)} ${r.message}')
     return null
-  _ <= log.out(f'${label} ok')
+  log(f'${label} ok')
   r
 
 fn serve(name: str, l: Listener) -> null | IoError:
@@ -129,9 +129,9 @@ fn main[listen, net, log, args]():
       if l := got:
         s <= serve(name, l)
         if s is IoError:
-          _ <= log.out(f'serve ${name} error ${s.message}')
+          log(f'serve ${name} error ${s.message}')
         else:
-          _ <= log.out(f'served ${name}')
+          log(f'served ${name}')
     elif action == "narrowpath":
       r <= take[listen.onlyPath("/nowhere.sock"), net](name)
       _ <= shown[log](f'narrowpath ${name}', r)

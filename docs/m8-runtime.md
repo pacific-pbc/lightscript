@@ -245,7 +245,7 @@ It did not execute the Linux module or establish socket permissions on the host.
 
 ### M7 review merge verification
 
-On September 26, 2026, the project lead combined the M7
+On September 26, 2026, the maintainers combined the M7
 condition-variable scheduler with M8 readiness callbacks. Keyed waits retain
 their notification-generation check. Readiness callbacks use a separate task
 action and execute outside the scheduler mutex. External activity covers
@@ -272,13 +272,13 @@ arm64 and Linux x86_64. A separate process probe confirmed that an unawaited
 one-second child postponed channel deadlock detection until reaping, at
 1.094 seconds. Linux execution remains unverified on this macOS host.
 
-Before the merge commit, the project lead must rerun `cargo test` and three
+Before the merge commit, the maintainers must rerun `cargo test` and three
 golden runs with local socket binding permitted. This sandbox run does not
 establish an all-pass result.
 
 ### Review fixes and handoff
 
-On September 26, 2026, the project lead addressed the
+On September 26, 2026, the maintainers addressed the
 M8 review (#25 in the earlier tracker): bounded,
 fallible read buffers; Unix bind-path symlink rejection; Linux M5 close-on-exec
 flags; port-zero rejection; and explicit child environments that default to
@@ -310,9 +310,9 @@ Both generators reproduced their four modules exactly. The modules contain no
 `initializes(`, `captures(`, or `range(` attributes, and no forbidden failure
 instructions. The complete runtimes cross-assembled for macOS arm64 and Linux
 x86_64 with Apple clang 21. Clang 18 and native Linux execution were unavailable.
-An independent Codex review found no actionable defects.
+An independent review found no actionable defects.
 
-Next action for the project lead: run the complete suite and three golden
+Next action for the maintainers: run the complete suite and three golden
 runs where local socket binds are permitted, and execute the Linux descriptor
 test on Linux. This worktree remains on `m8-processes-sockets`; no push is
 authorized by this review-fix task.

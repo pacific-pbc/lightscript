@@ -969,7 +969,7 @@ fn main[stdio, log]():
     assert!(text(&out.stderr).contains("unknown struct `Reader`"), "{}", text(&out.stderr));
     // A program's own interface cannot take the name `Reader`.
     let own = dir.join("own.lsc");
-    let source = "interface Reader:\n  fn size(self) -> int\n\nstruct Box impl Reader:\n  n: int\n\n  fn size(self) -> int:\n    self.n\n\n  fn reader(self, k: int) -> int:\n    self.n.add(k, saturate)\n\nfn total(r: Reader) -> int:\n  r.size()\n\nfn main[log]():\n  b = Box(n: 2)\n  _ <= log.out(total(b as Reader).text())\n  _ <= log.out(b.reader(1).text())\n";
+    let source = "interface Reader:\n  fn size(self) -> int\n\nstruct Box impl Reader:\n  n: int\n\n  fn size(self) -> int:\n    self.n\n\n  fn reader(self, k: int) -> int:\n    self.n.add(k, saturate)\n\nfn total(r: Reader) -> int:\n  r.size()\n\nfn main[log]():\n  b = Box(n: 2)\n  log(total(b as Reader).text())\n  log(b.reader(1).text())\n";
     std::fs::write(&own, source).unwrap();
     let out = lsc(&["check", "--dev", own.to_str().unwrap()]);
     assert!(

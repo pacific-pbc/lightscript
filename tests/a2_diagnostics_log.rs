@@ -598,11 +598,8 @@ fn folder_with_a_type_error(dir: &Path, root: &str) {
         "pub struct Room:\n  n: int\n\npub fn make() -> Room:\n  Room(n: 1)\n",
     )
     .unwrap();
-    std::fs::write(
-        dir.join(root),
-        "import shapes\n\nfn main[log]():\n  _ <= log.out(shapes.make().n + \"a\")\n",
-    )
-    .unwrap();
+    std::fs::write(dir.join(root), "import shapes\n\nfn main[log]():\n  log(shapes.make().n + \"a\")\n")
+        .unwrap();
 }
 
 /// A folder program's type error under `lsc run` and `lsc test` is logged
@@ -782,7 +779,7 @@ fn caps_migrate_schema_and_sources_are_logged_as_themselves() {
 fn a_migrate_whose_set_fails_is_logged() {
     let dir = workspace("migrate-set-fails");
     std::fs::create_dir_all(dir.join(".git")).unwrap();
-    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  _ <= log.out(1 + \"a\")\n").unwrap();
+    std::fs::write(dir.join("main.lsc"), "fn main[log]():\n  log(1 + \"a\")\n").unwrap();
     let recorded = lsc(&dir, &dir.join("log/record.jsonl"), &["migrate", "--record"]);
     assert!(recorded.status.success(), "{}", String::from_utf8_lossy(&recorded.stderr));
     let log = dir.join("log/d.jsonl");
