@@ -57,9 +57,10 @@ one line
    `log`. The write waits and gives `null | IoError`, its error when the
    write fails; `_ <=` drops it on purpose, and `await log.out(x)!`
    passes it up. The levels are plain statements like `print(x)`, with
-   no value and no wait: `log.info(x)` writes `log.out`'s line, and
-   `log.warn(x)` and `log.error(x)` `log.err`'s; a failed one makes the
-   exit status nonzero (item 6). A plain `log.debug(x)` is one too.
+   no value and no wait: `log.info(x)`, or `log(x)` for short, writes
+   `log.out`'s line, and `log.warn(x)` and `log.error(x)` `log.err`'s; a
+   failed one makes the exit status nonzero (item 6). A plain
+   `log.debug(x)` is one too.
    `log.err(x)` writes to stderr. For a List or a struct, build a str
    first, or write `log.debug(x)`: any value that holds data, as `print`
    shows it, to stderr, in any build. `debugText(x)` gives that line as a
@@ -103,8 +104,11 @@ one line
    Stream's alone. In full, the order is: `main`'s own status or
    returned error; then another Stream's Writer, a socket's or a
    child's `p.stdin`'s, that fails at exit, which makes the status 1;
-   then the first failed write of standard output or standard error. So
-   such a Writer that fails at exit beats an earlier broken pipe on
+   then the first failed write of standard output or standard error;
+   then lines a plain log call lost under `log.into` (a full or closed
+   channel), which make the status 1 with one note on standard error,
+   such as `log.into: 3 log lines lost: channel full`. So another
+   Stream's Writer that fails at exit beats an earlier broken pipe on
    standard output (141).
 7. A file holds declarations, such as `fn`, `struct`, `const`, `type` and
    `import`, not bindings. A constant is `const limit = 64` (`lsc doc
@@ -3498,8 +3502,8 @@ fn main[log, task]():
       takes no wait, and neither does a `.then` call, as
       `(task one()).then.take(h)`: it runs in the task, and the `<=` on the
       task waits for it. A function that holds `proc`, `net`, `listen`,
-      `gpu` or `camera` and waits on no path may take `<=` or `await`, or
-      be a plain call.
+      `gpu`, `camera`, `storage` or `log` and waits on no path may take
+      `<=` or `await`, or be a plain call.
    2. `<=` or `await` on a function that waits on no path, as after a
       change made it pure, is the error "nothing to wait for"; `lsc fix`
       drops the wait, from a module's `m.f()` too. A head binding's wait
@@ -4433,13 +4437,14 @@ unset
 | Operation | Needs | Returns |
 | --- | --- | --- |
 | `fs.*` | fs.read or fs.write | files and directories: `lsc doc fs` |
+| `log(x)` | log.stdout | the same as `log.info(x)`: a statement with no value and no wait; where the program's own `log` (a function, a local, a parameter, an import or a service) is in scope, `log(x)` calls that instead, and `log.info(x)` still names the capability |
 | `log.info(x)` | log.stdout | `log.out(x)`'s line, always plain: a statement with no value and no wait, whose failed write makes the exit status nonzero; `_ <= log.info(x)` has nothing to wait for |
 | `log.warn(x)`, `log.error(x)` | log.stderr | `log.err(x)`'s line, always plain, as `log.info` |
 | `log.out(x)`, `log.outBytes(b)` | log.stdout | `null \| IoError`, waits: the write's error, such as a broken pipe (EPIPE) or a full disk (ENOSPC); `_ <= log.out(x)` drops it on purpose |
 | `log.err(x)`, `log.errBytes(b)` | log.stderr | `null \| IoError`, waits, as `log.out` |
 | `log.debug(x)` | log.stderr | written plain, a statement as `log.info` is; written with its wait, `null \| IoError`, as `log.out`; any value that holds data, as `print` shows it, on stderr, in a prod build too |
 | `log.outSecret(s)` | log.stdout | `null \| IoError`, waits, as `log.out`: a `Secret<str>`'s value and a line feed on stdout, on purpose ("Secrets", item 6) |
-| `f[log.into(out, err)](...)` | log, whole | in a call's capability list, with `out` and `err` each a `Channel<str>`: each `log.out(x)`, `log.info(x)` and `log.outBytes(b)` of `f`, and of what `f` passes `log` to, its tasks included, sends its line (without the line feed) to `out`, and each `log.err`, `log.warn`, `log.error`, `log.errBytes` and `log.debug` to `err`, through `trySend`, so a write never waits and nothing reaches the descriptors; a full channel, a closed one, bytes that are not UTF-8 and a secret's write (`log.outSecret`, never captured) each give a waited write's `IoError` (`log.into: channel full`, `channel closed`, `bytes are not UTF-8`, `a secret's write is not captured`) and send nothing; a plain level's or `log.debug`'s line is dropped, and nothing records it; an inner `log.into` wins for its own callee; lsc/testing's `logCapture()` reads the lines back; native and node, except that on node a service method holding `log` in a program that makes a `log.into` is not yet supported (the same gap `fs` has) |
+| `f[log.into(out, err)](...)` | log, whole | in a call's capability list, with `out` and `err` each a `Channel<str>`: each `log.out(x)`, `log.info(x)` and `log.outBytes(b)` of `f`, and of what `f` passes `log` to, its tasks included, sends its line (without the line feed) to `out`, and each `log.err`, `log.warn`, `log.error`, `log.errBytes` and `log.debug` to `err`, through `trySend`, so a write never waits and nothing reaches the descriptors; a full channel, a closed one, bytes that are not UTF-8 and a secret's write (`log.outSecret`, never captured) each give a waited write's `IoError` (`log.into: channel full`, `channel closed`, `bytes are not UTF-8`, `a secret's write is not captured`) and send nothing; a plain level's or `log.debug`'s line is lost, the call goes on, and after `main` an otherwise-zero exit status is 1, with one note on standard error that counts the lost lines by cause ("Program shape", item 6); an inner `log.into` wins for its own callee; lsc/testing's `logCapture()` reads the lines back; native and node, except that on node a service method holding `log` in a program that makes a `log.into` is not yet supported (the same gap `fs` has) |
 | `clock.nowMs()` | clock | `int in 0..9223372036854`, milliseconds since 1970, so `clock.nowMs() - started` needs no overflow check; `lsc/time`'s `formatMs` writes it as RFC 3339 text; no error member: the read is a system call that answers 0 if it fails, which a supported OS does not do in practice; for the monotonic clock's reads and what a failed one does to waits, see `clock.monoNs()` and item 3 of the notes below this table |
 | `clock.monoNs()` | clock | `int`, a monotonic clock in ns; no error member, as `clock.nowMs()` |
 | `clock.monoMs()` | clock | `int`, the same clock in whole ms: for an elapsed time or a deadline in the ms that `sleepMs` and `timeout_ms:` take (`lsc doc time`); no error member, as `clock.nowMs()` |
@@ -12442,7 +12447,8 @@ lsc test                         # run every test under this folder
    reloaded and verified; a changed lock set is released and reacquired
    for at most three attempts, then fails without source writes. Ordinary
    `--root-only`, `--errors-only` and `--saturate` share this protocol;
-   dedicated `--str`, `--docstrings` and `--fluent` keep existing locking.
+   dedicated `--str`, `--log-lines`, `--docstrings` and `--fluent` keep
+   existing locking.
    This serializes writers, not unlocked input readers.
    Failure to lock writes no source. This is not
    a cross-directory transaction: an I/O failure after an earlier file
@@ -12462,8 +12468,8 @@ lsc test                         # run every test under this folder
    found, the build behaves as with `--no-fix` and says so.
    `--fix-root-only` is accepted and says what the default does;
    `--no-fix` or `LSC_FIX=off` disables the repair. `lsc test` never
-   runs automatic repair. Dedicated `--fluent`, `--str`, `--docstrings`
-   and `--saturate` transforms keep their prior scope, as do the opt-in
+   runs automatic repair. Dedicated `--fluent`, `--str`, `--log-lines`,
+   `--docstrings` and `--saturate` transforms keep their prior scope, as do the opt-in
    `--prod` and `--fmt` effects on named roots.
    A package with no `main` is fixed as a library, checked as a program
    that imports it checks it.
@@ -12606,8 +12612,8 @@ lsc test                         # run every test under this folder
          line break, a capability never used that the fix drops, an old
          Map literal's pairs; nor does a line of one package's rewrite
          where `lsc fix` rewrites calls of two different packages lsc
-         removed, nor `--fluent`'s or `--str`'s formatting after their
-         rewrites.
+         removed, nor `--fluent`'s, `--str`'s or `--log-lines`' formatting
+         after their rewrites.
       5. `--check` says `would fix` and `would make`, and prints each
          file's line, `<file>: would fix`, on the terminal too, as it did
          before the log. A file the fix does not write, as a declared
@@ -12923,6 +12929,43 @@ lsc test                         # run every test under this folder
        the name, so no line is added. A parameter, a `for` head, a `:=`
        name, a second declaration with a keyword or a type of its own,
        and a service's field keep their error.
+   18. `lsc fix --log-lines <file or folder>...` makes only the opt-in
+       `log-lines` rewrite, step A's move of log lines to calls that never
+       fail or wait: each log line that drops its result becomes the plain
+       call.
+       `_ <= log.out(x)`, a statement `await log.out(x)` or
+       `log.out(x).await`, and `_ = log.out(x).await` become `log(x)`;
+       the same forms of `log.err(x)` become `log.error(x)`, and of
+       `log.debug(x)` become `log.debug(x)`. It reads each file's syntax
+       and scopes, not its types, so it needs no check of the program:
+       - where a file of the folder (one namespace) has a top-level item
+         named `log`, an info line becomes `log.info(x)`, since `log(x)`
+         there calls that item;
+       - a top-level item where a local or parameter is named `log` is
+         left as written: that name hides the capability;
+       - a form that acts on the result stays: `w <= log.out(x)`,
+         `x = log.out(x).await`, a `!` or a `catch`, a log line inside
+         another expression, and a statement `await log.out(x)` whose
+         value is its function's result, as the last statement of a
+         function with a return type or of a test, or of an `if` or a
+         `case` arm that is;
+       - the byte and secret writes stay, and so does an `await f()` on a
+         function that only logged: their rows come with step A's
+         standard-output and standard-error pieces and the typer's wait
+         entry for `log`.
+       A line with a comment or a line break between its start and the
+       call's `(`, or a comment before its `.await`, stays; a call whose
+       arguments span lines is rewritten. It makes none of the
+       other fixes, so it does not mix with `--prod`, `--fmt`, `--fluent`,
+       `--flag-catch`, `--docstrings`, `--str`, `--saturate` or
+       `--errors-only`. A file in `lsc fmt` form stays in it. `--check`
+       writes nothing and exits 3 where it would rewrite; otherwise it
+       writes the rewrites, logs each edit, prints a summary line, and
+       exits 0, or 3 with `--exit-changed` where it changed a file. A file
+       that does not parse is not written, and the run exits 1. Its
+       `log(x)`, `log.info(x)` and `log.error(x)` build only with an lsc
+       that has step A's plain log calls, so run it once your builders
+       have that release.
 10. `lsc migrate` makes the migrations: rewrites that keep what code
     written for an older lsc meant, which on code written today would be
     a guess. It makes only those newer than the lsc the code was written
@@ -13435,7 +13478,7 @@ here.
 | `LSC_CHECK_FILE_GROUPS` | `off`, `on` | `on` | Whether a large module's check runs are cut at its files into groups, each keyed by its own nodes, so an edit to one file keeps the other groups; `off` keys each run by its whole module, the kill switch. |
 | `LSC_CODEC_TREE` | `off`, `verify`, `on` | `on` | Whether a build reuses the kept parse tree of the JSON codecs: `off` parses them every build, and `verify` parses them too and fails where the kept tree differs; `LSC_SOURCES_CACHE=off` also turns it off. |
 | `LSC_CODEC_TREE_EARLY` | `on`, `off` | `on` | Whether the codecs' kept tree is read in a task started with the build, beside other work, where the build has enough CPU workers; `off` reads it later on the build's own thread, with the same result. |
-| `LSC_COMPILER` | `lsc2`, `rust` | lsc, where a stand-aside is an error | Which compiler `lsc` runs: there is only one. Unset, a stand-aside is lsc's error (status 1), and a set `LSC_RUST` stops it with an error; `lsc2`, its old name, asks for the raw stand-aside report (its line, status 2), as lsc's own children do, and ignores `LSC_RUST`; `rust` stops with an error, since the Rust lsc is gone. |
+| `LSC_COMPILER` | `lsc`, `lsc2`, `rust` | lsc, where a stand-aside is an error | Which compiler `lsc` runs: there is only one. Unset or `lsc`, a stand-aside is lsc's error (status 1), and a set `LSC_RUST` stops it with an error; `lsc2`, its old name, asks for the raw stand-aside report (its line, status 2), as lsc's own children do, and ignores `LSC_RUST`; `rust` stops with an error, since the Rust lsc is gone. |
 | `LSC_CONFINE_MACOS` | `on`, `refuse` | this host's default | Whether a confined start on macOS (`--os-sandbox`, `proc.start(confine:)`) runs the program under a Seatbelt profile built from its grants: `on` does; `refuse`, the kill switch, refuses such a start as before, or runs it unconfined under `best_effort`. |
 | `LSC_DENSE_TYPES` | `on`, `off` | `on` | Whether the reached-only cut reads node types from a list indexed by node id rather than from a map; `off` reads the map as before, the kill switch, and both reach the same nodes. |
 | `LSC_EARLY_CUTOFF` | `off`, `on`, `verify` | `on` | Whether the encode cache keys units by the encoder's own code digest rather than the whole compiler's: `off` keys by the whole compiler, and `verify` encodes every kept unit again and compares, as about one build in 50 does under `on`. |

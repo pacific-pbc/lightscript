@@ -1,11 +1,10 @@
 //! `lsc json [flags] '<jq program>' [file ...]`: jq's command line over
 //! lib/jsonpath's jq (compiler/lsc2/json_tool.lsc), so a script's `jq` call ports one for one. Each
 //! flag, files and standard input, the exit statuses, and, where the host has `jq`,
-//! agreement with it on filters taken from the fleet's scripts.
+//! agreement with it on filters taken from real shell scripts.
 //!
-//! Our CI runs this suite on each change to lsc2's source: it picks the
-//! suites whose text names support/lsc2.rs (CI's affected-suites rule,
-//! `branchLsc2Marker`), as this line does.
+//! CI runs this suite on each change to lsc2's source: it picks the
+//! suites whose text names support/lsc2.rs, as this line does.
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
@@ -396,11 +395,11 @@ fn help() {
     }
 }
 
-/// Filters from the fleet's old shell scripts (a pull-request merge script, a release follower, a
-/// vote checker and a Claude Code hook input), kept here as fixtures, each with
-/// its flags and an input, run by `lsc json` and by the host's `jq`: the same output and
-/// status. The host must have `jq` (every build host does, for the fleet's
-/// scripts): one without fails, unless `LSC_JSON_SKIP_JQ=1` says to skip.
+/// Filters from shell scripts, kept here as fixtures (a tool hook's JSON input,
+/// release lists and a release manifest, a pull request's state, and paged
+/// pull-request and commit lists), each with its flags and an input, run by
+/// `lsc json` and by the host's `jq`: the same output and status. The host
+/// must have `jq`: one without fails, unless `LSC_JSON_SKIP_JQ=1` says to skip.
 #[test]
 fn agrees_with_jq_on_the_fleets_filters() {
     let Some(jq) = host_jq() else { return };
@@ -425,11 +424,12 @@ fn agrees_with_jq_on_the_fleets_filters() {
                  {\"number\":6,\"merged\":false,\"state\":\"open\"}\n\"stray\"\n[]\n";
     let hook = r#"{"cwd":"/home/x/work","tool_input":{"command":"lsc run tools/a.lsc"}}"#;
     let cases: Vec<(Vec<&str>, &str)> = vec![
-        // a Claude Code hook input, as a hook script read it
+        // a tool hook's JSON input: its cwd and the command it was given
         (vec!["-r", ".cwd // empty"], hook),
         (vec!["-r", ".tool_input.command // empty"], hook),
         (vec!["-r", ".tool_input.command // empty"], "{}"),
-        // a release follower script
+        // a release list: a commit id, the stable `lsc-` tags with a given
+        // asset, a tag's assets, and a release manifest's checked fields
         (vec!["-r", ".commit.id // empty"], r#"{"commit":{"id":"c0ffee"}}"#),
         (
             vec![
@@ -461,7 +461,8 @@ fn agrees_with_jq_on_the_fleets_filters() {
             ],
             manifest,
         ),
-        // the release follower's test script
+        // a release manifest's targets as report lines, and a release list
+        // with a field deleted
         (
             vec![
                 "-r",
@@ -479,12 +480,12 @@ fn agrees_with_jq_on_the_fleets_filters() {
             ],
             releases,
         ),
-        // a vote checker's fetch
+        // a pull request's state as one line
         (
             vec!["-r", "[.state, .merged, .head.sha, .base.ref] | map(tostring) | join(\" \")"],
             r#"{"state":"open","merged":false,"head":{"sha":"abc"},"base":{"ref":"main"}}"#,
         ),
-        // a pull-request merge script
+        // paged pull-request and commit lists, and an error file's HTTP status
         (vec!["-c", r#"select(type=="array" and (length == 0 or (.[0] | has("number"))))"#], reads),
         (
             vec![
@@ -575,14 +576,15 @@ fn agrees_with_jq_on_the_fleets_filters() {
     assert!(differ.is_empty(), "lsc json and jq differ:\n{}", differ.join("\n"));
 }
 
-/// The fleet's heaviest jq calls: a long report program run with `-f` and
+/// The heaviest jq calls from those scripts: a long report program run with `-f` and
 /// three `--slurpfile`s, two `--argjson`s and an `--arg` (`INDEX_JQ`, a
 /// package index's report written for this test in place of an old script's
 /// program of the same shape); a build receipt (`env as $e`, which `lsc json`
 /// reads with `--env`), kept here from the shell script a LightScript program
-/// replaced; and a vote checker's `classify` and `check` over a stream-json
-/// transcript, and its `-j '.final'`, kept here from the jq script that
-/// a later change removed (the checker is LightScript now).
+/// replaced; and a transcript checker's `classify` and `check` over a
+/// stream-json transcript (an agent run must have used only the allowed tools
+/// and read a given file in full), and its `-j '.final'`, kept here from a jq
+/// script a later change replaced.
 #[test]
 fn agrees_with_jq_on_the_fleets_heaviest_calls() {
     let Some(jq) = host_jq() else { return };
@@ -691,7 +693,7 @@ fn agrees_with_jq_on_the_fleets_heaviest_calls() {
     assert!(receipt.starts_with("env as $e"), "{receipt}");
     let envs: Vec<(String, String)> = [
         "R_SHA", "R_TREE", "R_WANT", "R_ME", "R_LSCRAN", "R_CLANG", "R_TOOL", "R_TOOLR", "R_LSC", "R_HOST",
-        "R_RHOST", "R_RID", "R_JOBS", "R_LANE", "R_REF", "R_START", "R_END",
+        "R_RHOST", "R_RID", "R_JOBS", "R_JOB", "R_REF", "R_START", "R_END",
     ]
     .iter()
     .map(|k| (k.to_string(), format!("{k} value")))
@@ -703,32 +705,31 @@ fn agrees_with_jq_on_the_fleets_heaviest_calls() {
         differ.extend(differs(jq, &["--env"], &["-n", &receipt], "", &with));
     }
 
-    // the vote checker: classify and check over stream-json lines
-    // (its jq programs, kept below since a later change ported the
-    // checker to LightScript).
-    let classify = FABLE_VOTE_CLASSIFY.to_string();
-    let check = FABLE_VOTE_CHECK.to_string();
-    let init = r#"{"type":"system","subtype":"init","cwd":"/run/fable-vote-x/cwd","tools":["Read","Grep","Glob"],"mcp_servers":[],"model":"claude-fable-5-2"}"#;
+    // the transcript checker: classify and check over stream-json lines
+    // (its jq programs, kept below).
+    let classify = TRANSCRIPT_CLASSIFY.to_string();
+    let check = TRANSCRIPT_CHECK.to_string();
+    let init = r#"{"type":"system","subtype":"init","cwd":"/tmp/run-x/cwd","tools":["Read","Grep","Glob"],"mcp_servers":[],"model":"model-a"}"#;
     // A transcript that passes every check, so `check` reaches its
-    // `{ok: true, ...}` branch: a Read of the review's diff.patch whose
+    // `{ok: true, ...}` branch: a Read of the input's diff.patch whose
     // result shows each of its 12 lines (numbered with a tab, and with
     // `→`), a Read under the clone with text blocks, and a final message
-    // that ends on its verdict line for the head.
+    // that ends on its status line for the revision.
     let shown: Vec<String> =
         (1..=12).map(|n| format!("{n:>6}{}line {n}", if n % 2 == 0 { "\t" } else { "\u{2192}" })).collect();
-    let read = r#"{"type":"assistant","message":{"id":"msg_1","model":"claude-fable-5-2","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/run/fable-vote/view-x/diff.patch"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"/tmp/fable-clone/README.md"}}]},"parent_tool_use_id":null}"#;
+    let read = r#"{"type":"assistant","message":{"id":"msg_1","model":"model-a","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/tmp/run-x/input/diff.patch"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"/tmp/run-x/clone/README.md"}}]},"parent_tool_use_id":null}"#;
     let result_of = format!(
         r##"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t1","content":{}}},{{"type":"tool_result","tool_use_id":"t2","content":[{{"type":"text","text":"# readme"}}]}}]}}}}"##,
         serde_json_quote(&shown.join("\n"))
     );
-    let verdict = "Looks fine.\n\n  \nVerdict: approve (claude-fable-5-2) at head abc1234";
+    let last_text = "Looks fine.\n\n  \nStatus: done (model-a) at rev abc1234";
     let say = format!(
-        r#"{{"type":"assistant","message":{{"id":"msg_2","model":"claude-fable-5-2","stop_reason":"end_turn","content":[{{"type":"text","text":{}}}]}},"parent_tool_use_id":null}}"#,
-        serde_json_quote(verdict)
+        r#"{{"type":"assistant","message":{{"id":"msg_2","model":"model-a","stop_reason":"end_turn","content":[{{"type":"text","text":{}}}]}},"parent_tool_use_id":null}}"#,
+        serde_json_quote(last_text)
     );
     let done = format!(
-        r#"{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":{},"session_id":"s","modelUsage":{{"claude-fable-5-2":{{}}}}}}"#,
-        serde_json_quote(verdict)
+        r#"{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":{},"session_id":"s","modelUsage":{{"model-a":{{}}}}}}"#,
+        serde_json_quote(last_text)
     );
     let limited = r#"{"type":"result","is_error":true,"api_error_status":429,"result":"API Error: 429"}"#;
     let billing = r#"{"type":"result","is_error":true,"api_error_status":400,"result":"Your credit balance is too low"}"#;
@@ -744,18 +745,18 @@ fn agrees_with_jq_on_the_fleets_heaviest_calls() {
             "-n",
             "--arg",
             "cwd",
-            "/run/fable-vote-x/cwd",
+            "/tmp/run-x/cwd",
             "--arg",
             "clone",
-            "/tmp/fable-clone",
+            "/tmp/run-x/clone",
             "--arg",
-            "review",
-            "/run/fable-vote/view-x",
+            "dir",
+            "/tmp/run-x/input",
             "--argjson",
             "lines",
             "12",
             "--arg",
-            "head",
+            "rev",
             "abc1234",
             &check,
             stream,
@@ -779,7 +780,8 @@ fn agrees_with_jq_on_the_fleets_heaviest_calls() {
         let words = check_args(stream);
         differ.extend(differs(jq, &[], &words.iter().map(|w| w.as_str()).collect::<Vec<_>>(), "", &[]));
     }
-    let out = r#"{"ok":true,"final":"Verdict: approve\nline two","model":"claude-fable-5-2","id":"msg_2","tools":3,"reads":1}"#;
+    let out =
+        r#"{"ok":true,"final":"Status: done\nline two","model":"model-a","id":"msg_2","tools":3,"reads":1}"#;
     differ.extend(differs(jq, &[], &["-j", ".final"], out, &[]));
     differ.extend(differs(
         jq,
@@ -1074,23 +1076,25 @@ else
 end
 "##;
 
-/// A build receipt program, from its shell script with its tool and route names made generic,
-/// which a later change replaced with a LightScript program: one of the heaviest jq programs
-/// the fleet ran, so the agreement test keeps it.
-const BUILD_RECEIPT: &str = r##"env as $e | {commit: $e.R_SHA, tree: $e.R_TREE, ref: $e.R_REF, unlanded: ($e.R_PR != ""), pr: (if $e.R_PR == "" then null else ($e.R_PR|tonumber) end), target: "//:clip", sha256: $e.R_WANT, bytes: ($e.R_BYTES|tonumber), sha256_checked: ("on the build host and on " + $e.R_ME + " after copy-back; equal; re-read from the installed path after the rename, which must resolve to the install root recorded before the build, or the run fails"), compiler: $e.R_LSC, compiler_sha256: $e.R_LSCRAN, clang: $e.R_CLANG, tool: {clip_per_sha_sha256: $e.R_TOOL, remote_sha256: $e.R_TOOLR}, built_on: $e.R_HOST, reservation: {host: $e.R_RHOST, id: $e.R_RID, jobs: $e.R_JOBS, route: ("host-picker ssh job-runner, lane " + $e.R_LANE)}, build_started_et: $e.R_START, build_finished_et: $e.R_END, built_by: ("build-receipt (" + $e.R_LANE + ")"), linked: false}"##;
+/// A build receipt program, from a shell script (its names made generic) that a later
+/// change replaced with a LightScript program: one of the heaviest of these jq programs,
+/// so the agreement test keeps it.
+const BUILD_RECEIPT: &str = r##"env as $e | {commit: $e.R_SHA, tree: $e.R_TREE, ref: $e.R_REF, unlanded: ($e.R_PR != ""), pr: (if $e.R_PR == "" then null else ($e.R_PR|tonumber) end), target: "//:app", sha256: $e.R_WANT, bytes: ($e.R_BYTES|tonumber), sha256_checked: ("on the build host and on " + $e.R_ME + " after copy-back; equal; re-read from the installed path after the rename, which must resolve to the install root recorded before the build, or the run fails"), compiler: $e.R_LSC, compiler_sha256: $e.R_LSCRAN, clang: $e.R_CLANG, tool: {app_per_sha_sha256: $e.R_TOOL, remote_sha256: $e.R_TOOLR}, built_on: $e.R_HOST, reservation: {host: $e.R_RHOST, id: $e.R_RID, jobs: $e.R_JOBS, route: ("host picker, ssh job runner, job " + $e.R_JOB)}, build_started_et: $e.R_START, build_finished_et: $e.R_END, built_by: ("build-receipt (" + $e.R_JOB + ")"), linked: false}"##;
 
-/// A vote checker's `classify` program, verbatim from its jq script, which
-/// a later change replaced with a LightScript program: still one of the heaviest jq programs
-/// the fleet ran, so the agreement test keeps it.
-const FABLE_VOTE_CLASSIFY: &str = r##"[inputs] | (map(select(.type == "result")) | last) as $r
+/// A stream-json transcript checker's `classify` program, from a jq script that a
+/// later change replaced with a LightScript program: one of the heaviest of these jq
+/// programs, so the agreement test keeps it.
+const TRANSCRIPT_CLASSIFY: &str = r##"[inputs] | (map(select(.type == "result")) | last) as $r
   | if $r == null or ($r.is_error // false) != true then "other"
     else (($r.result // "") | tostring) as $t | ($r.api_error_status // 0) as $s
       | if $s == 429 or $s == 529 or ($t | test("API Error: (429|529)|rate_limit_error|overloaded_error")) then "rate-limit"
         elif ($s == 400 and ($t | test("credit balance|billing"; "i"))) or ($t | test("credit balance is too low"; "i")) then "billing"
         else "other" end end"##;
 
-/// The vote checker's `check` program, from the same script.
-const FABLE_VOTE_CHECK: &str = r##"def fable: "claude-fable-5-2";
+/// The transcript checker's `check` program, from the same script: the run must
+/// offer and use only Read, Grep and Glob, read every line of `$dir/diff.patch`,
+/// and end on a status line for `$rev`.
+const TRANSCRIPT_CHECK: &str = r##"def want_model: "model-a";
 def three: ["Glob", "Grep", "Read"];
 def no(w): {ok: false, why: w};
 def empty_list(f): ((f // []) | length) == 0;
@@ -1107,7 +1111,7 @@ def result_text: if (.content | type) == "string" then .content
     | select((.is_error // false) == false)]) as $okres
 | ([$okres[] | .tool_use_id]) as $okids
 | ($uses | map(select(.name == "Read" and (.id as $i | $okids | index([$i])) != null))) as $reads
-| ($reads | map(select(.input.file_path == ($review + "/diff.patch")))) as $diffreads
+| ($reads | map(select(.input.file_path == ($dir + "/diff.patch")))) as $diffreads
 | ([$diffreads[] | .id as $i | $okres[] | select(.tool_use_id == $i) | result_text | split("\n")[]
     | capture("^ *(?<n>[0-9]{1,9})(\t|\u2192)")? | .n | tonumber]) as $shown
 | if ($inits | length) != 1 then no("not exactly one system/init line")
@@ -1118,20 +1122,20 @@ def result_text: if (.content | type) == "string" then .content
     elif (empty_list($init.agents) | not) then no("init lists agents")
     elif (empty_list($init.plugins) | not) then no("init lists plugins")
     elif $init.cwd != $cwd then no("init cwd is not the empty folder")
-    elif $init.model != fable then no("init model is not claude-fable-5-2")
+    elif $init.model != want_model then no("init model is not model-a")
     elif any($all[]; (.parent_tool_use_id // null) != null) then no("a line has a parent_tool_use_id (a sub-agent)")
     elif ($as | length) == 0 then no("no assistant message")
-    elif any($as[]; .message.model != fable) then no("an assistant message model is not claude-fable-5-2")
+    elif any($as[]; .message.model != want_model) then no("an assistant message model is not model-a")
     elif any($uses[]; .name | IN("Read", "Grep", "Glob") | not) then no("a tool other than Read, Grep or Glob was used")
-    elif ($diffreads | length) == 0 then no("no successful Read of review/diff.patch (a blind vote)")
+    elif ($diffreads | length) == 0 then no("no successful Read of input/diff.patch")
     elif ($shown | unique | map(select(. >= 1 and . <= $lines)) | length) != $lines
-      then no("the Reads of review/diff.patch do not cover every line of it")
+      then no("the Reads of input/diff.patch do not cover every line of it")
     elif ($rs | length) != 1 then no("not exactly one result line")
     elif $all[-1].type != "result" then no("the result line is not the last line")
     elif $rs[0].is_error != false then no("the result is an error")
     elif $rs[0].subtype != "success" then no("the result subtype is not success")
     elif (($rs[0].modelUsage // {}) | keys | length) == 0 then no("the result has no modelUsage")
-    elif any(($rs[0].modelUsage | keys)[]; . != fable) then no("a modelUsage key is not claude-fable-5-2")
+    elif any(($rs[0].modelUsage | keys)[]; . != want_model) then no("a modelUsage key is not model-a")
     else ($as[-1].message.id // "") as $fid
     | ($as | map(select(.message.id == $fid))) as $fm
     | ([$fm[] | .message.content[]? | select(type == "object" and .type == "text") | .text] | join("")) as $text
@@ -1142,8 +1146,8 @@ def result_text: if (.content | type) == "string" then .content
       elif $text == "" then no("the final message has no text")
       elif $text != $rs[0].result then no("the final message text is not the result text")
       elif ([$text | split("\n")[] | select(test("\\S"))] | last // "") as $vl
-        | ($vl != "Verdict: approve (" + fable + ") at head " + $head and $vl != "Verdict: changes_needed (" + fable + ") at head " + $head)
-        then no("the final message does not end on its verdict line for this head")
+        | ($vl != "Status: done (" + want_model + ") at rev " + $rev and $vl != "Status: failed (" + want_model + ") at rev " + $rev)
+        then no("the final message does not end on its status line for this revision")
       else {ok: true, model: $as[-1].message.model, id: $fid,
         tools: ("Read:\($uses | map(select(.name == "Read")) | length),Grep:\($uses | map(select(.name == "Grep")) | length),Glob:\($uses | map(select(.name == "Glob")) | length)"),
         reads: ($reads | map(select((.input.file_path // "") | startswith($clone + "/"))) | length),

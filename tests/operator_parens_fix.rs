@@ -47,8 +47,8 @@ struct Case {
 }
 
 const CASES: &[Case] = &[
-    // A function's value, a string with `+` lines under it (ci/core's
-    // pairswap usage text).
+    // A function's value, a string with `+` lines under it (a private
+    // tool's usage text).
     Case {
         name: "usage-text",
         main: "fn usage() -> str:\n  \"usage: x\"\n    + \" --a <n>\"\n    + \" --b <n>\"\n\nfn main():\n  print(usage())\n",

@@ -5,7 +5,7 @@
 //!    close-on-exec, but a child that another task's start cloned while a
 //!    file was open for writing holds a copy until its own execve, so an
 //!    exec of a file this program just wrote can meet ETXTBSY for that
-//!    long (test_secretrunpin on our CI, Nov 24 and 25 2026). `proc.start`
+//!    long (a CI test that starts a just-written shim, Nov 24 and 25 2026). `proc.start`
 //!    tries such an exec again, about half a second in all
 //!    (runtime/processes.lsc, `busyTries`). Here a holder process keeps
 //!    the script open for writing for 0.1 s: the start runs it once the

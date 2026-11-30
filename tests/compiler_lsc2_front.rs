@@ -14,8 +14,9 @@
 //! 3. Started as `lsc`, a stand-aside is the user's error: `error:
 //!    <path>: lsc does not support <what> yet` on standard error, status 1
 //!    and nothing on standard output, under `check`, `fmt`, `fix`, `build`,
-//!    `run` and `test`, with no file written; `LSC_COMPILER=lsc2`, the test
-//!    suites' `LSC_TEST_COMPILER` and another name keep lsc2's own line and
+//!    `run` and `test`, with no file written; `LSC_COMPILER=lsc` is the
+//!    same as unset; `LSC_COMPILER=lsc2`, the test suites'
+//!    `LSC_TEST_COMPILER` and another name keep lsc2's own line and
 //!    status 2.
 //! 4. A binary started under another name, as `lsc2`, stays strict, and
 //!    reads neither switch.
@@ -224,19 +225,20 @@ fn commands_lsc2_lacks_and_the_switches() {
     // binary started as `lsc`, whatever the command
     // (docs/upgrading/next/the-rust-lsc-is-gone.md); `LSC_COMPILER=lsc2`
     // runs lsc2, which never read `LSC_RUST`.
+    // `LSC_COMPILER=lsc` is the same as unset, so a set `LSC_RUST` stops
+    // lsc there too.
     let stand_in = dir.join("lsc-rust");
     let stand_in = stand_in.to_str().unwrap();
+    let rust_gone = "error: LSC_RUST: the Rust lsc is gone, so lsc hands no command to it; unset LSC_RUST \
+                     (docs/upgrading names lsc's last Rust release, for a command lsc lacks)\n";
     for (extra, said) in [
         (
             &[("LSC_COMPILER", "rust")][..],
             "error: LSC_COMPILER=rust: the Rust lsc is gone; unset LSC_COMPILER \
              (docs/upgrading names lsc's last Rust release, for a command lsc lacks)\n",
         ),
-        (
-            &[("LSC_RUST", stand_in)],
-            "error: LSC_RUST: the Rust lsc is gone, so lsc hands no command to it; unset LSC_RUST (docs/upgrading \
-             names lsc's last Rust release, for a command lsc lacks)\n",
-        ),
+        (&[("LSC_RUST", stand_in)], rust_gone),
+        (&[("LSC_COMPILER", "lsc"), ("LSC_RUST", stand_in)], rust_gone),
     ] {
         for words in [&["check", "hello.lsc"][..], &["build", "hello.lsc", "-o", "nothing"], &["--version"]] {
             let asked = run(&dir, "lsc", words, extra);
@@ -343,6 +345,7 @@ const BAD: &str = "error: bad: lsc does not support a source that is not UTF-8 y
 /// own report is its line on standard output (standard error for `sources`
 /// and `schema`) and status 2, which a script
 /// that reads standard error took for an empty failure. Nothing is written.
+/// `LSC_COMPILER=lsc` is the same as unset.
 /// `LSC_COMPILER=lsc2`, the test suites' `LSC_TEST_COMPILER` and another
 /// name keep lsc2's line for the probe tests, and an `lsc-rust` beside it
 /// changes nothing, as the Rust lsc is gone.
@@ -375,6 +378,14 @@ fn a_stand_aside_is_an_error_where_no_rust_lsc_takes_it() {
             "{words:?}: {}",
             show(&user)
         );
+        // `LSC_COMPILER=lsc` is the same as unset: the user's error.
+        let named = run(&dir, "lsc", words, &[("LSC_COMPILER", "lsc")]);
+        assert_eq!(
+            (named.status.code(), text(&named.stdout), text(&named.stderr)),
+            (Some(1), String::new(), aside_error(line.trim_end())),
+            "LSC_COMPILER=lsc {words:?}: {}",
+            show(&named)
+        );
         let probe = run(&dir, "lsc", words, &[("LSC_TEST_COMPILER", "/x/lsc")]);
         assert_eq!(
             (probe.status.code(), text(&probe.stdout), text(&probe.stderr)),
@@ -404,6 +415,13 @@ fn a_stand_aside_is_an_error_where_no_rust_lsc_takes_it() {
         "{}",
         show(&user)
     );
+    let named = run(&dir, "lsc", words, &[("LSC_COMPILER", "lsc")]);
+    assert_eq!(
+        (named.status.code(), text(&named.stdout), text(&named.stderr)),
+        (Some(1), String::new(), aside_error(line.trim_end())),
+        "LSC_COMPILER=lsc: {}",
+        show(&named)
+    );
     let probe = run(&dir, "lsc", words, &[("LSC_TEST_COMPILER", "/x/lsc")]);
     assert_eq!(
         (probe.status.code(), text(&probe.stdout), text(&probe.stderr)),
@@ -425,6 +443,13 @@ fn a_stand_aside_is_an_error_where_no_rust_lsc_takes_it() {
         (Some(1), String::new(), aside_error(line.trim_end())),
         "{}",
         show(&user)
+    );
+    let named = run(&dir, "lsc", words, &[("LSC_COMPILER", "lsc")]);
+    assert_eq!(
+        (named.status.code(), text(&named.stdout), text(&named.stderr)),
+        (Some(1), String::new(), aside_error(line.trim_end())),
+        "LSC_COMPILER=lsc: {}",
+        show(&named)
     );
     let probe = run(&dir, "lsc", words, &[("LSC_TEST_COMPILER", "/x/lsc")]);
     assert_eq!(
@@ -499,6 +524,14 @@ fn a_run_or_test_that_stands_aside_is_an_error_where_no_rust_lsc_takes_it() {
         "{}",
         show(&ran)
     );
+    // `LSC_COMPILER=lsc` is the same as unset, here and for `test` below.
+    let named = run(&dir, "lsc", &["run", "bad"], &[("LSC_COMPILER", "lsc")]);
+    assert_eq!(
+        (named.status.code(), text(&named.stdout), text(&named.stderr)),
+        (Some(1), String::new(), BAD.to_string()),
+        "LSC_COMPILER=lsc: {}",
+        show(&named)
+    );
     let strict = run(&dir, "lsc", &["run", "bad"], &[("LSC_COMPILER", "lsc2")]);
     assert_eq!(strict.status.code(), Some(1), "{}", show(&strict));
     assert!(text(&strict.stderr).contains(": error: lsc stands aside: "), "{}", show(&strict));
@@ -507,14 +540,20 @@ fn a_run_or_test_that_stands_aside_is_an_error_where_no_rust_lsc_takes_it() {
     std::fs::copy(dir.join("bad/main.lsc"), suite.join("tests/main.lsc")).unwrap();
     std::fs::write(suite.join("test_plain.lsc"), "fn main[log]():\n  _ <= log.out(\"plain\")\n").unwrap();
     let error = "error: suite/tests: lsc does not support a source that is not UTF-8 yet";
-    let tested = run(&dir, "lsc", &["test", "suite"], &[]);
-    assert_eq!(tested.status.code(), Some(1), "{}", show(&tested));
-    let out = text(&tested.stdout);
-    assert!(out.contains("FAIL suite/tests (does not build)"), "{}", show(&tested));
-    assert!(out.lines().any(|l| l.starts_with("PASS suite/test_plain.lsc")), "{}", show(&tested));
-    assert!(out.lines().any(|l| l == error), "{}", show(&tested));
-    assert_eq!(text(&tested.stderr), format!("{error}\n"), "{}", show(&tested));
-    assert!(!show(&tested).contains("stands aside"), "{}", show(&tested));
+    for extra in [&[][..], &[("LSC_COMPILER", "lsc")]] {
+        let tested = run(&dir, "lsc", &["test", "suite"], extra);
+        assert_eq!(tested.status.code(), Some(1), "{extra:?}: {}", show(&tested));
+        let out = text(&tested.stdout);
+        assert!(out.contains("FAIL suite/tests (does not build)"), "{extra:?}: {}", show(&tested));
+        assert!(
+            out.lines().any(|l| l.starts_with("PASS suite/test_plain.lsc")),
+            "{extra:?}: {}",
+            show(&tested)
+        );
+        assert!(out.lines().any(|l| l == error), "{extra:?}: {}", show(&tested));
+        assert_eq!(text(&tested.stderr), format!("{error}\n"), "{extra:?}: {}", show(&tested));
+        assert!(!show(&tested).contains("stands aside"), "{extra:?}: {}", show(&tested));
+    }
     let strict = run(&dir, "lsc", &["test", "suite"], &[("LSC_COMPILER", "lsc2")]);
     assert_eq!(strict.status.code(), Some(1), "{}", show(&strict));
     assert!(text(&strict.stdout).contains("lsc stands aside: "), "{}", show(&strict));

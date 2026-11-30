@@ -4409,8 +4409,8 @@ fn a_run_time_default_misses_the_group_that_holds_its_function() {
     // The other way: the call that stands for the default, which the
     // parameter now holds, is made at the tail too, so `base`'s run in
     // a.lsc's group holds a node of c.lsc's group. A body edit in c.lsc
-    // checks a.lsc's group again with its own (as on
-    // a large program, `votesLineOf`); b.lsc's, which holds neither, is read back.
+    // checks a.lsc's group again with its own (as on a large program's
+    // function); b.lsc's, which holds neither, is read back.
     edit(&directory, "m/c.lsc", "word() + \"40\"", "word() + \"fresh\"");
     let body = step_ways(&directory, "groups", "groupsv", &[]);
     assert_eq!(body.misses, names(&["m group 0", "m group 2"]), "{}", text(&body.on.stderr));

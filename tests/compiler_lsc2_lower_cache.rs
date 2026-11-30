@@ -2449,7 +2449,7 @@ fn main[log, proc, env]():
 ";
 
 /// A call that the link rewrites (`proc.output(..., env: x?.textLossy() ?:
-/// "")`, as a large program's `arMail` makes it) takes its arguments from nodes
+/// "")`, as a large program's function makes it) takes its arguments from nodes
 /// made after the slots (an `OutputCall` literal), whose kids point back to
 /// the slot's own nodes; a run's reach holds those nodes and the types they
 /// name (`runClosure`), or `LSC_LOWER_CACHE=verify` finds that the run reads

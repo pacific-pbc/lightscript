@@ -73,7 +73,10 @@ fn directive(source: &str, key: &str) -> Vec<String> {
 }
 
 fn programs() -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/help");
+    // Absolute: each fixed program runs from its own folder (`run_folder`),
+    // so a relative path, as a CARGO_MANIFEST_DIR of "." gives under Bazel,
+    // would no longer name the file.
+    let dir = std::path::absolute(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/help")).unwrap();
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().path())

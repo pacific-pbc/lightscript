@@ -1160,8 +1160,9 @@ the 20261107T023736Z-check results file.
 ### Many programs: `lsc check --each`
 
 Nov 16, PR host A (a sandboxed PR runner, 16 CPUs, load 5 to 18), main d7dd65bb36,
-LightScript's tools/*.lsc: 25 programs, 11 of which import ci/core, each
-cold run on a fresh cache, each warm run straight after it. A shell loop
+LightScript's tools/*.lsc: 25 programs, 11 of which import one large
+shared tool library, each cold run on a fresh cache, each warm run
+straight after it. A shell loop
 of `lsc check`, one process per file (an older CI pattern, 409 s on
 a large project's tools on Nov 14), against one `lsc check --each tools/*.lsc`:
 
@@ -1173,13 +1174,13 @@ a large project's tools on Nov 14), against one `lsc check --each tools/*.lsc`:
 | `--each --jobs 16`, the default here | 8.4, 8.3 |
 
 So one call is 9.6 times faster than the loop. Each of the 11 programs
-that import ci/core checks it again, about 7 s each: the cache key
+that import that library checks it again, about 7 s each: the cache key
 includes whole-program declaration state (check_cache.lsc, D(first)), so
 sharing an imported module alone does not guarantee reuse of its body
 check. (Nov 26: the check cache kept nothing for a run whose loop wrote
 a warning, such as an unused passed capability or a renamed method; it
 now keeps such a run when its warnings stay on its own module's lines,
-with every free function's name and signature as a guard. ci/core's
+with every free function's name and signature as a guard. That library's
 warnings, its naming, `?:` and held-capability ones, are found after the
 loop and never kept a run out: on Nov 26, the landing tool kept 30 of
 30 runs warm, about 6.9 s against 13.8 s cold, on main as on a

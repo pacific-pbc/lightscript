@@ -1,0 +1,386 @@
+// `lsc fix --log-lines [--check] [--exit-changed] <source>...`: the
+// opt-in rewrite of each log line that drops its result to the plain
+// call of a log line that never fails or waits, the first step of the
+// move to log lines that return nothing. That step's sweeps run it.
+//
+// It reads each file's syntax and scopes, not its types:
+//   - `_ <= log.out(x)`, a statement `await log.out(x)` or
+//     `log.out(x).await`, and `_ = log.out(x).await` are written `log(x)`;
+//   - the same forms of `log.err(x)` are written `log.error(x)`, and of
+//     `log.debug(x)` `log.debug(x)`;
+//   - where the folder's files (one namespace) have a top-level item
+//     named `log`, an info line is written `log.info(x)`, since `log(x)`
+//     there calls that item;
+//   - a top-level item where a local or parameter is named `log` is left
+//     as it is: that `log` hides the capability.
+// A form that acts on the result stays: `w <= log.out(x)`, `x =
+// log.out(x).await`, a `!`, a `catch`, and a statement `await
+// log.out(x)` whose value is its function's result, as the last
+// statement of a function with a return type, of a test, or of a block
+// whose value is used. `log.outBytes`, `log.errBytes` and `log.outSecret`
+// stay too until the `stdio.output` and `stdio.error` pieces are in, and so
+// does an `await f()` on a function that only logged, which needs the
+// program's types. Each source is parsed alone; a line whose text before
+// the call's `(`, or between its `)` and `.await`, is not the plain form
+// it parses as (a comment, or a line break before the `(`) stays; its
+// arguments may span lines.
+// With `--check` it writes nothing and exits 3 where it would rewrite.
+
+// The rule's name and what it rewrites, as the summary prints them.
+fn logLinesRuleName() -> str:
+  "log-lines"
+
+fn logLinesRuleSummary() -> str:
+  "writes each log line that drops its result as `log(x)`, `log.error(x)` or `log.debug(x)`"
+
+// A source rewritten: its text and the number of lines rewritten.
+struct LogLinesFixed:
+  text: str
+  places: int
+
+// One log line that drops its result: the byte its statement starts at,
+// the edits that rewrite it, and whether it stays as written.
+struct LogLine:
+  at: int
+  edits: List<FxSpan>
+  stays: bool
+
+// Whether `op` is a log write this rewrite takes.
+fn logLinesOp(op: str) -> bool:
+  op == "out" or op == "err" or op == "debug"
+
+// The call that writes the line `log.<op>(x)` wrote, `module_log` where
+// the module has its own top-level `log`.
+fn logLinesCallee(op: str, module_log: bool) -> str:
+  if op == "err": return "log.error"
+  if op == "debug": return "log.debug"
+  if module_log: "log.info" else: "log"
+
+// Whether `program` has a top-level item named `log`: a function, a
+// constant, a service or a type. An import may not take the name.
+fn logLinesOwnLog(program: Program) -> bool:
+  for item in program.items:
+    n = program.nodes.get(item) ?: continue
+    k = n.kind
+    if k == "import" or k == "doc" or k == "annotation": continue
+    if n.text == "log": return true
+  false
+
+// The parent of each node of `program`, or -1 for a root.
+fn logLinesParents(program: Program) -> List<int>:
+  mut out: List<int> = []
+  for n in program.nodes:
+    now out.push(-1)
+  let id = 0
+  for n in program.nodes:
+    for kid in n.kids:
+      if kid >= 0 and kid < out.length() and (out.get(kid) ?: 0) < 0: now out[kid] = id
+    now id = id.add(1, saturate)
+  out
+
+// The root above node `id`: its top-level item.
+fn logLinesRoot(parents: List<int>, id: int) -> int:
+  let at = id
+  let steps = 0
+  while steps < parents.length():
+    up = parents.get(at) ?: -1
+    if up < 0: return at
+    now at = up
+    now steps = steps.add(1, saturate)
+  at
+
+// Whether node `id` of `program` binds a local or parameter named `log`.
+fn logLinesBinds(program: Program, id: int, n: Node) -> bool:
+  k = n.kind
+  named = (
+    k == "param"
+    or k == "decl"
+    or k == "for"
+    or k == "collection-for"
+    or k == "service-field"
+    or k == "assign"
+    or k == "index-assign"
+    or k == "coalesce-assign"
+  )
+  if named and n.text == "log": return true
+  // A node's names are bindings (a loop's second name, a closure's
+  // parameters, a tuple or walrus bind) but for these.
+  if (
+    k == "import"
+    or k == "doc"
+    or k == "fn"
+    or k == "struct"
+    or k == "interface"
+    or k == "alias"
+    or k == "capability"
+  ):
+    return false
+  names = program.names.get(id) ?: []
+  names.contains("log")
+
+// The top-level items of `program` where a local or parameter named `log`
+// hides the capability.
+fn logLinesHidden(program: Program, parents: List<int>) -> Map<int, bool>:
+  mut hidden = Map<int, bool>()
+  let id = 0
+  for n in program.nodes:
+    if logLinesBinds(program, id, n): now hidden[logLinesRoot(parents, id)] = true
+    now id = id.add(1, saturate)
+  hidden
+
+// Whether function node `n` declares a return type.
+fn logLinesTyped(program: Program, n: Node) -> bool:
+  for kid in n.kids:
+    k = program.nodes.get(kid) ?: continue
+    if k.kind == "type": return true
+  false
+
+// Whether the value of statement `id`, of a block, is used: it is its
+// block's last statement and the block's value is its function's result
+// (a function with a return type, or a test), or is used some other way.
+// The last statement of a loop's body, or of a function with no return
+// type, drops its value, as does every other statement.
+fn logLinesUsed(program: Program, parents: List<int>, id: int) -> bool:
+  let at = id
+  let steps = 0
+  while steps < parents.length():
+    now steps = steps.add(1, saturate)
+    up = parents.get(at) ?: -1
+    owner = program.nodes.get(up) ?: return true
+    // An `elif` is its outer `if`'s else.
+    if owner.kind == "if":
+      if (owner.kids.get(0) ?: -1) == at: return true
+      now at = up
+      continue
+    if owner.kind != "block": return true
+    last = owner.kids.get(owner.kids.length().sub(1, saturate)) ?: -1
+    if last != at: return false
+    holder_id = parents.get(up) ?: -1
+    holder = program.nodes.get(holder_id) ?: return true
+    k = holder.kind
+    if k == "while" or k == "for": return false
+    if k == "fn": return isTestFunction(holder.text) or logLinesTyped(program, holder)
+    if k == "if":
+      now at = holder_id
+      continue
+    // A `case`'s block is its `pipe-if`'s value.
+    if k == "case":
+      now at = parents.get(holder_id) ?: -1
+      continue
+    return true
+  true
+
+// The log line that drops its result at node `id` of `program`, a
+// statement of a block, or null where none is there. `own` is whether
+// the module has a top-level `log`.
+fn logLineAt(
+  program: Program
+  parents: List<int>
+  hidden: Map<int, bool>
+  tokens: RfTokens
+  bytes: Bytes
+  starts: List<int>
+  id: int
+  own: bool
+) -> LogLine | null:
+  n = program.nodes.get(id) ?: return null
+  if n.line < 1 or n.line >= writtenLines(): return null
+  owner = program.nodes.get(parents.get(id) ?: -1) ?: return null
+  if owner.kind != "block": return null
+  // `form` is the statement's text before the receiver, without blanks;
+  // `postfix` the `.await` node, or -1.
+  let form = ""
+  let call = -1
+  let postfix = -1
+  if n.kind == "decl":
+    if n.text != "_" or n.value != 0 or (n.kids.get(0) ?: 0) != -1: return null
+    value = n.kids.get(1) ?: -1
+    v = program.nodes.get(value) ?: return null
+    if v.kind == "wait":
+      now form = "_<="
+    elif v.kind == "await":
+      now form = "_="
+      now postfix = value
+    else:
+      return null
+    now call = v.kids.get(0) ?: -1
+  elif n.kind == "wait":
+    now form = "await"
+    now call = n.kids.get(0) ?: -1
+  elif n.kind == "await":
+    now postfix = id
+    now call = n.kids.get(0) ?: -1
+  else:
+    return null
+  m = program.nodes.get(call) ?: return null
+  if m.kind != "method" or not logLinesOp(m.text): return null
+  receiver = program.nodes.get(m.kids.get(0) ?: -1) ?: return null
+  if receiver.kind != "name" or receiver.text != "log": return null
+  dot = tokens.atPos(m.line, m.col)
+  named = tokens.atPos(receiver.line, receiver.col)
+  if dot < 1 or named != dot.sub(1, saturate) or not fxTokenIs(tokens, dot, "."): return null
+  op = dot.add(1, saturate)
+  if not tokens.ident(op, m.text) or not fxTokenIs(tokens, op.add(1, saturate), "("): return null
+  let first = named
+  if form != "": now first = tokens.atPos(n.line, n.col)
+  first_token = tokens.list.get(first) ?: return null
+  op_token = tokens.list.get(op) ?: return null
+  start = fxSpanOf(bytes, starts, first_token).start
+  end = fxSpanOf(bytes, starts, op_token).end
+  head = textOf(cut(bytes, start, end)).replace(" ", "").replace("\t", "")
+  if head != form + "log." + m.text: return null
+  mut edits = [FxSpan(start: start, end: end, text: logLinesCallee(m.text, own))]
+  if postfix >= 0:
+    p = program.nodes.get(postfix) ?: return null
+    at = tokens.atPos(p.line, p.col)
+    if at < 1 or not fxTokenIs(tokens, at, ".") or not tokens.ident(at.add(1, saturate), "await"):
+      return null
+    if not fxTokenIs(tokens, at.sub(1, saturate), ")"): return null
+    close = tokens.list.get(at.sub(1, saturate)) ?: return null
+    waited = tokens.list.get(at.add(1, saturate)) ?: return null
+    from = fxSpanOf(bytes, starts, close).end
+    to = fxSpanOf(bytes, starts, waited).end
+    tail = textOf(cut(bytes, from, to)).replace(" ", "").replace("\t", "").replace("\n", "")
+    if tail != ".await": return null
+    now edits.push(FxSpan(start: from, end: to, text: ""))
+  let stays = hidden.has(logLinesRoot(parents, id))
+  if not stays and (n.kind == "wait" or n.kind == "await"):
+    now stays = logLinesUsed(program, parents, id)
+  LogLine(at: start, edits: edits, stays: stays)
+
+// `text` with each log line that drops its result rewritten, and the
+// number rewritten, or the parser's error. `module_log` is whether
+// another file of its folder has a top-level `log`; its own top-level
+// `log` counts too. A test file's `describe` lines are parsed once for
+// each of its tests, so a line is rewritten once, and only where no copy
+// of it stays.
+fn logLinesFixed(text: str, module_log: bool) -> LogLinesFixed | Diagnostic:
+  parsed = syntax(text)
+  if parsed is Diagnostic: return parsed
+  tokens = rfTokens(text)
+  if tokens is Diagnostic: return tokens
+  own = module_log or logLinesOwnLog(parsed)
+  parents = logLinesParents(parsed)
+  hidden = logLinesHidden(parsed, parents)
+  bytes = text.bytes()
+  starts = rfLineStarts(bytes)
+  mut found = Map<int, LogLine>()
+  mut kept = Map<int, bool>()
+  let id = 0
+  for n in parsed.nodes:
+    if n.kind == "decl" or n.kind == "wait" or n.kind == "await":
+      if line := logLineAt(parsed, parents, hidden, tokens, bytes, starts, id, own):
+        if line.stays:
+          now kept[line.at] = true
+        elif not found.has(line.at):
+          now found[line.at] = line
+    now id = id.add(1, saturate)
+  mut edits: List<FxSpan> = []
+  let places = 0
+  for at in found.keys().sorted():
+    if kept.has(at): continue
+    line = found.get(at) ?: continue
+    for edit in line.edits:
+      now edits.push(edit)
+    now places = places.add(1, saturate)
+  if places == 0: return LogLinesFixed(text: text, places: 0)
+  LogLinesFixed(text: fxApplySpans(text, edits), places: places)
+
+// Whether a `.lsc` file of folder `dir` (one namespace), other than
+// package.lsc and deps.lsc, has a top-level item named `log`. A folder
+// it cannot list, or a file it cannot read or parse, counts as having
+// one: `log.info(x)` is right either way.
+fn logLinesFolderLog[fs.read](dir: str) -> bool:
+  listed <= projectNames(if dir == "": "." else: dir)
+  if listed is IoError: return true
+  for name in listed.sorted():
+    if not name.endsWith(".lsc") or name == "package.lsc" or name == "deps.lsc": continue
+    read <= fs.readTextStrict(under(dir, name))
+    if read is IoError: return true
+    parsed = syntax(read)
+    if parsed is Diagnostic: return true
+    if logLinesOwnLog(parsed): return true
+  false
+
+// `lsc fix --log-lines`, for `fixTool` (fix.lsc): `given` is the
+// command's words, as the log names them, `paths` its sources and `deps`
+// its `--dep` folders, which the log names.
+fn logLinesTool[env, fs.read, fs.write, log](
+  given: List<str>
+  paths: List<str>
+  deps: List<(str, str)>
+  check: bool
+  exit_changed: bool
+) -> int in 0..255:
+  mut problems: List<str> = []
+  files <= strFiles(paths, mut problems)
+  log_off = fxLogOff()
+  let log_dir = ""
+  if not log_off and not check: now log_dir <= fxLogDir(given)
+  mut report = fixReport(check, false, false, log_dir, 0, log_off)
+  let failed = false
+  for problem in problems:
+    _ <= log.err(f'lsc fix --log-lines: ${problem}, so it rewrites nothing there')
+    now failed = true
+  mut folders = Map<str, bool>()
+  let changed = false
+  let places = 0
+  for file in files:
+    read <= fs.readTextStrict(file)
+    if read is IoError:
+      message <= cannotRead(file, read)
+      _ <= log.err(message)
+      now failed = true
+      continue
+    dir = parentDir(file)
+    if not folders.has(dir):
+      held <= logLinesFolderLog(dir)
+      now folders[dir] = held
+    fixed = logLinesFixed(read, folders.get(dir) ?: true)
+    if fixed is Diagnostic:
+      _ <= log.err(renderedIn(file, fixed))
+      _ <= log.err(f'lsc fix --log-lines: ${file} does not parse, so it rewrites nothing there')
+      now failed = true
+      continue
+    rewritten = fixed.text
+    count = fixed.places
+    if count == 0: continue
+    // A file `lsc fmt` leaves as it is stays formatted.
+    let output = rewritten
+    was = format(read)
+    if was is str and was == read:
+      formatted = format(rewritten)
+      if formatted is str: now output = formatted
+    // `log-lines` alone wrote `rewritten`; the format after it is no
+    // rule's, so the log names the rule on the edits it wrote.
+    mut rules = FixRules(...fixRules([]), track: true)
+    now rules.atFiles([(file, read)])
+    now rules.wroteAll(logLinesRuleName())
+    now rules.atFiles([(file, rewritten)])
+    fxKeepRuleNotes(mut report, mut rules)
+    if check:
+      await fxNoteFile(mut report, file, "would fix", read, output, false, false)
+      now places = places.add(count, saturate)
+      now changed = true
+      continue
+    replaced <= fxReplaceFile(report, file, output)
+    if failure := replaced:
+      _ <= log.err(f'lsc fix --log-lines: ${failure}')
+      now failed = true
+      continue
+    await fxNoteFile(mut report, file, "fixed", read, output, true, false)
+    now places = places.add(count, saturate)
+    now changed = true
+  now report.edits = places
+  if changed:
+    rule = f'lsc fix: ${logLinesRuleName()} at ${fxPlural(places, "place")}: ${logLinesRuleSummary()}'
+    if check:
+      _ <= log.err(rule)
+      made = fxCount(report) ?: ""
+      _ <= log.err(f'lsc fix: ${made}')
+    else:
+      await fxFinishWith(report, given, deps, [rule])
+  if failed: return 1
+  if changed and check: return 3
+  if changed and exit_changed: return 3
+  0

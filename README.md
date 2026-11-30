@@ -42,7 +42,7 @@ fn tallyBatch(items: List<Item>, catalog: Map<str, str>) -> Map<str, int> | Unkn
 
 fn printSummary[log](label: str, totals: Map<str, int>):
   for category, cents in totals:
-    _ <= log.out(f'${label} ${category}: ${cents} cents')
+    log(f'${label} ${category}: ${cents} cents')
 
 fn main[log, task]() -> null | UnknownSku:
   catalog = Map("tea": "drinks", "coffee": "drinks", "mug": "goods")
@@ -63,7 +63,7 @@ fn main[log, task]() -> null | UnknownSku:
   await printSummary("online", online_res!)
   await printSummary("store", store_res!)
   buyers = online.concat(store).map(item => item.buyer ?: "guest")
-  _ <= log.out("buyers: " + buyers.join(", "))
+  log("buyers: " + buyers.join(", "))
   null
 ```
 

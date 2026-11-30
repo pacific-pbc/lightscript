@@ -6,8 +6,8 @@ pr: 24632
 
 # Natively, `proc.start` tries an exec that met ETXTBSY again, for about half a second
 
-From test_secretrunpin's flakes on CI (Nov 24 and 25 2026): a shim it
-had just written failed to start with "text file busy (ETXTBSY)".
+From a CI test's flakes (Nov 24 and 25 2026): a shim the test had just
+written failed to start with "text file busy (ETXTBSY)".
 
 1. What changed. Linux refuses to execute a file that any process holds
    open for writing (ETXTBSY). A file a program has just written and

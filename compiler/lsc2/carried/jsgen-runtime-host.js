@@ -296,7 +296,21 @@ function $stdioStatusOf(refused) {
     $stdioNote(notes);
     return;
   }
-  if ($stdioFirstFd === 0) return;
+  if ($stdioFirstFd === 0) {
+    // Lines `log.into` could not send for a plain log call make an
+    // otherwise-zero status 1, with a note (`$logIntoLost`).
+    const full = $logIntoLost[0];
+    const closed = $logIntoLost[1];
+    if (full + closed === 0) return;
+    $mainStatus(1);
+    if ($stdioErrorFailed || $stderrClosed) return;
+    const part = (n, why) => n + " log line" + (n === 1 ? "" : "s") + " lost: " + why;
+    const parts = [];
+    if (full !== 0) parts.push(part(full, "channel full"));
+    if (closed !== 0) parts.push(part(closed, "channel closed"));
+    $stdioNote("log.into: " + parts.join("; ") + "\n");
+    return;
+  }
   if ($stdioFirstPipe) {
     $mainStatus(141);
     return;

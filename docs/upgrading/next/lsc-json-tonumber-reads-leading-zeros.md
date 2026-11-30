@@ -23,7 +23,7 @@ pr: 36051
 `"-03"` and `"00"`, where it raised "Invalid numeric literal" (point 1
 above).
 
-Not loud: ☑️ (the LightScript lead's call, Nov 29) whether a program feeds
-`tonumber` a zero-padded or `+` string is decided at run time, which no
-compile error can see; such a string now reads as jq reads it
-(`lib/jsonpath/tests/main.lsc`, the eleven-string `tonumber` case).
+Not loud: ☑️ whether a program feeds `tonumber` a zero-padded or `+`
+string is decided at run time, which no compile error can see; such a
+string now reads as jq reads it (`lib/jsonpath/tests/main.lsc`, the
+eleven-string `tonumber` case).

@@ -1725,6 +1725,33 @@ function $logIntoOr(link, which, text, fallback) {
   return $logIntoSend(link, which, text);
 }
 
+// The lines a plain log call could not send under `log.into`, by why:
+// [full, closed], as native's `lsc.log_into_lost` counts them; a program's
+// end makes an otherwise-zero status 1 with a note (`$stdioStatusOf`).
+const $logIntoLost = [0, 0];
+
+// A plain log call's line, `log.info(x)` and the other levels:
+// `fallback(text)` where `link` is `null`, else the line's text to the
+// channel, and a line it could not send is counted (`$logIntoLost`). It
+// gives nothing.
+function $logIntoPlainOr(link, which, text, fallback) {
+  if (link === null) {
+    fallback(text);
+    return null;
+  }
+  const c = $channelOf(which === 0 ? link.out : link.err);
+  if (c.closed) {
+    $logIntoLost[1]++;
+    return null;
+  }
+  if (c.recvHead === null && c.count >= c.cap) {
+    $logIntoLost[0]++;
+    return null;
+  }
+  $chanPut(c, $current, text);
+  return null;
+}
+
 // `log.outBytes(b)` and `log.errBytes(b)`: the bytes as text where they
 // are UTF-8, else the write's `IoError` ("log.into: bytes are not
 // UTF-8"), as native checks before it sends.

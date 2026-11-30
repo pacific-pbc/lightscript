@@ -10,8 +10,9 @@
 //! 1. Every directory of this checkout with two or more module files
 //!    (`.lsc` files but its package.lsc and deps.lsc, which lsc2's loader
 //!    leaves out: `module_file`): all of them, and all but its test files,
-//!    each sorted. That covers compiler/lsc2 itself, tools/ci/core where
-//!    the checkout has it, and the test fixtures, broken ones too. Each comparison must also be over
+//!    each sorted. That covers compiler/lsc2 itself, a private tool folder
+//!    (`FUZZED`) where the checkout has it, and the test fixtures, broken
+//!    ones too. Each comparison must also be over
 //!    a tree: one that says "same, 0 nodes" compared nothing and fails,
 //!    unless `UNPARSED` lists its module as a fixture that does not parse
 //!    on purpose, and a listed module that gives a tree fails too.
@@ -21,7 +22,7 @@
 //!    parameter's name in a comment, a doc comment and a string; a file
 //!    between them that is empty, blank or only a comment; the second
 //!    starting indented; the first ending in a block's `:`. The suite runs
-//!    it over tools/ci/core (`FUZZED`, outside the public copy) and every
+//!    it over `FUZZED` (a private tool folder outside the public copy) and every
 //!    tenth directory but compiler/lsc2, whose fuzz takes minutes, each
 //!    without its test files, which always go to one parse, and enough of
 //!    the changes must join;
@@ -602,7 +603,7 @@ fn a_folder_s_lists_are_not_its_module_files() {
 /// The directory the suite fuzzes besides every tenth: the largest module
 /// of several files but compiler/lsc2, whose fuzz takes minutes (the
 /// module shards compare compiler/lsc2 as it is). The public copy of the
-/// tree has no tools/ci, so there it is not fuzzed.
+/// tree does not have this folder, so there it is not fuzzed.
 const FUZZED: &str = "tools/ci/core";
 
 /// `lsc2 --parse-parts --fuzz` of `files`, from the checkout: how many of
@@ -630,7 +631,7 @@ fn fuzzed(what: &str, files: &[PathBuf]) -> Result<(u64, u64), String> {
 /// How many files a fuzz item takes: a window of a folder's files, the
 /// next window starting at this one's last file, so each two files side by
 /// side are fuzzed in exactly one window (`partsFuzzed` fuzzes each pair
-/// alone). tools/ci/core's 248 files took 280 s of one CPU as one item
+/// alone). The `FUZZED` folder's 248 files took 280 s of one CPU as one item
 /// (a PR build host, Nov 22 2026); in windows of 12 the largest window of
 /// any folder took 34 s (another PR build host). Windows of 24 left a shard
 /// at 121 s.

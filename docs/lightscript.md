@@ -10,7 +10,7 @@ network). Run `lsc doc guide` for this page, or `lsc doc` for
 
 ```lsc
 fn main[log]():
-  _ <= log.out("hello")
+  log("hello")
 ```
 
 ```output
@@ -18,12 +18,15 @@ hello
 ```
 
 1. Save it as `main.lsc` and run `lsc run main.lsc`. Execution starts
-   at `main`. `[log]` lists the capabilities the function uses
-   (`log.out` writes stdout, `log.err` stderr). `<=` waits for
-   something that can wait, such as output, and `_ <=` drops its
-   result. `!` passes an error up to the caller. Errors explains `!`,
-   Tasks, channels and services explains `<=`, and Capabilities and
-   files explains `[log]`.
+   at `main`. `[log]` lists the capabilities the function uses.
+   `log(x)` (the same as `log.info(x)`) writes a line to stdout, and
+   `log.warn(x)` and `log.error(x)` to stderr: a log call is a
+   statement that gives no value and never waits, and a failed write
+   makes the exit status nonzero. Code that must handle a failed write
+   uses `stdio.output.write(b)`, which gives its `IoError`. `<=` waits
+   for something that can wait, and `!` passes an error up to the
+   caller. Errors explains `!`, Tasks, channels and services explains
+   `<=`, and Capabilities and files explains `[log]`.
 
 ## Program shape
 
@@ -36,8 +39,8 @@ fn greet(name: str) -> str:
   "hello, " + name
 
 fn main[log]():
-  _ <= log.out(greet("ada"))
-  if limit() > 2: _ <= log.out("one line")
+  log(greet("ada"))
+  if limit() > 2: log("one line")
 ```
 
 ```output
@@ -60,10 +63,10 @@ fn main[log]():
   now count = count + 1
   mut xs: List<int in 0..9> = [1, 2]
   now xs.push(3)
-  _ <= log.out(f'${name} ${count} ${xs.length()}')
+  log(f'${name} ${count} ${xs.length()}')
   (label, n) = ("x", 9)
-  _ <= log.out(label + n.text())
-  _ <= log.out(0xff + 0b1 + 1_000)
+  log(label + n.text())
+  log(0xff + 0b1 + 1_000)
 ```
 
 ```output
@@ -109,20 +112,20 @@ fn tier(cents: int) -> str:
     | else: "basic"
 
 fn main[log]():
-  _ <= log.out(sign(-5))
-  _ <= log.out(load(9) + " " + load(0) + " " + tier(5))
+  log(sign(-5))
+  log(load(9) + " " + load(0) + " " + tier(5))
   label = if sign(3) > 0: "pos" else: "neg"
-  _ <= log.out(label)
-  _ <= log.out(not (1 > 2) and (true or false))
+  log(label)
+  log(not (1 > 2) and (true or false))
   let i = 0
   while i < 10:
     now i = i + 3
     if i == 6: continue
     if i > 7: break
-  _ <= log.out(i)
+  log(i)
   xs = ["a", "b"]
   for j in xs.indices():
-    _ <= log.out(j.text() + xs[j])
+    log(j.text() + xs[j])
 ```
 
 ```output
@@ -171,17 +174,17 @@ fn divmod(a: int in 0..100, b: int in 1..10) -> (int, int):
 fn main[log]():
   mut here = Point(x: 1, y: 2)
   grow(mut here)
-  _ <= log.out(here.x)
+  log(here.x)
   ys: List<int in 0..100> = [4, 5]
-  _ <= log.out(sum(1, 2, ...ys))
+  log(sum(1, 2, ...ys))
   (q, r) = divmod~
     17
     b: 5
-  _ <= log.out(q.text() + " " + r.text())
+  log(q.text() + " " + r.text())
   base = 10
   addBase = x => x + base
-  _ <= log.out(addBase(1))
-  _ <= log.out([4, 1, 3].sortedWith((a, b) => b.compare(a)).get(0) ?: 0)
+  log(addBase(1))
+  log([4, 1, 3].sortedWith((a, b) => b.compare(a)).get(0) ?: 0)
 ```
 
 ```output
@@ -196,7 +199,7 @@ fn main[log]():
 2. `...xs` is a rest parameter, and `...ys` spreads a list into it.
 3. Closures are untyped: `x => e`, `(a, b) => e` or `=> e`; `.name`
    means `x => x.name`. A trailing block parameter like
-   `body: (int) -> unit` is called as `each(xs): x => _ <= log.out(x)`,
+   `body: (int) -> unit` is called as `each(xs): x => log(x)`,
    and its `return`, `!`, `break` and `continue` act on the caller.
 4. If your function shares a built-in method's name (like `get` on a
    List) and takes that receiver too, `lsc` refuses `xs.get(...)` so
@@ -221,22 +224,22 @@ fn sum(xs: List<int>) -> int:
   t
 
 fn main[log]():
-  _ <= log.out(double(21))
-  _ <= log.out(sum([1, 2, 3]))
+  log(double(21))
+  log(sum([1, 2, 3]))
   let i = 0
   while i < 10:
     now i = i + 1
-  _ <= log.out(i)
+  log(i)
   n = int.parse("41")
-  if n is int and n < 1000: _ <= log.out(n + 1)
+  if n is int and n < 1000: log(n + 1)
   big = 9_223_372_036_854_775_807
-  _ <= log.out(big.add(1, saturate))
-  _ <= log.out(big.add(1, checked) ?: -1)
-  _ <= log.out(300.to(uint8, wrap))
+  log(big.add(1, saturate))
+  log(big.add(1, checked) ?: -1)
+  log(300.to(uint8, wrap))
   b: uint8 = 7
-  _ <= log.out(int(b) + 1)
-  _ <= log.out(-7 / 2)
-  _ <= log.out(-7 % 3)
+  log(int(b) + 1)
+  log(-7 / 2)
+  log(-7 % 3)
 ```
 
 ```output
@@ -273,25 +276,25 @@ fn main[log]():
 ```lsc
 fn main[log]():
   s = "Hello, World"
-  _ <= log.out(s.length())
-  _ <= log.out(s.indexOf(",") ?: -1)
-  _ <= log.out(s.slice(0, 5) ?: "")
-  _ <= log.out(s.replace("World", "there"))
-  _ <= log.out(s.contains("World") and s.startsWith("He"))
-  _ <= log.out(s.split(", ").length())
-  _ <= log.out(" x ".trim().upper())
+  log(s.length())
+  log(s.indexOf(",") ?: -1)
+  log(s.slice(0, 5) ?: "")
+  log(s.replace("World", "there"))
+  log(s.contains("World") and s.startsWith("He"))
+  log(s.split(", ").length())
+  log(" x ".trim().upper())
   let out = ""
   for c in "abc".chars():
     now out = c + out
-  _ <= log.out(out)
-  _ <= log.out("n=" + 42.text())
+  log(out)
+  log("n=" + 42.text())
   n = int.parse("-42")
-  if n is int: _ <= log.out(n)
+  if n is int: log(n)
   text = "
     two
       lines
   "
-  _ <= log.out(text)
+  log(text)
 ```
 
 ```output
@@ -324,23 +327,23 @@ two
 fn main[log]():
   mut xs: List<int in 0..9> = [3, 1, 2]
   now xs.push(4)
-  _ <= log.out(xs.length())
-  _ <= log.out(xs.get(9) ?: -1)
-  if xs.length() > 0: _ <= log.out(xs[0])
+  log(xs.length())
+  log(xs.get(9) ?: -1)
+  if xs.length() > 0: log(xs[0])
   i = 1
   if i < xs.length(): now xs[i] = 7
   last = now xs.pop()
-  _ <= log.out(last ?: -1)
-  _ <= log.out(xs.contains(7))
-  _ <= log.out(xs.sorted() == [2, 3, 7])
+  log(last ?: -1)
+  log(xs.contains(7))
+  log(xs.sorted() == [2, 3, 7])
   let total = 0
   for d in xs.map(x => x * 2):
     now total = total.add(d, saturate)
-  _ <= log.out(total)
-  _ <= log.out([for x in xs: if x > 2: x].length())
+  log(total)
+  log([for x in xs: if x > 2: x].length())
   words = ["pear", "fig", "apple"]
-  _ <= log.out(words.sortedBy(w => w.length()).get(0) ?: "")
-  if [first, ...rest] := words: _ <= log.out(first + " " + rest.length().text())
+  log(words.sortedBy(w => w.length()).get(0) ?: "")
+  if [first, ...rest] := words: log(first + " " + rest.length().text())
 ```
 
 ```output
@@ -374,16 +377,16 @@ fn main[log]():
   mut ages = Map<str, int>()
   now ages["ana"] = 31
   now ages["bo"] = 40
-  _ <= log.out(ages.get("ana") ?: 0)
-  _ <= log.out(ages.has("cy"))
+  log(ages.get("ana") ?: 0)
+  log(ages.has("cy"))
   now ages.remove("bo")
   for name, age in ages:
-    _ <= log.out(name + "=" + age.text())
+    log(name + "=" + age.text())
   mut counts = Map("a": 1)
   c = counts.get("a") ?: 0
   if c < 1000: now counts["a"] = c + 1
-  _ <= log.out(counts.get("a") ?: 0)
-  _ <= log.out(counts.keys().length())
+  log(counts.get("a") ?: 0)
+  log(counts.keys().length())
 ```
 
 ```output
@@ -427,11 +430,11 @@ struct Rect:
 fn main[log]():
   mut c = Counter(count: 0)
   now c.bump()
-  _ <= log.out(c.shown())
+  log(c.shown())
   p = Rect(w: 1, h: 2)
   q = Rect(...p, w: 9)
-  _ <= log.out(q.w * q.h)
-  _ <= log.out(p == Rect(w: 1, h: 2))
+  log(q.w * q.h)
+  log(p == Rect(w: 1, h: 2))
 ```
 
 ```output
@@ -457,15 +460,15 @@ true
 ```lsc
 fn main[log]():
   name: str | null = null
-  _ <= log.out(name ?: "anon")
-  _ <= log.out(name?.upper() ?: "none")
+  log(name ?: "anon")
+  log(name?.upper() ?: "none")
   let cached: int | null = null
   now cached ?= 5
-  _ <= log.out(cached ?: 0)
+  log(cached ?: 0)
   x: int in 0..9 | null = 3
-  if x is int: _ <= log.out(x + 1)
-  if (k := [4, 5].get(1)) and k > 4: _ <= log.out(k)
-  _ <= log.out([name?, "z"].length())
+  if x is int: log(x + 1)
+  if (k := [4, 5].get(1)) and k > 4: log(k)
+  log([name?, "z"].length())
 ```
 
 ```output
@@ -510,13 +513,13 @@ fn lookup(m: Map<str, int>, key: str) -> int | Missing:
   v
 
 fn main[log]() -> null | TooBig:
-  _ <= log.out(twice(10)!)
+  log(twice(10)!)
   r = twice(60)
-  if r is TooBig: _ <= log.out("limit " + r.limit.text())
+  if r is TooBig: log("limit " + r.limit.text())
   l = lookup(Map("a": 1), "b")
-  if l is Missing: _ <= log.out("missing " + l.key)
+  if l is Missing: log("missing " + l.key)
   twice(99)!
-  _ <= log.out("not reached")
+  log("not reached")
   null
 ```
 
@@ -559,14 +562,14 @@ fn main[fs, log, clock, env, args]() -> null | IoError:
   r <= save[fs.under(dir)](path, "hello\n")
   r!
   text <= fs.readTextStrict(path)
-  _ <= log.out(text!.trim())
+  log(text!.trim())
   names <= fs.list(dir)
-  _ <= log.out(names!.length())
+  log(names!.length())
   info <= fs.info(path)
-  _ <= log.out(info!.size)
-  _ <= log.out(clock.nowMs() > 0)
-  _ <= log.out(env.get("LSC_NO_SUCH_VAR")! ?: "unset")
-  _ <= log.out(args.list().length())
+  log(info!.size)
+  log(clock.nowMs() > 0)
+  log(env.get("LSC_NO_SUCH_VAR")! ?: "unset")
+  log(args.list().length())
   await fs.remove(path)!
   await fs.removeDir(dir)!
   null
@@ -626,7 +629,7 @@ fn area(shape: Shape) -> int:
 fn main[log]():
   shapes: List<Shape> = [Circle(radius: 2), Square(side: 3), .empty]
   for s in shapes:
-    _ <= log.out(area(s))
+    log(area(s))
 ```
 
 ```output
@@ -666,11 +669,11 @@ fn total<T fits Shape>(x: T) -> int:
   x.area()
 
 fn main[log]():
-  _ <= log.out(Pair(first: 1, second: "one").second)
-  _ <= log.out(total(Rect(w: 2, h: 3)))
+  log(Pair(first: 1, second: "one").second)
+  log(total(Rect(w: 2, h: 3)))
   shapes: List<Shape> = [Sq(side: 4) as Shape, Sq(side: 1) as Shape]
   for s in shapes:
-    _ <= log.out(s.area())
+    log(s.area())
 ```
 
 ```output
@@ -710,10 +713,10 @@ fn evens(limit: int in 0..100) -> Seq<int>:
 
 fn main[log]():
   leaf = Tree(name: "leaf", kids: [])
-  _ <= log.out(size(Tree(name: "root", kids: [leaf, leaf])))
+  log(size(Tree(name: "root", kids: [leaf, leaf])))
   for n in evens(5):
-    _ <= log.out(n)
-  _ <= log.out(evens(10).collect().length())
+    log(n)
+  log(evens(10).collect().length())
 ```
 
 ```output
@@ -735,13 +738,13 @@ fn main[log]():
 ```lsc
 fn main[log]():
   f = 2.5
-  _ <= log.out(f * 2.0)
-  _ <= log.out(7.to(float64) / 2.0)
-  _ <= log.out(f.to(int, round, saturate))
-  _ <= log.out(16.0.sqrt())
-  _ <= log.out(10.0.rem(3.0))
+  log(f * 2.0)
+  log(7.to(float64) / 2.0)
+  log(f.to(int, round, saturate))
+  log(16.0.sqrt())
+  log(10.0.rem(3.0))
   v = float64.fromText("1.25")
-  if v is float64: _ <= log.out(v)
+  if v is float64: log(v)
 ```
 
 ```output
@@ -767,8 +770,8 @@ unit MegabyteChicken = mb * chicken
 
 fn main[log]():
   size = 3_mb
-  _ <= log.out(f'${size + 4_mb} ${size * 4_chicken} ${size / 1_mb}')
-  _ <= log.out(f'${1500_ms.to(s, truncate)} ${2_s.to(ms)} ${64_mb.to(mib, round)}')
+  log(f'${size + 4_mb} ${size * 4_chicken} ${size / 1_mb}')
+  log(f'${1500_ms.to(s, truncate)} ${2_s.to(ms)} ${64_mb.to(mib, round)}')
 ```
 
 ```output
@@ -790,9 +793,9 @@ fn main[log]():
 ```lsc
 fn main[log]():
   price = 19.99_usd
-  _ <= log.out(f'${price * 3} ${price.mulRatio(825, 10_000, halfEven)}')
-  _ <= log.out(10.00_usd.split(3).map(part => part.text()).join(", "))
-  _ <= log.out(f'${price.minor()} ${1234 * 0.01_usd}')
+  log(f'${price * 3} ${price.mulRatio(825, 10_000, halfEven)}')
+  log(10.00_usd.split(3).map(part => part.text()).join(", "))
+  log(f'${price.minor()} ${1234 * 0.01_usd}')
 ```
 
 ```output
@@ -822,16 +825,16 @@ fn checksum(b: Bytes) -> int:
 
 fn main[log]():
   b = "hi".bytes()
-  _ <= log.out(checksum(b))
-  _ <= log.out(b.hex())
-  _ <= log.out(int(b.get(1) ?: 0))
+  log(checksum(b))
+  log(b.hex())
+  log(int(b.get(1) ?: 0))
   mut buf = Bytes.withCapacity(8)
   now buf.push(104)
   now buf.pushU32Be(258)
-  _ <= log.out(buf.u32Be(1) ?: 0)
-  _ <= log.out((b + buf).length())
+  log(buf.u32Be(1) ?: 0)
+  log((b + buf).length())
   x: uint8 = 250
-  _ <= log.out(x.add(10, wrap))
+  log(x.add(10, wrap))
 ```
 
 ```output
@@ -875,22 +878,22 @@ service Counter:
 fn main[log, task]():
   h = task fib(20)
   x <= h
-  _ <= log.out(x)
+  log(x)
   [a, b] <= [task fib(10), task fib(15)]
-  _ <= log.out(a.add(b, saturate))
+  log(a.add(b, saturate))
   ch = Channel<int in 0..9>(capacity: 4)
   p = task produce(ch)
   let total = 0
   while v <:= ch.receive():
     now total = total.add(v, saturate)
   await p
-  _ <= log.out(total)
+  log(total)
   ns: List<int in 0..40> = [5, 6, 7]
-  _ <= log.out(ns.parallelMap(n => fib(n)).length())
+  log(ns.parallelMap(n => fib(n)).length())
   c = Counter()
   await c.add(3)
   n <= c.add(4)
-  _ <= log.out(n)
+  log(n)
 ```
 
 ```output
@@ -918,12 +921,13 @@ fn main[log, task]():
    ```
 
    `tasks.all:` is a block call.
-3. Built-in I/O takes `<=` or `await`: files, sockets, processes, log
-   writes, draws and `clock.sleepMs`.
+3. Built-in I/O takes `<=` or `await`: files, sockets, processes,
+   `log.out` and `log.err` writes, draws and `clock.sleepMs`; a log call
+   such as `log(x)` never waits.
 4. Calling your own function takes `<=`, `await` or `.await` (inside an
    expression) when any path in its body waits, or when it holds `fs` or
-   `signals`. Functions holding `proc`, `net`, `listen`, `gpu` or
-   `camera` may also use `<=`. On any other function, `<=` fails with
+   `signals`. Functions holding `proc`, `net`, `listen`, `gpu`, `camera`,
+   `storage` or `log` may also use `<=`. On any other function, `<=` fails with
    "nothing to wait for", and `lsc fix` removes it.
 5. `ch.receive()` returns `null` once closed and empty; `while v <:=`
    loops until then.
@@ -940,8 +944,8 @@ fn main[proc, log]() -> null | IoError:
   now child.stdin.close()
   out <= child.stdout.reader().readText()
   code <= child.wait()
-  _ <= log.out(out!.trim())
-  _ <= log.out(code!)
+  log(out!.trim())
+  log(code!)
   null
 ```
 
@@ -972,7 +976,7 @@ fn main[stdio, log]() -> null | IoError:
   let lines = 0
   for line in stdio.input.reader().lines():
     if line! != "": now lines = lines.add(1, saturate)
-  _ <= log.out(lines)
+  log(lines)
   null
 ```
 
@@ -992,8 +996,8 @@ import geometry.{area}
 
 fn main[log]():
   p = geometry.Point(x: 2, y: 3)
-  _ <= log.out(geometry.dot(p, p))
-  _ <= log.out(area(4))
+  log(geometry.dot(p, p))
+  log(area(4))
 // file: geometry/point.lsc
 pub struct Point:
   x: int in -1000..1000
@@ -1027,16 +1031,16 @@ import lsc/json
 fn main[log]() -> null | json.JsonError:
   doc = json.parse("{\"name\": \"ada\", \"tags\": [\"x\", \"y\"]}")!
   root = doc.root()
-  _ <= log.out(doc.getString(root, "name")!)
+  log(doc.getString(root, "name")!)
   tags = doc.get(root, "tags") ?: -1
   for i in doc.items(tags):
-    _ <= log.out(doc.string(i)!)
+    log(doc.string(i)!)
   mut w = json.jsonWriter()
   now w.objectStart()
   now w.key("ok")
   now w.bool(true)
   now w.end()
-  _ <= log.out(w.text()!)
+  log(w.text()!)
   null
 ```
 
@@ -1091,7 +1095,7 @@ import lsc/testing
 fn main[log]() -> null | testing.Failure:
   testing.expectEqual(countWords("hello  world"), 2)!
   testing.expect(countWords("") == 0, "no words in an empty text")!
-  _ <= log.out("ok")
+  log("ok")
 
 fn countWords(text: str) -> int:
   let n = 0
@@ -1174,7 +1178,7 @@ fn main(): pass
 fn main[log]():
   i = 0
   while i < 3:
-    _ <= log.out(i)
+    log(i)
 ```
 
 ```lsc-error
@@ -1196,7 +1200,7 @@ fn main[fs]():
 ```lsc-error
 // build: prod
 // error: `print` is for dev builds
-// fix: `_ <= log.out(x)` in `fn main[log]()`, or `lsc run --dev main.lsc`.
+// fix: `log(x)` in `fn main[log]()`, or `lsc run --dev main.lsc`.
 fn main():
   print(1)
 ```
