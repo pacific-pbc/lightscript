@@ -32,6 +32,6 @@ summary line, after `lsc timing: build <ms> ms`; and `lsc build` and
 
 Not loud: ☑️ the change is one line of standard error at run time, which
 no compile error can see; a tool that parses `--timings` sees the new
-line at once. The lsc2 speed lead's call (Nov 15), held by
+line at once. The maintainers' call (Nov 15), held by
 tests/compiler_lsc2_build_cache.rs
 (`the_summary_line_says_what_the_caches_gave`).

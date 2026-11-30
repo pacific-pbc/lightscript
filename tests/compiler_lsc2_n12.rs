@@ -24,7 +24,7 @@ use shared_lsc2::{cpu_limit, lsc2};
 /// times what one takes. On Oct 13 on a build host, at load 35, stage 1 built
 /// stage 2 in 55 s and 700 MB, and stage 2 built stage 3 in 64 s and
 /// 1.9 GB. CPU time grows with the host's load, so 300 s failed on busy
-/// hosts while the fixed point held (Nov 6, ☑️ the lead's call).
+/// hosts while the fixed point held (Nov 6, ☑️ the maintainers' call).
 const STAGE_LIMIT: Duration = Duration::from_secs(600);
 
 /// lsc2's `--target` for this host, so that stage 2 runs here: on x86_64

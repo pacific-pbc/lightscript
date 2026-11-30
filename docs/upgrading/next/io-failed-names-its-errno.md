@@ -59,7 +59,7 @@ says which, as "I/O failed: invalid argument (EINVAL)", where it said a
 bare "I/O failed" (a follow-up, stage 2). For EINVAL, EPIPE,
 ECONNRESET, ELOOP, ETIMEDOUT, ECONNREFUSED and EADDRINUSE, the error's
 member is now the one that text has elsewhere, not `OtherIoError`
-(the language team lead's call, Nov 24).
+(the maintainers' call, Nov 24).
 
 Not loud: ☑️ the message is text a program reads at run time, which no
 compile error can see. The seven member changes are to more specific

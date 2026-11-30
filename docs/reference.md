@@ -4437,7 +4437,7 @@ unset
 | Operation | Needs | Returns |
 | --- | --- | --- |
 | `fs.*` | fs.read or fs.write | files and directories: `lsc doc fs` |
-| `log(x)` | log.stdout | the same as `log.info(x)`: a statement with no value and no wait; where the program's own `log` (a function, a local, a parameter, an import or a service) is in scope, `log(x)` calls that instead, and `log.info(x)` still names the capability |
+| `log(x)` | log.stdout | the same as `log.info(x)`: a statement with no value and no wait; where the program's own `log` (a function, a local, a parameter or a service) is in scope, `log(x)` calls that instead, and `log.info(x)` still names the capability |
 | `log.info(x)` | log.stdout | `log.out(x)`'s line, always plain: a statement with no value and no wait, whose failed write makes the exit status nonzero; `_ <= log.info(x)` has nothing to wait for |
 | `log.warn(x)`, `log.error(x)` | log.stderr | `log.err(x)`'s line, always plain, as `log.info` |
 | `log.out(x)`, `log.outBytes(b)` | log.stdout | `null \| IoError`, waits: the write's error, such as a broken pipe (EPIPE) or a full disk (ENOSPC); `_ <= log.out(x)` drops it on purpose |

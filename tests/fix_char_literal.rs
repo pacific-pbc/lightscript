@@ -138,7 +138,7 @@ fn lsc_fix_leaves_a_one_character_string_it_does_not_write() {
             "return -\"1\"",
         ),
         // A `-` whose left is not visibly a byte or a code point
-        // (the language lead's call): a counter, an `int` parameter, a
+        // (the maintainers' call): a counter, an `int` parameter, a
         // call's result; JavaScript's `n - "1"` means `n - 1`.
         ("minus-counter", "fn main():\n  let n = 5\n  print(n - \"1\")\n", "n - \"1\""),
         (
@@ -228,7 +228,7 @@ fn lsc_fix_writes_escaped_char_literals() {
 }
 
 /// Where the rule leaves `n - "1"`, the help shows both reads, the number
-/// and the code point (the language lead's call).
+/// and the code point (the maintainers' call).
 #[test]
 fn a_minus_left_unwritten_shows_both_reads() {
     let dir = workspace("both-reads", "fn main():\n  let n = 5\n  print(n - \"1\")\n");

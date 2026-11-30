@@ -24,16 +24,21 @@ also the [`lightscript` skill](.claude/skills/lightscript/SKILL.md).
 2. **A reader can see what each line does.** Everything explicit,
    nothing implicit, in the spirit of Python's "explicit is better than
    implicit"; tensions 2 and 5 say where convenience wins. IO, waits,
-   errors and changes show at the call site. The discouraged thing, such
-   as mutation, takes more typing than the encouraged one.
+   errors and changes show at the call site; a log line shows its IO,
+   and a line lost on standard output or standard error shows in the
+   run's exit status (principle 3). The discouraged thing, such as
+   mutation, takes more typing than the encouraged one.
 3. **Nothing crashes and nothing changes silently.** Only SIGKILL or its
    equivalent can crash a program. In a test program's own files
    (`test_*.lsc`, `test-*.lsc`, `*.test.lsc`), an int `+`, `-` or `*`
    with no unit or money type that the checker can't prove stops the
    program that way on overflow, naming the site; `lsc build` and
    `lsc run` without `--dev` still refuse it. IO returns a union with an
-   error type. A program that compiles unchanged and then behaves
-   differently is a bug.
+   error type, except a log line (`log(x)`, which is `log.info(x)`, and
+   `log.warn`, `log.error` and `log.debug`): it goes to the program's
+   logging system, never fails or waits at the call, and a line lost on
+   standard output or standard error fails the run. A program that
+   compiles unchanged and then behaves differently is a bug.
 4. **Move fast, break loudly, keep no legacy.** Ship breaking changes
    freely. Each one is a compile error that says what to write instead,
    with an `lsc fix` migration where possible and an upgrade-guide entry,
@@ -136,7 +141,7 @@ Each example names the principles behind it in brackets. Examples marked
 3. Bit operations are methods, such as `bitXor` and `shiftLeft(n, wrap)`,
    not operators. [7, 2]
 4. Waiting shows: `x <= h` waits and binds, and a call that does IO
-   takes `<=` or `await`. [2]
+   takes `<=` or `await`; a log line does not: `log("foo")`. [2, 3]
 5. A function lists its capabilities, as in `fn save[fs.write]`, and a
    caller can pass less, as in `fs.under(dir)`. [10, 2]
 6. `now` marks every change: `now x = ...`. [2]

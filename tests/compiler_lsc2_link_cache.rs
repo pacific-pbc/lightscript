@@ -1503,6 +1503,74 @@ fn a_copied_default_and_a_generic_instance_are_in_the_codecs_key() {
     codecs_equal_fresh(&directory, &bytes, "an unrelated body again");
 }
 
+/// `late` with a struct whose field default runs when the program runs (a
+/// call, `callsDefault`) and a decode of it, so the codecs' key holds a
+/// default in a module after `early`, the module the tests below grow.
+fn late_with_a_default(directory: &Path) {
+    edit(
+        directory,
+        "late/late.lsc",
+        "pub fn show",
+        "pub fn seed() -> int:\n  1\n\npub struct Tag:\n  n: int = seed()\n\npub struct Holder:\n  t: Tag = Tag()\n  id: int = 0\n\npub fn show",
+    );
+    edit(
+        directory,
+        "late/late.lsc",
+        "  if r is str: return r + shapes.describe(p)\n",
+        "  h = json.decode<Holder>(\"{}\")\n  if h is Holder: return f'${h.t.n}'\n  if r is str: return r + shapes.describe(p)\n",
+    );
+}
+
+/// The codecs' kept link is keyed relative to where the codecs begin
+/// (codec_kept.lsc): a module that takes its node slot past a multiple of
+/// 2048 nodes moves every later module's ids, the codecs' first node
+/// (`base`) and the nodes of a default the walk copies, and the codecs are
+/// kept all the same, the build a fresh build's bytes with
+/// `LSC_LINK_CODECS=verify` clean, at each of the two positions. A change
+/// of a field the codecs read, at the second position, still links them.
+#[test]
+fn a_module_grown_past_its_slot_keeps_the_codecs() {
+    let directory = scratch_dir("codecs-two-positions");
+    program(&directory);
+    late_with_a_default(&directory);
+    let (cold_bytes, cold) = outcome(&directory, &[]);
+    assert_eq!(codecs_line(&cold).as_deref(), Some("linked (no entry)"), "{}", text(&cold.stderr));
+    codecs_equal_fresh(&directory, &cold_bytes, "cold");
+
+    // `early` grows past its slot: every module after it moves.
+    edit(&directory, "early/early.lsc", "  \"failed\"\n", &(chain() + "  \"failed\"\n"));
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "late")].1, "late did not move: {said:?}");
+    assert_eq!(codecs_line(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "the codecs at a second position");
+
+    // Back to the first position, the entry the second one kept.
+    edit(&directory, "early/early.lsc", &chain(), "");
+    edit(&directory, "early/early.lsc", "\"failed\"", "\"failed?\"");
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_line(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "the codecs back at the first position");
+
+    // At the second position again, a field the codecs read changes.
+    edit(&directory, "early/early.lsc", "  \"failed?\"\n", &(chain() + "  \"failed?\"\n"));
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_line(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "the second position once more");
+    edit(&directory, "shapes/shapes.lsc", "  y: int = 2\n", "  y: int = 2\n  z: int = 0\n");
+    let (bytes, built) = outcome(&directory, &[]);
+    let line = codecs_line(&built).unwrap_or_else(|| text(&built.stderr));
+    assert!(line.starts_with("linked (key: ") && !line.contains("base"), "{line}");
+    codecs_equal_fresh(&directory, &bytes, "a field more at the second position");
+
+    // A default the walk copies changes at the second position.
+    edit(&directory, "late/late.lsc", "  t: Tag = Tag()\n", "  t: Tag = Tag(n: 5)\n");
+    let (bytes, built) = outcome(&directory, &[]);
+    let line = codecs_line(&built).unwrap_or_else(|| text(&built.stderr));
+    assert!(line.starts_with("linked (key: ") && line.contains("defaults"), "{line}");
+    codecs_equal_fresh(&directory, &bytes, "a copied default at the second position");
+}
+
 /// Every field of `CodecRequest` is in the entry the link cache writes
 /// and in the entry it reads back, and every field but a call's place
 /// (`line`, `col`) is in its digest of the requests, so a new field can't

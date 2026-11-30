@@ -42,5 +42,5 @@ allocates past it fails with the heap's out-of-memory line and a note that
 
 Not loud: ☑️ the limit is `lsc test`'s run-time default, not anything a
 program's source says, so no compile error can catch it; a test under the
-limit runs as before, and `--memory` raises it (the project lead's call
+limit runs as before, and `--memory` raises it (the maintainers' call
 on the default, Nov 13).

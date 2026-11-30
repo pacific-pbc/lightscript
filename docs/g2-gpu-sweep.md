@@ -135,5 +135,5 @@ Since a later change, the example reads its views as BGRA, 4 bytes per pixel, as
 
 ## Next
 
-1. Fewer `.min` restatements: a range-narrowing rule for loop counters would remove most of them. This is the project lead's call, in #283 (the earlier tracker).
+1. Fewer `.min` restatements: a range-narrowing rule for loop counters would remove most of them. This is the maintainers' call, in #283 (the earlier tracker).
 2. Win back margin at camera rate: try the three ways in "At camera rate", item 4, and time each the same way.

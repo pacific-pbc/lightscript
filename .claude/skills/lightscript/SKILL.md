@@ -88,10 +88,10 @@ fn main[log, fs, task]() -> null | IoError:
   dir = made!
   path = dir + "/a.txt"
   await fs.writeText(path, "hello")!
-  if load(path).await is str: _ <= log.out("read")
-  _ <= log.out(load(path).await!.length())
+  if load(path).await is str: log("read")
+  log(load(path).await!.length())
   texts <= [path, path].map(p => task load(p))
-  _ <= log.out(texts.length())
+  log(texts.length())
   await fs.remove(path)!
   await fs.removeDir(dir)!
   null
@@ -160,7 +160,7 @@ fn main[log]():
   while true:
     now runs = runs.add(1, saturate)
     if runs > 2: break
-  _ <= log.out(f'${width(2, 9)} ${big} ${runs} ${7 / 2}')
+  log(f'${width(2, 9)} ${big} ${runs} ${7 / 2}')
 ```
 
 ```output
@@ -254,8 +254,8 @@ struct Usage:
     Self(message: if message == "": usageText() else: message)
 
 fn main[log]():
-  _ <= log.out(Usage().message)
-  _ <= log.out(Usage(message: "no such file").message)
+  log(Usage().message)
+  log(Usage(message: "no such file").message)
 ```
 
 ```output
@@ -355,14 +355,14 @@ fn main[log, fs]() -> null | TooBig | IoError:
   ns: List<int in 0..100> = [10, 40]
   for n in ns:
     now total = total.add(half(n)!, saturate)
-  _ <= log.out(f'total ${total}')
+  log(f'total ${total}')
   made <= fs.makeTempDir("skill-")
   dir = made!
   path = dir + "/note.txt"
   r <= save[fs.under(dir)](path, "hi")
   r!
   text <= fs.readTextStrict(path)
-  _ <= log.out(text!)
+  log(text!)
   await fs.remove(path)!
   await fs.removeDir(dir)!
   null
@@ -390,8 +390,8 @@ hi
    null:` before use, or write `fs?.op(...)`.
 5. A call that does I/O or waits, your own function's too, takes `<=`
    or `await`: `text <= fs.readTextStrict(path)`,
-   `await fs.remove(path)!`. `task f(x)` starts a task; every task is
-   waited for.
+   `await fs.remove(path)!`. A log line does not (item 10). `task f(x)`
+   starts a task; every task is waited for.
 6. Errors are values. `error struct E` declares one; a function returns
    `T | E`. `e!` returns `e`'s errors from the function and gives the
    rest, and `e catch d` gives `d` in place of an error:
@@ -409,7 +409,12 @@ hi
 9. `"..."` does not interpolate; `f'...${x}...'` does, and `{x}` there is
    an error: write `${x}`, or `\{x}` for braces. `raw'...'` keeps
    backslashes and `char'x'` is a code point. A bare `'...'` is an error.
-10. `_ <= log.out(x)` prints (it needs `log`); `_ <=` drops its error.
+10. `log(x)` by default writes a line to standard output (it needs
+    `log`), and `log.warn(x)`, `log.error(x)` and `log.debug(x)` to
+    standard error; `log(x)` is `log.info(x)`. A log line is a statement:
+    it never fails or waits at the call, and a line lost on standard
+    output or standard error fails the run (exit status 141 for a broken
+    pipe, else 1).
     `print(x)` works only in a dev build: `lsc run --dev main.lsc`.
 11. A union of structs replaces an enum: `if shape:` then `| is Circle:`
     arms. A list's `if:` takes `| c: a` arms.
@@ -433,9 +438,9 @@ hi
     and `args` are capabilities, never imported. `!` passes up an
     error; a `T | null`, as `xs.get(0)`, takes `?:`, never `!`.
     `args.list()` is the arguments after the program's path, a
-    `List<str>` (it needs `args`). `log.err(x)` writes to standard
-    error. There is no `exit`: `main` returns the exit status, as in
-    `fn main[args, log]() -> int in 0..255 | ParseError:`. Text to a
+    `List<str>` (it needs `args`). `log.error(x)` writes a line to
+    standard error. There is no `exit`: `main` returns the exit status,
+    as in `fn main[args, log]() -> int in 0..255 | ParseError:`. Text to a
     number is `int.parse(s)`, an `int | ParseError`; lengths are
     `xs.length()` and `s.length()`.
 17. A program with flags or subcommands declares them with `lsc/flags`
@@ -457,12 +462,12 @@ fn main[args, log]() -> int in 0..255:
   cli = flags.command("tool", "What it does.").flag(flags.boolFlag("verbose", false, "say more"))
   read = flags.read(cli, args.list())
   if read is flags.Exit:
-    if read.stdout != "": _ <= log.out(read.stdout)
-    if read.stderr != "": _ <= log.err(read.stderr)
+    if read.stdout != "": log(read.stdout)
+    if read.stderr != "": log.error(read.stderr)
     return read.code
   // unreachable: every flag read here is declared as its field's kind
   given = flags.values(read, json.codec<MainGiven>()) catch MainGiven()
-  if given.verbose: _ <= log.out("say more")
+  if given.verbose: log("say more")
   0
 ```
 
@@ -527,7 +532,7 @@ fn view(count: int) -> ui.Node<Msg>:
     .button("+1", on_click: Add(by: 1))
 
 fn main[log]() -> null | ui.RenderError:
-  _ <= log.out(ui.html(view(update(2, Add(by: 1))), ui.noGrants("app"))!)
+  log(ui.html(view(update(2, Add(by: 1))), ui.noGrants("app"))!)
   null
 ```
 

@@ -31,5 +31,5 @@ crashed there with SIGSEGV or read null in its place.
 
 Not loud: ☑️ the old code was a miscompile of a program the reference
 already defined, so there is nothing the source must change, and a
-compile error would reject correct programs; the lsc2 lead's call, Nov
+compile error would reject correct programs; the maintainers' call, Nov
 13 2026, on a reviewer's finding.

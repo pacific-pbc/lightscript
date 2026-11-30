@@ -39,4 +39,4 @@ above).
 Not loud: ☑️ the change is in what `lsc pkg audit` asks of a lock at
 audit time, which no compile error can see; it only asks for more
 review, never less, and the audit's own failure names the missing
-record (the project lead's call on that review, Nov 14).
+record (the maintainers' call on that review, Nov 14).

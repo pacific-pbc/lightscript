@@ -9,7 +9,7 @@ pr: 36267
 1. What changed. `log(x)` is `log.info(x)`: a line on standard output,
    a statement with no value and no wait, whose failed write makes the
    exit status nonzero. Where the program's own `log` is in scope (a
-   top-level function, a local, a parameter, an import or a service),
+   top-level function, a local, a parameter or a service),
    `log(x)` calls that, as before, and `log.info(x)` names the
    capability. A bare call that a top-level function of the program's
    own named `log` refuses gets the help line "`log` here is this

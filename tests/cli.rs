@@ -510,7 +510,7 @@ fn wide_importer(name: &str, call: &str) -> std::path::PathBuf {
     dir
 }
 
-/// The same rule for that limit too (the language lead's call): a
+/// The same rule for that limit too (the maintainers' call): a
 /// library's function of 54 parameters that the program never calls is a
 /// warning at its place, on the same reachability as a too-big frame
 /// (reach.lsc, `unreachedFunctions`), and the build goes on.
