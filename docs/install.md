@@ -14,16 +14,10 @@ installs them (docs/update.md).
 4. A box with no lsc yet gets one by stage 0 ("A box with no lsc",
    below).
 
-`lsc` ships as one binary per target, built by the repository's release tool.
-Since R-day it is lsc2, the self-hosted compiler, built by the release
-before it. The Rust lsc's
-build, `lsc-release <commit> --out <dir>`, which ran cargo, went with the
-Rust lsc: it builds nothing and says what to run instead.
-lsc-release-follower, which published the GitHub releases of Oct 2026
-from the Mac, is gone too, and so, since Nov 15 2026, is lsc-release's
-manual publish route (`publish`, `publish-github`, `promote` and
-`promote-github`): the release bot publishes releases.
-Pins are by commit and sha256, not by a semver tag.
+`lsc` ships as one binary per target. lsc compiles itself: the
+repository's release tool builds each release with the release before it,
+and the release bot publishes it. Pins are by commit and sha256, not by a
+semver tag.
 
 ## How a release is staged
 
@@ -62,9 +56,8 @@ Pins are by commit and sha256, not by a semver tag.
       a folder beside `--out`, then renamed to it, so `--out` (new or
       empty) holds all of it or nothing. This host's target failing
       stages nothing.
-   Without `--asset lsc` the assets are `lsc2-<target>`, as the
-   `lsc2-<8 hex>` releases that shipped beside each Rust release until
-   R-day were.
+   Without `--asset lsc` the assets are `lsc2-<target>`, under the
+   compiler's old name.
 2. The release bot publishes what is staged: it uploads the assets to the
    forge and takes the release from there. lsc-release itself uploads nothing:
    its manual `publish` route, which uploaded with a forge token file
@@ -88,13 +81,13 @@ Pins are by commit and sha256, not by a semver tag.
 
 ## What a staged target holds
 
-1. `lsc-<target>`: lsc2's stage 2, not stripped.
+1. `lsc-<target>`: lsc's stage 2, not stripped.
 2. `manifest-<target>.json`:
    `{"target","asset","sha256","bytes","commit","version","compiler","carries_home","reproduced","stages","smoke","seed"}`.
    1. `version` is the commit (no semver bump yet).
    2. `commit` is the commit `lsc-release` built.
-   3. `compiler` is `"lsc2"`, so the release manifest gives lsc2's
-      `needs` (no clang).
+   3. `compiler` is `"lsc2"`, the compiler's old name, so the release
+      manifest gives its `needs` (no clang).
    4. `carries_home` is whether the binary carries lsc's files; every
       release's does.
    5. `reproduced` is `true`: the second worktree's build was the same
@@ -103,10 +96,11 @@ Pins are by commit and sha256, not by a semver tag.
       target runs where it was built.
    7. `seed` is the release that built stage 1, its commit, the host
       target of its asset and that asset's sha256.
-   A release from before R-day holds the Rust lsc, stripped, and its
-   manifest has `toolchain` (rustc, cargo, cc, strip and the OS) in place
-   of `compiler`, `stages` and `seed`; this file before R-day says what
-   each field meant.
+   A release up to lsc-89a37e35, lsc's last Rust release, holds the
+   Rust lsc, stripped, and its manifest has `toolchain` (rustc, cargo, cc,
+   strip and the OS) in place of `compiler`, `stages` and `seed`; this
+   file's history (`git log -p -- docs/install.md`) says what each field
+   meant.
 3. `SHA256SUMS`: `sha256sum` format, one line for each `lsc-<target>` and
    each `manifest-<target>.json`.
 
@@ -193,9 +187,8 @@ if that finds no attribute, put the file in place again by rename.
 
 ## Building an lsc that a pin accepts
 
-Since the Rust lsc was deleted (docs/upgrading/next/the-rust-lsc-is-gone.md),
-lsc is lsc2 and builds itself; the cargo steps elsewhere in this file
-describe the releases made before then.
+lsc builds itself (the Rust lsc is gone:
+docs/upgrading/next/the-rust-lsc-is-gone.md).
 
 1. A pin names a commit, and a consumer checks the compiler by its
    `lsc --version` line: a downstream project's `version_output = "lsc <commit>"`,
@@ -205,8 +198,8 @@ describe the releases made before then.
    `--home` (compiler/lsc2/home_file.lsc).
 2. A stage built without `--home` prints `lsc 0.1.0`, which no pin
    accepts.
-3. Every release path builds that way: the release tool's lsc2
-   chain, from the seed the bootstrap pin file names, with stage 2
+3. Every release path builds that way: the release tool's
+   `lsc-release lsc2` chain, from the seed the bootstrap pin file names, with stage 2
    building stage 3 byte for byte, and `lsc-release manifest` refuses an
    asset that does not print its commit.
 4. To build one by hand, from a clean checkout of the commit, with the
@@ -252,7 +245,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin LSC_BUILD_CACHE=off \
 shasum -a 256 lsc-<target>     # the release's sha256 for <target>
 ```
 
-1. `<word>` is lsc2's name for the target: `x86_64-linux`,
+1. `<word>` is lsc's name for the target: `x86_64-linux`,
    `arm64-linux` or `arm64-macos` for `x86_64-unknown-linux-gnu`,
    `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`. Stage 1 builds
    every target on any of them, so the Mac asset can be checked on Linux.
@@ -261,7 +254,7 @@ shasum -a 256 lsc-<target>     # the release's sha256 for <target>
 3. `LSC_BUILD_CACHE=off` builds from the sources alone, as the release
    does: no cached executable or module reaches the binary.
 4. Nothing is stripped: the release ships stage 2 as it was built.
-5. A release from before R-day is the Rust lsc, built with cargo and
+5. A release up to lsc-89a37e35 is the Rust lsc, built with cargo and
    stripped, and is rebuilt with the cargo recipe this section gave then
    (`git log -p -- docs/install.md`); its manifest's `toolchain` names
    what it needs.
@@ -299,9 +292,9 @@ lsc-install checks no release's signature, so a pin you read from a
 checkout is only as good as that checkout; every install prints a
 `trust:` line saying so. `lsc-install --follow` refuses until then.
 
-## Building lsc2 from the public copy
+## Building lsc from the public copy
 
-The public copy builds lsc2 the way the repository does: with Bazel, from
+The public copy builds lsc the way the repository does: with Bazel, from
 a seed lsc of the release that `release-hashes/bootstrap.pin` names
 (`bazel build //:lsc2 //:lsc2_reproduced`, BUILD.bazel). The pin holds the
 release's name and the sha256 of its `lsc` for each target, and the build
@@ -313,7 +306,7 @@ takes a seed only if its sha256 is the pin's for the machine
    and the build fails unless the two are the same bytes.
 
 There is no public download of a release yet. So today a public reader
-can't get a seed that matches the pin, and can't build lsc2 from the
+can't get a seed that matches the pin, and can't build lsc from the
 public copy alone. A public release flow will publish one.
 
 ## How to roll back
@@ -337,57 +330,25 @@ the forge lead, once no pin names it.
 
 ## What must be on the machine
 
-1. For `lsc check`, `fmt`, `fix`, `ir`, `caps` and `diagnostics`: nothing.
-   1. The LLVM IR runtime and the JS runtime are compiled into the binary
-      (`include_str!` in `src/runtime.rs` and `src/jsgen/entry.rs`).
-2. For `lsc build` and `lsc run` (native, the default): `clang` 16 or later.
-   On x86_64, lsc refuses a clang older than 19, other than Apple's: clang
-   18's x86_64 backend turns a rotate compared with its own input into a
-   compare of two bytes (LLVM issue 108722), so a program can print a wrong
-   answer. An arm64 image (`--target aarch64-none`) still
-   links with clang 16 or later.
-   1. `lsc` writes LLVM IR and runs `clang -O2 -pthread <file>.ll -lm`.
-   2. `CC` overrides the clang binary.
-   3. Without `CC`, on x86_64, where `clang` is older than 19, lsc runs the
-      newest of `clang-19` to `clang-30` on PATH. Ubuntu 24.04 installs
-      `clang-19` beside clang 18 (`apt install clang-19`) and leaves `clang`
-      on 18.
-   4. On macOS, the Xcode Command Line Tools provide it. lsc does not hold
-      Apple's clang to the floor of 19: Apple numbers its versions apart
-      from LLVM's. So on an Intel Mac, whose Apple clang may rest on an LLVM
-      older than 19, a program can still print the wrong answer. lsc's macOS
-      runs are on an arm64 Mac.
-   5. `LSC_CLANG_JOBS=<n>` or `auto` (half the cores) caps the links of
-      this user that run clang at once on the machine (src/clang_slots.rs).
-      1. Each link holds a `flock` on one of the files
-         `$TMPDIR/lsc-clang-slots-<uid>/slot-<i>`, or under `/tmp` when
-         `TMPDIR` is unset, empty or relative. A killed lsc frees its slot.
-      2. A link that waits `LSC_CLANG_WAIT_SECS` seconds (600 by default)
-         warns and runs clang without a slot.
-      3. Unset, there is no cap. lsc2, which runs no clang, ignores
-         `LSC_CLANG_JOBS` and `LSC_CLANG_WAIT_SECS`; `lsc run` and
-         `lsc test` say so in one warning line on standard error (N35).
-         Nothing replaces them: lsc2 shares no slots between processes,
-         so nothing waits for one. Within one lsc2 process,
-         `LSC_CPU_WORKERS` sets the runtime's CPU workers
-         (docs/reference.md), and `LSC_CHECK_JOBS` the checker's jobs
-         (compiler/lsc2/check_cache.lsc, `checkJobs`). This
-         repository's `cargo test` leaves the clang variables unset;
-        on a small machine, run the Rust lsc's tests with
-         `LSC_CLANG_JOBS=auto`.
-      4. On Linux x86_64, a link of IR of 8 MiB or more, such as lsc2's,
-         splits it into 16 parts with `llvm-split` and links them with
-         ThinLTO, up to 16 clang at once. It holds up to 16
-         slots, and runs as many clang at once as it holds. With one slot,
-         it links one module. Without `llvm-split` (Debian and Ubuntu
-         package `llvm-<n>`, beside `clang-<n>`) or clang's LTO plugin, it
-         warns once and links one module.
+1. For `lsc check`, `fmt`, `fix`, `caps` and `diagnostics`: nothing. The
+   runtime and the JavaScript runtime that lsc carries into the programs
+   it builds are inside the binary (compiler/lsc2/carried).
+2. For `lsc build` and `lsc run` (native, the default): nothing either.
+   lsc writes the machine code and the executable itself (an ELF file on
+   Linux, an ad-hoc signed Mach-O file on macOS), and runs no clang,
+   linker or `codesign`.
+   1. `LSC_CLANG_JOBS` and `LSC_CLANG_WAIT_SECS` are ignored: `lsc run`
+      and `lsc test` say so in one warning line on standard error (N35).
+      Within one lsc process, `LSC_CPU_WORKERS` sets the runtime's CPU
+      workers (docs/reference.md), and `LSC_CHECK_JOBS` the checker's jobs
+      (compiler/lsc2/check_cache.lsc, `checkJobs`).
+   2. The Rust lsc, up to its last release lsc-89a37e35, needed clang 16
+      or later (19 on x86_64) and `llvm-split` for its native builds; this
+      file's git history has its notes.
 3. For `lsc run --target node`: `node` 22.18 or later on the 22 line, or
    24.2 or later.
    1. `lsc build --target node` writes `.mjs` and needs no node.
 4. For `lsc pkg`: `curl` for registry fetches, `ssh-keygen` for signing
    and verification, and `/usr/bin/diff` for comparing versions.
-5. The Linux binary links glibc dynamically. It needs a glibc at least as
-   new as that of the machine that built it: a CI host, where `bb-cargo`
-   builds the `x86_64-unknown-linux-gnu` target from a Mac, or the Linux
-   x86_64 machine that ran `lsc-release`.
+5. The Linux binary is statically linked: it needs no libc or other shared
+   library.

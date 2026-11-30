@@ -19,15 +19,11 @@ compiler search path and checks the configured host-tool names and paths.
    compiler's absolute path (LightScript's proc.output starts a child with
    an empty environment unless told to inherit, and a shell with no PATH
    finds the host's /usr/local/bin/lsc, which changes without changing
-   the test's cache key). The eleven plugin test files that import
-   the plugin tools' compiler-under-test helper (test_prebuilt, test_secretrun_shim,
-   test_secretrun_call, test_secretrun_gcp_call, test_secretverdict,
-   test_lscbugs, test_ctboard, test_secretrun_claude_oauth, test_healthlock,
-   test_secretrun_baorestore, test_secretrun_macsudo) use an absolute $LSC,
-   which the tools test suite supplies (its `MOVED_CASES` cases, the 8
-   tool parts and the release bot's, run through copied_test, its
-   other tests under nextest), and fall back
-   to inherited PATH when $LSC is unset or empty (a run by hand).
+   the test's cache key). Test programs that import a compiler-under-test
+   helper use an absolute $LSC, which their test suite supplies (its
+   `MOVED_CASES` cases run through copied_test, its other tests under
+   nextest), and fall back to inherited PATH when $LSC is unset or empty
+   (a run by hand).
 2. The host tools. Some tests skip a check when a tool is missing
    (outside CI). A skip would be cached
    as a pass, so each tool in `tools` must be there (a name on PATH, or an absolute path that is

@@ -56,14 +56,18 @@ one line
 3. `_ <= log.out(x)` writes a number, bool or str to stdout and needs
    `log`. The write waits and gives `null | IoError`, its error when the
    write fails; `_ <=` drops it on purpose, and `await log.out(x)!`
-   passes it up.
+   passes it up. The levels are plain statements like `print(x)`, with
+   no value and no wait: `log.info(x)` writes `log.out`'s line, and
+   `log.warn(x)` and `log.error(x)` `log.err`'s; a failed one makes the
+   exit status nonzero (item 6). A plain `log.debug(x)` is one too.
    `log.err(x)` writes to stderr. For a List or a struct, build a str
    first, or write `log.debug(x)`: any value that holds data, as `print`
    shows it, to stderr, in any build. `debugText(x)` gives that line as a
    str, in any build and with no capability: `debugText([1, 2])` is
    `[1, 2]`. A str alone is itself, as `print` writes it, and in quotes
-   inside another value: `debugText(["a"])` is `["a"]`. For levels and
-   `key=value` fields, use the `lsc/log` package: `lsc doc logging`.
+   inside another value: `debugText(["a"])` is `["a"]`. The built-in levels
+   are `log.info`, `log.warn` and `log.error` (item 3); for `key=value`
+   fields and JSON lines, use the `lsc/log` package: `lsc doc logging`.
 4. `print(x)` prints any value and needs no capability, but only in a dev
    build: `lsc run --dev main.lsc`, with `--dev` before the first source.
    `lsc run`, `lsc check` and `lsc build` without `--dev` refuse it. An
@@ -90,9 +94,10 @@ one line
    any other failure, such as a full disk or a write with `timeout_ms:`
    that runs out (its output is lost), after one line on stderr, `a
    write to standard output failed: IoError: ` and its message (or
-   `standard error`; with no line when stderr itself failed). The call
-   still gets its `IoError`, so `log.out` gives it to the caller, `print`
-   still loses the line,
+   `standard error`; with no line when stderr itself failed). A call
+   written with its wait still gets its `IoError`, so `_ <= log.out(x)`
+   gives it to the caller; a plain level or `log.debug` gives none, and
+   `print` still loses the line,
    and the program runs on. A nonzero status or an error that `main`
    returns wins. A socket's or a child's `p.stdin`'s broken pipe is that
    Stream's alone. In full, the order is: `main`'s own status or
@@ -4428,11 +4433,13 @@ unset
 | Operation | Needs | Returns |
 | --- | --- | --- |
 | `fs.*` | fs.read or fs.write | files and directories: `lsc doc fs` |
+| `log.info(x)` | log.stdout | `log.out(x)`'s line, always plain: a statement with no value and no wait, whose failed write makes the exit status nonzero; `_ <= log.info(x)` has nothing to wait for |
+| `log.warn(x)`, `log.error(x)` | log.stderr | `log.err(x)`'s line, always plain, as `log.info` |
 | `log.out(x)`, `log.outBytes(b)` | log.stdout | `null \| IoError`, waits: the write's error, such as a broken pipe (EPIPE) or a full disk (ENOSPC); `_ <= log.out(x)` drops it on purpose |
 | `log.err(x)`, `log.errBytes(b)` | log.stderr | `null \| IoError`, waits, as `log.out` |
-| `log.debug(x)` | log.stderr | `null \| IoError`, waits, as `log.out`; any value that holds data, as `print` shows it, on stderr, in a prod build too |
+| `log.debug(x)` | log.stderr | written plain, a statement as `log.info` is; written with its wait, `null \| IoError`, as `log.out`; any value that holds data, as `print` shows it, on stderr, in a prod build too |
 | `log.outSecret(s)` | log.stdout | `null \| IoError`, waits, as `log.out`: a `Secret<str>`'s value and a line feed on stdout, on purpose ("Secrets", item 6) |
-| `f[log.into(out, err)](...)` | log, whole | in a call's capability list, with `out` and `err` each a `Channel<str>`: each `log.out(x)` and `log.outBytes(b)` of `f`, and of what `f` passes `log` to, its tasks included, sends its line (without the line feed) to `out`, and each `log.err`, `log.errBytes` and `log.debug` to `err`, through `trySend`, so a write never waits and nothing reaches the descriptors; a full channel, a closed one, bytes that are not UTF-8 and a secret's write (`log.outSecret`, never captured) each give the write's `IoError` (`log.into: channel full`, `channel closed`, `bytes are not UTF-8`, `a secret's write is not captured`) and send nothing; an inner `log.into` wins for its own callee; lsc/testing's `logCapture()` reads the lines back; native and node, except that on node a service method holding `log` in a program that makes a `log.into` is not yet supported (the same gap `fs` has) |
+| `f[log.into(out, err)](...)` | log, whole | in a call's capability list, with `out` and `err` each a `Channel<str>`: each `log.out(x)`, `log.info(x)` and `log.outBytes(b)` of `f`, and of what `f` passes `log` to, its tasks included, sends its line (without the line feed) to `out`, and each `log.err`, `log.warn`, `log.error`, `log.errBytes` and `log.debug` to `err`, through `trySend`, so a write never waits and nothing reaches the descriptors; a full channel, a closed one, bytes that are not UTF-8 and a secret's write (`log.outSecret`, never captured) each give a waited write's `IoError` (`log.into: channel full`, `channel closed`, `bytes are not UTF-8`, `a secret's write is not captured`) and send nothing; a plain level's or `log.debug`'s line is dropped, and nothing records it; an inner `log.into` wins for its own callee; lsc/testing's `logCapture()` reads the lines back; native and node, except that on node a service method holding `log` in a program that makes a `log.into` is not yet supported (the same gap `fs` has) |
 | `clock.nowMs()` | clock | `int in 0..9223372036854`, milliseconds since 1970, so `clock.nowMs() - started` needs no overflow check; `lsc/time`'s `formatMs` writes it as RFC 3339 text; no error member: the read is a system call that answers 0 if it fails, which a supported OS does not do in practice; for the monotonic clock's reads and what a failed one does to waits, see `clock.monoNs()` and item 3 of the notes below this table |
 | `clock.monoNs()` | clock | `int`, a monotonic clock in ns; no error member, as `clock.nowMs()` |
 | `clock.monoMs()` | clock | `int`, the same clock in whole ms: for an elapsed time or a deadline in the ms that `sleepMs` and `timeout_ms:` take (`lsc doc time`); no error member, as `clock.nowMs()` |
@@ -4598,6 +4605,11 @@ unset
    and `x <= random.int(1, 6)!` passes a failed draw up. Before L3.2 a
    write that failed lost its line and a failed draw stopped the
    program; `lsc migrate` writes the new forms (`log-random-waits`).
+   The levels, `log.info`, `log.warn` and `log.error`, and a plain
+   `log.debug`, are statements that give no value and take no wait; a
+   failed one makes the exit status nonzero. Code that must react to a
+   failed write writes through `stdio.output.write(b)` or
+   `stdio.error.write(b)`, which give the write's `IoError`.
 5. The clock reads give no `IoError`. Nor do `env.getRaw`, `env.list`,
    `env.userName`, `env.tempDir` and `env.cpuCount`; `env.get` gives one
    only for a value that is not UTF-8 (an `InvalidDataError`), and the

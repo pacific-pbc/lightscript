@@ -1,6 +1,6 @@
 ---
 name: lightscript
-description: "Use when you read, write, fix or review LightScript (.lsc files) or run lsc (run, check, fix, test, doc). It lists the reserved words and the core rules agents most often get wrong. Keywords, never a name: fn if elif else while for return yield break continue pass let now true false and or not in struct interface impl fits enum match type mut error is null None End task service. Capabilities, which a local or parameter of the same name hides: fs log clock random task proc net listen args env stdio signals mem gpu camera arch keychain dom storage. Built-in names, never your own top-level type or function (all of them: lsc doc names), as: bool int str List Map Task Channel Iterator Set TimedOutError Watch Writer print."
+description: "Use when you read, write, fix or review LightScript (.lsc files) or run lsc (run, check, fix, test, doc). It lists the reserved words and the core rules agents most often get wrong. These keywords can't name a binding, parameter, function or type: fn if elif else while for return yield break continue pass let now true false and or not in struct interface impl fits enum match type mut error is null None End task service. Capabilities, which a local or parameter of the same name hides: fs log clock random task proc net listen args env stdio signals mem gpu camera arch keychain dom storage. Your top-level types and functions can't reuse a built-in name (lsc doc names lists them all), such as: bool int str List Map Task Channel Iterator Set TimedOutError Watch Writer print."
 ---
 
 # LightScript
@@ -169,10 +169,11 @@ fn main[log]():
 
 ## Names the language owns
 
-1. Keywords, never a name: `fn` `if` `elif` `else` `while` `for`
-   `return` `yield` `break` `continue` `pass` `let` `now` `true` `false`
-   `and` `or` `not` `in` `struct` `interface` `impl` `fits` `enum` `match`
-   `type` `mut` `error` `is` `null` `None` `End` `task` `service`.
+1. These keywords can't name a binding, parameter, function or type:
+   `fn` `if` `elif` `else` `while` `for` `return` `yield` `break`
+   `continue` `pass` `let` `now` `true` `false` `and` `or` `not` `in`
+   `struct` `interface` `impl` `fits` `enum` `match` `type` `mut` `error`
+   `is` `null` `None` `End` `task` `service`.
    A method or a field may take most of them, as `fn task(self)` or
    `type: str`.
 2. Capabilities, which a local or parameter of the same name hides:
@@ -180,7 +181,8 @@ fn main[log]():
    `stdio` `signals` `mem` `gpu` `camera` `arch` `keychain` `dom`
    `storage`. Don't shadow one: after `fs = 3`, `fs.readTextStrict(p)`
    no longer reaches `fs`.
-3. Built-in names, never your top-level item's name, in any module:
+3. No top-level type or function, in any module, may reuse one of
+   these built-in names:
    `AddressInUseError` `bool` `Budget` `BufferTooLong` `Bytes`
    `callerLocation` `Camera` `CameraBudget` `CameraError`
    `CameraFormat` `CameraFrame` `CameraInfo` `CancelledError`
@@ -205,7 +207,7 @@ fn main[log]():
    `uuid` `Watch` `WatchEvent` `within` `WritePastEnd` `Writer`.
    A local, parameter or method may take one (not item 4's); `lsc fix`
    renames yours and its uses (`MyWatch`).
-4. `print` and `debugText` never name a variable or parameter.
+4. No variable or parameter may be called `print` or `debugText`.
 5. Words with a meaning only in their place: `await` (`await x`,
    `x.await`), `.then`, `import`, `pub`, `as`, and `catch` after a value
    (`v catch d`).

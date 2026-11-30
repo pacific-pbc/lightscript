@@ -9,8 +9,10 @@ pr: 35703
 1. What changed. lsc carries a third release key, `lsc-release-oss-20261128`
    (`SHA256:vKbipdpHp1bjgXdLjST5A+8sOp8PKpdE/3jxVLXSLwc`), an AWS KMS
    Ed25519 key in us-east-2 whose private half never leaves KMS. The release
-   bot signs the public repository's releases with it (docs/update.md,
-   "Signed manifests", item 6). It sits beside `lsc-release-20261111` and
+   bot signs with it only the binaries it publishes to the public
+   repository (namespace `lsc-release-binary`), never a manifest, so a
+   public release takes its internal release's place in the order
+   (docs/update.md, "Signed manifests", item 6). It sits beside `lsc-release-20261111` and
    the recovery key in `compiler/lsc2/release-keys` and lsc2's
    `updateReleaseKeys`. A release signed by any of the three verifies; the
    other rules (a signature is required, the ordering rules, the revoked

@@ -141,7 +141,7 @@ and the other packages under `lib/` with no `--dep` flag and no
    `encode`, `link` and `store`, and last `build`; with the cache off or unusable, no
    `cache` or `store` (compiler/lsc2/timings.lsc). Historical:
    the Rust lsc also took `--opt-level 0|1|2`, clang's optimization level;
-   lsc2 runs no clang and refuses it (docs/upgrading).
+   lsc runs no clang and refuses it (docs/upgrading).
 
 ## The build cache
 
@@ -155,7 +155,7 @@ and the other packages under `lib/` with no `--dep` flag and no
    `lsc run` keeps its node-gap warnings with its entry, so `lsc build`,
    which gives none, shares `lsc run`'s entry only where the run gives
    none either: a `// targets: native` line, or `LSC_NODE_GAPS=off`.
-   With lsc2, `lsc build` keeps its executables in a cache of its own,
+   `lsc build` keeps its executables in a cache of its own,
    `lsc/build/` beside `lsc/run/`, with the runtime units' ops and each
    module's check, lowering and link that a later build reuses
    (compiler/lsc2/build_cache.lsc); a build takes a run's kept program
@@ -167,7 +167,7 @@ and the other packages under `lib/` with no `--dep` flag and no
       copy under a temporary name beside the output (`.<name>.lsc-<pid>`),
       mode 0755, renamed into place. So a running output is never changed
       in place, and a link to the old output keeps the old program.
-   4. lsc2 writes native code itself, with no linker (Toolchain 8). It
+   4. lsc writes native code itself, with no linker (Toolchain 8). It
       keeps the program the cache holds unnamed, and signs a macOS program
       for its output's file name as it writes it, as Apple's linker does
       (compiler/lsc2/home_file.lsc, `signedFor`): there the same file
@@ -204,7 +204,7 @@ and the other packages under `lib/` with no `--dep` flag and no
       so a change of a grant alone
       is a miss;
    6. historical: the Rust lsc's key also held the opt level and `CC`,
-      clang's settings; lsc2 runs no clang, and its key holds neither;
+      clang's settings; lsc runs no clang, and its key holds neither;
    7. the name and text of every source file, and the package, path,
       dependencies and text of every module. A file's name is the one an
       error trace gives it, from the program's folder, so `./a.lsc` and `/home/me/a.lsc` run from
@@ -219,7 +219,7 @@ and the other packages under `lib/` with no `--dep` flag and no
       its places as written; and a program of packages (package.lsc),
       whose key holds each manifest's path as written, since a warning
       names it, though its executable is the same for any spelling.
-3. A hit skips the compile and the link. (lsc2 never needs a C compiler.)
+3. A hit skips the compile and the link. (lsc never needs a C compiler.)
    1. The package rules and the lock (P1, P2) are still checked on a hit,
       since they read files that are not in the key.
    2. The warnings of the build are kept with it, one set for each way the
@@ -232,7 +232,7 @@ and the other packages under `lib/` with no `--dep` flag and no
       two spellings in turn builds on each switch; `lsc build` keeps its
       executable in its own build cache; its run-cache lookup renews
       metadata and can overwrite a concurrently added warning set.
-   3. With lsc2, a hit of a run of one source, file or folder, also skips
+   3. A hit of a run of one source, file or folder, also skips
       the load: no source is read, parsed or hashed
       (compiler/lsc2/run_manifest.lsc). Each run
       that finds or builds its entry keeps a manifest beside it,
@@ -392,12 +392,12 @@ and the other packages under `lib/` with no `--dep` flag and no
       `LSC_BUILD_CACHE_MAX_BYTES`, else `LSC_RUN_CACHE_MAX_BYTES`, else
       1 GiB. The Rust lsc's was a tenth of the disk space free to the cache
       (`statvfs`), counting the bytes the cache holds as free, from 1 GiB
-      to 8 GiB. lsc2 reads no free disk yet, so it takes the top of that
+      to 8 GiB. lsc reads no free disk yet, so it takes the top of that
       range until it does (compiler/lsc2/run.lsc, `runCacheLimit`). Its
       limit was 1 GiB until this change, which evicted a build host's kept
       hook within about 90 seconds and turned a host's cache over every
       6 minutes.
-   2. lsc2 keeps no part cache. An `objects/` folder the Rust lsc's part
+   2. lsc keeps no part cache. An `objects/` folder the Rust lsc's part
       cache (item 13) keeps counts toward the run cache's limit: each of
       this user's regular files there counts, each `<key>.o` goes in its
       turn by its last use, oldest first, with the program folders, while
@@ -474,7 +474,7 @@ and the other packages under `lib/` with no `--dep` flag and no
        says `no lease: cannot open the entry's lock file (<why>), so the
        entry is checked and run without one`. `lsc test` prints the last
        two, of a test's kept program, as `lsc test: ...`.
-       `LSC_RUN_CACHE_LOG=2` prints those, and with lsc2 what the manifest
+       `LSC_RUN_CACHE_LOG=2` prints those, and what the manifest
        did: `lsc run: manifest hit`, `manifest stale: <why>`, `manifest
        kept` or `no manifest kept: <why>`. The tests read this line, not
        timings. It also prints one line for each prune of the run cache
@@ -483,10 +483,10 @@ and the other packages under `lib/` with no `--dep` flag and no
        orphaned lock files or stale `.build-` folders prints nothing), as
        `lsc run: evicted 3 programs and 0 objects (412 MiB, each unused for
        2 days or more); the cache holds 8191 MiB of its 8192 MiB limit
-       (LSC_RUN_CACHE_MAX_BYTES)`. lsc2 keeps no part cache, but an
+       (LSC_RUN_CACHE_MAX_BYTES)`. lsc keeps no part cache, but an
        installed Rust lsc keeps one in the same folder, `lsc/run/objects/`
        (item 13); that lsc printed a line for each split link. The limit is for
-       the folder as a whole: lsc2's prune counts those objects with its
+       the folder as a whole: lsc's prune counts those objects with its
        own programs and removes them in their turn, oldest first, as the
        Rust lsc's did (where each lsc counted only its own half
        and a cache of an 8 GiB limit reached 15 GiB).
@@ -505,14 +505,14 @@ and the other packages under `lib/` with no `--dep` flag and no
        build of the same program, 600 by default, 0 for no wait (item 14).
 11. `lsc run --target node` is not cached: it compiles to JavaScript, which
     is fast, and runs `node` as before.
-12. lsc2 keeps the runtime units' ops that a build lowered with the build
+12. lsc keeps the runtime units' ops that a build lowered with the build
     cache, in `lsc/build/` (compiler/lsc2/units_cache.lsc), under its limit
     (item 9.1); `LSC_BUILD_CACHE=off` builds without it. Historical, the
     Rust lsc's: it kept the units' IR in `lsc/units/`, with its own
     switches `LSC_UNIT_CACHE=off`, `LSC_UNIT_CACHE_LOG=1` and
-    `LSC_UNIT_CACHE_MAX_BYTES`. lsc2 refuses `LSC_UNIT_CACHE`: `lsc run`
+    `LSC_UNIT_CACHE_MAX_BYTES`. lsc refuses `LSC_UNIT_CACHE`: `lsc run`
     and `lsc test` stop with an error that says to unset it.
-13. Historical, the Rust lsc's: lsc2 writes its own executables, with no
+13. Historical, the Rust lsc's: lsc writes its own executables, with no
     clang, splits no link and keeps no part cache; a rebuild after an edit
     reuses each unchanged module's lowering and link from `lsc/build/`
     instead (item 1). With the Rust lsc, a program whose IR was 1 MiB or
@@ -545,7 +545,7 @@ and the other packages under `lib/` with no `--dep` flag and no
           each part that copies it.
        2. An internal function that one other function alone names goes to
           that function's part, and stays internal there.
-       3. With both, lsc2 checks itself in 39.3 s on a build host, against 35.2 s
+       3. With both, lsc checks itself in 39.3 s on a build host, against 35.2 s
           to 35.8 s linked by llvm-split and ThinLTO as before (10% to 12%
           more), and 93 s with neither.
     6. A module where a call to a function in another part would pass more
@@ -588,7 +588,7 @@ and the other packages under `lib/` with no `--dep` flag and no
    version or `PATH`, so after a clang upgrade an entry built by the old
    clang was still used, by `lsc build` too, until `~/.cache/lsc/run/` was
    deleted; its part cache's objects did name clang's path and version.
-   lsc2 runs no clang and keeps no part cache (item 13), so its entries
+   lsc runs no clang and keeps no part cache (item 13), so its entries
    depend on the fields of item 2 only: the sources, the flags, the
    package manifests' capabilities and grants (item 2.5) and lsc's own
    identity (item 2.1): a release's semantic digest, or its code digest under

@@ -278,6 +278,10 @@ fn build_at(directory: &Path, way: &str, extra: &[&str], source: &str) -> Output
         "kept" => {
             command.env("LSC_CHECK_JOBS", "4");
         }
+        // `kept` under the module keys (`LSC_MODULE_KEYS=on`).
+        "keyson" => {
+            command.env("LSC_CHECK_JOBS", "4").env("LSC_MODULE_KEYS", "on");
+        }
         // Without jobs: every miss checked serially and kept under D's
         // chain; where a chained key misses, the kept job a build with
         // jobs kept merged.
@@ -913,6 +917,48 @@ fn a_statement_above_a_closure_in_a_test_gives_the_bytes_of_a_build_without_the_
     let test = all("a test edited");
     assert_ne!(first_digest(&test[0]), first_digest(&body[0]), "a test's edit left D(first)");
     assert!(!merged(&test[0]), "a kept job merged after D(first) moved: {}", text(&test[0].stderr));
+}
+
+/// `a_statement_above_a_closure_in_a_test_gives_the_bytes_of_a_build_without_the_cache`
+/// under `LSC_MODULE_KEYS=on`: the module keys' D holds no method's
+/// declaration, but keeps the tests', with their bodies, so a statement
+/// above a closure in a test moves it, no kept job merges after it, and
+/// the build gives a cache-off build's bytes, and its tests pass.
+#[test]
+fn a_test_edited_moves_the_module_keys_d() {
+    let directory = scratch("tested-closures-keys");
+    std::fs::create_dir_all(directory.join("early")).unwrap();
+    std::fs::create_dir_all(directory.join("late")).unwrap();
+    std::fs::write(directory.join("early/early.lsc"), EARLY_TESTED).unwrap();
+    std::fs::write(directory.join("late/late.lsc"), LATE_TESTED).unwrap();
+    std::fs::write(directory.join("main.lsc"), MAIN_TESTED).unwrap();
+    std::fs::write(directory.join("main.test.lsc"), MAIN_TESTS).unwrap();
+    let bytes = |way: &str| std::fs::read(directory.join(format!("out-{way}/out"))).unwrap();
+    let both = |when: &str| -> Output {
+        let on = build_at(&directory, "keyson", &["--tests"], ".");
+        assert!(on.status.success(), "{when}, keyson: {}", text(&on.stderr));
+        let off = build_at(&directory, "off", &["--tests"], ".");
+        assert!(off.status.success(), "{when}, off: {}", text(&off.stderr));
+        assert!(bytes("keyson") == bytes("off"), "{when}, under the module keys, other bytes");
+        let ran = output_of(&mut Command::new(directory.join("out-keyson/out")));
+        assert!(ran.status.success(), "{when}, the tests failed: {}", text(&ran.stdout));
+        on
+    };
+    let before = both("cold");
+    edit(
+        &directory,
+        "main.test.lsc",
+        "    xs = [1, 2].map(n => n.text())\n",
+        "    if false: pass\n    xs = [1, 2].map(n => n.text())\n",
+    );
+    let after = both("a test edited");
+    assert_ne!(mk_module_d(&before), "", "no module keys' D: {}", text(&before.stderr));
+    assert_ne!(mk_module_d(&before), mk_module_d(&after), "a test's edit left the module keys' D");
+    assert!(
+        !text(&after.stderr).contains("its kept job merged"),
+        "a kept job merged after the module keys' D moved: {}",
+        text(&after.stderr)
+    );
 }
 
 /// A module checked before another, whose functions hold an accessor
@@ -8025,7 +8071,7 @@ fn count_names_each_detector_and_an_order_free_digest() {
 // name no function that comes to wait; `far` takes a function value, so
 // its group keys every free function's waiting bit (the function-value
 // fallback); `zed`, checked last, holds `parse`, which `MK_PARSE_WAITS`
-// makes wait, as step 0's kind 4 made alert.lsc's `alertParseDf` wait.
+// makes wait, as step 0's kind 4 made a parse function wait.
 const MK_LOW: &str = "pub struct Box:
   n: int
 
@@ -9347,6 +9393,268 @@ fn a_method_made_to_wait_moves_the_unchained_keys() {
         );
     });
     assert!(end_missed.iter().any(|m| m == "mid"), "{end_missed:?}: {err}");
+}
+
+/// `mk_program` with methods: `low` declares `Cell` with `get`, and
+/// `mid`'s `sum` calls `get` on a `Cell`; main.lsc prints it.
+fn mm_program(directory: &Path) {
+    mk_program(directory);
+    edit(
+        directory,
+        "low/low.lsc",
+        "pub fn boxed(",
+        "pub struct Cell:\n  n: int\n\n  fn get(self) -> int:\n    self.n\n\npub fn boxed(",
+    );
+    edit(
+        directory,
+        "mid/mid.lsc",
+        "pub fn relay() -> int:\n",
+        "pub fn sum() -> int:\n  c = low.Cell(n: 2)\n  c.get()\n\npub fn relay() -> int:\n",
+    );
+    edit(directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  _ <= log.out(mid.sum().text())\n");
+}
+
+/// How many `check miss` lines a build's log has.
+fn mk_miss_count(output: &Output) -> usize {
+    mk_lines(output, "check miss ").len()
+}
+
+/// A new method on a type (kind 8), which nothing calls: today's D holds
+/// every method's signature and declaration, so it moves and every run
+/// misses. Under `LSC_MODULE_KEYS=on` the module keys' D holds no method
+/// (`csPutTyperWith`'s `methods`), and each group keys the methods it can
+/// name (`checkMethodDigests`): only `low`, which declares it, misses, and
+/// the build gives the bytes a build without the cache gives. The same
+/// holds for a method put before `get` in `Cell`, whose `get` `mid` calls:
+/// `get`'s digest holds no position, so `mid` keeps its runs.
+#[test]
+fn a_new_method_moves_only_the_check_groups_that_name_it() {
+    let new_method = |d: &Path| {
+        edit(
+            d,
+            "low/low.lsc",
+            "pub struct Box:\n  n: int\n",
+            "pub struct Box:\n  n: int\n\n  fn probe(self) -> int:\n    self.n\n",
+        );
+    };
+    let off_dir = scratch("mm-kind8-off");
+    mm_program(&off_dir);
+    let off_cache = off_dir.join("cache");
+    let off_vars = [("LSC_MODULE_KEYS", "off")];
+    let before = mk_build(&off_dir, &off_cache, &off_vars);
+    assert!(before.status.success(), "{}", text(&before.stderr));
+    new_method(&off_dir);
+    let after = mk_build(&off_dir, &off_cache, &off_vars);
+    assert!(after.status.success(), "{}", text(&after.stderr));
+    assert_ne!(mk_d(&before), mk_d(&after), "today's D holds every method");
+    let off_missed = mk_missed(&after);
+    assert!(off_missed.iter().any(|m| m == "mid"), "{off_missed:?}");
+
+    let on_dir = scratch("mm-kind8-on");
+    mm_program(&on_dir);
+    let on_cache = on_dir.join("cache");
+    let on_vars = [("LSC_MODULE_KEYS", "on")];
+    let cold = mk_build(&on_dir, &on_cache, &on_vars);
+    assert!(cold.status.success(), "{}", text(&cold.stderr));
+    new_method(&on_dir);
+    let warm = mk_build(&on_dir, &on_cache, &on_vars);
+    let err = text(&warm.stderr);
+    assert!(warm.status.success(), "{err}");
+    assert_eq!(mk_module_d(&cold), mk_module_d(&warm), "the module keys' D moved: {err}");
+    assert_eq!(mk_missed(&warm), ["low"], "{err}");
+    eprintln!(
+        "kind 8 check misses: off {} ({:?}), on {} ({:?})",
+        mk_miss_count(&after),
+        off_missed,
+        mk_miss_count(&warm),
+        mk_missed(&warm)
+    );
+    let kept = mk_out(&on_dir);
+    let fresh = mk_build(&on_dir, &on_dir.join("cache-none"), &[("LSC_BUILD_CACHE", "off")]);
+    assert!(fresh.status.success(), "{}", text(&fresh.stderr));
+    assert!(kept == mk_out(&on_dir), "LSC_MODULE_KEYS=on gave other bytes than a build without the cache");
+
+    // A method before `get` in `Cell`.
+    edit(
+        &on_dir,
+        "low/low.lsc",
+        "  fn get(self) -> int:\n",
+        "  fn first(self) -> int:\n    self.n\n\n  fn get(self) -> int:\n",
+    );
+    let again = mk_build(&on_dir, &on_cache, &on_vars);
+    let err = text(&again.stderr);
+    assert!(again.status.success(), "{err}");
+    assert_eq!(mk_missed(&again), ["low"], "{err}");
+}
+
+/// A method added under a name another group calls on another type:
+/// `Box.get`, beside `Cell.get`, which `mid` calls. `mid`'s methods part
+/// holds every `T.get`, so it misses too, and the build gives the bytes a
+/// build without the cache gives.
+#[test]
+fn a_new_method_under_a_called_name_moves_the_groups_that_call_it() {
+    let directory = scratch("mm-same-name");
+    mm_program(&directory);
+    let cache = directory.join("cache");
+    let vars = [("LSC_MODULE_KEYS", "on")];
+    let first = mk_build(&directory, &cache, &vars);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    edit(
+        &directory,
+        "low/low.lsc",
+        "pub struct Box:\n  n: int\n",
+        "pub struct Box:\n  n: int\n\n  fn get(self) -> int:\n    self.n\n",
+    );
+    let second = mk_build(&directory, &cache, &vars);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    let missed = mk_missed(&second);
+    assert!(missed.iter().any(|m| m == "mid"), "{missed:?}: {err}");
+    assert!(!missed.iter().any(|m| m == "far" || m == "zed"), "{missed:?}: {err}");
+    let kept = mk_out(&directory);
+    let fresh = mk_build(&directory, &directory.join("cache-none"), &[("LSC_BUILD_CACHE", "off")]);
+    assert!(fresh.status.success(), "{}", text(&fresh.stderr));
+    assert!(kept == mk_out(&directory), "LSC_MODULE_KEYS=on gave other bytes than a build without the cache");
+}
+
+/// The contracts' fallback (`checkContractNames`): `low`'s `size` takes a
+/// `T fits HasArea`, an interface with `area`, and `mid` passes it a
+/// `Tile`, naming neither `area` nor `Tile`. `area` taken from `Tile`
+/// leaves it no longer fitting, so `mid` no longer checks. Every group keys
+/// each `T.m` whose `m` a contract holds, so `mid` misses and fails as a
+/// build without the cache fails; without the contracts' digest its kept
+/// run would pass.
+#[test]
+fn a_method_taken_from_a_type_that_fits_a_contract_moves_the_groups_that_fit_it() {
+    let directory = scratch("mm-contract");
+    mk_program(&directory);
+    edit(
+        &directory,
+        "low/low.lsc",
+        "pub fn boxed(",
+        "pub interface HasArea:\n  fn area(self) -> int\n\npub struct Tile:\n  n: int\n\n  fn area(self) -> int:\n    self.n\n\n\
+         pub fn size<T fits HasArea>(x: T) -> int:\n  x.area()\n\npub fn tile() -> Tile:\n  Tile(n: 1)\n\npub fn boxed(",
+    );
+    edit(
+        &directory,
+        "mid/mid.lsc",
+        "pub fn relay() -> int:\n",
+        "pub fn measure() -> int:\n  low.size(low.tile())\n\npub fn relay() -> int:\n",
+    );
+    edit(
+        &directory,
+        "main.lsc",
+        "fn main[log]():\n",
+        "fn main[log]():\n  _ <= log.out(mid.measure().text())\n",
+    );
+    let cache = directory.join("cache");
+    let vars = [("LSC_MODULE_KEYS", "on")];
+    let first = mk_build(&directory, &cache, &vars);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    edit(
+        &directory,
+        "low/low.lsc",
+        "pub struct Tile:\n  n: int\n\n  fn area(self) -> int:\n    self.n\n",
+        "pub struct Tile:\n  n: int\n",
+    );
+    let fresh = mk_build(&directory, &directory.join("cache-none"), &[("LSC_BUILD_CACHE", "off")]);
+    let fresh_err = text(&fresh.stderr);
+    assert!(!fresh.status.success(), "a build without the cache checks it: {fresh_err}");
+    assert!(fresh_err.contains("mid.lsc") && fresh_err.contains("area"), "{fresh_err}");
+    let second = mk_build(&directory, &cache, &vars);
+    let err = text(&second.stderr);
+    // A failing check logs no miss line for the run it stops at, so this
+    // asks only that `mid` was not kept (without the contracts' digest the
+    // log says `check hit mid`).
+    assert!(!mk_lines(&second, "check hit ").iter().any(|m| m == "mid"), "`mid` kept its run: {err}");
+    assert!(!second.status.success(), "a kept run passed a `Tile` that no longer fits `HasArea`: {err}");
+    assert!(err.contains("mid.lsc") && err.contains("area"), "{err}");
+}
+
+/// The probe names (`checkMethodProbes`): the typer looks up `next`,
+/// `each` and the others by no name a group's text holds (a `for` over a
+/// value finds its type's `next`), so every group keys each `T.m` whose `m`
+/// is one. `low` declares `Counter` with a `next` no contract holds; its
+/// `next` changes its result, and `far`'s methods part, though `far`
+/// names neither `Counter` nor `next`, moves. With the probe list empty it
+/// would not.
+#[test]
+fn a_probe_method_changed_moves_every_groups_methods_part() {
+    let directory = scratch("mm-probe");
+    mk_program(&directory);
+    edit(
+        &directory,
+        "low/low.lsc",
+        "pub fn boxed(",
+        "pub struct Counter:\n  n: int\n\n  fn next(mut self) -> int | End:\n    End\n\npub fn boxed(",
+    );
+    let cache = directory.join("cache");
+    let vars = [("LSC_MODULE_KEYS", "on"), ("LSC_TEST_CHECK_VERIFY", "module-key-parts")];
+    let part = |output: &Output| -> String {
+        mk_lines(output, "check module key part ")
+            .into_iter()
+            .find(|l| l.starts_with("far ") && l.contains(" methods "))
+            .unwrap_or_else(|| panic!("no methods part of far: {}", text(&output.stderr)))
+    };
+    let before = mk_build(&directory, &cache, &vars);
+    assert!(before.status.success(), "{}", text(&before.stderr));
+    edit(
+        &directory,
+        "low/low.lsc",
+        "  fn next(mut self) -> int | End:\n",
+        "  fn next(mut self) -> str | End:\n",
+    );
+    let after = mk_build(&directory, &cache, &vars);
+    assert!(after.status.success(), "{}", text(&after.stderr));
+    assert_ne!(part(&before), part(&after), "far's methods part does not hold `Counter.next`");
+}
+
+/// The methods parts hold no position: `low`'s and `mid`'s are the same in
+/// a program where another module sits before them, under `on` and
+/// `verify`.
+#[test]
+fn the_check_methods_parts_are_the_same_where_a_module_sits_elsewhere() {
+    for mode in ["on", "verify"] {
+        let vars = [("LSC_MODULE_KEYS", mode), ("LSC_TEST_CHECK_VERIFY", "module-key-parts")];
+        let plain = scratch(&format!("mm-place-{mode}"));
+        mm_program(&plain);
+        let shifted = scratch(&format!("mm-place-shifted-{mode}"));
+        mk_program_shifted(&shifted);
+        // `mm_program`'s edits over the shifted program.
+        edit(
+            &shifted,
+            "low/low.lsc",
+            "pub fn boxed(",
+            "pub struct Cell:\n  n: int\n\n  fn get(self) -> int:\n    self.n\n\npub fn boxed(",
+        );
+        edit(
+            &shifted,
+            "mid/mid.lsc",
+            "pub fn relay() -> int:\n",
+            "pub fn sum() -> int:\n  c = low.Cell(n: 2)\n  c.get()\n\npub fn relay() -> int:\n",
+        );
+        edit(
+            &shifted,
+            "main.lsc",
+            "fn main[log]():\n",
+            "fn main[log]():\n  _ <= log.out(mid.sum().text())\n",
+        );
+        let a = mk_build(&plain, &plain.join("cache"), &vars);
+        let b = mk_build(&shifted, &shifted.join("cache"), &vars);
+        assert!(a.status.success(), "{}", text(&a.stderr));
+        assert!(b.status.success(), "{}", text(&b.stderr));
+        let parts = |output: &Output| -> Vec<String> {
+            let mut out: Vec<String> = mk_lines(output, "check module key part ")
+                .into_iter()
+                .filter(|l| (l.starts_with("low ") || l.starts_with("mid ")) && l.contains(" methods "))
+                .collect();
+            out.sort();
+            out
+        };
+        let (pa, pb) = (parts(&a), parts(&b));
+        assert!(pa.iter().any(|l| l.starts_with("mid ")), "{mode}: no methods part: {}", text(&a.stderr));
+        assert_eq!(pa, pb, "{mode}: a methods part moved with its module's place");
+    }
 }
 
 /// The unchained keys write the types a run gave the runs after it by

@@ -1,8 +1,7 @@
 # `lsc update`: the system lsc, apart from project pins
 
 `lsc update` is a command of the lsc
-binary (compiler/lsc2/update.lsc; first written in the Rust lsc's
-`src/update.rs`, now in git history only). It installs the promoted lsc release for
+binary (compiler/lsc2/update.lsc). It installs the promoted lsc release for
 this machine, switches to it with one rename, and keeps the previous
 version for a rollback. It never writes a project's `lightscript.pin`:
 `lsc pin upgrade` (compiler/lsc2/pin.lsc) is the one command that does
@@ -76,9 +75,10 @@ manifests.
       line is the same. A target the manifest lists as unavailable, or
       does not list, is refused as an install refuses this machine's.
       `--target` goes with `--check` only.
-   8. With `--check`, `--version` also takes an lsc2 release's tag,
-      `lsc2-<8 hex>` (its manifest is named for that tag). The last line is then `lsc update installs lsc
-      releases only, not <tag>`: nothing installs an lsc2 release, so
+   8. With `--check`, `--version` also takes the tag of a release
+      under the compiler's old name, `lsc2-<8 hex>` (its manifest is
+      named for that tag). The last line is then `lsc update installs lsc
+      releases only, not <tag>`: nothing installs such a release, so
       `--version lsc2-<8 hex>` without `--check` is refused. A commit's
       hex always names an lsc release.
 2. `lsc update --dry-run [--version <commit>] [--allow-older]` runs every
@@ -344,7 +344,7 @@ The bot makes the manifest with the release tool:
    7. `--semver <x.y.z>` writes the `semver` line before `tag` (item 1.10);
       a value that is not three plain-digit parts is refused before
       anything is written.
-   8. Each staged binary must hold its commit (lsc2's stage 2 carries
+   8. Each staged binary must hold its commit (lsc's stage 2 carries
       lsc's files for its commit, so its `--version` prints `lsc
       <commit>`), and each `manifest-<target>.json`'s `version` must be
       its commit, so every `available` asset passes items 7 and 11 of "The
@@ -352,14 +352,6 @@ The bot makes the manifest with the release tool:
       pin accepts").
 2. The bot writes the promoted pointer itself: one `#` line, then the
    tag.
-
-Before the release bot, publish-github could write the manifest and hash
-list through an AGit PR, and promote could open a separate PR for the
-promoted pointer. lsc-release-follower ran publish-github and
-promote-github for the GitHub releases of Oct 2026. The follower was
-removed after R-day, and lsc-release's manual publish route (`publish`,
-`publish-github`, `promote` and `promote-github`) on Nov 15 2026; git
-keeps both.
 
 ## Signed manifests
 
@@ -371,8 +363,7 @@ forge token alone cannot make a release that lsc accepts once releases
 are signed.
 
 1. **The keys.** lsc trusts the public keys in `compiler/lsc2/release-keys`,
-   built into it, and lsc2 the same lines (`updateReleaseKeys` in
-   compiler/lsc2/update.lsc). Nothing at check time reads keys from the
+   built into it (`updateReleaseKeys` in compiler/lsc2/update.lsc). Nothing at check time reads keys from the
    forge or main. A key is added or removed only by a reviewed PR, and it
    reaches each machine inside a release.
 2. **The check.** lsc reads the signature at the same main commit as
@@ -410,7 +401,7 @@ are signed.
    these commands in a later step):
    1. `lsc update --check --version <tag> --target <target>` checks, at
       forge main, the signature and the hash lines (Takeaways, item 1)
-      of `<target>`'s asset, for an lsc tag or an lsc2 tag
+      of `<target>`'s asset, for an lsc tag or a tag under the compiler's old name
       (`lsc2-<8 hex>`).
    2. `lsc update --verify-manifest <manifest> <sig>` checks a manifest
       and its `.sig` fetched elsewhere (lsc-fleet's `--via` copies from a build host, say, or its pointer) against this lsc's keys, by the rules
@@ -460,7 +451,7 @@ are signed.
 5. **Order and revocation.** A
    manifest the release bot signs gives `sequence`, the place of its
    release in the order the bot signs them (one more than the highest
-   signed one on main; a commit's lsc and lsc2 releases share one, and a
+   signed one on main; a commit's `lsc-` and `lsc2-` releases share one, and a
    heal keeps it), and `keys`, the fingerprints of the release keys its
    own lsc trusts (its commit's compiler/lsc2/release-keys). Both rules apply
    only once a trusted key verifies the signature, so an lsc that trusts
@@ -514,7 +505,18 @@ are signed.
       the decision process.
    3. `lsc-release-oss-20261128`, fingerprint
       `SHA256:vKbipdpHp1bjgXdLjST5A+8sOp8PKpdE/3jxVLXSLwc`, in us-east-2:
-      the release bot signs the public repository's releases with it.
+      the release bot signs with it only the binaries it publishes to
+      the public repository, github.com/pacific-pbc/lightscript: each
+      `lsc-<target>.sig` is an SSHSIG of `lsc-<target>` in namespace
+      `lsc-release-binary`. It never signs a manifest (namespace
+      `lsc-release`), so it gives no `sequence`: a public release is an
+      internal release that was promoted, the same commit's binaries, and
+      its place in the order is that release's. A public manifest, if one
+      is ever published, gives the same sequence as the internal release
+      of the same binaries and never mints its own; its commit, URLs, key
+      and namespace are a later reviewed design. lsc still
+      trusts this key for manifests (compiler/lsc2/release-keys);
+      narrowing that to binaries is a separate change.
 
    The revoked list is empty. Once its config carries `release_signing`
    (on a build host since 12:45 AM ET Nov 15, the HOLD's step d), the
@@ -1097,11 +1099,8 @@ last: 1760480000 install 5d1cce4b... ok
    2. The validation has no time limit. A user stops a hung validation
       with Ctrl-C; the pin then keeps its bytes.
 2. The release side:
-   1. lsc-release-follower, the Mac job that published the GitHub
-      releases, was removed after R-day, and lsc-release's `promote` with
-      the rest of its manual publish route on Nov 15 2026;
-      the release bot writes the manifest and the pointer ("Who writes
-      the files").
+   1. The release bot writes the manifest and the pointer ("Who
+      writes the files").
    2. A host for the assets that a client outside the team can read. The
       bot's releases are forge releases (Nov 5 2026), which need a forge
       sign-in like the rest of the forge.
@@ -1201,7 +1200,7 @@ and `ok` for `run`. The acceptance tests map to these:
     name, beside the recovery key's line, installs. In
     `tests/compiler_lsc2_update.rs`,
     `the_release_keys_are_the_kms_release_and_recovery_keys` holds
-    `compiler/lsc2/release-keys` and lsc2's copy to the three keys and their
+    `compiler/lsc2/release-keys` and lsc's built-in copy to the three keys and their
     fingerprints, which `ssh-keygen -l` prints.
 
 14. Release assets on S3 ("Release assets on S3"), with a fake aws CLI
@@ -1236,4 +1235,3 @@ on main, from a fake forge (a fake forge under the release bot's testdata)
 that answers from the test's git repository. Its `lsc update` names an
 empty key list in `LSC_UPDATE_RELEASE_KEYS` too, unless a test names
 another, since nothing there can sign for lsc's own keys.
-(The tests of the GitHub side went with the release follower after R-day.)

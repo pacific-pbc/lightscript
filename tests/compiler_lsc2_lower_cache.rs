@@ -37,7 +37,10 @@
 //!     default and its refusal. The lowering reads `Waiting`'s names and
 //!     generators through `readsWait` alone. No module key holds a place
 //!     in the joined program: a run's waits part is the same where its
-//!     module sits at another slot offset.
+//!     module sits at another slot offset. A new method moves only its own
+//!     module's key, a struct that comes to fit an interface moves the runs
+//!     that look inside one for it, and a run's methods part is the same
+//!     where its module sits elsewhere.
 
 #[path = "support/comments.rs"]
 mod comments;
@@ -3926,6 +3929,246 @@ fn a_runs_waits_part_is_the_same_where_its_module_sits_elsewhere() {
         let (after_shifted, _) = b_of(&shifted);
         assert_eq!(after, after_shifted, "{mode}: b's waits part moved with its place once `area` waits");
         assert_ne!(before, after, "{mode}: b's waits part did not hold that `area` came to wait");
+    }
+}
+
+/// Four modules for the methods' part of the module keys
+/// (lower_cache.lsc, `methodsPart`): `a` declares the interface `Shape`,
+/// the struct `Sq` that implements it and the struct `Tri` that does not
+/// fit it; `b` calls `area` through a `Shape`; `c` reads no method; `d`
+/// looks inside a `Shape` for an `Sq` or a `Tri`, which reads which of the
+/// two fit `Shape` (lower_interfaces.lsc, `heldTargets`); `main` boxes an
+/// `Sq` as a `Shape`.
+const METHODS_MAIN: &str = "import a
+import b
+import c
+import d
+
+fn main[log]():
+  s = a.Sq(side: 3) as a.Shape
+  _ <= log.out(b.measure(s))
+  _ <= log.out(c.label())
+  _ <= log.out(d.held(s))
+";
+
+const METHODS_A: &str = "pub interface Shape:
+  fn area(self) -> int
+
+pub struct Sq impl Shape:
+  side: int in 0..100
+
+  fn area(self) -> int:
+    self.side * self.side
+
+pub struct Tri:
+  base: int in 0..100
+
+  fn half(self) -> int:
+    self.base / 2
+";
+
+const METHODS_B: &str = "import a
+
+pub fn measure(s: a.Shape) -> int:
+  s.area()
+";
+
+const METHODS_D: &str = "import a
+
+pub fn held(s: a.Shape) -> int:
+  if s is a.Sq | a.Tri: return 1
+  0
+";
+
+/// A new method of `Sq` that nothing calls and no interface names.
+const NEW_METHOD: (&str, &str) = (
+    "    self.side * self.side\n",
+    "    self.side * self.side\n\n  fn perimeter(self) -> int:\n    self.side * 4\n",
+);
+
+/// `Tri` gains `area`, so it comes to fit `Shape`: `d`'s look inside a
+/// `Shape` then tests for a `Tri` too.
+const TRI_FITS: (&str, &str) =
+    ("    self.base / 2\n", "    self.base / 2\n\n  fn area(self) -> int:\n    self.base\n");
+
+fn methods_program(directory: &Path) {
+    std::fs::write(directory.join("main.lsc"), METHODS_MAIN).unwrap();
+    for (module, text) in [("a", METHODS_A), ("b", METHODS_B), ("c", WAITS_C), ("d", METHODS_D)] {
+        std::fs::create_dir_all(directory.join(module)).unwrap();
+        std::fs::write(directory.join(format!("{module}/{module}.lsc")), text).unwrap();
+    }
+}
+
+/// The modules' "hit" or "miss" lines that missed.
+fn missed(said: &[String]) -> Vec<String> {
+    said.iter().filter(|line| line.starts_with("miss ")).cloned().collect()
+}
+
+/// A new method that nothing calls (edit kind 8) moves no module key but
+/// its own module's: under `on`, `b`, `c`, `d` and `main`'s run keep their
+/// lowering, though `main` boxes an `Sq` and `d` looks inside a `Shape`
+/// for one, and the build gives the bytes of a build without the cache.
+/// Before the methods' signatures left G, every run missed: 5 of 5 here.
+/// Under `verify`, today's key decides, so every run misses, and `b`, `c`,
+/// `d` and the root are new-key-only hits whose entries match their fresh
+/// lowering.
+#[test]
+fn a_new_method_moves_only_its_own_modules_key() {
+    let args = ["build", "main.lsc", "-o", "out"];
+    let on = module_vars("on");
+    let directory = scratch("module-keys-new-method-on");
+    methods_program(&directory);
+    let (_, _, cold) = outcome(&directory, &args, &as_vars(&on));
+    assert_eq!(missed(&modules_said(&cold)).len(), 5, "{:?}", modules_said(&cold));
+    edit(&directory, "a/a.lsc", NEW_METHOD.0, NEW_METHOD.1);
+    let (kept, printed, warm) = outcome(&directory, &args, &as_vars(&on));
+    let said = modules_said(&warm);
+    assert_eq!(missed(&said), ["miss a"], "only `a` moved: {said:?}");
+    let (fresh, fresh_printed, _) = outcome(&directory, &args, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(kept == fresh, "LSC_MODULE_KEYS=on gave other bytes");
+    assert_eq!(printed, fresh_printed);
+
+    let verify = module_vars("verify");
+    let directory = scratch("module-keys-new-method-verify");
+    methods_program(&directory);
+    outcome(&directory, &args, &as_vars(&verify));
+    edit(&directory, "a/a.lsc", NEW_METHOD.0, NEW_METHOD.1);
+    let (_, _, checked) = outcome(&directory, &args, &as_vars(&verify));
+    let err = text(&checked.stderr);
+    assert_eq!(missed(&modules_said(&checked)).len(), 5, "today's key decides: {err}");
+    let new_only = module_keys_new_only(&checked);
+    for module in ["b ", "c ", "d "] {
+        assert!(new_only.iter().any(|run| run.starts_with(module)), "{module}: {new_only:?}: {err}");
+    }
+    assert!(!new_only.iter().any(|run| run.starts_with("a ")), "{new_only:?}");
+    let (hits, differences, _) =
+        module_keys_said(&checked).unwrap_or_else(|| panic!("no verify line: {err}"));
+    assert_eq!((hits, differences), (new_only.len(), 0), "{err}");
+}
+
+/// A method that makes a struct fit an interface moves the module key of
+/// each run that reaches both, as `d`'s look inside a `Shape` for a `Tri`
+/// reads whether `Tri` fits: under `on`, `d` misses and the build gives
+/// the bytes of a build without the cache; `b`, which reaches `Shape` and
+/// not `Tri`, and `c` keep theirs. Without the methods' part of the module
+/// keys (`methodsPart`) `d` keeps its lowering, which tests for an `Sq`
+/// alone, and the bytes differ.
+#[test]
+fn a_struct_that_comes_to_fit_moves_the_runs_that_look_inside() {
+    let args = ["build", "main.lsc", "-o", "out"];
+    let on = module_vars("on");
+    let directory = scratch("module-keys-comes-to-fit");
+    methods_program(&directory);
+    outcome(&directory, &args, &as_vars(&on));
+    edit(&directory, "a/a.lsc", TRI_FITS.0, TRI_FITS.1);
+    let (kept, printed, warm) = outcome(&directory, &args, &as_vars(&on));
+    let said = modules_said(&warm);
+    assert!(said.contains(&"miss d".to_string()), "d reads whether `Tri` fits: {said:?}");
+    assert!(said.contains(&"hit b".to_string()), "{said:?}");
+    assert!(said.contains(&"hit c".to_string()), "{said:?}");
+    let (fresh, fresh_printed, _) = outcome(&directory, &args, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(kept == fresh, "LSC_MODULE_KEYS=on gave other bytes");
+    assert_eq!(printed, fresh_printed);
+}
+
+/// `a_struct_that_comes_to_fit_moves_the_runs_that_look_inside` for a
+/// generic struct: `a` declares `Box<T>`, and `d` looks inside a `Shape`
+/// for an `a.Box<int>`. `Box` gains `area`, so `Box<int>` comes to fit
+/// `Shape`: under `on`, `d` misses, and the build gives the bytes of a
+/// build without the cache. A methods part that named the instance one way
+/// and its signatures another would write none for both and keep `d`.
+#[test]
+fn a_generic_struct_that_comes_to_fit_moves_the_runs_that_look_inside() {
+    let args = ["build", "main.lsc", "-o", "out"];
+    let on = module_vars("on");
+    let directory = scratch("module-keys-generic-comes-to-fit");
+    methods_program(&directory);
+    edit(
+        &directory,
+        "a/a.lsc",
+        "pub struct Tri:\n",
+        "pub struct Box<T>:\n  v: T\n\n  fn half(self) -> int:\n    1\n\npub struct Tri:\n",
+    );
+    edit(
+        &directory,
+        "d/d.lsc",
+        "if s is a.Sq | a.Tri: return 1\n",
+        "if s is a.Sq | a.Tri | a.Box<int>: return 1\n",
+    );
+    outcome(&directory, &args, &as_vars(&on));
+    edit(
+        &directory,
+        "a/a.lsc",
+        "  fn half(self) -> int:\n    1\n",
+        "  fn half(self) -> int:\n    1\n\n  fn area(self) -> int:\n    2\n",
+    );
+    let (kept, printed, warm) = outcome(&directory, &args, &as_vars(&on));
+    let said = modules_said(&warm);
+    assert!(said.contains(&"miss d".to_string()), "d reads whether `Box<int>` fits: {said:?}");
+    assert!(said.contains(&"hit c".to_string()), "{said:?}");
+    let (fresh, fresh_printed, _) = outcome(&directory, &args, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(kept == fresh, "LSC_MODULE_KEYS=on gave other bytes");
+    assert_eq!(printed, fresh_printed);
+}
+
+/// Each run's methods part as the log gives it (`lowering module keys
+/// methods <module> <first function> <hex>`), by "<module> <first function>".
+fn module_methods_said(output: &Output) -> Vec<(String, String)> {
+    text(&output.stderr)
+        .lines()
+        .filter_map(|line| line.strip_prefix("lsc build: lowering module keys methods "))
+        .map(|rest| {
+            let (run, hex) = rest.rsplit_once(' ').unwrap();
+            (run.to_string(), hex.to_string())
+        })
+        .collect()
+}
+
+/// The methods program with a module `aaa` before every other, whose
+/// struct and lists intern types the others do not, so `a` to `d` sit at
+/// other slot offsets and every later type at another id.
+fn methods_program_shifted(directory: &Path) {
+    methods_program(directory);
+    let main = METHODS_MAIN
+        .replace("import a\n", "import aaa\nimport a\n")
+        .replace("fn main[log]():\n", "fn main[log]():\n  _ <= log.out(aaa.extra())\n");
+    std::fs::write(directory.join("main.lsc"), main).unwrap();
+    std::fs::create_dir_all(directory.join("aaa")).unwrap();
+    let extra = "pub struct Extra:\n  n: int\n\npub fn extra() -> str:\n  xs = [Extra(n: 1), Extra(n: 2)]\n  let out = \"extra\"\n  for x in xs:\n    now out = out + x.n.text()\n  out\n";
+    std::fs::write(directory.join("aaa/aaa.lsc"), extra).unwrap();
+}
+
+/// No module key's methods part holds a place in the joined program:
+/// `d`'s is the same whether or not a module that interns other types
+/// sits before it, under `on` and under `verify`, before and after `Tri`
+/// comes to fit `Shape`; and it differs once `Tri` fits.
+#[test]
+fn a_runs_methods_part_is_the_same_where_its_module_sits_elsewhere() {
+    let args = ["build", "main.lsc", "-o", "out"];
+    for mode in ["on", "verify"] {
+        let vars = module_vars(mode);
+        let plain = scratch(&format!("module-keys-methods-place-{mode}"));
+        methods_program(&plain);
+        let shifted = scratch(&format!("module-keys-methods-place-shifted-{mode}"));
+        methods_program_shifted(&shifted);
+        let d_of = |directory: &Path| -> (String, Output) {
+            let (_, _, said) = outcome(directory, &args, &as_vars(&vars));
+            let parts = module_methods_said(&said);
+            let d: Vec<&(String, String)> = parts.iter().filter(|(run, _)| run.starts_with("d ")).collect();
+            assert_eq!(d.len(), 1, "{mode}: one run of d: {parts:?}: {}", text(&said.stderr));
+            (d[0].1.clone(), said)
+        };
+        let (before, _) = d_of(&plain);
+        let (before_shifted, said) = d_of(&shifted);
+        assert!(modules_said(&said).contains(&"miss aaa".to_string()), "{mode}: aaa is a module of its own");
+        assert_eq!(before, before_shifted, "{mode}: d's methods part moved with its place");
+        for directory in [&plain, &shifted] {
+            edit(directory, "a/a.lsc", TRI_FITS.0, TRI_FITS.1);
+        }
+        let (after, _) = d_of(&plain);
+        let (after_shifted, _) = d_of(&shifted);
+        assert_eq!(after, after_shifted, "{mode}: d's methods part moved with its place once `Tri` fits");
+        assert_ne!(before, after, "{mode}: d's methods part did not hold that `Tri` came to fit");
     }
 }
 

@@ -55,10 +55,10 @@ fn rfc_examples_jq_subset_errors_and_limits() {
     let output = succeeded(invoke(&directory, &["run", "."]));
     let lines: Vec<_> = output.lines().collect();
     assert_eq!(lines.len(), 3, "{output}");
-    assert_eq!(lines[0], "jsonpath cases passed: 675", "{output}");
+    assert_eq!(lines[0], "jsonpath cases passed: 676", "{output}");
     assert_eq!(
         lines[1],
-        "select=126 compare=39 refused=65 jq=89 jqRefused=44 jqFails=17 jqRuns=258 bounds=26 deep=11",
+        "select=126 compare=39 refused=65 jq=89 jqRefused=44 jqFails=17 jqRuns=259 bounds=26 deep=11",
         "{output}"
     );
     assert!(lines[2].starts_with("wide: "), "{output}");

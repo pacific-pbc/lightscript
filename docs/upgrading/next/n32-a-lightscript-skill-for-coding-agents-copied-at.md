@@ -14,7 +14,7 @@ pr: lsc/lane1-skill
    to agents in a project that has the file, and loads the rest when the
    work is LightScript. Tests keep its lists
    equal to the compiler's. docs/lightscript.md has the same keywords
-   under "Reserved words".
+   under "Names and reserved words".
 2. What they see. The tool that bumps consumers' lsc pins writes the commit's copy of
    the file into the consumer and reports
    `1. the lightscript skill, copied from <commit>: .claude/skills/lightscript/SKILL.md`.

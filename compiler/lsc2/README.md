@@ -1,12 +1,12 @@
 # compiler/lsc2
 
-lsc2, the self-hosted compiler that ships as `lsc` (AGENTS.md, "How we
+The source of `lsc`, the self-hosted compiler (AGENTS.md, "How we
 ship", item 5). docs/lightscript.md has the language; docs/reference.md
 has every built-in.
 
 ## Cites of the Rust lsc's sources
 
-lsc2 was ported from the Rust lsc, whose sources went in 14f0e75ac9
+lsc was ported from the Rust lsc, whose sources went in 14f0e75ac9
 ("Delete the Rust lsc's sources", Nov 10 2026). Comments under
 compiler/ and runtime/ still name its files, as "(src/check.rs,
 `check_program`)" or "as src/codegen/maps.rs makes it", about 4,000 lines
@@ -31,15 +31,15 @@ for present-tense claims yet), and a test that
 uses a src/*.rs path only as a sample path, as some tool tests and
 lib/search's harness do, cites nothing.
 
-1. A cite says where lsc2's code came from, or what the Rust lsc did. A
+1. A cite says where lsc's code came from, or what the Rust lsc did. A
    port's comment may describe that code in the present tense, as code is
    described ("as src/check.rs checks it"): read it as the code at
    46bff09fc4, or at the commit the cite names. A cite does not say that
    the file, or a test in it, runs, checks, links or renames anything in
    a build today: none does. A
-   comment that says so is wrong, and should say what lsc2 does instead,
-   naming lsc2's own file.
-2. A new comment cites lsc2's own files, never a src/ path to a Rust
+   comment that says so is wrong, and should say what lsc does instead,
+   naming lsc's own file.
+2. A new comment cites lsc's own files, never a src/ path to a Rust
    file. compiler/lsc2/rust_cites.test.lsc fails when the number of lines
    with such a cite in the .lsc and .js files under compiler/ and runtime/
    is above a ceiling (other files, such as runtime/boot-aarch64.s, are

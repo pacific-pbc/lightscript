@@ -396,8 +396,8 @@ fn help() {
     }
 }
 
-/// Filters from the fleet's old shell scripts (a pull-request lander, a release follower, a vote
-/// checker and a Claude Code hook input), kept here as fixtures, each with
+/// Filters from the fleet's old shell scripts (a pull-request merge script, a release follower, a
+/// vote checker and a Claude Code hook input), kept here as fixtures, each with
 /// its flags and an input, run by `lsc json` and by the host's `jq`: the same output and
 /// status. The host must have `jq` (every build host does, for the fleet's
 /// scripts): one without fails, unless `LSC_JSON_SKIP_JQ=1` says to skip.
@@ -484,7 +484,7 @@ fn agrees_with_jq_on_the_fleets_filters() {
             vec!["-r", "[.state, .merged, .head.sha, .base.ref] | map(tostring) | join(\" \")"],
             r#"{"state":"open","merged":false,"head":{"sha":"abc"},"base":{"ref":"main"}}"#,
         ),
-        // a pull-request lander script
+        // a pull-request merge script
         (vec!["-c", r#"select(type=="array" and (length == 0 or (.[0] | has("number"))))"#], reads),
         (
             vec![
@@ -575,12 +575,12 @@ fn agrees_with_jq_on_the_fleets_filters() {
     assert!(differ.is_empty(), "lsc json and jq differ:\n{}", differ.join("\n"));
 }
 
-/// The fleet's heaviest jq calls: the old zsh lander's `-f select.jq` with
-/// three `--slurpfile`s and `--argjson`, its program kept here
-/// (`SELECT_JQ`) from the file an earlier change deleted;
-/// a build receipt (`env as $e`, which `lsc json` reads with
-/// `--env`), kept here from the shell script a LightScript program replaced; and a vote
-/// checker's `classify` and `check` over a stream-json
+/// The fleet's heaviest jq calls: a long report program run with `-f` and
+/// three `--slurpfile`s, two `--argjson`s and an `--arg` (`INDEX_JQ`, a
+/// package index's report written for this test in place of an old script's
+/// program of the same shape); a build receipt (`env as $e`, which `lsc json`
+/// reads with `--env`), kept here from the shell script a LightScript program
+/// replaced; and a vote checker's `classify` and `check` over a stream-json
 /// transcript, and its `-j '.final'`, kept here from the jq script that
 /// a later change removed (the checker is LightScript now).
 #[test]
@@ -588,69 +588,101 @@ fn agrees_with_jq_on_the_fleets_heaviest_calls() {
     let Some(jq) = host_jq() else { return };
     let mut differ = Vec::new();
 
-    // apilander.zsh and test_select.zsh (deleted in an earlier change): select.jq on
-    // fixtures.
-    let select = file("select.jq", SELECT_JQ);
-    let head = "abc1234def5678abc1234def5678abc1234def56";
-    let pulls = file(
-        "pulls.json",
-        &format!(
-            r#"[{{"number":7,"head":{{"sha":"{head}","ref":"lsc/x","repo":{{"full_name":"org/repo"}}}},"draft":false,"title":"t","base":{{"ref":"main"}},"mergeable":true,"body":""}},
-               {{"number":9,"head":{{"sha":"9999999999999999999999999999999999999999","ref":"b9","repo":{{"full_name":"org/repo"}}}},"draft":false,"title":"u","base":{{"ref":"main"}},"mergeable":true,"body":"Closes #3"}}]"#
-        ),
+    // The package index's report (INDEX_JQ, below) on fixtures: two pages
+    // of packages, their reviews and their download records.
+    let index = file("index.jq", INDEX_JQ);
+    let sha = "abc1234def5678abc1234def5678abc1234def56";
+    let pkgs = file(
+        "index-pkgs.json",
+        r#"[{"name":"inkwell","version":"2.1.0","repo":{"url":"https://git.example.com/ink/inkwell"},
+             "deprecated":false,"summary":"Ink for terminals","base":"2.x","stable":true,
+             "description":"Licensed under MIT. Not licensed as GPL-2.0.",
+             "maintainers":["Ana-Li","ana-li","Bo"]}]
+           [{"name":"bramble","version":"0.9.3","repo":{"url":"https://code.example.org/bramble"},
+             "deprecated":true,"summary":"Hedges for build graphs","stable":false,
+             "description":"Not licensed under GPL-3.0; licensed as Apache-2.0","maintainers":[]}]"#,
     );
-    let comment = |id: u32, hh: &str, body: &str| {
+    let review = |id: u32, body: &str| {
         format!(
-            r#"{{"id":{id},"created_at":"2026-11-12T{hh}:0{}:00Z","body":{},"pull_request_url":"https://forge.example.com/org/repo/pulls/7","issue_url":""}}"#,
-            id % 10,
+            r#"{{"id":{id},"created_at":"2026-11-12T10:{:02}:00Z","author":"r{id}","body":{}}}"#,
+            id % 60,
             serde_json_quote(body)
         )
     };
-    let comments = [
-        comment(1001, "10", &format!("Verdict: approve (claude-fable-5-2) at head {head}\n\nLooks good.")),
-        comment(
-            1002,
-            "10",
-            &format!("Verdict: approve (gpt-6-astra) at head {}\n\nNo blockers.", &head[..12]),
-        ),
-        comment(1003, "10", "queue: after #5"),
-        comment(1004, "10", "lane-x: queue: hold"),
-        comment(1005, "10", "queue: release"),
+    let inkwell = [
+        review(1001, "Rating: 5/5 (maintainer) for 2.1.0\n\nWorks well."),
+        review(1002, "Rating: 4/5 (user)\nfor-version: 2.1\n\nLicence: MIT (read the source).\nNo issues."),
+        review(1003, "requires: quill"),
+        review(1004, "ana-li: index: flag (docs)"),
+        review(1005, "ana-li: index: unflag"),
+        review(1006, "Rating: 4/5 (user) for 2.0.1\nLicence: see review 1002."),
+        review(1007, "Rating: 3/5 (maintainer) for 2.0.1"),
+        review(1008, &format!("Ana-Li: verified 2.1.0 ok at {sha}")),
     ];
-    let cmap = file("cmap.json", &format!(r#"{{"7": [{}], "9": []}}"#, comments.join(",")));
-    let ci = file("ci.json", r#"{"pr":7,"state":"success","failed":""}"#);
-    let empty_ci = file("noci.json", "");
-    for (route, after, mode) in [
+    let bramble = [
+        review(2001, "Rating: 2/5 (user) for 0.9.3\nIssue: crashes on empty input (users on 0.9.3)."),
+        review(2002, "tom-ek: index: flag until fixed (crash)\nindex: flag (docs)"),
+        review(2003, "moderators: requires: thornset"),
+        review(2004, "Rating: 4/5 (maintainer)\nfor-version: 0.9.3\nLicence: Apache-2.0 (see review 2001)."),
+        review(2005, "Tom-Ek: verified 0.9.2 ok"),
+        review(2006, "index-tidy: tagged 0.9.3"),
+    ];
+    let reviews = file(
+        "index-reviews.json",
+        &format!(r#"{{"inkwell": [{}], "bramble": [{}]}}"#, inkwell.join(","), bramble.join(",")),
+    );
+    let dl = file(
+        "index-dl.json",
+        r#"{"pkg":"inkwell","version":"2.1.0","weekly":1200,
+            "checks":[{"context":"build/test","state":"failure",
+                       "description":"failed: parse , render; 2 of 40"}]}
+           {"pkg":"bramble","version":"0.9.2","weekly":40,"checks":[]}"#,
+    );
+    let empty_dl = file("index-nodl.json", "");
+    let early = r#"{"since":"2026-11-01T00:00:00Z","allow":"mit|apache","deny":"gpl"}"#;
+    let later = r#"{"since":"2026-12-01T00:00:00+00:00","allow":"mit|apache","deny":"gpl"}"#;
+    let index_args = |policy: &'static str, deps: &'static str, mode: Option<&'static str>, dl: &str| {
+        let mut args: Vec<String> = vec!["-n".to_string(), "-r".to_string()];
+        if let Some(m) = mode {
+            args.extend(["--arg", "mode", m].map(String::from));
+        }
+        for (name, path) in [("pkgs", pkgs.as_str()), ("rv", reviews.as_str()), ("dl", dl)] {
+            args.extend(["--slurpfile", name, path].map(String::from));
+        }
+        args.extend(["--argjson", "policy", policy].map(String::from));
+        args.extend(["--argjson", "deps", deps].map(String::from));
+        args.extend(["-f".to_string(), index.clone()]);
+        args
+    };
+    // The plain report runs: one row per package, by name, so the agreement
+    // below is over the whole program's output, not two failures that agree.
+    let words = index_args("null", "null", None, dl.as_str());
+    let report = json(&words.iter().map(|w| w.as_str()).collect::<Vec<_>>(), "");
+    let text = out(&report);
+    let rows: Vec<&str> = text.lines().collect();
+    let want = [
+        "bramble\t0.9.3\tcode.example.org\ttrue\tHedges for build graphs\t\
+         low:2001\t4:2004\tstale\t-\tflagged\t",
+        "inkwell\t2.1.0\tgit.example.com\tfalse\tInk for terminals\t\
+         4:1002\t5:1001\tfailure\tparse,render\tcleared\t",
+    ];
+    assert!(
+        report.status.code() == Some(0)
+            && rows.len() == want.len()
+            && rows.iter().zip(want).all(|(row, want)| row.starts_with(want)),
+        "the package report: {text} {}",
+        err(&report)
+    );
+    for (policy, deps, mode) in [
         ("null", "null", None),
-        (r#"{"since":"2026-11-12T00:00:00Z","ok":"build-1","bad":"mac|chatgpt"}"#, r#"{"5":"merged"}"#, None),
-        ("null", r#"{"5":"closed"}"#, None),
-        ("null", "null", Some("carry")),
+        (early, r#"{"quill":"published","thornset":"published"}"#, None),
+        (later, r#"{"quill":"yanked"}"#, None),
+        (early, "null", Some("audit")),
+        ("null", "null", Some("requires")),
     ] {
-        for ci_file in [ci.as_str(), empty_ci.as_str()] {
-            let mut args = vec!["-n", "-r"];
-            if let Some(m) = mode {
-                args.extend_from_slice(&["--arg", "mode", m]);
-            }
-            args.extend_from_slice(&[
-                "--slurpfile",
-                "pulls",
-                &pulls,
-                "--slurpfile",
-                "cm",
-                &cmap,
-                "--slurpfile",
-                "ci",
-                ci_file,
-                "--argjson",
-                "route",
-                route,
-                "--argjson",
-                "after",
-                after,
-                "-f",
-                &select,
-            ]);
-            differ.extend(differs(jq, &[], &args, "", &[]));
+        for dl_file in [dl.as_str(), empty_dl.as_str()] {
+            let words = index_args(policy, deps, mode, dl_file);
+            differ.extend(differs(jq, &[], &words.iter().map(|w| w.as_str()).collect::<Vec<_>>(), "", &[]));
         }
     }
 
@@ -759,534 +791,285 @@ fn agrees_with_jq_on_the_fleets_heaviest_calls() {
     assert!(differ.is_empty(), "lsc json and jq differ:\n{}", differ.join("\n"));
 }
 
-/// The old zsh lander's select.jq, deleted in an earlier change, its code kept
-/// as a fixture for `agrees_with_jq_on_the_fleets_heaviest_calls`, with citations since dropped
-/// from its comments.
-const SELECT_JQ: &str = r##"# Inputs (slurped): $pulls (pages of open PRs), $cm ([ {"<n>": [every comment of PR n]} ]), $ci (one object per PR);
-# and, with --argjson, route: the vote-route hold of holds.json, {since, ok, bad, proof_for, proof}, or null when it
-# is lifted; and
-# after: the PRs `queue: after #<m>` marks name that are not open, as apilander.zsh read them,
-# {"<m>": "merged" | "closed" | "unread:<why>"}, or null (none read).
-# Output: one TSV line per open PR:
-#   n head ref same_repo draft title claude astra ci_state ci_failed hold closes base mergeable route - named
-#   marks after
-# Other modes (--arg mode): `carry`, the carry check's rows (item 8); `marks`, `<n> TAB <marks>` a PR, its marks being
-# the table's column 18 (item 7; apilander.zsh's page-1 pass, which needs only the marks; test_select.zsh item 9 checks
-# the PR under test's row, the first, against column 18). Any other mode is an error.
-# Each PR's comments are sorted once and their opening votes and rulings parsed once (prep), which the vote, hold and
-# named-hold readings reuse; the route and after-mark readings still read the comments themselves.
+/// A package index's report program, written for
+/// `agrees_with_jq_on_the_fleets_heaviest_calls` in place of an old script's
+/// program of the same weight: functions with value parameters, recursion,
+/// `reduce` state machines, regular expressions with captures, lookbehind and
+/// flags, dates with `try`, `explode`, objects built and merged, `@tsv`,
+/// `@json` and `error`.
+const INDEX_JQ: &str = r##"# Inputs (slurped): $pkgs (pages of packages), $rv ([ {"<name>": [every review of that package]} ]),
+# $dl (one download record per package); and, with --argjson,
+# policy: the licence policy, {since, allow, deny} (allow and deny are case-insensitive patterns), or null when no
+#   policy applies; and
+# deps: the packages a `requires:` line names that are not in the index, {"<name>": "published" | "yanked" |
+#   "unread:<why>"}, or null (none read).
+# Output: one TSV line per package, sorted by name:
+#   name version host deprecated summary user maintainer check failed flag licences base stable policy newest
+#   maintainers tags requires waits
+# Other modes (--arg mode): `audit`, the audit's rows (item 8); `requires`, `<name> TAB <requires>` per package, its
+# requires being the table's column 18 (item 7). Any other mode is an error.
+# Each package's reviews are sorted once and their opening ratings and notes parsed once (prep), which the score, flag
+# and tag readings reuse; the policy and requires readings still read the reviews themselves.
 #
-# The review and hold screens fail closed, meant never to be more lenient than main's reader (the CI core's
-# reviews.lsc, reviewsAtHead, which `pr.lsc merge` checks; on the lander's 545 merges of Nov 11-12 they never were).
-# Main's reader decides anyway: the lander asks it before every merge call. Reviews of it
-# found the old screen took a vote anywhere in a comment, read only comments naming the head, missed lane-prefixed
-# holds and took `queue: release once ...` as a release. test_select.zsh holds each case.
-#
-# 1. Approvals: a comment's opening vote lines only, as main's reviewTopVotes reads them: from the first line with
-#    text, each line exactly `Verdict: approve (<model>)` or `Verdict: changes_needed (<model>)`, then nothing or
-#    ` at head <hex>`; the `review-of:` lines of the `key: value` header right under them declare heads too (none
-#    when a header line holds a backtick). A vote counts for a head only when it declares at least one head and each
-#    is 7 to 40 hex that the head starts with (reviewVoteAt). The family's latest such vote at the head must approve.
-# 2. Vetoes: every comment counts, in order: its opening votes, then each line that starts with `Verdict` or
-#    `Ruling` (after spaces and Markdown marks) or holds a verdict asking for changes. A line that starts so is a veto
-#    when its word (right after the line's own `Verdict`/`Ruling`, past `:`, `*`, `_`, `-`, dashes, backticks and a
-#    `(model)`) asks for changes (changes, request,
-#    reject, block, need..., hold), negates (not, no, do not, never, fail, deny, veto, wait, stop, ...), or is missing
-#    or no word at all (a number, the word on the next line): those stay vetoes, failing closed. Another word, as in
-#    `VERDICT: SHIP` or `- **Ruling:** \`clipworker.lsc:176-180\` continues`, is no ruling:
-#    main's reader reads no `Ruling` line and no verdict word but approve and the changes words. A
-#    veto counts against the family the line names, or against both when it names none, both, another model, or is
-#    quoted (`>`); an approve outside the opening votes clears nothing. A family whose latest ruling, at any head,
-#    is a veto is "changes". One exception: in a comment that opens with votes (`topvotes`, so not one write-marked
-#    with only approvals), a line that starts with `Ruling` is the review's prose and no ruling, whatever its word, as
-#    main's reader reads no `Ruling` line (a review's "- **Ruling 9:**" in Claude's approvals read
-#    as a veto); a
-#    `Verdict` line or a quoted changes verdict there still counts as above.
-# 3. Holds: a comment that does not open with votes and is not the queue's own (`merge-queue:`) holds when
-#    `queue: hold` appears anywhere in it; only a later comment whose first line with text, after up to three spaces
-#    or a lane's name and `: `, is exactly `queue: release` ends it (main's reviewReleaseFirstLine), and only when it
-#    comes from the hold's own lane or from Delivery's lead, release-lead or delivery as it retires (main's
-#    reviewReleaseLifts): a comment's lane is the lane's name its first line starts with
-#    (`<lane>: `, `release-lead: `; `delivery: ` too), and one with none is the PR's
-#    own lane's, so an unnamed release ends an unnamed hold. A merge selector's release also ends a
-#    hold comment that names each of its holds (item 6), as the lander posts one only once they are
-#    all off. No review ends a hold here, and lander_gates reads this column again at the merge
-#    call, so selection and merge agree.
-# 4. The vote route (holds.json's route), when $route is set: the counted gpt-6-astra approve (the
-# comment of
-#    the family's latest opening vote at the head) counts when it was posted before route.since, or when a line of
-#    its route matches route.ok and none matches route.bad. Its route line is its first `review-route:` line, else
-#    its first line with the word `route`; a quoted (`>`) line is someone else's. Who posted it ("posted by hand ...
-#    from build-1") and what it denies ("not codex on the Mac") neither grant nor refuse, and who asked for it ("Asked
-#    by a lane (po <id>)") neither refuses nor grants; a text that breaks the asker rule
-#    (`askerstrip`: exactly one well-formed asker phrase and nothing like one besides), or a restating line whose
-#    parentheses don't balance or nest more than two deep, grants nothing; each family choice, `ok` and `bad` read the
-#    text with its asker phrase replaced first (`noasker`). A restated-votes comment (its opening votes' header says
-#    "restated") also has what its restating line says of the gpt-6-astra vote ("<id> (gpt-6-astra, build-1
-#    astra-voter)", never the Claude one's note), and else takes its route from the gpt-6-astra receipt it cites,
-#    judged the same way, in this thread only. No route line, or a receipt not in the thread: not counted. One
-#    positional exception (`chatgptform`), for the review tool's chatgpt route: the counted comment
-#    itself, not a restated-votes comment and not a receipt one cites, counts by that route alone
-#    when its raw lines 1 to 4, unprocessed and case-sensitive, are
-#    `Verdict: approve (gpt-6-astra) at head <40 hex>`, a line matching route.proof_for whole (`review-route: openai
-#    gpt-6-astra via chatgpt`), a line matching route.proof whole (`read-proof: <n> commands succeeded`, n from 1),
-#    and a line starting `review-of: `; either pattern empty turns it off. In every other case nothing is exempt
-#    from route.bad, so a ChatGPT mention anywhere else in the route (a sentence before it, a restating note, the
-#    route line inside a fence or below line 2, a cited receipt) still refuses (the negated-route and stopped-Mac-sentence drops unchanged). Text alone can't tell a hand-copied header from one
-#    tool-written: this trusts the four lines as much as an `astra-voter` route line is trusted. Column `route`:
-#    "ok:<why>", "void:<why>", or "-" when
-#    the hold is lifted or the family does not approve.
-# 5. Column 16 is "-": it was the guard chain's ok line (the keys guard's), deleted by an earlier
-#    change (the Security and access team was
-#    retired on Nov 13 2026 and its hold lifted). The column stays so every later column keeps its place.
-# 6. Named holds (holds.json's named): column `named` is "<names>:<ids>" when the PR is
-#    held (item 3) and every hold comment that stands (no release that ends it came after) names a hold for each `queue: hold` in it, as
-#    `queue: hold (cutover)` or `queue: hold until release (cutover)` (any case): the names, sorted, and the comments'
-#    ids, in order, each comma-joined ("cutover:173403"). "-" otherwise: not held, or an open hold that names none (an
-#    owner's `queue: hold until another PR lands`), which a release would end too; and "-" while an
-#    after mark (item 7) waits, which a release would end too.
-# 7. `queue: after #<m>` (main's reviews.lsc, reviewAfterOf, afterWaits): a comment whose
-#    first line with text (read as item 3 reads a release: a lane's name may come first, any case) starts
-#    `queue: after #<m>` holds the PR until PR #m is merged, whatever reviews come; a later first-line
-#    `queue: release` alone ends every mark before it. Column `marks`: the open marks' PRs, comma-joined ("-" none).
-#    Column `after`: why they hold it, as afterWaits says it ("a `queue: after` mark holds it until
-#    another PR is merged: another PR is open"), or "-" when every one is merged. A PR among the
-#    open PRs is open; else --argjson after says; a PR it does not name holds as unread. A #m closed
-#    unmerged holds, and the text says `queue: release` lifts it.
-# Claude's voting models: claude-opus-5-5 (the reader's default for an org/repo PR read since
-# a call of Nov 15 2026) and claude-fable-5-2 (main's reviewModels); either counts
-def claudevoter($m): $m == "claude-opus-5-5" or $m == "claude-fable-5-2";
-def famof($m): if claudevoter($m) then "claude" elif $m == "gpt-6-astra" then "astra" else null end;
+# 1. Ratings: a review's opening rating lines only: from the first line with text, each line exactly
+#    `Rating: <n>/5 (<kind>)`, n from 0 to 5 and kind `user`, `buyer` (a user) or `maintainer`, then nothing or
+#    ` for <version>`; the `for-version:` lines of the `key: value` header right under them name versions too (none
+#    when a header line holds a backtick). A rating counts for a version only when it names at least one version and
+#    each is the version itself or a prefix of it at a dot (`2.1` rates 2.1.0). The kind's latest such rating counts.
+# 2. Notes: every review counts, in order: its low ratings (2 or less), then each line that starts with `Note` or
+#    `Issue` and whose first word after it is a bad word (`Issue: crashes ...`); the kinds a line names (`users`,
+#    `maintainers`) take it, and a line that names neither, or a quoted line, counts for both. A note later than the
+#    kind's counted rating makes the score `issue:<id>`; a counted rating of 2 or less is `low:<id>`; else the score
+#    is `<n>:<id>`, or `none:0` with no rating.
+# 3. Flags: a review that does not open with ratings and is not the index's own (`index-tidy:`) flags the package
+#    when `index: flag` appears anywhere in it; only a later review whose first line with text, after up to three
+#    spaces or a name and `: `, is exactly `index: unflag` ends it, and only when it comes from the flag's own author,
+#    from the moderators, or from index-tidy when the flag names its reasons. Column `flag`: `flagged` while one
+#    stands, `cleared` once every flag is ended, `-` with none.
+# 4. Licences: what the package's description says it is licensed under or as, less what follows a `not`.
+# 5. The policy (when $policy is set) reads the review behind the counted user score: a review posted before
+#    `since` passes; otherwise its `Licence:` line's sentence must name an allowed licence and no denied one, its
+#    parentheses balanced and at most two deep; a line that names neither may cite one other review on the same
+#    package (`see review <id>`), read the same way once. Column `policy`: `ok:<why>`, `void:<why>` or `-`.
+# 6. Newest: the newest version any rating names, by its numbers; `-` with none.
+# 7. `requires: <name>` (a review's first line, as item 3 reads it): the package waits for <name> until it is
+#    listed in the index or published; a later first-line `requires: none` ends every requirement before it.
+#    Column `requires`: the open requirements, comma-joined ("-" none). Column `waits`: why they hold it.
+# 8. The audit (`--arg mode audit`): a row `rated` for each other version that both kinds rate 3 or more, with the
+#    policy column for it; and a row `verified` for each review whose first line with text is
+#    `<name>: verified <version> ok`, with ` at <40 hex>` after it or not.
+
+def kindof($k): if $k == "user" or $k == "buyer" then "user" elif $k == "maintainer" then "maintainer" else null end;
 def lines: .body // "" | split("\n") | map(sub("\r$"; ""));
-# one opening vote line -> {w, f, heads} or null (main's rvTopVote)
-def topvote:
+def toprating:
   sub("\\s+$"; "") as $l
-  | ($l | capture("^Verdict: (?<w>approve|changes_needed) \\((?<m>[^)]*)\\)(?<t>.*)$") // null) as $c
-  | if $c == null or famof($c.m) == null then null
-    elif $c.t == "" then {w: (if $c.w == "approve" then "approve" else "changes" end), f: famof($c.m), heads: []}
-    elif ($c.t | startswith(" at head ")) then
-      ($c.t[9:]) as $h
-      | {w: (if $c.w == "approve" then "approve" else "changes" end), f: famof($c.m),
-         heads: [ if ($h != "" and ($h | test("^[0-9a-f]+$"))) then $h else "?" end ]}
+  | ($l | capture("^Rating: (?<n>[0-5])/5 \\((?<k>[^)]*)\\)(?<t>.*)$") // null) as $c
+  | if $c == null or kindof($c.k) == null then null
+    elif $c.t == "" then {n: ($c.n | tonumber), k: kindof($c.k), vs: []}
+    elif ($c.t | startswith(" for ")) then
+      ($c.t[5:]) as $v
+      | {n: ($c.n | tonumber), k: kindof($c.k),
+         vs: [ if ($v | test("^[0-9]+(\\.[0-9]+)*$")) then $v else "?" end ]}
     else null end;
 def headerline: test("^[a-z0-9-]+:( |$)");
-# the head a review-of: line declares (main's rvDeclared), or "?"
-def declared: sub("^\\s+"; "") | (if test("^head[ \\t]") then sub("^head[ \\t]+"; "") else . end)
-  | (capture("^(?<w>[^ \\t]*)").w) | sub("[.,;*]+$"; "") | if test("^[0-9a-f]+$") then . else "?" end;
-# a comment's opening: its vote lines from the first line with text ({w, f, heads} each), and the `key: value`
-# header lines right under them
+def declared: sub("^\\s+"; "") | (capture("^(?<w>[^ \\t]*)").w) | sub("[.,;*]+$"; "")
+  | if test("^[0-9]+(\\.[0-9]+)*$") then . else "?" end;
+# the opening rating lines and the header right under them: phase 0 reads ratings, 1 the header, 2 is done
 def opening:
   lines as $ls
   | ([range(0; $ls | length) | select($ls[.] | test("\\S"))] | first // null) as $i0
-  | if $i0 == null then {v: [], hdr: []} else
-      (reduce range($i0; $ls | length) as $j ({phase: 0, v: [], hdr: []};
+  | if $i0 == null then {r: [], hdr: []} else
+      (reduce range($i0; $ls | length) as $j ({phase: 0, r: [], hdr: []};
          if .phase == 0 then
-           (($ls[$j] | topvote) as $tv
-            | if $tv != null then .v += [$tv]
+           (($ls[$j] | toprating) as $tr
+            | if $tr != null then .r += [$tr]
               elif ($ls[$j] | headerline) then .phase = 1 | .hdr += [$ls[$j]]
               else .phase = 2 end)
          elif .phase == 1 then (if ($ls[$j] | headerline) then .hdr += [$ls[$j]] else .phase = 2 end)
-         else . end)) | {v, hdr}
+         else . end)) | {r, hdr}
     end;
-# whether a comment carries astra-voter's write-mode line, in any case (main's reviewWriteMarked):
-# write mode's text is never a vote, so its approves count for nothing; its changes still stand
-def writemarked: (.body // "") | ascii_downcase | contains("astra-voter write mode: not a verdict");
-# a comment's opening votes, each with the heads it declares (main's reviewTopVotes)
-def topvotes:
-  writemarked as $wm
-  | opening as $r
-  | (if ($r.v | length) == 0 then []
-     else ([ if ($r.hdr | any(contains("`"))) then empty
-             else ($r.hdr[] | select(startswith("review-of:")) | .[10:] | declared) end ]) as $of
-       | [ $r.v[] | .heads += $of ] end)
-  | if $wm then map(select(.w != "approve")) else . end;
-def voteat($h): (.heads | length) > 0 and (.heads | all(length >= 7 and length <= 40 and (. as $x | $h | startswith($x))));
-# the families a ruling line names: [claude], [astra], or both when it names none, both or another model
-def lineids: [ascii_downcase | match("(?<![a-z0-9._/-])((claude|gpt)-[a-z0-9._-]*[0-9][a-z0-9._-]*)"; "g").captures[0].string | sub("[.-]+$"; "")];
-def linefams: lineids as $ids
-  | if ($ids | length) > 0 and ($ids | all(claudevoter(.))) then ["claude"]
-    elif ($ids | length) > 0 and ($ids | all(. == "gpt-6-astra")) then ["astra"]
-    else ["claude", "astra"] end;
-# the spaces and Markdown marks a ruling line may open with, as a regex (one copy for startrule, startruling, ruleword)
+def topratings:
+  opening as $o
+  | if ($o.r | length) == 0 then []
+    else ([ if ($o.hdr | any(contains("`"))) then empty
+            else ($o.hdr[] | select(startswith("for-version:")) | .[12:] | declared) end ]) as $of
+      | [ $o.r[] | .vs += $of ] end;
+def ratedfor($v): (.vs | length) > 0 and (.vs | all(. as $x | $v == $x or ($v | startswith($x + "."))));
+# the kinds a note line names: [user], [maintainer], or both when it names none or both
+def kindsnamed: [ ascii_downcase | match("(?<![a-z0-9._/-])(user|buyer|maintainer)s?\\b"; "g").captures[0].string
+                  | kindof(.) ] as $ks
+  | if ($ks | length) > 0 and ($ks | all(. == "user")) then ["user"]
+    elif ($ks | length) > 0 and ($ks | all(. == "maintainer")) then ["maintainer"]
+    else ["user", "maintainer"] end;
 def lead: "^[ \\t>*_#+.)0-9-]*";
-# a ruling at a line's start (after spaces and Markdown marks): `Verdict ...` or `Ruling ...`
-def startrule: test(lead + "(verdict|ruling)([^a-z0-9_]|$)"; "i");
-# a line that opens with `Ruling ...` (not `Verdict`)
-def startruling: test(lead + "ruling([^a-z0-9_]|$)"; "i");
-# the word after a line's first `verdict` or `ruling` (its marks, backticks and a `(model)` skipped, as main's
-# rvSkipMarks does): "approve"; "changes" for a word asking for changes or negating, and for no word at all (none on
-# the line, as when it is on the next line, or a number: ambiguous, so a veto); "other" for any other word, which is
-# no ruling (`VERDICT: SHIP`; `Ruling:` then a code span)
-def vetowords: ["hold", "holding", "held", "not", "no", "nope", "don't", "dont", "do", "never", "deny", "denied",
-                "veto", "vetoed", "nack", "wait", "stop", "fail", "failed", "fails", "revise", "revisions", "rework",
-                "redo", "disapprove", "disapproved", "cannot", "can't", "cant", "unable", "withdraw", "withdrawn",
-                "still"];
-# the word right after the line's own opening `verdict` or `ruling` (anchored: a later "ruling" on the line never
-# stands in for a missing word), its `_` emphasis dropped (`__changes_needed__`)
-def ruleword: ascii_downcase
-  | ((capture(lead + "(verdict|ruling)[ \\t*_:\\-—–`]*(\\([^)]*\\)[ \\t*_:\\-—–`]*)?(?<w>[a-z'][a-z0-9_']*)").w
+def startnote: test(lead + "(note|issue)([^a-z0-9_]|$)"; "i");
+def badwords: ["broken", "breaks", "crash", "crashes", "crashed", "fails", "failed", "slow", "leak", "leaks", "wrong",
+               "missing", "bug", "buggy", "hangs", "stale", "unsafe"];
+# a note's first word: `good`, `bad` (a bad word, or none at all) or `other`
+def noteword: ascii_downcase
+  | ((capture(lead + "(note|issue)[ \\t*_:\\-`]*(\\([^)]*\\)[ \\t*_:\\-`]*)?(?<w>[a-z'][a-z0-9_']*)").w
       | sub("_+$"; "")) // "?") as $w
-  | if ($w | test("^approved?$")) then "approve"
-    elif $w == "?" or ($w | test("^(changes|request|reject|block|need)")) or (vetowords | index([$w]) != null) then "changes"
+  | if ($w | test("^(works?|fine|good|fixed)$")) then "good"
+    elif $w == "?" or (badwords | index([$w]) != null) then "bad"
     else "other" end;
-# a verdict asking for changes anywhere in a line, as a quote with prose before it (main counts its changes
-# against both families)
-def midveto: ascii_downcase | test("verdict[ \\t*:\\-—–]*(\\([^)]*\\)[ \\t*:\\-—–]*)?(changes|request|reject|block|needs)");
-def queuebody: (.body // "") | sub("^\\s+"; "") | startswith("merge-queue:");
-# each comment's rulings: [{f, w, at, id}], given its opening votes $tv (topvotes)
-def rulingsof($tv):
-  . as $c
-  | if queuebody then []
+def botbody: (.body // "") | sub("^\\s+"; "") | startswith("index-tidy:");
+def notesof($tr):
+  . as $r
+  | if botbody then []
     else
-      # a review's opening votes first, then every veto in the comment, its body too (main reads a review's later
-      # lines as well: a quoted changes in it counts against both families); a quoted line names no family. In a
-      # comment that opens with votes, a body line that opens with `Ruling` is the review's prose, never a ruling:
-      # main's reader reads no `Ruling` line, and a review's "- **Ruling 9:** ..." (a number for its word) read as
-      # a veto held a PR on its own Claude approvals (Nov 14)
-      (($tv | length) > 0) as $voted
-      | [ $tv[] | {f, w, at: $c.created_at, id: $c.id} ]
+      [ $tr[] | select(.n <= 2) | {k, at: $r.created_at, id: $r.id} ]
       + [ lines[] | . as $l
-          | (if ($l | test("^\\s*>")) then ["claude", "astra"] else ($l | linefams) end) as $fs
-          # a line whose opening word is no ruling ("other") may still quote a changes verdict later on
-          | (if ($l | startrule) and (($voted and ($l | startruling)) | not) then ($l | ruleword) else "none" end) as $rw
-          | if $rw == "approve" or $rw == "changes" then {w: $rw, fs: $fs}
-            elif ($l | midveto) then {w: "changes", fs: ["claude", "astra"]}
-            else empty end
-          | select(.w == "changes") | .w as $w
-          | .fs[] | {f: ., w: $w, at: $c.created_at, id: $c.id} ]
+          | (if ($l | test("^\\s*>")) then ["user", "maintainer"] else ($l | kindsnamed) end) as $ks
+          | (if ($l | startnote) then ($l | noteword) else "none" end) as $nw
+          | select($nw == "bad")
+          | $ks[] | {k: ., at: $r.created_at, id: $r.id} ]
     end;
 def ordered: sort_by(.created_at, .id);
-# a PR's comments, in order, each with its opening votes and rulings parsed once: {c: the comment, tv: its opening
-# votes (topvotes), ru: its rulings}. votep and holdeventsp reuse it, so those are parsed once a PR, not once for each
-# family and each head asked (the carry rows ask for every voted head: 5 of a 13-minute round at 191 open PRs, Nov 14).
-# route and aftermarks still read the comments themselves.
-# A superseded-head or unverified-head read (main's reviewSupersededRead,
-# core/reviewsuperseded.lsc): its first line with text, past any indent, in any case, starts
-# `superseded-head read of ` or `unverified-head read of `. It counts for nothing: prep leaves it
-# out, so it gives no vote, no veto and no hold.
-def supersededread: ([ (.body // "") | split("\n")[] | select(test("\\S")) ] | first // "")
-  | test("^\\s*(superseded|unverified)-head read of "; "i");
-def prep($cs): [ ($cs | ordered)[] | select(supersededread | not) | topvotes as $tv | {c: ., tv: $tv, ru: rulingsof($tv)} ];
-# a family's standing at head $h: "approve:<id>" only when its latest opening vote at $h approves and its latest
-# ruling anywhere is an approve; "changes:<id>" for a veto; "none:0" when it has no vote at $h. $pc: prep's comments.
-def votep($pc; $h; $f):
-  ([ $pc[] | .c.id as $id | .tv[] | select(.f == $f and voteat($h)) | {w, id: $id} ] | last // null) as $at
-  | ([ $pc[] | .ru[] | select(.f == $f) ] | last // null) as $std
-  | if $std != null and $std.w != "approve" then "changes:\($std.id)"
+def retracted: ([ (.body // "") | split("\n")[] | select(test("\\S")) ] | first // "")
+  | test("^\\s*(retracted|withdrawn): "; "i");
+def prep($rs): [ ($rs | ordered)[] | select(retracted | not) | topratings as $tr | {r: ., tr: $tr, no: notesof($tr)} ];
+def scorep($pr; $v; $k):
+  ([ $pr[] | .r.id as $id | .tr[] | select(.k == $k and ratedfor($v)) | {n, id: $id} ] | last // null) as $at
+  | ([ $pr[] | .no[] | select(.k == $k) ] | last // null) as $bad
+  | if $bad != null and ($at == null or $bad.id > $at.id) then "issue:\($bad.id)"
     elif $at == null then "none:0"
-    elif $at.w != "approve" then "changes:\($at.id)"
-    else "approve:\($at.id)" end;
-# the first line with text, lowercased, less up to three spaces, as {lane, rest}: the lane's name it starts with,
-# before ": " ("" for none; a word with a `-`, or `delivery`: main's rvLaneAt), and what follows (main's rvFirstLine)
+    elif $at.n <= 2 then "low:\($at.id)"
+    else "\($at.n):\($at.id)" end;
+def counted: test("^[3-5]:");
+
+# a review's first line with text, lower case, split into who wrote it (a name holding a hyphen, or `moderators`)
+# and the rest; an indented line (a tab, or four spaces) is no first line
 def firstsplit:
   ([ (.body // "") | ascii_downcase | split("\n")[] | sub("\r$"; "") | select(test("\\S")) ] | first // "") as $l
-  | if ($l | test("^(\t| {0,3}\t| {4})")) then {lane: "", rest: ""}
+  | if ($l | test("^(\t| {0,3}\t| {4})")) then {who: "", rest: ""}
     else ($l | sub("^ +"; "") | sub("\\s+$"; "")) as $s
-      | ($s | capture("^(?<id>[a-z0-9._-]*-[a-z0-9._-]*|delivery): (?<rest>.*)$") // null) as $m
-      | if $m == null then {lane: "", rest: $s} else {lane: $m.id, rest: ($m.rest | sub("^\\s+"; ""))} end
+      | ($s | capture("^(?<id>[a-z0-9._-]*-[a-z0-9._-]*|moderators): (?<rest>.*)$") // null) as $m
+      | if $m == null then {who: "", rest: $s} else {who: $m.id, rest: ($m.rest | sub("^\\s+"; ""))} end
     end;
 def firstline: firstsplit.rest;
-# the lane a comment comes from (main's reviewMarkLane): "" for none, the PR's own lane
-def marklane: firstsplit.lane;
-# the holds a hold comment names, one for each `queue: hold` in it; null when one of them names none (item 6)
-def holdnames: ((.body // "") | ascii_downcase) as $b
-  | ([ $b | match("queue: hold"; "g") ] | length) as $all
-  | [ $b | match("queue: hold(?: until release)? \\(([a-z0-9][a-z0-9-]*)\\)"; "g").captures[0].string ] as $nm
+def whoof: firstsplit.who;
+# the reasons a flag names, one for each `index: flag` in it; null when one of them names none
+def flagnames: ((.body // "") | ascii_downcase) as $b
+  | ([ $b | match("index: flag"; "g") ] | length) as $all
+  | [ $b | match("index: flag(?: until fixed)? \\(([a-z0-9][a-z0-9-]*)\\)"; "g").captures[0].string ] as $nm
   | if $all > 0 and ($nm | length) == $all then $nm else null end;
-# whether release comment $r ends the hold that comment $h set (main's reviewReleaseLifts, item 3); Delivery's lead
-# is the lane named release-lead in this copy since Nov 13, and `delivery`'s releases still count as it retires
-def lifts($h; $r): ($r | marklane) as $by
-  | $by == "delivery" or $by == "release-lead" or $by == ($h | marklane) or ($by == "merge-selector-bot" and ($h | holdnames) != null);
-# the hold and release comments in order, as {k, c}
-# ($pc: prep's comments)
-def holdeventsp($pc):
-  [ $pc[] | .tv as $tv | .c | select(queuebody | not)
-    | if firstline == "queue: release" then {k: "release", c: .}
-      elif ($tv | length) == 0 and ((.body // "") | ascii_downcase | contains("queue: hold")) then {k: "hold", c: .}
+def lifts($f; $u): ($u | whoof) as $by
+  | $by == "moderators" or $by == ($f | whoof) or ($by == "index-tidy" and ($f | flagnames) != null);
+def flageventsp($pr):
+  [ $pr[] | .tr as $tr | .r | select(botbody | not)
+    | if firstline == "index: unflag" then {k: "unflag", r: .}
+      elif ($tr | length) == 0 and ((.body // "") | ascii_downcase | contains("index: flag")) then {k: "flag", r: .}
       else empty end ];
-# the hold comments that stand: each until a release that ends it (lifts)
 def standingof($ev):
   reduce $ev[] as $e ([];
-    if $e.k == "release" then map(select(lifts(.; $e.c) | not)) else . + [$e.c] end);
-# "hold" while a hold comment stands, "release" when a hold or release comment was read, "-" for none ($ev:
-# holdeventsp's events)
-def holdof($ev):
-  if (standingof($ev) | length) > 0 then "hold" elif ($ev | length) > 0 then "release" else "-" end;
-# issues the description closes: a closing keyword then #N, not right after a negation
-def closes: (.body // "") | [ match("(?i)(?<!not )(?<!n't )\\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\\s+#([0-9]+)";"g").captures[2].string ] | unique | join(",");
+    if $e.k == "unflag" then map(select(lifts(.; $e.r) | not)) else . + [$e.r] end);
+def flagof($ev):
+  if (standingof($ev) | length) > 0 then "flagged" elif ($ev | length) > 0 then "cleared" else "-" end;
+def licences: (.description // "")
+  | [ match("(?i)(?<!not )\\blicen[cs]ed (?:under|as) ([A-Za-z0-9.+-]+)"; "g").captures[0].string | sub("\\.+$"; "") ]
+  | unique | join(",");
 
-# 4. the vote route (holds.json's route)
-# an RFC 3339 time (Z or an offset) in epoch seconds; null when it does not read
+# seconds since 1970 for a time with Z or an offset, with or without a fraction; null when it reads as neither
 def epochof: (. // "") as $s
   | try (if ($s | test("Z$")) then ($s | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)
          else ($s | capture("^(?<d>.{19})(?:\\.[0-9]+)?(?<s>[+-])(?<h>[0-9]{2}):(?<m>[0-9]{2})$")
-               | ((.d + "Z") | fromdateiso8601) + (if .s == "+" then -1 else 1 end) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60)) end)
+               | ((.d + "Z") | fromdateiso8601)
+                 + (if .s == "+" then -1 else 1 end) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60)) end)
     catch null;
-# an `ok` or `bad` pattern of holds.json, case-insensitive; an empty one matches nothing
 def matches($p): ($p // "") as $q | $q != "" and test($q; "i");
 def clip: gsub("[\\t\\r\\n]"; " ") | sub("^\\s+"; "") | .[0:120];
-# the OpenAI family named: gpt-6-astra, OpenAI or the word Astra; `astra-voter` alone is a route, not the family
-def astrafam: test("gpt-6-astra|openai|(^|[^a-z0-9-])astra([^a-z0-9-]|$)"; "i");
-# The asker rule, deliberately strict and fail closed. A text with no `asked by`
-# (any case, any whitespace between the words, even inside a word such as "unasked by") is read as it is. A text
-# with one counts only when it holds exactly one `asked by` and exactly one well-formed asker phrase: `asked by
-# <lane>`, the lane one whole token of letters, digits, `_` and `-`, optionally then ` (po <hex>)` (one space, no
-# other whitespace), then an end mark: the end of the text, `)`, one of `.;,!?` before a space or the end, or one
-# whitespace character followed by neither `(` nor more whitespace (a lookahead: the mark is not removed). That
-# phrase, its po included, is replaced by the word `asker`, and what is left must hold no `(po`. Anything else (a
-# second asker, a dotted or glued name, "(po astra-voter)", "(po <id>)/astra-voter", two spaces or a
-# tab before a bracket, "unasked by ...") makes the comment grant nothing (`askerbad`). The lane
-# asked for the read, never ran it, so it neither refuses (a lane that ran on a reader host), grants
-# (an OpenAI lane on a Mac), nor names the family (a Mac OpenAI lane): each family choice
-# (`routecand`'s family test, `astranote`, `citedastra`), `ok` and `bad` read the text with the
-# phrase replaced (`noasker`). Whether a line names Claude at all, the `restated` and `route` word
-# tests, `stoppedmac` and the sentence split read the text unmasked, as on main. The end mark stays,
-# so a full stop after the phrase still ends the clause `nonot` and `plain` drop.
-def askerre: "\\basked by [a-z0-9_-]+( \\(po [0-9a-f]+\\))?(?=$|\\)|[.;,!?](?:\\s|$)|\\s(?:[^(\\s]|$))";
-# {ok, t}: ok false when the text breaks the asker rule; t the text with its one asker phrase replaced by `asker`
-def askerstrip: [ match("asked\\s+by"; "gi") ] as $all
-  | if ($all | length) == 0 then {ok: true, t: .}
-    else [ match(askerre; "gi") ] as $m
-      | if ($all | length) != 1 or ($m | length) != 1 then {ok: false, t: .}
-        else (.[0:$m[0].offset] + "asker" + .[($m[0].offset + $m[0].length):]) as $t
-          | if ($t | test("\\(\\s*po\\b"; "i")) then {ok: false, t: .} else {ok: true, t: $t} end
-        end
-    end;
-def noasker: askerstrip.t;
-def askerbad: askerstrip.ok | not;
-# a line that may be the Astra vote's route line: never a quoted line, a restating line (what it says of the Astra
-# vote is read alone, below), or a line that names Claude and not the OpenAI family (the Claude vote's route never
-# routes the Astra one), `astra-voter` alone being no family
-def routecand: (test("^\\s*>") or test("restated"; "i")
-                or ((gsub("posted[^;,.!?]*"; ""; "i") | test("claude"; "i"))
-                    and (noasker | gsub("posted[^;,.!?]*"; ""; "i") | astrafam | not))) | not;
-# the index of a comment's route line among its lines: its first `review-route:` line, else its first line with the
-# word `route`; null when none
-def routeat: lines as $ls
-  | ([ range(0; $ls | length) | select($ls[.] | routecand and test("^[\\s*_#+.)0-9-]*review-route:"; "i")) ] | first)
-    // ([ range(0; $ls | length) | select($ls[.] | routecand and test("(^|[^a-z0-9_])route([^a-z0-9_]|$)"; "i")) ] | first);
-def routepick: lines as $ls | routeat as $i | if $i == null then null else $ls[$i] end;
-# the lines that go on with the route line: those right after it, up to a blank line, a `key: value` header line or a
-# quoted line, as "(astra-voter was down, so this ran via codex on the Mac host)" on the next line
-def routerest: lines as $ls | routeat as $i
-  | if $i == null then []
-    else (reduce $ls[($i + 1):][] as $l ({go: true, out: []};
-            if .go and ($l | test("\\S")) and ($l | headerline | not) and ($l | test("^\\s*>") | not) then .out += [$l]
-            else .go = false end) | .out) end;
+# the first unquoted line that opens with `Licence:` or `License:`, after a list's or a heading's marks
+def licline: lines as $ls
+  | ([ range(0; $ls | length)
+       | select($ls[.] | test("^\\s*>") | not)
+       | select($ls[.] | test("^[\\s*_#+.)0-9-]*licen[cs]e:"; "i")) ] | first) as $i
+  | if $i == null then null else $ls[$i] end;
 def sentences: [ splits("(?<=[.!?])\\s+") ];
-# for `ok`: only the line's sentence that names the route, so a later sentence about another run, such as "The Mac
-# round-2 run was stopped", never grants
-def routeline: routepick | if . == null then null
-  else (([ sentences[] | select(test("review-route:|(^|[^a-z0-9_])route([^a-z0-9_]|$)"; "i")) ] | first) // .) end;
-# a sentence about a stopped Mac run and nothing else: the Mac, codex or ChatGPT named before its `was stopped` (or
-# cancelled, killed, aborted), and no `;`, `and`, `but`, `then`, `so`, `instead`, `while` or `whereas` after it that
-# could name the run taken (178331: "The Mac round-2 OpenAI run that [the review tool] started was stopped before it
-# answered, per the coordinator's hold on Mac codex reviews.")
-def stoppedmac: (capture("^(?<pre>.*?)\\b(was|were) (stopped|cancelled|canceled|killed|aborted)\\b(?<post>.*)$"; "i") // null) as $m
-  | $m != null and ($m.pre | test("(^|[^a-z0-9])(mac|codex|chatgpt)([^a-z0-9]|$)"; "i"))
-    # and the Mac run is what stopped, not a run that went on first ("This review ran via codex on the Mac before the
-    # astra-voter retry was stopped.")
-    and ($m.pre | test("\\b(ran|answered|replied|reviewed|voted|before|after)\\b"; "i") | not)
-    and ($m.post | test(";|\\b(and|but|then|so|instead|while|whereas)\\b"; "i") | not);
-# for `bad`: the whole route line and the lines that go on with it, less only a sentence about a stopped Mac run, so a
-# fallback told in a later sentence or on the next line still refuses: "astra-voter was unavailable. This ran via codex
-# on the Mac host.", "astra-voter was stopped; this ran via codex on the Mac host."
-def routewhole: routepick as $l | if $l == null then null
-  else ([ $l, routerest[] ] | map([ sentences[] | select(stoppedmac | not) ] | join(" ")) | join(" ")) end;
-# the route line and the lines that go on with it, joined by their own line breaks, for the asker rule: a line break
-# is no part of an asker phrase, so a phrase split across lines ("Asked by <lane>" then "(po
-# <id>).", "Asked" then "by ...") breaks the rule, though `routewhole` joins those lines with spaces
-def routenl: routepick as $l | if $l == null then null else ([ $l, routerest[] ] | join("\n")) end;
-# a restated-votes comment's restating line: a header line under its opening votes that says "restated"; else null
-def restatedline: opening as $r
-  | if ($r.v | length) == 0 then null else ([ $r.hdr[] | select(test("restated"; "i")) ] | first) end;
-# a parenthesised note: "(...)", which may hold one level of parentheses of its own, so an asker's "(po <hex>)"
-# inside a note never cuts it short
-def notere: "\\(((?:[^()]|\\([^()]*\\))*)\\)";
-# what is wrong with a restating line's parentheses: "don't balance" (a `)` before its `(`, or one left open), "nest
-# more than two deep", or null when neither, so every note is read whole; when not null, the comment grants nothing
+def licsentence: licline | if . == null then null
+  else (([ sentences[] | select(test("licen[cs]e"; "i")) ] | first) // .) end;
 def parensbad: reduce (explode[] | select(. == 40 or . == 41)) as $ch ({d: 0, neg: false, deep: false};
     if $ch == 40 then .d += 1 | (if .d > 2 then .deep = true else . end)
     else .d -= 1 | (if .d < 0 then .neg = true else . end) end)
   | if .neg or .d != 0 then "don't balance" elif .deep then "nest more than two deep" else null end;
-# what a restating line says of the gpt-6-astra vote: the parentheses that name it ("179592 (gpt-6-astra, build-1
-# astra-voter)"), never what it says of the Claude one; null when none
-def astranote: [ match(notere; "g").captures[0].string | select(noasker | astrafam) ] | if length == 0 then null else join("; ") end;
-# a route line less who posted it and what it denies: "posted by hand by a lane from build-1" says
-# where the comment was posted, not where the model ran, and "not codex on the Mac" or "not
-# build-1's astra-voter" names a route it did not take, so neither grants nor refuses
-# `bad` drops only a negated Mac or ChatGPT route ("not codex on the Mac", "not Mac codex"): "astra-voter was not
-# available so this ran via codex on a Mac host" keeps the route it took. `ok` drops every `not ...`
-# and
-# `posted ...` clause, which can only refuse more, and first every clause that says a route was unavailable, down or
-# failing: "astra-voter was unavailable" names the route not taken, as do "timed out",
-# "unreachable", "errored" and a stopped run.
-# Each clause these drop ends at `;`, `,` or a sentence's end (`.`, `!`, `?`), so it never swallows the next
-# sentence's route: "The astra-voter job was stopped, not ChatGPT! This review ran via ChatGPT.".
-def nonot: gsub("\\bnot (via |on |through |by )?(the |a )?(service )?(mac|codex|chatgpt)\\b[^;,.!?]*"; ""; "i");
-def plain: gsub("[^;,.!?]*\\b(unavailable|not available|down|offline|failing|failed|broken|out of service|timed out|timing out|unreachable|not reachable|errored|erroring|crashed|hung|stopped|cancelled|canceled|killed|aborted)\\b[^;,.!?]*"; ""; "i")
-  | gsub("posted[^;,.!?]*"; ""; "i") | gsub("\\bnot [^;,.!?]*"; ""; "i");
-# the comment ids a restating line cites for the OpenAI family: "<id> (gpt-6-astra...)" or "<id> (OpenAI, ...)"
-def citedastra: [ match("([0-9]{4,})\\s*" + notere; "g") | select(.captures[1].string | noasker | astrafam)
-                  | .captures[0].string | tonumber ];
-# whether comment . is the review tool's chatgpt-route header, by position (item 4): raw lines 1 to 4, unprocessed and
-# case-sensitive, are the gpt-6-astra approve with a full head, a line matching $route.proof_for whole, a line
-# matching $route.proof whole and a `review-of: ` line, and no restating line (a restated-votes comment never counts
-# via chatgpt); false when either pattern is empty
-def chatgptform($route): lines as $ls
-  | ($route.proof_for // "") as $pf | ($route.proof // "") as $pp
-  | $pf != "" and $pp != "" and ($ls | length) >= 4
-    and ($ls[0] | test("^Verdict: approve \\(gpt-6-astra\\) at head [0-9a-f]{40}$"))
-    and ($ls[1] | test("^(?:" + $pf + ")$")) and ($ls[2] | test("^(?:" + $pp + ")$"))
-    and ($ls[3] | startswith("review-of: "))
-    and restatedline == null;
-# {ok, why} for comment $c, which carries a counted gpt-6-astra approve, under hold $route; $deep: follow a restated
-# comment to its receipt (one step only)
-def routeby($c; $route; $cs; $deep):
-  "gpt-6-astra \($c.id)" as $me
-  | ($c.created_at | epochof) as $t
-  | if $t != null and $t < ($route.since | epochof) then {ok: true, why: "\($me) posted before \($route.since)"}
-    # the chatgpt route counts only by this positional form, on the counted comment itself ($deep: never a receipt)
-    elif $deep and ($c | chatgptform($route)) then
-      {ok: true, why: "\($me) via \(($c | lines)[1] | clip) with \(($c | lines)[2] | clip)"}
+# a `not` and what follows it in its clause names no licence ("not under GPL-3.0")
+def nonot: gsub("\\bnot (under |as )?[^;,.!?]*"; ""; "i");
+def citedreviews: [ match("\\breview ([0-9]{4,})"; "g").captures[0].string | tonumber ];
+def policyby($r; $policy; $rs; $deep):
+  "review \($r.id)" as $me
+  | ($r.created_at | epochof) as $t
+  | if $t != null and $t < ($policy.since | epochof) then {ok: true, why: "\($me) posted before \($policy.since)"}
     else
-      ($c | routeline) as $rl
-      | (if $deep then ($c | restatedline) else null end) as $sl
-      | ([$rl, ($sl // "" | astranote)] | map(select(. != null))) as $ev
-      # `bad` reads the whole route line (routewhole)
-      | ([($c | routewhole), ($sl // "" | astranote)] | map(select(. != null))) as $evbad
-      # a refused word counts even in a posted clause ("posted from chatgpt on the Mac")
-      # (nothing is exempt here: the chatgpt route's only exception is `chatgptform`, above)
-      | ([ $evbad[] | select(noasker | nonot | matches($route.bad)) ] | first) as $bad
-      | ([ $ev[] | select(noasker | plain | matches($route.ok)) ] | first) as $good
-      | ([ ($ev[], $evbad[], (($c | routenl) // empty)) | select(askerbad) ] | first) as $odd
-      | (if $sl != null then ($sl | parensbad) else null end) as $pb
-      | if $pb != null then {ok: false, why: "\($me) restates votes on a line whose parentheses \($pb): \($sl | clip)"}
-        elif $odd != null then {ok: false, why: "\($me) has an asker phrase that is not `asked by <lane>`: \($odd | clip)"}
-        elif $bad != null then {ok: false, why: "\($me) came by a Mac route: \($bad | clip)"}
-        elif $good != null then {ok: true, why: "\($me) via \($good | clip)"}
-        elif $sl != null then
-          ($sl | citedastra | first) as $rid
-          | ([ $cs[] | select(.id == $rid) ] | first) as $rc
-          | if $rid == null then {ok: false, why: "\($me) restates votes but cites no gpt-6-astra comment, and has no build-1 route of its own"}
-            elif $rc == null then {ok: false, why: "\($me) restates \($rid), which is not in this thread, and has no build-1 route of its own"}
-            else routeby($rc; $route; $cs; false) as $r | {ok: $r.ok, why: "\($me) restates \($rid): \($r.why)"} end
-        elif $rl == null then {ok: false, why: "\($me) has no route line, and was posted after \($route.since)"}
-        else {ok: false, why: "\($me) has no build-1 route: \($rl | clip)"} end
+      ($r | licsentence) as $ls
+      | (if $ls == null then null else ($ls | parensbad) end) as $pb
+      | if $ls == null then {ok: false, why: "\($me) names no licence"}
+        elif $pb != null then {ok: false, why: "\($me) has a licence line whose parentheses \($pb): \($ls | clip)"}
+        elif ($ls | nonot | matches($policy.deny)) then {ok: false, why: "\($me) names a denied licence: \($ls | clip)"}
+        elif ($ls | nonot | matches($policy.allow)) then {ok: true, why: "\($me) via \($ls | clip)"}
+        elif $deep and (($ls | citedreviews | length) > 0) then
+          ($ls | citedreviews | first) as $rid
+          | ([ $rs[] | select(.id == $rid) ] | first) as $rc
+          | if $rc == null then {ok: false, why: "\($me) cites review \($rid), which is not on this package"}
+            else policyby($rc; $policy; $rs; false) as $x | {ok: $x.ok, why: "\($me) cites \($rid): \($x.why)"} end
+        else {ok: false, why: "\($me) names no allowed licence: \($ls | clip)"} end
     end;
-def route($cs; $astra; $route):
-  if $route == null or ($astra | startswith("approve:") | not) then "-"
-  else ($astra | ltrimstr("approve:") | tonumber) as $id
-    | ([ $cs[] | select(.id == $id) ] | first) as $c
-    | if $c == null then "void:gpt-6-astra \($id) is not in this thread"
-      else routeby($c; $route; $cs; true) | (if .ok then "ok:" else "void:" end) + (.why | gsub("\t"; " ")) end
+def policy($rs; $user; $policy):
+  if $policy == null or ($user | counted | not) then "-"
+  else ($user | sub("^[0-9]:"; "") | tonumber) as $id
+    | ([ $rs[] | select(.id == $id) ] | first) as $r
+    | if $r == null then "void:review \($id) is not on this package"
+      else policyby($r; $policy; $rs; true) | (if .ok then "ok:" else "void:" end) + (.why | gsub("\t"; " ")) end
   end;
 
-# 6. named holds (holds.json's named)
-# (holdnames, above holdof(), gives the holds a hold comment names)
-# the hold comments that stand (standingof, as holdof() reads them), when each names its holds; "-" too while an after mark waits
-# ($waits, item 7, not "-"): the release would end it as well
-def namedof($ev; $waits):
-  [ standingof($ev)[] | {id, names: holdnames} ]
+def vkey: split(".") | map(tonumber);
+def newest($pr): [ $pr[].tr[] | .vs[] | select(test("^[0-9]+(\\.[0-9]+)*$")) ] | unique | sort_by(vkey) | last // "-";
+def tagsof($ev; $waits):
+  [ standingof($ev)[] | {id, names: flagnames} ]
   | if length == 0 or any(.[]; .names == null) or $waits != "-" then "-"
     else "\([.[].names[]] | unique | join(",")):\([.[].id | tostring] | join(","))" end;
 
-# 7. `queue: after #<m>`
-# the PR a comment's mark names, as main's reviewAfterOf reads it: its first line with text (firstline: a lane's name
-# may come first, any case) starts `queue: after` as a whole word, then spaces, `#` and the number, which ends there
-# or before a character that is no letter, digit, `-` or `_`; the number without its leading zeros, as a string;
-# null for any other comment and for `#0`
-def afterof: firstline as $s
-  | if ($s | startswith("queue: after") | not) then null
-    else ($s[12:]) as $r
-    | if $r != "" and ($r[0:1] | test("[a-z0-9_-]")) then null
-      else ($r | sub("^\\s+"; "") | capture("^#(?<d>[0-9]+)(?<x>.?)") // null) as $c
-      | if $c == null or ($c.x | test("[a-z0-9_-]")) then null
-        else ($c.d | sub("^0+"; "")) | if . == "" then null else . end end
-      end
+def requireof: firstline as $s
+  | if ($s | startswith("requires:") | not) then null
+    else ($s[9:] | sub("^\\s+"; "")) as $q
+    | ($q | capture("^(?<n>[a-z][a-z0-9-]*)(?<x>.?)") // null) as $c
+    | if $c == null or ($c.x | test("[a-z0-9_.]")) or $c.n == "none" then null else $c.n end
     end;
-# the PRs a PR's open marks name, in the order first marked (PrReview.after): a first-line `queue: release` alone ends
-# every mark before it; the queue's own comments mark nothing
-def aftermarks($cs):
-  reduce (($cs | ordered)[] | select(queuebody | not)) as $c ([];
-    (if ($c | firstline) == "queue: release" then [] else . end)
-    | ($c | afterof) as $m | if $m != null and (index([$m]) == null) then . + [$m] else . end);
-# why the marks $ms hold the PR, as main's afterWaits says it, or "-" when every PR they name is merged. A PR in
-# $open (the run's open PRs) is open; else $after (apilander.zsh's read of /pulls/<m>: "merged", "closed" or
-# "unread:<why>") says; one it does not name could not be read
-def afterwaits($ms; $open; $after):
+def requires($rs):
+  reduce (($rs | ordered)[] | select(botbody | not)) as $r ([];
+    (if ($r | firstline) == "requires: none" then [] else . end)
+    | ($r | requireof) as $m | if $m != null and (index([$m]) == null) then . + [$m] else . end);
+def waits($ms; $listed; $deps):
   [ $ms[] | . as $m
-    | {m: $m, s: (if $open[$m] then "open" else (($after // {})[$m] // "unread:not read in this run") end)}
-    | select(.s != "merged") ] as $w
+    | {m: $m, s: (if $listed[$m] then "listed" else (($deps // {})[$m] // "unread:not read in this run") end)}
+    | select(.s != "listed" and .s != "published") ] as $w
   | if ($w | length) == 0 then "-"
-    else ($w | map("#" + .m)) as $names
-    | "a `queue: after` mark holds it until \($names | join(" and ")) \(if ($names | length) == 1 then "is" else "are" end) merged: "
-      + ($w | map("#\(.m) " + (if .s == "open" then "is open"
-                                 elif .s == "closed" then "was closed unmerged, so it will not be merged"
-                                 else "could not be read (\(.s | ltrimstr("unread:") | gsub("[\\t\\r\\n]"; " "))), so it is not known to be merged" end))
+    else ($w | map(.m)) as $names
+    | "it waits until \($names | join(" and ")) \(if ($names | length) == 1 then "is" else "are" end) published: "
+      + ($w | map(.m + " " + (if .s == "yanked" then "was yanked, so it will not be published"
+                              else "could not be read (\(.s | ltrimstr("unread:") | gsub("[\\t\\r\\n]"; " "))), so it is not known to be published" end))
           | join("; "))
-      + (if any($w[]; .s == "closed") then ". A comment whose first line is `queue: release` and nothing more lifts every after mark (the PR README, \"The review check\")" else "" end)
+      + (if any($w[]; .s == "yanked") then ". A review whose first line is `requires: none` and nothing more ends every requirement" else "" end)
     end;
 
-# 8. Carried PRs (`--arg mode carry`; apilander.zsh's carry check, the PR README's "The review check", holds item 5):
-#    instead of the table, two kinds of row for apilander.zsh:
-#    - `voted <m> <sha> <route>`: each 40-hex commit other than open PR #m's head that an opening vote of #m names
-#      (`at head <sha>` or `review-of:`) and at which both families approve, as item 1 reads them (votep(): each
-#      family's latest opening vote naming it approves and its latest ruling anywhere is no veto); <route> is item
-#      4's column for the counted gpt-6-astra approve there ("-" when $route is null). Only these
-#      commits' CI results are read, and main's reader judges each again before it counts.
-#    - `carryok <n> <m> <lane> <id> <at> <over>`: a comment on open PR #n whose first line with text, after up to
-#      three spaces, is exactly `<lane>: queue: carries #<m> ok`, or that followed by ` at <40 hex> over <40 hex>`
-#      (main's carryLineOf, the form every refusal prints: core.carryLineToWrite) (any case; `#<m>` without leading
-#      zeros): #m's owner lets #n carry #m's commits. <at> and <over> are the two heads, lowercased, or `-` for the
-#      bare line. apilander.zsh counts it only when <lane> is #m's branch's lane, and a line with heads only while #n
-#      and #m are at exactly those heads as read at selection (not read again before the POST).
-def carryok: (lines | map(select(test("\\S"))) | first // "") as $l
-  | ($l | capture("^ {0,3}(?<lane>[A-Za-z0-9][A-Za-z0-9._-]*): queue: carries #(?<m>[1-9][0-9]*) ok( at (?<at>[0-9a-f]{40}) over (?<over>[0-9a-f]{40}))?\\s*$"; "i") // null);
-def carryrows($route):
-  ($pulls | add | sort_by(.number))[] as $p | ($p.number | tostring) as $k | ($cm[0][$k] // []) as $cs
-  | prep($cs) as $pc
-  | ( ([ $pc[].tv[] | .heads[] | select(test("^[0-9a-f]{40}$")) ] | unique[] | select(. != $p.head.sha)) as $x
-      | votep($pc; $x; "astra") as $a
-      | select((votep($pc; $x; "claude") | startswith("approve:")) and ($a | startswith("approve:")))
-      | ["voted", $p.number, $x, route($cs; $a; $route)] | @tsv ),
-    ( $pc[].c | select(queuebody | not) | . as $c | carryok | select(. != null)
-      | ["carryok", $p.number, .m, (.lane | ascii_downcase), $c.id, ((.at // "-") | ascii_downcase), ((.over // "-") | ascii_downcase)] | @tsv );
+def verifiedok: (lines | map(select(test("\\S"))) | first // "") as $l
+  | ($l | capture("^ {0,3}(?<who>[A-Za-z0-9][A-Za-z0-9._-]*): verified (?<v>[0-9]+(\\.[0-9]+)*) ok( at (?<at>[0-9a-f]{40}))?\\s*$"; "i") // null);
+def auditrows($policy):
+  ($pkgs | add | sort_by(.name))[] as $p | ($rv[0][$p.name] // []) as $rs
+  | prep($rs) as $pr
+  | ( ([ $pr[].tr[] | .vs[] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) ] | unique[] | select(. != $p.version)) as $v
+      | scorep($pr; $v; "user") as $u
+      | select(($u | counted) and (scorep($pr; $v; "maintainer") | counted))
+      | ["rated", $p.name, $v, policy($rs; $u; $policy)] | @tsv ),
+    ( $pr[].r | select(botbody | not) | . as $r | verifiedok | select(. != null)
+      | ["verified", $p.name, .v, (.who | ascii_downcase), $r.id, ((.at // "-") | ascii_downcase)] | @tsv );
 
-($ARGS.named.route // null) as $route
-| ($ARGS.named.after // null) as $after
-| if ($ARGS.named.mode // "") == "carry" then carryrows($route)
-# `--arg mode marks`: `<n> TAB <marks>` a line, the marks being the table's column 18 (the test checks the PR under
-# test's row, the first, against it; apilander.zsh's page-1 pass needs only the marks, to read their PRs in its
-# page-2 call; the whole table there cost about 2 min a round at 191 open PRs)
-elif ($ARGS.named.mode // "") == "marks" then
-  ($pulls | add | sort_by(.number))[] as $p | ($cm[0][$p.number | tostring] // []) as $cs
-  | [ $p.number, (aftermarks($cs) | if length == 0 then "-" else join(",") end) ] | @tsv
-# any other mode is a mistake: refuse it rather than give the table in its place (a misspelt `marks` would have
-# apilander.zsh read the table's head column as the marks)
-elif ($ARGS.named.mode // "") != "" then error("select.jq: unknown --arg mode \(($ARGS.named.mode | tostring) | @json): carry, marks or none")
+($ARGS.named.policy // null) as $policy
+| ($ARGS.named.deps // null) as $deps
+| if ($ARGS.named.mode // "") == "audit" then auditrows($policy)
+elif ($ARGS.named.mode // "") == "requires" then
+  ($pkgs | add | sort_by(.name))[] as $p | ($rv[0][$p.name] // []) as $rs
+  | [ $p.name, (requires($rs) | if length == 0 then "-" else join(",") end) ] | @tsv
+elif ($ARGS.named.mode // "") != "" then error("index.jq: unknown --arg mode \(($ARGS.named.mode | tostring) | @json): audit, requires or none")
 else
-($pulls | add | sort_by(.number)) as $ps
-| ([ $ps[] | {key: (.number | tostring), value: true} ] | from_entries) as $open
-| ($cm[0]) as $cmap
-| ($ci | map(select(.pr != null) | {key:(.pr|tostring), value:.}) | from_entries) as $cim
-| $ps[] as $p | ($p.number|tostring) as $k | ($cmap[$k] // []) as $cs | $p.head.sha as $h
-| prep($cs) as $pc
-| holdeventsp($pc) as $ev
-| ($cim[$k]) as $c
-# Our CI's status (apilander.zsh passes its statuses already kept to our CI's own under the CI
-# status setting: landerlib.zsh's lander_ciown)
-| ([$c.statuses[]? | select(.context=="pacific-ci/test")] | first) as $st
-| (if $c == null or $c.head != $h then "stale" else ($st.state // "none") end) as $cis
-| (($st.description // "") | (capture("failed: (?<f>[^;]*)").f // "") | gsub(" ";"")) as $failed
-| votep($pc; $h; "astra") as $astra
-| aftermarks($cs) as $marks
-| afterwaits($marks; $open; $after) as $waits
-| [ $p.number, $h, $p.head.ref, (($p.head.repo.full_name // "") == "org/repo"), ($p.draft // false),
-    ($p.title | gsub("\t";" ") | if . == "" then "-" else . end), votep($pc; $h; "claude"), $astra, $cis, ($failed | if . == "" then "-" else . end),
-    holdof($ev), ($p | closes | if . == "" then "-" else . end), ($p.base.ref // "-"), ($p.mergeable | tostring),
-    route($cs; $astra; $route), "-", namedof($ev; $waits),
-    ($marks | if length == 0 then "-" else join(",") end), $waits ]
+($pkgs | add | sort_by(.name)) as $ps
+| ([ $ps[] | {key: .name, value: true} ] | from_entries) as $listed
+| ($rv[0]) as $rmap
+| ($dl | map(select(.pkg != null) | {key: .pkg, value: .}) | from_entries) as $dlm
+| $ps[] as $p | $p.name as $k | ($rmap[$k] // []) as $rs | $p.version as $v
+| prep($rs) as $pr
+| flageventsp($pr) as $ev
+| ($dlm[$k]) as $d
+| ([$d.checks[]? | select(.context == "build/test")] | first) as $st
+| (if $d == null or $d.version != $v then "stale" else ($st.state // "none") end) as $check
+| (($st.description // "") | (capture("failed: (?<f>[^;]*)").f // "") | gsub(" "; "")) as $failed
+| scorep($pr; $v; "user") as $user
+| requires($rs) as $req
+| waits($req; $listed; $deps) as $waits
+| [ $p.name, $v, (($p.repo.url // "") | (capture("^https://(?<h>[^/]+)/").h // "-")), ($p.deprecated // false),
+    ($p.summary | gsub("\t"; " ") | if . == "" then "-" else . end), $user, scorep($pr; $v; "maintainer"), $check,
+    ($failed | if . == "" then "-" else . end), flagof($ev), ($p | licences | if . == "" then "-" else . end),
+    ($p.base // "-"), ($p.stable | tostring), policy($rs; $user; $policy), newest($pr),
+    (($p.maintainers // []) | map(ascii_downcase) | unique | join(",") | if . == "" then "-" else . end),
+    tagsof($ev; $waits), ($req | if length == 0 then "-" else join(",") end), $waits ]
 | @tsv
 end
 "##;

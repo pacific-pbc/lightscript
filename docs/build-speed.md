@@ -10,8 +10,8 @@ consumer sees; docs/script-mode.md, "The build cache", has the rules.
 
 1. `lsc build` uses the `lsc run` cache (Toolchain 9, Runtime 2). A build
    of a program built before copies the kept program to its output.
-2. Historical, the Rust lsc's; lsc2 splits no link and keeps no part cache
-   ("lsc2", below). A program's IR of 1 MiB or more links split
+2. Historical, the Rust lsc's; lsc splits no link and keeps no part cache
+   ("The self-hosted lsc", below). A program's IR of 1 MiB or more links split
    (src/split.rs): each function goes to one of 4 to 32 parts by a hash of
    its name, each part compiles in its own clang, at once, and each object
    is kept in the cache (src/part_cache.rs). A rebuild after an edit
@@ -33,18 +33,18 @@ consumer sees; docs/script-mode.md, "The build cache", has the rules.
       function, differs in 1, 1 and 2 of 9,399 functions, and in no other
       line but the new string.
 3. Historical, the Rust lsc's: `--dev` still compiled at `-O2` (Toolchain
-   9); lsc2 runs no clang and has no opt level. Measured then, `-O1` saved
+   9); lsc runs no clang and has no opt level. Measured then, `-O1` saved
    4% of clang's time and `-O0` breaks the stack check (Decisions,
    item 4). A dev build gains what a release build gains: the cache and
    the split link.
 4. The output's bytes no longer depend on the `-o` name (Toolchain 8).
-   Since lsc2 signs a macOS program under its file name, as Apple's
+   Since lsc signs a macOS program under its file name, as Apple's
    linker does, a macOS program's bytes depend on its file name again,
    not its folder (docs/upgrading/next/a-macos-program-is-signed-under-its-file-name.md).
 5. The run cache's limit (`lsc/run/`) is 8 GiB, the top of the Rust
-   lsc's tenth of the free disk, from 1 GiB to 8 GiB, until lsc2 reads
+   lsc's tenth of the free disk, from 1 GiB to 8 GiB, until lsc reads
    the free disk, and an eviction says so with `LSC_RUN_CACHE_LOG=1`
-   (Toolchain 10). lsc2's build cache (`lsc/build/`) keeps 1 GiB
+   (Toolchain 10). lsc's build cache (`lsc/build/`) keeps 1 GiB
    (`LSC_BUILD_CACHE_MAX_BYTES`).
 6. `lsc sources` prints each file a build reads, with its sha256
    (Toolchain 11).
@@ -174,10 +174,10 @@ else was weighed.
    `available_externally`, of each `alwaysinline` function and each
    function of at most 64 instructions that it calls in another part, so
    clang inlines across parts much as in one module, and the parts' objects
-   link as they are. The cost, measured on build host A with lsc2 checking itself
-   (medians of 3 to 5 runs, all builds of the same lsc2):
+   link as they are. The cost, measured on build host A with lsc checking itself
+   (medians of 3 to 5 runs, all builds of the same lsc):
 
-   | lsc2 linked | check time | against before |
+   | lsc linked | check time | against before |
    | --- | --- | --- |
    | before: llvm-split and ThinLTO | 35.8 s | |
    | split, `alwaysinline` copies only | 93 s | +160% |
@@ -187,18 +187,18 @@ else was weighed.
    | split, copies up to 64, internal functions with their caller (chosen) | 39.3 s | +10% |
    | split, then ThinLTO across the parts | 37.9 s | +6% |
 
-   A later run of the committed lsc, with its own build of lsc2, took
-   39.3 s against 35.2 s before: +12%.
+   A later run of the committed Rust lsc, with its own build of the
+   self-hosted lsc, took 39.3 s against 35.2 s before: +12%.
 
    1. Rejected for now: ThinLTO across the parts, the last row. It is 4%
       faster at run time, but its link compiles every part's code again,
       so an edit costs a full backend unless the linker's own ThinLTO cache
       is set up, which differs by linker (gold's `cache-dir`, ld64's
       `-cache_path_lto`, lld's `--thinlto-cache-dir`) and has no macOS
-      precedent in lsc. A cold build costs about the same either way (lsc2
-      on the loaded build host A: 655 s with ThinLTO, 644 s as chosen, 700 s
-      before). It is the follow-up if 10% matters more than the edit loop,
-      for release builds only.
+      precedent in lsc. A cold build costs about the same either way (a
+      build of the self-hosted lsc on the loaded build host A: 655 s with
+      ThinLTO, 644 s as chosen, 700 s before). It is the follow-up if 10%
+      matters more than the edit loop, for release builds only.
    2. Rejected: a part per source module, or by call graph, to keep
       callers with callees: it trades stable parts for fewer calls across
       them (item 2).
@@ -212,8 +212,8 @@ else was weighed.
       overran its segment. The right fix is for that bound to count a
       call's lowered arguments (src/codegen/stacks.rs), a follow-up. No
       program measured comes near: the most is 28 bytes in that application's
-      messages_main, 112 in its main and 98 in lsc2.
-4. Historical, the Rust lsc's (lsc2 runs no clang and has no opt level):
+      messages_main, 112 in its main and 98 in the self-hosted lsc.
+4. Historical, the Rust lsc's (lsc runs no clang and has no opt level):
    `--dev` stays at `-O2`. Measured on build host A over that application's 32 parts compiled
    at once: `-O0` 17.9 s wall and 55 s of CPU, `-O1` 40.9 s and 130 s,
    `-O2` 39.9 s and 136 s. `-O1` saves 4% of the CPU, which is not worth
@@ -228,7 +228,7 @@ else was weighed.
    and a few seconds of an edit.
 5. The cache's limit is a tenth of the disk free to it, counting the
    cache's own bytes, from 1 GiB to 8 GiB. `LSC_RUN_CACHE_MAX_BYTES` still
-   sets it. lsc2 reads no free disk yet: until an `fs.freeBytes`
+   sets it. lsc reads no free disk yet: until an `fs.freeBytes`
    operation (statfs) lands, it keeps a fixed 8 GiB, the top of that
    range, as an interim (compiler/lsc2/run.lsc, `runCacheLimit`; Nov 14).
    1. Rejected: a fixed limit. 1 GiB, as before, holds about 40 builds
@@ -246,8 +246,8 @@ else was weighed.
       is; a tool that wants JSON gets it with one line of `jq -R`.
    2. Rejected: naming carried packages by a made-up path. Nothing could
       check those lines, and a build rule already keys on lsc.
-7. Historical, the Rust lsc's; lsc2 signs an arm64 macOS program under its
-   output's file name ("lsc2", below), so there the bytes depend on that
+7. Historical, the Rust lsc's; lsc signs an arm64 macOS program under its
+   output's file name ("The self-hosted lsc", below), so there the bytes depend on that
    name. With the Rust lsc, each native program linked as `program` in a
    directory of its own, and was copied to the output. macOS's linker
    signed a program under its file name, and the ELF symbol table named
@@ -265,16 +265,16 @@ else was weighed.
    miss would. Rejected: keeping one entry and checking for the gaps on
    a hit, which needs the front end that a hit is there to skip.
 
-## lsc2
+## The self-hosted lsc
 
-lsc2, the self-hosted lsc (compiler/lsc2), keeps both caches: `lsc run`
+The self-hosted lsc (compiler/lsc2) keeps both caches: `lsc run`
 and `lsc test` keep programs in `lsc/run/`, and `lsc build` keeps its
 executables, with each module's check, lowering and link, in
 `lsc/build/` (compiler/lsc2/build_cache.lsc), so items 1 and 5 hold with
 their own limits (`lsc/run/` 8 GiB, `lsc/build/` 1 GiB), and it prints
 `lsc sources` (item 6). It writes its own executables with no clang, so
 items 2 and 3, the split link, its part cache and clang's `-O` levels,
-have no counterpart there. Item 4 holds for the output's folder: lsc2's
+have no counterpart there. Item 4 holds for the output's folder: lsc's
 ELF writer names no file, but it signs an arm64 macOS program under its
 file name, as Apple's linker does (compiler/lsc2/home_file.lsc,
 `signedFor`), so there the bytes depend on the file name.

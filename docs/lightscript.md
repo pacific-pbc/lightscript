@@ -87,147 +87,6 @@ x9
    in a closure, `ps.sortedBy(((n, _)) => n)`; in a loop,
    `for i, (k, v) in xs.enumerate():`; waited, `(a, b) <= f()`.
 
-## Integers and ranges
-
-```lsc
-type Score = int in 0..100
-
-fn double(n: Score) -> int:
-  n * 2
-
-fn sum(xs: List<int>) -> int:
-  let t = 0
-  for x in xs:
-    now t = t.add(x, saturate)
-  t
-
-fn main[log]():
-  _ <= log.out(double(21))
-  _ <= log.out(sum([1, 2, 3]))
-  let i = 0
-  while i < 10:
-    now i = i + 1
-  _ <= log.out(i)
-  n = int.parse("41")
-  if n is int and n < 1000: _ <= log.out(n + 1)
-  big = 9_223_372_036_854_775_807
-  _ <= log.out(big.add(1, saturate))
-  _ <= log.out(big.add(1, checked) ?: -1)
-  _ <= log.out(300.to(uint8, wrap))
-  b: uint8 = 7
-  _ <= log.out(int(b) + 1)
-  _ <= log.out(-7 / 2)
-  _ <= log.out(-7 % 3)
-```
-
-```output
-42
-6
-10
-42
-9223372036854775807
--1
-44
-8
--3
--1
-```
-
-1. `int` is 64-bit. `int in 0..100` is a range type; both ends are
-   included. Other widths: `int8` to `int128`, `uint8` to `uint128`.
-2. The checker must prove that `+`, `-`, `*`, `-a` and `abs()` do not
-   overflow, and a divisor is not 0. If it cannot, do one of these:
-   1. Give the parameter or field a range type: `n: int in 0..1000`.
-   2. Guard the operation: `if n < 1000: now n = n + 1`.
-   3. Name the overflow: `a.add(b, saturate)`, `a.sub(b, wrap)`,
-      `a.mul(b, checked)`. `checked` gives `T | null`.
-3. A sum over an unranged `List<int>` needs `add(x, saturate)`. A loop
-   counter bounded by its `while` condition does not.
-4. Widths do not mix. `int(b)` converts when the value always fits;
-   otherwise write `x.to(T, wrap)`, `saturate` or `checked`.
-5. `/` and `%` truncate toward zero.
-6. Bits: `bitAnd`, `bitOr`, `bitXor`, `bitNot`, `shiftLeft(n, wrap)`,
-   `shiftRight(n)`. Also `abs()`, `min(x)`, `max(x)`.
-
-## Floats
-
-```lsc
-fn main[log]():
-  f = 2.5
-  _ <= log.out(f * 2.0)
-  _ <= log.out(7.to(float64) / 2.0)
-  _ <= log.out(f.to(int, round, saturate))
-  _ <= log.out(16.0.sqrt())
-  _ <= log.out(10.0.rem(3.0))
-  v = float64.fromText("1.25")
-  if v is float64: _ <= log.out(v)
-```
-
-```output
-5.0
-3.5
-3
-4.0
-1.0
-1.25
-```
-
-1. An `int` and a `float64` never mix in arithmetic. Convert with
-   `.to(...)`.
-2. `%` is not defined on floats: use `x.rem(y)`. `math.pow`, `math.sin`,
-   `math.pi` and the others are in the `math` namespace; `sqrt` is a
-   method.
-
-## Strings
-
-```lsc
-fn main[log]():
-  s = "Hello, World"
-  _ <= log.out(s.length())
-  _ <= log.out(s.indexOf(",") ?: -1)
-  _ <= log.out(s.slice(0, 5) ?: "")
-  _ <= log.out(s.replace("World", "there"))
-  _ <= log.out(s.contains("World") and s.startsWith("He"))
-  _ <= log.out(s.split(", ").length())
-  _ <= log.out(" x ".trim().upper())
-  let out = ""
-  for c in "abc".chars():
-    now out = c + out
-  _ <= log.out(out)
-  _ <= log.out("n=" + 42.text())
-  n = int.parse("-42")
-  if n is int: _ <= log.out(n)
-  text = "
-    two
-      lines
-  "
-  _ <= log.out(text)
-```
-
-```output
-12
-5
-Hello
-Hello, there
-true
-2
-X
-cba
-n=42
--42
-two
-  lines
-```
-
-1. `length()`, `indexOf` and `slice` count UTF-8 bytes. `chars()` splits
-   into code points.
-2. A string cannot be indexed: use `slice`, `chars()` or `bytes()`.
-3. `"a" + 1` is an error: write `"a" + 1.text()`.
-4. `int.parse(s)` gives `int | ParseError`. It takes an optional sign and
-   ASCII digits only.
-5. A string over several lines drops its common indentation and its first
-   and last line breaks.
-
 ## Control flow
 
 ```lsc
@@ -338,6 +197,118 @@ fn main[log]():
    after a block call's indented block chains onto the call.
 4. No function may share a called built-in method's name, as `get`.
 5. `divmod~` ending a line takes one argument per line below it.
+
+## Integers and ranges
+
+```lsc
+type Score = int in 0..100
+
+fn double(n: Score) -> int:
+  n * 2
+
+fn sum(xs: List<int>) -> int:
+  let t = 0
+  for x in xs:
+    now t = t.add(x, saturate)
+  t
+
+fn main[log]():
+  _ <= log.out(double(21))
+  _ <= log.out(sum([1, 2, 3]))
+  let i = 0
+  while i < 10:
+    now i = i + 1
+  _ <= log.out(i)
+  n = int.parse("41")
+  if n is int and n < 1000: _ <= log.out(n + 1)
+  big = 9_223_372_036_854_775_807
+  _ <= log.out(big.add(1, saturate))
+  _ <= log.out(big.add(1, checked) ?: -1)
+  _ <= log.out(300.to(uint8, wrap))
+  b: uint8 = 7
+  _ <= log.out(int(b) + 1)
+  _ <= log.out(-7 / 2)
+  _ <= log.out(-7 % 3)
+```
+
+```output
+42
+6
+10
+42
+9223372036854775807
+-1
+44
+8
+-3
+-1
+```
+
+1. `int` is 64-bit. `int in 0..100` is a range type; both ends are
+   included. Other widths: `int8` to `int128`, `uint8` to `uint128`.
+2. The checker must prove that `+`, `-`, `*`, `-a` and `abs()` do not
+   overflow, and a divisor is not 0. If it cannot, do one of these:
+   1. Give the parameter or field a range type: `n: int in 0..1000`.
+   2. Guard the operation: `if n < 1000: now n = n + 1`.
+   3. Name the overflow: `a.add(b, saturate)`, `a.sub(b, wrap)`,
+      `a.mul(b, checked)`. `checked` gives `T | null`.
+3. A sum over an unranged `List<int>` needs `add(x, saturate)`. A loop
+   counter bounded by its `while` condition does not.
+4. Widths do not mix. `int(b)` converts when the value always fits;
+   otherwise write `x.to(T, wrap)`, `saturate` or `checked`.
+5. `/` and `%` truncate toward zero.
+6. Bits: `bitAnd`, `bitOr`, `bitXor`, `bitNot`, `shiftLeft(n, wrap)`,
+   `shiftRight(n)`. Also `abs()`, `min(x)`, `max(x)`.
+
+## Strings
+
+```lsc
+fn main[log]():
+  s = "Hello, World"
+  _ <= log.out(s.length())
+  _ <= log.out(s.indexOf(",") ?: -1)
+  _ <= log.out(s.slice(0, 5) ?: "")
+  _ <= log.out(s.replace("World", "there"))
+  _ <= log.out(s.contains("World") and s.startsWith("He"))
+  _ <= log.out(s.split(", ").length())
+  _ <= log.out(" x ".trim().upper())
+  let out = ""
+  for c in "abc".chars():
+    now out = c + out
+  _ <= log.out(out)
+  _ <= log.out("n=" + 42.text())
+  n = int.parse("-42")
+  if n is int: _ <= log.out(n)
+  text = "
+    two
+      lines
+  "
+  _ <= log.out(text)
+```
+
+```output
+12
+5
+Hello
+Hello, there
+true
+2
+X
+cba
+n=42
+-42
+two
+  lines
+```
+
+1. `length()`, `indexOf` and `slice` count UTF-8 bytes. `chars()` splits
+   into code points.
+2. A string cannot be indexed: use `slice`, `chars()` or `bytes()`.
+3. `"a" + 1` is an error: write `"a" + 1.text()`.
+4. `int.parse(s)` gives `int | ParseError`. It takes an optional sign and
+   ASCII digits only.
+5. A string over several lines drops its common indentation and its first
+   and last line breaks.
 
 ## Lists
 
@@ -567,6 +538,64 @@ missing b
 7. `error interface F:` declares a family; `error struct E impl F:` joins
    it.
 
+## Capabilities and files
+
+```lsc
+fn save[fs.write](path: str, text: str) -> null | IoError:
+  await fs.writeText(path, text)!
+  null
+
+fn main[fs, log, clock, env, args]() -> null | IoError:
+  made <= fs.makeTempDir("doc-")
+  dir = made!
+  path = dir + "/note.txt"
+  r <= save[fs.under(dir)](path, "hello\n")
+  r!
+  text <= fs.readTextStrict(path)
+  _ <= log.out(text!.trim())
+  names <= fs.list(dir)
+  _ <= log.out(names!.length())
+  info <= fs.info(path)
+  _ <= log.out(info!.size)
+  _ <= log.out(clock.nowMs() > 0)
+  _ <= log.out(env.get("LSC_NO_SUCH_VAR")! ?: "unset")
+  _ <= log.out(args.list().length())
+  await fs.remove(path)!
+  await fs.removeDir(dir)!
+  null
+```
+
+```output
+hello
+1
+6
+true
+unset
+0
+```
+
+1. A function lists the capabilities it uses, as `fn save[fs.write]`. Its
+   caller must hold them. `main` gets them from the OS.
+2. The capabilities: `fs` (`fs.read`, `fs.write`), `log` (`log.stdout`,
+   `log.stderr`), `clock`, `random`, `task`, `proc`, `net`, `listen`,
+   `args`, `env`, `stdio`, `signals`, `mem`, `gpu`, `camera` and `cpu`.
+3. A caller may pass less: `save[fs.under(dir)](...)`. Other narrowings
+   are `fs.read.under(p)`, `proc.only(path)`, `net.only(host, Port(80))` and
+   `mem.split(n)`, at most n bytes in all.
+4. Read a file as text with `fs.readTextStrict(path)`, a `str | IoError`
+   (`fs.readBytes` for bytes). Other file calls: `fs.writeText`,
+   `fs.writeBytes`, `fs.appendText`, `fs.list`, `fs.info`, `fs.makeDir`
+   (with `mode: 0o755`), `fs.rename` and `fs.remove`. Each one waits, and
+   gives `T | IoError`. `fs.removeTree` gives `null | TreeError`.
+   `fs.list` and `env.get` fail on text not UTF-8; `fs.listRaw` and
+   `env.getRaw` give its `Bytes`.
+5. `fs.exists(path)` gives `bool | IoError`, `false` only when nothing is
+   there. An `IoError`'s member names the cause, and its `path` the file.
+   There is no `args.get` or `clock.now`: use `args.list().get(i)` and
+   `clock.nowMs()`.
+6. `x <= random.int(0, 99)` takes integer literals.
+7. `fs?` is optional: check `fs != null`, or write `fs?.op()`.
+
 ## Unions
 
 ```lsc
@@ -691,6 +720,255 @@ fn main[log]():
 2. A function that returns `Seq<T>` and uses `yield` is a generator.
    `.collect()` makes a List.
 
+## Floats
+
+```lsc
+fn main[log]():
+  f = 2.5
+  _ <= log.out(f * 2.0)
+  _ <= log.out(7.to(float64) / 2.0)
+  _ <= log.out(f.to(int, round, saturate))
+  _ <= log.out(16.0.sqrt())
+  _ <= log.out(10.0.rem(3.0))
+  v = float64.fromText("1.25")
+  if v is float64: _ <= log.out(v)
+```
+
+```output
+5.0
+3.5
+3
+4.0
+1.0
+1.25
+```
+
+1. An `int` and a `float64` never mix in arithmetic. Convert with
+   `.to(...)`.
+2. `%` is not defined on floats: use `x.rem(y)`. `math.pow`, `math.sin`,
+   `math.pi` and the others are in the `math` namespace; `sqrt` is a
+   method.
+
+## Units
+
+```lsc
+unit chicken
+unit MegabyteChicken = mb * chicken
+
+fn main[log]():
+  size = 3_mb
+  _ <= log.out(f'${size + 4_mb} ${size * 4_chicken} ${size / 1_mb}')
+  _ <= log.out(f'${1500_ms.to(s, truncate)} ${2_s.to(ms)} ${64_mb.to(mib, round)}')
+```
+
+```output
+7 mb 12 MegabyteChicken 3
+1 s 2000 ms 61 mib
+```
+
+1. `3_mb` is an `int<mb>`. Built-in units: `b`, `kb`, `mb`, `gb`, `kib`,
+   `mib`, `gib`, `ns`, `us`, `ms`, `s`, `min`, `h`. `+`, `-` and the
+   comparisons need one unit on both sides; write `d > 0_ms`.
+2. `*` and `/` of two units need a unit for the result: declare it at the
+   top level, as `unit MegabyteChicken = mb * chicken`.
+3. `x.to(u)` converts; to a coarser unit it names `truncate`, `round`,
+   `floor` or `ceil`. `x / 1_mb` is the plain count.
+
+## Money
+
+```lsc
+fn main[log]():
+  price = 19.99_usd
+  _ <= log.out(f'${price * 3} ${price.mulRatio(825, 10_000, halfEven)}')
+  _ <= log.out(10.00_usd.split(3).map(part => part.text()).join(", "))
+  _ <= log.out(f'${price.minor()} ${1234 * 0.01_usd}')
+```
+
+```output
+59.97 usd 1.65 usd
+3.34 usd, 3.33 usd, 3.33 usd
+1999 12.34 usd
+```
+
+1. `19.99_usd` is a `Money<usd>`: an exact `int` count of cents. Each ISO
+   4217 code is a currency, in lower case, and a literal has its decimal
+   places or none: `5_usd`, `500_jpy`. Money never uses floats.
+2. `+`, `-` and comparisons take one currency; `*` takes a plain count.
+   `/` and `%` are errors: `mulRatio(n, d, mode)` and `split(n)` name how
+   a fraction of a cent goes. Modes: `halfEven`, `halfUp`, `down`, `up`.
+
+## Bytes
+
+```lsc
+fn checksum(b: Bytes) -> int:
+  let t = 0
+  let i = 0
+  while i < b.length():
+    now t = t.add(int(b[i]), saturate)
+    now i = i + 1
+  t
+
+fn main[log]():
+  b = "hi".bytes()
+  _ <= log.out(checksum(b))
+  _ <= log.out(b.hex())
+  _ <= log.out(int(b.get(1) ?: 0))
+  mut buf = Bytes.withCapacity(8)
+  now buf.push(104)
+  now buf.pushU32Be(258)
+  _ <= log.out(buf.u32Be(1) ?: 0)
+  _ <= log.out((b + buf).length())
+  x: uint8 = 250
+  _ <= log.out(x.add(10, wrap))
+```
+
+```output
+209
+6869
+105
+258
+7
+4
+```
+
+1. `b[i]` is a `uint8`: write `int(b[i])` to add it to an `int`.
+2. A `for` loop does not take Bytes. Index them in a `while` loop.
+3. `b.text()` gives `str | Utf8Error`.
+4. The codecs are `u16`, `u32`, `u64`, `i16`, `i32`, `i64`, `f32` and
+   `f64`, with `Be` or `Le`: `b.i64Le(i)`, `now b.pushU16Be(x)`.
+
+## Tasks, channels and services
+
+```lsc
+fn fib(n: int in 0..40) -> int:
+  if n < 2: return n
+  fib(n - 1).add(fib(n - 2), saturate)
+
+fn produce(ch: Channel<int in 0..9>):
+  items: List<int in 0..9> = [1, 2, 3]
+  for i in items:
+    _ <= ch.send(i)
+  now ch.close()
+
+service Counter:
+  let count: int in 0..1000 = 0
+
+  fn add(n: int in 0..10) -> int:
+    if count <= 990: now count = count + n
+    count
+
+fn main[log, task]():
+  h = task fib(20)
+  x <= h
+  _ <= log.out(x)
+  [a, b] <= [task fib(10), task fib(15)]
+  _ <= log.out(a.add(b, saturate))
+  ch = Channel<int in 0..9>(capacity: 4)
+  p = task produce(ch)
+  let total = 0
+  while v <:= ch.receive():
+    now total = total.add(v, saturate)
+  await p
+  _ <= log.out(total)
+  ns: List<int in 0..40> = [5, 6, 7]
+  _ <= log.out(ns.parallelMap(n => fib(n)).length())
+  c = Counter()
+  await c.add(3)
+  n <= c.add(4)
+  _ <= log.out(n)
+```
+
+```output
+6765
+665
+6
+3
+7
+```
+
+1. `task f(x)` starts a task and needs the `task` capability. Every task
+   must be waited for.
+2. `x <= h` waits and binds the result; an `await h` statement drops it.
+   As a block's last line, `x <= y` with `x` bound and no call on the
+   right compares. A task block waits for each task it starts; on a
+   failure, `tasks.all:` asks the others to stop and `tasks.settle:`
+   lets each end first. A loop goes inside the block:
+
+   ```lsc-fragment
+   fn fetchAll[clock, task](ids: List<int>) -> int | IoError:
+     tasks.all:
+       for id in ids:
+         task fetch(id)!
+     ids.length()
+   ```
+
+   `tasks.all:` is a block call.
+3. Built-in I/O takes `<=` or `await`: files, sockets, processes, log
+   writes, draws and `clock.sleepMs`.
+4. A call of your own function that waits takes `<=` or `await`, or
+   `.await` inside a line. It waits when any path of its body may wait,
+   as `drain`'s `<:=` does, or when it holds `fs` or `signals`; one that
+   holds `proc`, `net`, `listen`, `gpu` or `camera` may take `<=`. On any
+   other, `<=` is "nothing to wait for", and `lsc fix` drops it.
+5. `ch.receive()` gives null once the channel is closed and empty.
+   `while v <:= ...` loops until then.
+6. A `service` holds `let` state and runs one call at a time.
+7. `task(stack: 1048576) f(x)` gives a deep task a 1 MiB first stack
+   (4 KiB to 1 GiB).
+
+## Processes
+
+```lsc
+fn main[proc, log]() -> null | IoError:
+  p <= proc.start("/bin/echo", args: ["hi", "there"])
+  child = p!
+  now child.stdin.close()
+  out <= child.stdout.reader().readText()
+  code <= child.wait()
+  _ <= log.out(out!.trim())
+  _ <= log.out(code!)
+  null
+```
+
+```output
+hi there
+0
+```
+
+1. The child gets an empty environment unless `env: ["PATH=/usr/bin"]`
+   or `inherit: true` (which needs `env`) gives one. So a bare name such
+   as `"git"` fails by default.
+2. A Stream reads and writes through `s.reader()` (`readText()`,
+   `lines()`) and `s.writer()` (`writeText`, then `flush()`). More labels follow `args:`, as `env:`, `cwd:` and
+   `confine: proc.grantsOf(names, best_effort: b)!`.
+3. Sockets: `net.connect(host, Port(443))`, `net.unix(path)` and
+   `listen.tcp(Port(8080))` give a Stream or a Listener (`lsc doc
+   capabilities`). A port is a `Port`, not an `int`: `Port(n)` needs `n`
+   proven in 0..65535, and `p.number` reads it back.
+4. Cleanups: `fs.removeOnExit(path)` and `p.stopOnExit()` remove a path
+   and stop a child when the program ends, even on an abort or, natively,
+   a SIGTERM, newest first; `now c.cancel()` takes one back
+   (`lsc doc capabilities`, "Cleanups").
+
+## Standard input
+
+```lsc
+fn main[stdio, log]() -> null | IoError:
+  let lines = 0
+  for line in stdio.input.reader().lines():
+    if line! != "": now lines = lines.add(1, saturate)
+  _ <= log.out(lines)
+  null
+```
+
+```output
+0
+```
+
+`stdio.input` and `stdio.output` are Streams for fd 0 and fd 1; the test
+runs this with an empty stdin. `reader().readText()` reads it all.
+`stdio` is a capability, so nothing is imported.
+
 ## Modules
 
 ```lsc
@@ -772,284 +1050,6 @@ y
 6. Browser frontends use `lsc/ui`, not React, JSX or npm: a pure
    `view` and `update`, drawn by `lsc/page` on the `dom` target.
 
-## Capabilities and files
-
-```lsc
-fn save[fs.write](path: str, text: str) -> null | IoError:
-  await fs.writeText(path, text)!
-  null
-
-fn main[fs, log, clock, env, args]() -> null | IoError:
-  made <= fs.makeTempDir("doc-")
-  dir = made!
-  path = dir + "/note.txt"
-  r <= save[fs.under(dir)](path, "hello\n")
-  r!
-  text <= fs.readTextStrict(path)
-  _ <= log.out(text!.trim())
-  names <= fs.list(dir)
-  _ <= log.out(names!.length())
-  info <= fs.info(path)
-  _ <= log.out(info!.size)
-  _ <= log.out(clock.nowMs() > 0)
-  _ <= log.out(env.get("LSC_NO_SUCH_VAR")! ?: "unset")
-  _ <= log.out(args.list().length())
-  await fs.remove(path)!
-  await fs.removeDir(dir)!
-  null
-```
-
-```output
-hello
-1
-6
-true
-unset
-0
-```
-
-1. A function lists the capabilities it uses, as `fn save[fs.write]`. Its
-   caller must hold them. `main` gets them from the OS.
-2. The capabilities: `fs` (`fs.read`, `fs.write`), `log` (`log.stdout`,
-   `log.stderr`), `clock`, `random`, `task`, `proc`, `net`, `listen`,
-   `args`, `env`, `stdio`, `signals`, `mem`, `gpu`, `camera` and `cpu`.
-3. A caller may pass less: `save[fs.under(dir)](...)`. Other narrowings
-   are `fs.read.under(p)`, `proc.only(path)`, `net.only(host, Port(80))` and
-   `mem.split(n)`, at most n bytes in all.
-4. Read a file as text with `fs.readTextStrict(path)`, a `str | IoError`
-   (`fs.readBytes` for bytes). Other file calls: `fs.writeText`,
-   `fs.writeBytes`, `fs.appendText`, `fs.list`, `fs.info`, `fs.makeDir`
-   (with `mode: 0o755`), `fs.rename` and `fs.remove`. Each one waits, and
-   gives `T | IoError`. `fs.removeTree` gives `null | TreeError`.
-   `fs.list` and `env.get` fail on text not UTF-8; `fs.listRaw` and
-   `env.getRaw` give its `Bytes`.
-5. `fs.exists(path)` gives `bool | IoError`, `false` only when nothing is
-   there. An `IoError`'s member names the cause, and its `path` the file.
-   There is no `args.get` or `clock.now`: use `args.list().get(i)` and
-   `clock.nowMs()`.
-6. `x <= random.int(0, 99)` takes integer literals.
-7. `fs?` is optional: check `fs != null`, or write `fs?.op()`.
-
-## Processes
-
-```lsc
-fn main[proc, log]() -> null | IoError:
-  p <= proc.start("/bin/echo", args: ["hi", "there"])
-  child = p!
-  now child.stdin.close()
-  out <= child.stdout.reader().readText()
-  code <= child.wait()
-  _ <= log.out(out!.trim())
-  _ <= log.out(code!)
-  null
-```
-
-```output
-hi there
-0
-```
-
-1. The child gets an empty environment unless `env: ["PATH=/usr/bin"]`
-   or `inherit: true` (which needs `env`) gives one. So a bare name such
-   as `"git"` fails by default.
-2. A Stream reads and writes through `s.reader()` (`readText()`,
-   `lines()`) and `s.writer()` (`writeText`, then `flush()`). More labels follow `args:`, as `env:`, `cwd:` and
-   `confine: proc.grantsOf(names, best_effort: b)!`.
-3. Sockets: `net.connect(host, Port(443))`, `net.unix(path)` and
-   `listen.tcp(Port(8080))` give a Stream or a Listener (`lsc doc
-   capabilities`). A port is a `Port`, not an `int`: `Port(n)` needs `n`
-   proven in 0..65535, and `p.number` reads it back.
-4. Cleanups: `fs.removeOnExit(path)` and `p.stopOnExit()` remove a path
-   and stop a child when the program ends, even on an abort or, natively,
-   a SIGTERM, newest first; `now c.cancel()` takes one back
-   (`lsc doc capabilities`, "Cleanups").
-
-## Standard input
-
-```lsc
-fn main[stdio, log]() -> null | IoError:
-  let lines = 0
-  for line in stdio.input.reader().lines():
-    if line! != "": now lines = lines.add(1, saturate)
-  _ <= log.out(lines)
-  null
-```
-
-```output
-0
-```
-
-`stdio.input` and `stdio.output` are Streams for fd 0 and fd 1; the test
-runs this with an empty stdin. `reader().readText()` reads it all.
-`stdio` is a capability, so nothing is imported.
-
-## Tasks, channels and services
-
-```lsc
-fn fib(n: int in 0..40) -> int:
-  if n < 2: return n
-  fib(n - 1).add(fib(n - 2), saturate)
-
-fn produce(ch: Channel<int in 0..9>):
-  items: List<int in 0..9> = [1, 2, 3]
-  for i in items:
-    _ <= ch.send(i)
-  now ch.close()
-
-service Counter:
-  let count: int in 0..1000 = 0
-
-  fn add(n: int in 0..10) -> int:
-    if count <= 990: now count = count + n
-    count
-
-fn main[log, task]():
-  h = task fib(20)
-  x <= h
-  _ <= log.out(x)
-  [a, b] <= [task fib(10), task fib(15)]
-  _ <= log.out(a.add(b, saturate))
-  ch = Channel<int in 0..9>(capacity: 4)
-  p = task produce(ch)
-  let total = 0
-  while v <:= ch.receive():
-    now total = total.add(v, saturate)
-  await p
-  _ <= log.out(total)
-  ns: List<int in 0..40> = [5, 6, 7]
-  _ <= log.out(ns.parallelMap(n => fib(n)).length())
-  c = Counter()
-  await c.add(3)
-  n <= c.add(4)
-  _ <= log.out(n)
-```
-
-```output
-6765
-665
-6
-3
-7
-```
-
-1. `task f(x)` starts a task and needs the `task` capability. Every task
-   must be waited for.
-2. `x <= h` waits and binds the result; an `await h` statement drops it.
-   As a block's last line, `x <= y` with `x` bound and no call on the
-   right compares. A task block waits for each task it starts; on a
-   failure, `tasks.all:` asks the others to stop and `tasks.settle:`
-   lets each end first. A loop goes inside the block:
-
-   ```lsc-fragment
-   fn fetchAll[clock, task](ids: List<int>) -> int | IoError:
-     tasks.all:
-       for id in ids:
-         task fetch(id)!
-     ids.length()
-   ```
-
-   `tasks.all:` is a block call.
-3. Built-in I/O takes `<=` or `await`: files, sockets, processes, log
-   writes, draws and `clock.sleepMs`.
-4. A call of your own function that waits takes `<=` or `await`, or
-   `.await` inside a line. It waits when any path of its body may wait,
-   as `drain`'s `<:=` does, or when it holds `fs` or `signals`; one that
-   holds `proc`, `net`, `listen`, `gpu` or `camera` may take `<=`. On any
-   other, `<=` is "nothing to wait for", and `lsc fix` drops it.
-5. `ch.receive()` gives null once the channel is closed and empty.
-   `while v <:= ...` loops until then.
-6. A `service` holds `let` state and runs one call at a time.
-7. `task(stack: 1048576) f(x)` gives a deep task a 1 MiB first stack
-   (4 KiB to 1 GiB).
-
-## Bytes
-
-```lsc
-fn checksum(b: Bytes) -> int:
-  let t = 0
-  let i = 0
-  while i < b.length():
-    now t = t.add(int(b[i]), saturate)
-    now i = i + 1
-  t
-
-fn main[log]():
-  b = "hi".bytes()
-  _ <= log.out(checksum(b))
-  _ <= log.out(b.hex())
-  _ <= log.out(int(b.get(1) ?: 0))
-  mut buf = Bytes.withCapacity(8)
-  now buf.push(104)
-  now buf.pushU32Be(258)
-  _ <= log.out(buf.u32Be(1) ?: 0)
-  _ <= log.out((b + buf).length())
-  x: uint8 = 250
-  _ <= log.out(x.add(10, wrap))
-```
-
-```output
-209
-6869
-105
-258
-7
-4
-```
-
-1. `b[i]` is a `uint8`: write `int(b[i])` to add it to an `int`.
-2. A `for` loop does not take Bytes. Index them in a `while` loop.
-3. `b.text()` gives `str | Utf8Error`.
-4. The codecs are `u16`, `u32`, `u64`, `i16`, `i32`, `i64`, `f32` and
-   `f64`, with `Be` or `Le`: `b.i64Le(i)`, `now b.pushU16Be(x)`.
-
-## Units
-
-```lsc
-unit chicken
-unit MegabyteChicken = mb * chicken
-
-fn main[log]():
-  size = 3_mb
-  _ <= log.out(f'${size + 4_mb} ${size * 4_chicken} ${size / 1_mb}')
-  _ <= log.out(f'${1500_ms.to(s, truncate)} ${2_s.to(ms)} ${64_mb.to(mib, round)}')
-```
-
-```output
-7 mb 12 MegabyteChicken 3
-1 s 2000 ms 61 mib
-```
-
-1. `3_mb` is an `int<mb>`. Built-in units: `b`, `kb`, `mb`, `gb`, `kib`,
-   `mib`, `gib`, `ns`, `us`, `ms`, `s`, `min`, `h`. `+`, `-` and the
-   comparisons need one unit on both sides; write `d > 0_ms`.
-2. `*` and `/` of two units need a unit for the result: declare it at the
-   top level, as `unit MegabyteChicken = mb * chicken`.
-3. `x.to(u)` converts; to a coarser unit it names `truncate`, `round`,
-   `floor` or `ceil`. `x / 1_mb` is the plain count.
-
-## Money
-
-```lsc
-fn main[log]():
-  price = 19.99_usd
-  _ <= log.out(f'${price * 3} ${price.mulRatio(825, 10_000, halfEven)}')
-  _ <= log.out(10.00_usd.split(3).map(part => part.text()).join(", "))
-  _ <= log.out(f'${price.minor()} ${1234 * 0.01_usd}')
-```
-
-```output
-59.97 usd 1.65 usd
-3.34 usd, 3.33 usd, 3.33 usd
-1999 12.34 usd
-```
-
-1. `19.99_usd` is a `Money<usd>`: an exact `int` count of cents. Each ISO
-   4217 code is a currency, in lower case, and a literal has its decimal
-   places or none: `5_usd`, `500_jpy`. Money never uses floats.
-2. `+`, `-` and comparisons take one currency; `*` takes a plain count.
-   `/` and `%` are errors: `mulRatio(n, d, mode)` and `split(n)` name how
-   a fraction of a cent goes. Modes: `halfEven`, `halfUp`, `down`, `up`.
-
 ## Testing
 
 Tests go in `x.test.lsc` files beside the code, as `describe` and `it`
@@ -1123,6 +1123,22 @@ lsc doc integers lists           # reference topics; `lsc doc` lists them
 3. A failed compile ends with the `lsc doc` topic for it. Most
    errors carry a `help:` line with the fix.
 
+## Names and reserved words
+
+1. These keywords can't name a binding, parameter, function or type:
+   `fn` `if` `elif` `else` `while` `for` `return` `yield` `break`
+   `continue` `pass` `let` `now` `true` `false` `and` `or` `not` `in`
+   `struct` `interface` `impl` `fits` `enum` `match` `type` `mut` `error`
+   `is` `null` `None` `End` `task` `service`.
+2. `await`, `.then`, `import`, `pub`, `as` and `catch` (after a value)
+   are keywords only in those places. `lsc doc keywords` lists them all
+   except `catch`.
+3. A local or parameter named after a capability (`fs`, `log`) hides
+   that capability. Top-level types and functions can't reuse a built-in
+   name such as `int` or `Watch` (`lsc doc names` lists them; `lsc fix`
+   renames yours). No variable may be called `print` or `debugText`, and
+   a built-in method wins over your function of the same name.
+
 ## Common errors
 
 Each block fails `lsc check` with the message on its `// error:` line.
@@ -1173,22 +1189,6 @@ fn main[fs]():
 fn main():
   print(1)
 ```
-
-## Reserved words
-
-1. These keywords can't name a binding, parameter, function or type:
-   `fn` `if` `elif` `else` `while` `for` `return` `yield` `break`
-   `continue` `pass` `let` `now` `true` `false` `and` `or` `not` `in`
-   `struct` `interface` `impl` `fits` `enum` `match` `type` `mut` `error`
-   `is` `null` `None` `End` `task` `service`.
-2. `await`, `.then`, `import`, `pub`, `as` and `catch` (after a value)
-   are keywords only in those places. `lsc doc keywords` lists them all
-   except `catch`.
-3. A local or parameter named after a capability (`fs`, `log`) hides
-   that capability. Top-level types and functions can't reuse a built-in
-   name such as `int` or `Watch` (`lsc doc names` lists them; `lsc fix`
-   renames yours). No variable may be called `print` or `debugText`, and
-   a built-in method wins over your function of the same name.
 
 ## Deeper docs
 
