@@ -1,9 +1,9 @@
 //! `lsc fix` of one file of a folder program, where that file names what a
 //! source beside it declares, fixes the folder instead, and says so first
 //! (fix.lsc, `fxAloneFolder`; driver.lsc, `withAloneHelpFor`). On a build host,
-//! Nov 22 2026, an agent ran `lsc fix .../seatintake/ready.lsc` six times
-//! in two minutes, each time "unknown type `PrRef`", where seatintake.lsc
-//! beside it declares `PrRef`, then fixed by hand over ten minutes what
+//! Nov 22 2026, an agent ran `lsc fix` on one file, ready.lsc, of a folder
+//! program six times in two minutes, each time "unknown type `PrRef`",
+//! where the folder's main file beside it declares `PrRef`, then fixed by hand over ten minutes what
 //! `lsc fix` of the folder repairs: a capability an interface method
 //! gained, held up its callers.
 
@@ -36,7 +36,7 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// The seatintake shape: an interface method that needs `log`, and
+/// The incident's shape: an interface method that needs `log`, and
 /// `ready`, in a file of its own, that calls it without holding it.
 const MAIN: &str = "interface Inbox:\n  fn send[log](self, s: str)\n\nstruct Po impl Inbox:\n  n: int\n\n  fn send[log](self, s: str):\n    _ <= log.out(s)\n\nfn main[log]():\n  ready(Po(n: 1) as Inbox)\n";
 const READY: &str = "fn ready(i: Inbox):\n  i.send(\"hi\")\n";

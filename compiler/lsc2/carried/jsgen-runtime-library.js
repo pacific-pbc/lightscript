@@ -1182,6 +1182,8 @@ const $fsOpChmod = $noCapability;
 const $fsOpMakeTempDir = $noCapability;
 const $fsOpMakeTempFile = $noCapability;
 const $fsOpCopyFile = $noCapability;
+const $fsOpClone = $noCapability;
+const $fsOpLink = $noCapability;
 // The file handle (docs/file-handle.md): no export can hold one.
 const $fsOpOpen = $noCapability;
 const $fsOpSyncDir = $noCapability;

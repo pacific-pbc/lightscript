@@ -740,3 +740,178 @@ fn bytes_encode_a_lone_surrogate_as_text_encoder_does() {
     // settings, and 5 more.
     assert_eq!(text(&out.stdout), "lone surrogates: 20557 strings, 0 wrong\n2\n");
 }
+
+/// `slice(a, b)`, `slice(from)`, `indexOf`, `lastIndexOf`, `charCount` and
+/// `sliceChars` of strings longer than node's 64-unit short path give
+/// native's answers, each string read before and after its `bytes()` are
+/// taken, and a copy of it with new content (`"q" + s`) read only after
+/// its bytes are taken, so `$stringBytes` settles it before any scan: node answers an ASCII string whose bytes it holds without
+/// converting offsets (`$unitAscii`), and any other string by its scan, so
+/// each string here is ASCII, or ASCII with one character of each width
+/// at its start, middle or end. Every end offset from -1 to past the end
+/// is tried against starts around the scan's 64-character checkpoints.
+#[test]
+fn slices_of_long_strings_match_native_with_and_without_their_bytes() {
+    let ascii = format!("{}{{\"k\": [1, 2]}}{}", "a".repeat(70), "b".repeat(60));
+    let mut cases = vec![ascii.clone(), "x".repeat(65), "y".repeat(200)];
+    for c in ["\u{e9}", "\u{20ac}", "\u{1f600}"] {
+        cases.push(format!("{c}{ascii}"));
+        cases.push(format!("{ascii}{c}"));
+        cases.push(format!("{}{c}{}", &ascii[..66], &ascii[66..]));
+    }
+    let lines: Vec<String> = cases.iter().map(|s| format!("  check({})", literal(s))).collect();
+    let source = format!(
+        "fn opt(s: str | null) -> str:
+  if s is null: return \"null\"
+  f'<${{s}}>'
+
+fn probe(s: str, label: str):
+  n = s.length()
+  print(f'== ${{label}} ${{n}} ${{s.charCount()}}')
+  for a in [-1, 0, 1, 2, 63, 64, 65, 66, 67, 68, 69, n - 3, n - 2, n - 1, n, n + 1]:
+    let b = -1
+    while b <= n + 1:
+      print(f'${{a}} ${{b}} ' + opt(s.slice(a, b)))
+      now b = b + 1
+    print(f'from ${{a}} ' + opt(s.slice(a)))
+  for needle in [\"a\", \"b\", \"{{\", \"]\", \"\\u{{e9}}\", \"\\u{{1f600}}\", \"zz\"]:
+    print(f'index ${{s.indexOf(needle) ?: -1}} ${{s.lastIndexOf(needle) ?: -1}}')
+  print(\"chars \" + s.sliceChars(10, 70) + \" \" + s.sliceChars(60, 140))
+
+fn check(s: str):
+  probe(s, \"before\")
+  b = s.bytes()
+  print(f'bytes ${{b.length()}}')
+  probe(s, \"after\")
+  // New content whose bytes are taken before any lookup, so node's first
+  // slice is answered by `$stringBytes`' record, not by a scan.
+  t = \"q\" + s
+  c = t.bytes()
+  print(f'bytes first ${{c.length()}}')
+  probe(t, \"bytes first\")
+
+fn main[log]():
+{}
+",
+        lines.join("\n")
+    );
+    let out = text(&same("long-slices", &source));
+    assert!(out.lines().count() > 20000, "{} lines", out.lines().count());
+}
+
+/// Node's byte-offset lookups give the same answer as a plain walk of the
+/// code points for a long string with a lone surrogate (which `TextEncoder`
+/// writes as U+FFFD, 3 bytes), whether its `bytes()` were taken first or
+/// not. With bytes taken, `$stringBytes` settles the record's ASCII flag at
+/// its first lookup, before any scan; without, the flag stays unsettled
+/// until a scan reaches the end. Only an ASCII string's record says ASCII. A LightScript
+/// string never holds a lone surrogate, but a string the page hands a DOM
+/// program can (`length_counts_a_lone_surrogate_as_text_encoder_does`).
+#[test]
+fn offsets_of_a_long_string_with_a_lone_surrogate_match_a_walk() {
+    if !node_available() {
+        eprintln!("node is not installed; skipped");
+        return;
+    }
+    const MARKER: &str = "// --- runtime ready ---";
+    const CHECK: &str = r#"
+{
+  const walk = (s) => {
+    const m = new Map();
+    let at = 0;
+    for (let i = 0; i < s.length; ) {
+      m.set(at, i);
+      const cp = s.codePointAt(i);
+      at += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+      i += cp > 0xffff ? 2 : 1;
+    }
+    m.set(at, s.length);
+    return [m, at];
+  };
+  const cases = [];
+  for (const c of ["\ud800", "\udbff", "\udc00", "\udfff", "\ud83d\ude00", "\u00e9", ""]) {
+    for (const k of [0, 1, 63, 64, 65, 66, 130]) cases.push("x".repeat(k) + c + "y".repeat(140 - k));
+  }
+  const wrong = [];
+  let ascii = 0;
+  for (const s0 of cases) {
+    for (const taken of [true, false]) {
+      // Each round's record starts unsettled, since its content is new: "b"
+      // or "n" before the case's text, used by no other round. The round
+      // with bytes takes them before any lookup, so `$stringBytes` settles
+      // the record at its first lookup, before any scan; the round without
+      // stays unsettled until its scan reaches the end.
+      const s = (taken ? "b" : "n") + s0;
+      const name = `${JSON.stringify(s.slice(60, 70))} taken ${taken}`;
+      const [m, end] = walk(s);
+      const plain = end === s.length;
+      if (taken) $stringBytes(s);
+      $unitIndex(s, 0);
+      const r = $unitFind(s);
+      if (r.edgeUnit >= s.length) wrong.push(`${name}: the first lookup scanned to the end`);
+      if (taken && (r.asciiKnown !== true || r.ascii !== plain)) wrong.push(`${name}: settled ${r.asciiKnown} ascii ${r.ascii} at its first lookup, want ascii ${plain}`);
+      if (!taken && r.asciiKnown !== false) wrong.push(`${name}: settled before its scan reached the end`);
+      for (let b = 0; b <= end + 2; b++) {
+        const want = m.has(b) ? m.get(b) : -1;
+        const got = $unitIndex(s, b);
+        if (got !== want) wrong.push(`${name}: byte ${b} gave ${got}, want ${want}`);
+      }
+      for (const [b, i] of m) {
+        const got = $byteIndex(s, i);
+        if (got !== b) wrong.push(`${name}: unit ${i} gave ${got}, want ${b}`);
+      }
+      if (r.asciiKnown !== true || r.ascii !== plain) wrong.push(`${name}: settled ${r.asciiKnown} ascii ${r.ascii} after every lookup, want ascii ${plain}`);
+      if (taken && r.ascii) ascii++;
+    }
+  }
+  // A string looked up before its bytes are taken, then after: the second
+  // lookup asks `$stringBytes` again, since it has added a record since.
+  for (const s0 of cases) {
+    const s = "a" + s0;
+    const name = `${JSON.stringify(s.slice(60, 70))} bytes after a lookup`;
+    const [, end] = walk(s);
+    $unitIndex(s, 0);
+    const r = $unitFind(s);
+    if (r.asciiKnown !== false) wrong.push(`${name}: settled before its bytes were taken`);
+    $stringBytes(s);
+    $unitIndex(s, 1);
+    if (r.edgeUnit >= s.length) wrong.push(`${name}: the lookups scanned to the end`);
+    if (r.asciiKnown !== true || r.ascii !== (end === s.length)) wrong.push(`${name}: settled ${r.asciiKnown} ascii ${r.ascii} after its bytes were taken`);
+  }
+  console.log(`offsets: ${cases.length} strings, ${ascii} ascii, ${wrong.length} wrong`);
+  for (const w of wrong.slice(0, 10)) console.log(w);
+}
+"#;
+    let dir = fresh("lone-offsets");
+    let src = dir.join("lone.lsc");
+    std::fs::write(
+        &src,
+        // Slicing, `indexOf` and `bytes()`, so the build keeps `$unitIndex`,
+        // `$byteIndex` and `$stringBytes`.
+        "fn main[log]():\n  s = \"abc\"\n  print((s.slice(1, 2) ?: \"\") + f'${s.indexOf(\"c\") ?: -1}${s.bytes().length()}')\n",
+    )
+    .unwrap();
+    let node = dir.join("lone.mjs");
+    let out = lsc(&[
+        "build",
+        "--dev",
+        "--target",
+        "node",
+        "--main",
+        src.to_str().unwrap(),
+        "-o",
+        node.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "node build: {}", text(&out.stderr));
+    let js = std::fs::read_to_string(&node).unwrap();
+    let (before, after) = js.split_once(MARKER).expect("runtime-ready marker");
+    let checked = dir.join("lone.checked.mjs");
+    std::fs::write(&checked, format!("{before}{MARKER}\n{CHECK}\n{after}")).unwrap();
+    let mut cmd = Command::new("node");
+    cmd.arg(&checked);
+    let out = run(cmd, &dir.join("checked.out"));
+    assert_eq!(text(&out.stderr), "", "standard error");
+    assert_eq!(out.status.code(), Some(0), "exit status");
+    // 7 characters at 7 places: the empty one's 7 strings are ASCII.
+    assert_eq!(text(&out.stdout), "offsets: 49 strings, 7 ascii, 0 wrong\nb23\n");
+}

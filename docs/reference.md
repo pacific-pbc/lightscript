@@ -1417,10 +1417,11 @@ Test an `IoError` by its member, as in `e is NotFoundError`: the
 `message` text is for people and stays as it was ("file I/O failed",
 "not found", "permission denied", "I/O failed: connection refused
 (ECONNREFUSED)"). `path` is the path the call was given: `from` for
-`fs.rename`, `a` for `fs.swap`, the link for `fs.symlink`, the program for `proc.start`
+`fs.rename`, `a` for `fs.swap`, the link for `fs.symlink`, the new name for `fs.link`, the program for `proc.start`
 (also when its `cwd:` or a redirect is what failed: the member says why),
 the socket for `net.unix` and `listen.unix`, `from` for `fs.copyFile`
-unless the error is at `to`, the directory for `fs.makeTempDir` and
+and `fs.clone` unless the error is at `to` (`fs.clone`'s `unsupported` is
+at `to`), the directory for `fs.makeTempDir` and
 `fs.makeTempFile` with `dir:`; it is `null` for `net.connect`,
 `listen.tcp`, `listen.inherited`, `fs.makeTempDir` and `fs.makeTempFile` without `dir:`, and
 a handle's methods, and for `within(ms: n, f(x))` past its deadline. A
@@ -1438,7 +1439,7 @@ except `modifiedMs`, which it derives from `modifiedNs`.
 
 | Member | When |
 | --- | --- |
-| `NotFoundError` | the path, program or socket does not exist (ENOENT), the path given to an `fs` call (both of `fs.rename`'s and `fs.swap`'s, and `fs.symlink`'s target as well as its link), `proc.start`, `net.unix` or `listen.unix` is empty, with the message "the path is empty", or `env.homeDir()` or `env.configDir()` found no home |
+| `NotFoundError` | the path, program or socket does not exist (ENOENT), the path given to an `fs` call (both of `fs.rename`'s, `fs.swap`'s and `fs.link`'s, and `fs.symlink`'s target as well as its link), `proc.start`, `net.unix` or `listen.unix` is empty, with the message "the path is empty", or `env.homeDir()` or `env.configDir()` found no home |
 | `ExistsError` | the path or the keychain item already exists (EEXIST) |
 | `PermissionError` | the operating system refused it (EACCES, EPERM), or the keychain did: the program is not on the item's access list |
 | `SandboxError` | a narrowing refused it: `fs.under`, `proc.only`, `net.only`, `net.onlyPath`, `listen.onlyPath`; `listen.inherited` refuses any narrowing of `listen` or `net` |
@@ -6411,6 +6412,7 @@ already exists
 | `fs.rename(from, to[, noReplace: b])` | fs.write | `null \| IoError`, waits; where the file system has no no-replace rename (NFS, AWS EFS), `noReplace: true` links then unlinks a file, and a directory is `not supported by the file system`; docs/m11-files.md |
 | `fs.swap(a, b)` | fs.write | `null \| IoError`, waits; the two names swapped in one step; `unsupported` where the file system cannot swap, and on node |
 | `fs.copyFile(from, to[, overwrite: b])` | fs.read, fs.write | `null \| IoError`, waits; the bytes and mode bits; `already exists` without `overwrite: true`; on Linux a source or destination under another process's conflicting lease is `I/O failed: another process holds a lease (EWOULDBLOCK)` at once (docs/file-handle.md, "Opening", item 4.3) |
+| `fs.clone(from, to)` | fs.read, fs.write | `null \| IoError`, waits; a new file at `to` that shares every block of `from` (a clone: APFS's on macOS, FICLONE on Linux, a reflink on btrfs or xfs), writing none of its bytes, with `from`'s mode bits; checked as `fs.copyFile` checks its paths; anything at `to` is `already exists`; where the file system or the pair can't share blocks (ext4, two file systems), and on macOS for a source with set-user-ID, set-group-ID or sticky bits or a file flag other than UF_COMPRESSED, or a `to` that is a narrowing's own root, it is `unsupported` and leaves nothing at `to`: it never copies the bytes, which is `fs.copyFile`'s; `unsupported` on node |
 | `fs.chmod(path, mode: m)` | fs.write | `null \| IoError`, waits; `m` in 0..0o7777, the set-user-ID, set-group-ID and sticky bits too; never follows a link |
 | `fs.chown(path, owner: u, group: g)` | fs.write | `null \| IoError`, waits; either label or both, each an id (`int`, 0..4294967294) or a name (`str`) that /etc/passwd or /etc/group gives the id; never follows a link; native on Linux and Apple Silicon macOS, a compile error on `--target node`; docs/m11-files.md, "Owner and group" |
 | `fs.setModifiedMs(path, ms)` | fs.write | `null \| IoError`, waits; a link's own time, never its target's; kind `"invalid"` outside 0..8589934591999 |
@@ -6423,6 +6425,7 @@ already exists
 | `fs.removeOnExit(path)` | fs.write | `Cleanup \| IoError`, no wait: removes what is at `path` when the program ends ("Cleanups" under "Capabilities"); native on Linux and macOS, and `--target node` |
 | `fs.removeTree(path[, device: d, inode: i][, writable: b])` | fs.write | `null \| TreeError`, waits; with `device:` and `inode:`, as `fs.info` gives them, only while `path` is that file, else `not the expected file: its device or inode differs`, and what is at `path` stays, but for two one-step windows (docs/m11-files.md); with `writable: true`, each folder of the caller's own that lacks any of 0o700 gets them first, changed on Linux from a checked descriptor, on macOS by name without following a link, and a folder on another device than `path`'s stops the walk, `on another file system` (node on macOS refuses a folder that needs the change) |
 | `fs.symlink(target, link)` | fs.write | `null \| IoError`, waits; `target` is written as given, unchecked, but may not be empty |
+| `fs.link(existing, new)` | fs.write | `null \| IoError`, waits; `new` becomes a second name (a hard link) of the file at `existing`, which is not followed, so a link there gets the name itself; both paths are checked against `fs.write`, as `fs.rename`'s are; anything at `new` is `already exists`, and another file system is the system's own error (EXDEV); `unsupported` on node, which can't hold the link to a narrowing's checks |
 | `fs.open(path, write: b, create: b, noFollow: b)` | fs.read, and fs.write to write | `FileHandle \| IoError`, waits; only a regular file opens, and the open is always non-blocking (O_NONBLOCK), so a FIFO is `not a regular file` at once, never a wait for its writer, and on Linux a file under another process's conflicting lease is `I/O failed: another process holds a lease (EWOULDBLOCK)` at once, never a wait for its holder; native on Linux and Apple Silicon macOS, and `--target node`; docs/file-handle.md, "Opening" |
 | `fs.syncDir(path)` | fs.write | `null \| IoError`, waits; native on Linux and Apple Silicon macOS, and `--target node`; `F_FULLFSYNC` on macOS |
 | `fs.openDir(path, write: b, search: s)` | fs.read, and fs.write to write | `DirHandle \| IoError`, waits; the directory held, its last name never followed; `search: true` holds it for search only (O_PATH on Linux, O_SEARCH on macOS), so a directory of mode 0o111 is held and its known names reached, though `list` needs read permission; native on Linux and Apple Silicon macOS, a compile error on `--target node`, which has no openat; docs/file-handle.md, "Directory handles" |
@@ -13434,10 +13437,11 @@ here.
 | `LSC_LOWER_INSTANCES_IN_G` | `on`, `off` | `off` | Whether the lowering cache's shared part holds generic instances: unset or `off` leaves them out, so an edit to a generic body keeps other modules' runs; `on` holds them, as before. |
 | `LSC_LOWER_KEY_MEMO` | `on`, `off`, `verify` | on, verify in LightScript's CI | Whether lowering run keys reuse kept memos of their own part: `off` works out every key whole, and `verify` works them out too and fails where a memo differs. |
 | `LSC_LOWER_INSTANCE_RUNS` | `off`, `on` | `on` | Whether generic instances get kept lowering runs of their own; `off` lowers them afresh in every build, the kill switch. |
-| `LSC_MODULE_KEYS` | `off`, `verify`, `on` | `off` | Whether per-module run keys decide the lowering cache's reuse: `on` uses them; `off` keeps the older key; `verify` works out both and fails on a difference. |
+| `LSC_MODULE_KEYS` | `off`, `verify`, `on` | `off` | Whether per-module keys decide the lowering cache's and the check cache's reuse: `on` uses them; `off` keeps the older keys; `verify` works out both and fails on a difference. |
 | `LSC_LOWER_KEY` | `slot`, `reach` | `reach` | How a kept lowering run is keyed: `reach` by the nodes its functions reach, cutting runs at file edges; `slot` by its module's whole slot, as before. |
 | `LSC_LOWER_RELOCATE` | `off`, `on` | `on` | Whether kept lowering runs are placed at this build's callees and node ids; `off` merges them at the kept indices, as before, the kill switch. |
 | `LSC_LOWER_TYPES` | `names`, `ids` | `names` | How the lowering cache writes types: `names` writes each by what it is, so an edit that adds a type keeps unrelated runs; `ids` writes type ids, as before, the kill switch. |
+| `LSC_MODULE_KEYS_SAMPLE` | `16`, `all` | `16` | Under the check's module keys' verify, which hits' unchained keys are made again and compared with the pack's: `all` every one, as the nightly verify build sets it; `16` one in 16. It enters no key and changes no output. |
 | `LSC_MODULE_INTERFACES` | `off`, `verify` | off, verify in CI and on our runners | Whether a build also works out what each module reads of its imports and logs each place that disagrees with the check's module stamp; it keys nothing and changes no output; `off` works out nothing, the kill switch. |
 | `LSC_NODE_GAPS` | `on`, `off` | `on` | Whether a native `lsc check` or `lsc run` of a program whose `// targets:` line names node warns of constructs `--target node` cannot build; `off` keeps quiet. |
 | `LSC_OUTPUT_EXCHANGE` | `on`, `off` | `on` | How a native build puts its program at `-o`: `on` swaps it with the old file in one step; `off` renames it over the old one, as before, the kill switch. |

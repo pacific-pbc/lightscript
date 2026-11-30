@@ -1197,6 +1197,168 @@ fn a_program_with_a_typed_route_keeps_its_codecs() {
     codecs_equal_fresh_with(&directory, &bytes, "an unrelated body again", false);
 }
 
+/// A function added anywhere (`LinkGlobals.codec` and `LinkPointees.codec`: G and
+/// P for the codecs leave out the free functions they do not call) keeps the codecs' link, whatever
+/// module it is in and wherever in it, with a fresh build's bytes and
+/// `LSC_LINK_CODECS=verify` clean; the same function added at an edit that
+/// also changes a struct the codecs read, or a method, links them again.
+#[test]
+fn a_function_added_anywhere_keeps_the_codecs() {
+    let directory = scratch_dir("codecs-fn-added");
+    program(&directory);
+    let (cold_bytes, cold) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&cold).as_deref(), Some("linked"), "{}", text(&cold.stderr));
+    codecs_equal_fresh(&directory, &cold_bytes, "cold");
+
+    // At the end of a module that has a codec request, then in one that has
+    // none (one with a defaulted parameter, which P holds), then above `main`
+    // in the root, which has none.
+    for (step, file, old, new) in [
+        (
+            "at the end of early",
+            "early/early.lsc",
+            "  \"failed\"\n",
+            "  \"failed\"\n\npub fn addedOne() -> int:\n  1\n",
+        ),
+        (
+            "in shapes",
+            "shapes/shapes.lsc",
+            "pub fn scaled",
+            "pub fn addedTwo(n: int in 0..10) -> int:\n  n\n\npub fn scaled",
+        ),
+        (
+            "with a defaulted parameter in shapes",
+            "shapes/shapes.lsc",
+            "pub fn scaled",
+            "pub fn addedDefault(n: int in 0..10 = 1) -> int:\n  n\n\npub fn scaled",
+        ),
+        (
+            "above main in the root",
+            "main.lsc",
+            "fn main[log]():",
+            "pub fn addedThree() -> int:\n  3\n\nfn main[log]():",
+        ),
+    ] {
+        edit(&directory, file, old, new);
+        let (bytes, built) = outcome(&directory, &[]);
+        assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{step}: {}", text(&built.stderr));
+        codecs_equal_fresh(&directory, &bytes, step);
+    }
+
+    // Above a codec request it moves the request's line, which the codecs'
+    // arena holds (as an edit above a `json.encode` always did), so they link
+    // again.
+    edit(&directory, "late/late.lsc", "pub fn show", "pub fn addedFour() -> int:\n  4\n\npub fn show");
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "above a request");
+
+    // A method added to a codec'd struct is read (the codecs build it by
+    // `new`), so it is not a free function: the codecs link again.
+    edit(
+        &directory,
+        "shapes/shapes.lsc",
+        "  y: int = 2\n",
+        "  y: int = 2\n\n  fn twice(self) -> int:\n    self.x.mul(2, saturate)\n",
+    );
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "a method more");
+
+    // And a field more of the struct still links them again.
+    edit(&directory, "shapes/shapes.lsc", "  y: int = 2\n", "  y: int = 2\n  z: int = 0\n");
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "a field more");
+}
+
+/// A struct's `fn new` with a defaulted parameter, whose default is the only
+/// edit: the build is a fresh build's bytes with `LSC_LINK_CODECS=verify`
+/// clean. Whether the codecs are kept is not asserted: the walk does not read
+/// the default (`decodedByNew` runs after it and passes every field), and P
+/// for the codecs holds methods' defaults on purpose, so they link again.
+#[test]
+fn a_new_methods_default_edit_gives_a_fresh_builds_bytes() {
+    let directory = scratch_dir("codecs-new-default");
+    program(&directory);
+    edit(
+        &directory,
+        "shapes/shapes.lsc",
+        "  y: int = 2\n",
+        "  y: int = 2\n\n  fn new(x: int, y: int = 2) -> Point:\n    Self(x: x, y: y)\n",
+    );
+    edit(
+        &directory,
+        "late/late.lsc",
+        "  \"late\"\n",
+        "  d = json.decode<shapes.Point>(\"{\\\"x\\\":1}\")\n  if d is shapes.Point: return shapes.describe(d)\n  \"late\"\n",
+    );
+    let (cold_bytes, cold) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&cold).as_deref(), Some("linked"), "{}", text(&cold.stderr));
+    codecs_equal_fresh(&directory, &cold_bytes, "cold");
+
+    // An unrelated body keeps them.
+    edit(&directory, "early/early.lsc", "\"failed\"", "\"failed!\"");
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "an unrelated body");
+
+    // Only the default of `new`'s parameter changes.
+    edit(&directory, "shapes/shapes.lsc", "fn new(x: int, y: int = 2)", "fn new(x: int, y: int = 3)");
+    let (bytes, built) = outcome(&directory, &[]);
+    assert!(codecs_said(&built).is_some(), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "a new default");
+}
+
+/// A model's `@check` function is called by the codecs through lsc/json's
+/// bare stand-in, renamed to it after the walk, so the codecs' key holds its
+/// name, not where it is or what else is declared: a line added above it, and
+/// a function added, keep the codecs; the function renamed (the codecs call
+/// another) links them again; each with a fresh build's bytes and
+/// `LSC_LINK_CODECS=verify` clean.
+#[test]
+fn a_check_function_is_in_the_codecs_key_by_name_alone() {
+    let directory = scratch_dir("codecs-check-fn");
+    program(&directory);
+    edit(
+        &directory,
+        "shapes/shapes.lsc",
+        "pub struct Point:\n  x: int\n",
+        "pub struct Point:\n  @check(isSmall, \"small\")\n  x: int\n",
+    );
+    edit(
+        &directory,
+        "shapes/shapes.lsc",
+        "pub fn describe",
+        "fn isSmall(n: int) -> bool:\n  n < 100\n\npub fn describe",
+    );
+    let (cold_bytes, cold) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&cold).as_deref(), Some("linked"), "{}", text(&cold.stderr));
+    codecs_equal_fresh(&directory, &cold_bytes, "cold");
+
+    // A line above the check function, then a function added after it.
+    edit(&directory, "shapes/shapes.lsc", "fn isSmall", "// a note above\nfn isSmall");
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "a line above the check function");
+    edit(
+        &directory,
+        "shapes/shapes.lsc",
+        "pub fn describe",
+        "pub fn addedAfter() -> int:\n  7\n\npub fn describe",
+    );
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "a function added");
+
+    // The codecs call another function: they link again.
+    let was = std::fs::read_to_string(directory.join("shapes/shapes.lsc")).unwrap();
+    std::fs::write(directory.join("shapes/shapes.lsc"), was.replace("isSmall", "isSmaller")).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "the check function renamed");
+}
+
 /// Key input 5 and a generic instance (codec_kept.lsc): a field default
 /// the walk copies into a decoder (`Holder.t = Tag()`, a call that runs when
 /// the program runs, `callsDefault`) and a codec of `Box<int>`. An edit to

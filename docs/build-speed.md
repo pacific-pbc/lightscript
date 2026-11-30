@@ -55,7 +55,7 @@ On warm or edit builds, the check cutoff re-checks one kept run in 50
 (compiler/lsc2/check_cache.lsc, `checkCutoffSampled`). Before a
 fix of Nov 26, the draw came from each run's key, so a change
 that moved keys, or the same tree built under another commit id,
-re-checked other runs: on the repository's lander the draw alone moved a no-edit
+re-checked other runs: on the repository's merge tool the draw alone moved a no-edit
 check by up to about 0.3 s and 100 MB. Now the draw comes from the
 checker's own digest and the run's group and first function names, within
 a budget of a 50th of the functions, so both arms of an A/B on one checker

@@ -2680,6 +2680,7 @@ const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     ("runtime/io.lsc", "signalHeldCall", OffSegment),
     ("runtime/io.lsc", "signalHeldGroupCall", OffSegment),
     ("runtime/io.lsc", "symlinkCall", OffSegment),
+    ("runtime/io.lsc", "linkCall", OffSegment),
     ("runtime/io.lsc", "temporaryCall", OffSegment),
     ("runtime/io.lsc", "userNameCall", OffSegment),
     ("runtime/io.lsc", "writeAtomicCall", OffSegment),

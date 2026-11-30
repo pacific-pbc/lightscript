@@ -20,7 +20,7 @@ compiler search path and checks the configured host-tool names and paths.
    an empty environment unless told to inherit, and a shell with no PATH
    finds the host's /usr/local/bin/lsc, which changes without changing
    the test's cache key). The eleven plugin test files that import
-   the plugin tools' lscundertest (test_prebuilt, test_secretrun_shim,
+   the plugin tools' compiler-under-test helper (test_prebuilt, test_secretrun_shim,
    test_secretrun_call, test_secretrun_gcp_call, test_secretverdict,
    test_lscbugs, test_ctboard, test_secretrun_claude_oauth, test_healthlock,
    test_secretrun_baorestore, test_secretrun_macsudo) use an absolute $LSC,

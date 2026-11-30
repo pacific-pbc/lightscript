@@ -2446,12 +2446,12 @@ fn main[log, proc, env]():
 ";
 
 /// A call that the link rewrites (`proc.output(..., env: x?.textLossy() ?:
-/// "")`, as lander's `arMail` makes it) takes its arguments from nodes
+/// "")`, as a large program's `arMail` makes it) takes its arguments from nodes
 /// made after the slots (an `OutputCall` literal), whose kids point back to
 /// the slot's own nodes; a run's reach holds those nodes and the types they
 /// name (`runClosure`), or `LSC_LOWER_CACHE=verify` finds that the run reads
 /// a type its key leaves out (`str | null`, the optional `textLossy` gives:
-/// lander's `ci::core`, Nov 27).
+/// a large program's core module, Nov 27).
 #[test]
 fn a_rewritten_call_keeps_the_types_its_slot_nodes_name() {
     let directory = scratch("file-keyed-rewrite");
@@ -2498,13 +2498,22 @@ fn memo_missed_why(output: &Output) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The runs that read no memo because their module's link or check was
-/// not kept this build (`lowering key memo unkeyed <run>`).
+/// The modules with a run that read no memo because the module's link or
+/// check was not kept this build, each as `<module> ` (the summary line
+/// `lowering key memo unkeyed: <n> runs in <m> modules (...): <names>`,
+/// lower_cache.lsc's `keyMemoUnkeyedSaid`).
 fn memo_unkeyed(output: &Output) -> Vec<String> {
     text(&output.stderr)
         .lines()
-        .filter_map(|line| line.strip_prefix("lsc build: lowering key memo unkeyed "))
-        .map(str::to_string)
+        .filter_map(|line| line.strip_prefix("lsc build: lowering key memo unkeyed: "))
+        .flat_map(|rest| {
+            let names = rest.split_once("): ").map(|(_, names)| names).unwrap_or("");
+            names
+                .split(", ")
+                .filter(|name| !name.is_empty() && !name.starts_with("and "))
+                .map(|name| format!("{name} "))
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 

@@ -245,6 +245,11 @@ fn systemFtruncate(fd: int32, length: int) -> int
 @extern("lsc_sys_copy_file_range")
 fn systemCopyRange(from: int32, to: int32, n: uint64) -> int
 
+// FICLONE, for fs.clone on Linux (runtime/linux.lsc).
+@extern("lsc_sys_ficlone")
+@target("linux-x86_64", "linux-arm64")
+fn systemFiclone(to: int32, from: int32) -> int
+
 // fclonefileat(2), for fs.copyFile's clone (runtime/darwin.lsc).
 @extern("lsc_sys_fclonefileat")
 @target("macos-arm64")
@@ -5195,6 +5200,54 @@ fn fsSymlink(out: Addr, target: Addr, link: Addr, cap: Addr):
   packet.offset(24).store(Addr, cap)
   systemCall(rt.function(symlinkCall), packet)
 
+// fs.link(existing, new): `new` becomes a second name of the file at
+// `existing` (linkat(2)), which is not followed: a link at `existing`
+// gets the second name itself. Both paths are checked against `fs.write`,
+// as `fs.rename`'s are, and neither may be a narrowing's own root.
+// Anything at `new` is `already exists`; another file system is
+// linkat's own EXDEV.
+fn linkCall(packet: Addr):
+  out = packet.load(Addr)
+  cap = packet.offset(24).load(Addr)
+  from = rt.scratch(uint64, 512)
+  to = rt.scratch(uint64, 512)
+  clear(out)
+  if not authorized(out, cap, packet.offset(8).load(Addr), from): return
+  if not authorized(out, cap, packet.offset(16).load(Addr), to): return
+  if narrowingRoot(cap, from) or narrowingRoot(cap, to):
+    sandbox(out)
+    return
+  from_at = rt.scratch(int, 1)
+  to_at = rt.scratch(int, 1)
+  from_dir = parentOf(from, from_at)
+  if from_dir < 0:
+    failNumbered(out, 0.sub(from_dir, wrap))
+    return
+  to_dir = parentOf(to, to_at)
+  if to_dir < 0:
+    systemClose(from_dir.to(int32, wrap))
+    failNumbered(out, 0.sub(to_dir, wrap))
+    return
+  linked = systemLinkat(
+    from_dir.to(int32, wrap)
+    from.offset(from_at.load(int))
+    to_dir.to(int32, wrap)
+    to.offset(to_at.load(int))
+    0
+  )
+  systemClose(from_dir.to(int32, wrap))
+  systemClose(to_dir.to(int32, wrap))
+  if linked < 0: failNumbered(out, 0.sub(linked, wrap))
+
+@export("lsc_fs_link")
+fn fsLink(out: Addr, from: Addr, to: Addr, cap: Addr):
+  packet = rt.frame(uint64, 4)
+  packet.store(Addr, out)
+  packet.offset(8).store(Addr, from)
+  packet.offset(16).store(Addr, to)
+  packet.offset(24).store(Addr, cap)
+  systemCall(rt.function(linkCall), packet)
+
 // fs.chmod never follows a link: a link at the path is refused. The mode
 // is 0..0o7777: the permission bits, and the set-user-ID, set-group-ID
 // and sticky bits, which the kernel holds to its own rules (a caller
@@ -5710,6 +5763,8 @@ fn copyFileCall(packet: Addr):
   dir = parent.to(int32, wrap)
   name = canonical.offset(name_at.load(int))
   overwrite = packet.offset(24).load(int) != 0
+  // fs.clone (`fsClone`): a clone or nothing, never the bytes copied.
+  clone_only = packet.offset(48).load(int) != 0
   if not overwrite:
     cloned = cloneNew(from, dir, name, status, mode, write_cap, canonical)
     if cloned != noClone():
@@ -5757,7 +5812,14 @@ fn copyFileCall(packet: Addr):
     cut = systemFtruncate(to, 0)
     if cut < 0: now number = 0.sub(cut, wrap)
   let source_failed = false
-  if number == 0 and refused.isNull():
+  if number == 0 and refused.isNull() and clone_only:
+    shared = cloneInto(from, to)
+    if shared < 0:
+      if cloneRefused(0.sub(shared, wrap)):
+        now refused = unsupportedText()
+      else:
+        now number = 0.sub(shared, wrap)
+  elif number == 0 and refused.isNull():
     copied = copyBytes(from, to)
     if copied < 0:
       now number = 0.sub(copied, wrap)
@@ -5782,8 +5844,8 @@ fn copyFileCall(packet: Addr):
 fn noClone() -> int:
   -1
 
-// Linux has no clone of its own: copy_file_range shares the blocks where
-// the file system can.
+// fs.copyFile makes no clone of its own on Linux: copy_file_range shares
+// the blocks where the file system can (fs.clone's FICLONE is `cloneInto`).
 @target("linux-x86_64", "linux-arm64")
 fn cloneNew(
   from: int32
@@ -5977,14 +6039,57 @@ fn theirs(out: Addr):
 
 @export("lsc_fs_copy_file")
 fn fsCopyFile(out: Addr, from: Addr, to: Addr, overwrite: int, read: Addr, write: Addr):
-  packet = rt.frame(uint64, 6)
+  packet = rt.frame(uint64, 7)
   packet.store(Addr, out)
   packet.offset(8).store(Addr, from)
   packet.offset(16).store(Addr, to)
   packet.offset(24).store(int, overwrite)
   packet.offset(32).store(Addr, read)
   packet.offset(40).store(Addr, write)
+  packet.offset(48).store(int, 0)
   systemCall(rt.function(copyFileCall), packet)
+
+// fs.clone(from, to): `copyFileCall` with no overwrite and nothing but a
+// clone: an APFS clone on macOS (`cloneNew`), FICLONE on Linux
+// (`cloneInto`), so the copy shares every block of `from` and writes none
+// of its bytes. Where the file system or the pair can't share blocks, the
+// new file is removed and the call is `unsupported` (`cloneRefused`); it
+// never falls back to copying, which is fs.copyFile's.
+@export("lsc_fs_clone")
+fn fsClone(out: Addr, from: Addr, to: Addr, read: Addr, write: Addr):
+  packet = rt.frame(uint64, 7)
+  packet.store(Addr, out)
+  packet.offset(8).store(Addr, from)
+  packet.offset(16).store(Addr, to)
+  packet.offset(24).store(int, 0)
+  packet.offset(32).store(Addr, read)
+  packet.offset(40).store(Addr, write)
+  packet.offset(48).store(int, 1)
+  systemCall(rt.function(copyFileCall), packet)
+
+// fs.clone's clone into the new, empty file `to`: FICLONE on Linux; on
+// macOS the clone is `cloneNew`'s, made before any file is opened, so a
+// clone that reached here could not be made (EOPNOTSUPP).
+@target("linux-x86_64", "linux-arm64")
+fn cloneInto(from: int32, to: int32) -> int:
+  systemFiclone(to, from)
+
+@target("macos-arm64")
+fn cloneInto(from: int32, to: int32) -> int:
+  0.sub(operationUnsupported(), wrap)
+
+// Whether a clone's error `number` means the file system or the pair of
+// files can't share blocks, fs.clone's `unsupported`: ENOTSUP and
+// EOPNOTSUPP, EXDEV (two file systems), EINVAL (a file system with no
+// FICLONE, or a non-regular file) and ENOTTY (no such ioctl at all).
+fn cloneRefused(number: int) -> bool:
+  (
+    number == unsupported()
+    or number == operationUnsupported()
+    or number == 18
+    or number == invalid()
+    or number == 25
+  )
 
 // main's error report: `name`, then ": " and the message, on one line of
 // standard error. It runs on the system stack, under stderr's print mutex,

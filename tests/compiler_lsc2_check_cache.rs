@@ -2848,13 +2848,21 @@ const TYPER_FIELDS: &[&str] = &[
     "uses_verify",
     "uses_test_differ",
     "uses_from",
-    "uses_env",
     "uses_clean",
     "uses_kept",
     "uses_skipped",
     "uses_walked_again",
     "uses_walked",
     "uses_modules_clean",
+    // The module keys' (check_module_keys.lsc), set and read in the same
+    // place.
+    "uses_mode",
+    "uses_full",
+    "uses_module_keyed",
+    "uses_module_full",
+    "uses_module_new",
+    "uses_module_lost",
+    "uses_own",
     "uses_test_unclean",
     "await_bubbles",
     "waiting_methods",
@@ -4293,7 +4301,7 @@ fn grouped_program(directory: &Path) {
 /// group, while its type and its body, the default as written, stay in
 /// the slot of the file that declares the parameter. So the hidden
 /// function's run holds another group's nodes (`checkRunTouches`; on
-/// lander, 30 such runs of ci/core and one of lsc/tls_client), and its
+/// a large program, 30 such runs of one module and one of lsc/tls_client), and its
 /// key takes that group's content (`checkRunContents`): an edit to the
 /// default checks the last group again, and `verify` and the bytes match
 /// a build without the cache (`step_ways`). The call that stands for the
@@ -4327,7 +4335,7 @@ fn a_run_time_default_misses_the_group_that_holds_its_function() {
     // parameter now holds, is made at the tail too, so `base`'s run in
     // a.lsc's group holds a node of c.lsc's group. A body edit in c.lsc
     // checks a.lsc's group again with its own (as on
-    // lander, `votesLineOf`); b.lsc's, which holds neither, is read back.
+    // a large program, `votesLineOf`); b.lsc's, which holds neither, is read back.
     edit(&directory, "m/c.lsc", "word() + \"40\"", "word() + \"fresh\"");
     let body = step_ways(&directory, "groups", "groupsv", &[]);
     assert_eq!(body.misses, names(&["m group 0", "m group 2"]), "{}", text(&body.on.stderr));
@@ -5517,6 +5525,18 @@ fn pack_build(directory: &Path, pack: &str, kept: &str) -> Output {
 /// `pack_build` in the cache `cache`, with `test_verify` as
 /// `LSC_TEST_CHECK_VERIFY` where it is not "".
 fn pack_build_in(directory: &Path, cache: &Path, pack: &str, kept: &str, test_verify: &str) -> Output {
+    pack_build_vars(directory, cache, pack, kept, test_verify, &[])
+}
+
+/// `pack_build_in` with `vars` set too, as `LSC_MODULE_KEYS`.
+fn pack_build_vars(
+    directory: &Path,
+    cache: &Path,
+    pack: &str,
+    kept: &str,
+    test_verify: &str,
+    vars: &[(&str, &str)],
+) -> Output {
     std::fs::create_dir_all(directory.join("out-pack")).unwrap();
     let mut command = lsc2_command();
     // Relocation on, as these tests check it, whatever lsc's default.
@@ -5539,6 +5559,9 @@ fn pack_build_in(directory: &Path, cache: &Path, pack: &str, kept: &str, test_ve
         .args(["build", "main.lsc", "-o", "out-pack/out"]);
     if !test_verify.is_empty() {
         command.env("LSC_TEST_CHECK_VERIFY", test_verify);
+    }
+    for (name, value) in vars {
+        command.env(name, value);
     }
     output_of(&mut command)
 }
@@ -5747,6 +5770,64 @@ fn the_check_end_keeps_clean_uses_walks_and_walks_an_edited_module_again() {
         assert!(text(&output.stderr).contains(message), "{name}: {}", text(&output.stderr));
         assert!(!text(&output.stderr).contains("kept uses verdicts"), "{name}: {}", text(&output.stderr));
     }
+}
+
+/// The uses verdicts of earlier builds are carried forward in the check
+/// end's pack under the module keys (`LSC_MODULE_KEYS` on or verify;
+/// check_stops.lsc, `checkUsesCarried`), so an A/B/A sequence keeps them:
+/// A keeps its verdicts; B adds a struct to `low`, which moves every
+/// module's uses key, so B keeps none and its pack holds B's; then A
+/// again, with only main.lsc's body changed so the check runs, keeps every
+/// module's verdict but main.lsc's, from A's carried entries. Under `off`
+/// the pack holds B's verdicts alone, as before, and A's second build
+/// keeps none.
+#[test]
+fn an_a_b_a_sequence_keeps_the_first_builds_uses_verdicts() {
+    for mode in ["on", "verify", "off"] {
+        let directory = scratch(&format!("uses-aba-{mode}"));
+        stops_program(&directory);
+        let cache = directory.join("cache-on");
+        let build = || pack_build_vars(&directory, &cache, "on", "on", "", &[("LSC_MODULE_KEYS", mode)]);
+        let a = build();
+        assert!(a.status.success(), "{mode}: {}", text(&a.stderr));
+        let said = uses_said(&a);
+        let modules: usize = said.split(" of ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!(said.ends_with("all clean"), "{mode}: {said}");
+        edit(&directory, "low/low.lsc", "pub fn helper()", "pub struct Added:\n  n: int\n\npub fn helper()");
+        let b = build();
+        assert!(b.status.success(), "{mode}: {}", text(&b.stderr));
+        assert_eq!(skipped(&uses_said(&b)), 0, "{mode}: {}", uses_said(&b));
+        edit(&directory, "low/low.lsc", "pub struct Added:\n  n: int\n\npub fn helper()", "pub fn helper()");
+        edit(&directory, "main.lsc", "fn main[log]():\n", "fn spare() -> int:\n  1\n\nfn main[log]():\n");
+        let again = build();
+        assert!(again.status.success(), "{mode}: {}", text(&again.stderr));
+        let said = uses_said(&again);
+        if mode == "off" {
+            assert_eq!(uses_carried(&b), 0, "{mode}: {}", text(&b.stderr));
+            assert_eq!(skipped(&said), 0, "{mode}: off carries no verdict: {said}");
+        } else {
+            assert!(uses_carried(&b) > 0, "{mode}: {}", text(&b.stderr));
+            assert!(
+                said.starts_with(&format!("{} of {modules} modules kept clean", modules - 1)),
+                "{mode}: {said}"
+            );
+            assert!(skipped(&said) > 0, "{mode}: {said}");
+        }
+    }
+}
+
+/// How many uses verdicts from earlier builds a build's check end facts
+/// line says its pack carried forward.
+fn uses_carried(output: &Output) -> usize {
+    let err = text(&output.stderr);
+    let line = err
+        .lines()
+        .find(|line| line.starts_with("lsc build: check end facts: "))
+        .unwrap_or_else(|| panic!("no check end facts line: {err}"));
+    line.split(", ")
+        .find_map(|part| part.strip_suffix(" carried"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no carried count in: {line}"))
 }
 
 /// A module whose function tests a value of a three-member union by
@@ -7935,4 +8016,1607 @@ fn count_names_each_detector_and_an_order_free_digest() {
     let (a, _) = closure_of(&first, "mid");
     let (b, _) = closure_of(&second, "mid");
     assert_eq!(a, b, "mid's closure digest followed the loader's order");
+}
+
+// The check's module keys (check_module_keys.lsc; `LSC_MODULE_KEYS`, the
+// switch lightscript/module-keys). The check takes main.lsc's run first,
+// then `low`, `mid`, `far` and `zed`, in import order. `low` and `mid`
+// name no function that comes to wait; `far` takes a function value, so
+// its group keys every free function's waiting bit (the function-value
+// fallback); `zed`, checked last, holds `parse`, which `MK_PARSE_WAITS`
+// makes wait, as step 0's kind 4 made alert.lsc's `alertParseDf` wait.
+const MK_LOW: &str = "pub struct Box:
+  n: int
+
+pub fn boxed(n: int) -> Box:
+  Box(n: n)
+
+pub fn opened(b: Box) -> int:
+  b.n
+";
+
+const MK_MID: &str = "import low
+
+pub fn relay() -> int:
+  low.opened(low.boxed(4))
+";
+
+const MK_FAR: &str = "pub fn apply(x: int, f: (int) -> int) -> int:
+  f(x)
+
+pub fn label() -> str:
+  \"far\"
+";
+
+const MK_ZED: &str = "fn parse(text: str) -> int:
+  text.length()
+
+pub fn fetch() -> int:
+  ch = Channel<int>(capacity: 1)
+  _ <= ch.send(1)
+  _ <= ch.receive()
+  parse(\"abc\")
+";
+
+const MK_MAIN: &str = "import low
+import mid
+import far
+import zed
+
+fn main[log]():
+  n <= zed.fetch()
+  _ <= log.out(n.text())
+  _ <= log.out(mid.relay().text())
+  m = far.apply(2): x => x.add(1, saturate)
+  _ <= log.out(m.text())
+  _ <= log.out(far.label())
+";
+
+/// `parse` made to wait, and its call in `fetch` waited.
+const MK_PARSE_WAITS: [(&str, &str); 2] = [
+    (
+        "fn parse(text: str) -> int:\n  text.length()\n",
+        "fn parse(text: str) -> int:\n  ch = Channel<int>(capacity: 1)\n  _ <= ch.send(1)\n  _ <= ch.receive()\n  text.length()\n",
+    ),
+    ("  parse(\"abc\")\n", "  n <= parse(\"abc\")\n  n\n"),
+];
+
+fn mk_program(directory: &Path) {
+    for (module, source) in [("low", MK_LOW), ("mid", MK_MID), ("far", MK_FAR), ("zed", MK_ZED)] {
+        std::fs::create_dir_all(directory.join(module)).unwrap();
+        std::fs::write(directory.join(format!("{module}/{module}.lsc")), source).unwrap();
+    }
+    std::fs::write(directory.join("main.lsc"), MK_MAIN).unwrap();
+}
+
+/// The same program with a module `aaa` before the others, so each of
+/// theirs sits at other node ids and lines in the joined program.
+fn mk_program_shifted(directory: &Path) {
+    mk_program(directory);
+    std::fs::create_dir_all(directory.join("aaa")).unwrap();
+    std::fs::write(
+        directory.join("aaa/aaa.lsc"),
+        "pub fn extra() -> str:\n  let out = \"extra\"\n  for x in [1, 2, 3]:\n    now out = out + x.text()\n  out\n",
+    )
+    .unwrap();
+    let main = MK_MAIN.replacen("import low\n", "import aaa\nimport low\n", 1).replacen(
+        "fn main[log]():\n",
+        "fn main[log]():\n  _ <= log.out(aaa.extra())\n",
+        1,
+    );
+    std::fs::write(directory.join("main.lsc"), main).unwrap();
+}
+
+fn mk_edit_waits(directory: &Path) {
+    for (from, to) in MK_PARSE_WAITS {
+        edit(directory, "zed/zed.lsc", from, to);
+    }
+}
+
+/// A build of `directory` into `out-mk/out`, in `cache`, with `vars` set
+/// over the check switches' defaults (relocation on, as these tests check
+/// it), outside a CI unless `vars` say otherwise.
+fn mk_build(directory: &Path, cache: &Path, vars: &[(&str, &str)]) -> Output {
+    std::fs::create_dir_all(directory.join("out-mk")).unwrap();
+    let mut command = lsc2_command();
+    command
+        .current_dir(directory)
+        .env("LSC_CHECK_RELOCATE", "on")
+        .env("XDG_CACHE_HOME", cache)
+        .env("LSC_BUILD_CACHE_LOG", "1")
+        .env("LSC_DIAGNOSTICS_LOG", "off")
+        .env("CI", "false")
+        .env("LSC_CI_RUN_KIND", "")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_CHECK_CACHE")
+        .env_remove("LSC_CHECK_END_KEPT")
+        .env_remove("LSC_CHECK_END_PACK")
+        .env_remove("LSC_CHECK_JOBS")
+        .env_remove("LSC_CHECK_ACROSS")
+        .env_remove("LSC_LOWER_CACHE")
+        .env_remove("LSC_TEST_CHECK_VERIFY")
+        .env_remove("LSC_TEST_CHECK_DRAW")
+        .env_remove("LSC_MODULE_KEYS")
+        .args(["build", "main.lsc", "-o", "out-mk/out"]);
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    output_of(&mut command)
+}
+
+/// The lines of a build's log after `lsc build: <prefix>`.
+fn mk_lines(output: &Output, prefix: &str) -> Vec<String> {
+    let full = format!("lsc build: {prefix}");
+    text(&output.stderr).lines().filter_map(|line| line.strip_prefix(&full)).map(str::to_string).collect()
+}
+
+/// The `check module keys verify: ...` summary line of a build, after its
+/// prefix.
+fn mk_verify_line(output: &Output) -> Option<String> {
+    mk_lines(output, "check module keys verify: ").into_iter().find(|l| l.contains("new-key-only"))
+}
+
+/// The `check D <hex>` digest a build's log names.
+fn mk_d(output: &Output) -> String {
+    mk_lines(output, "check D ").first().and_then(|l| l.split(':').next()).unwrap_or_default().to_string()
+}
+
+/// The module keys' D a build's log names (`check module keys <mode>: D <hex>, ...`).
+fn mk_module_d(output: &Output) -> String {
+    mk_lines(output, "check module keys ")
+        .iter()
+        .find_map(|l| l.split(": D ").nth(1).map(|r| r.split(',').next().unwrap_or("").to_string()))
+        .unwrap_or_default()
+}
+
+/// The modules a build's log names as `check miss <module>[ group <n>]`,
+/// by module.
+fn mk_missed(output: &Output) -> Vec<String> {
+    let mut out: Vec<String> = mk_lines(output, "check miss ")
+        .iter()
+        .map(|l| l.split(" group ").next().unwrap_or("").to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// A free function made to wait (kind 4) moves D(first) today, so every
+/// run misses; under `LSC_MODULE_KEYS=on` it moves neither the module keys'
+/// D nor the keys of `low` and `mid`, whose groups name no function that
+/// came to wait, nor main.lsc's: only `zed`, which holds it, and `far`,
+/// which takes a function value (the fallback), miss; and the build gives
+/// the bytes a build without the cache gives.
+#[test]
+fn a_free_function_made_to_wait_moves_only_the_check_groups_that_name_it() {
+    let off_dir = scratch("mk-kind4-off");
+    mk_program(&off_dir);
+    let off_cache = off_dir.join("cache");
+    let off_vars = [("LSC_MODULE_KEYS", "off")];
+    let before = mk_build(&off_dir, &off_cache, &off_vars);
+    assert!(before.status.success(), "{}", text(&before.stderr));
+    mk_edit_waits(&off_dir);
+    let after = mk_build(&off_dir, &off_cache, &off_vars);
+    assert!(after.status.success(), "{}", text(&after.stderr));
+    assert_ne!(mk_d(&before), mk_d(&after), "today's D holds every waiting function");
+
+    let on_dir = scratch("mk-kind4-on");
+    mk_program(&on_dir);
+    let on_cache = on_dir.join("cache");
+    let on_vars = [("LSC_MODULE_KEYS", "on")];
+    let cold = mk_build(&on_dir, &on_cache, &on_vars);
+    assert!(cold.status.success(), "{}", text(&cold.stderr));
+    assert!(text(&cold.stderr).contains("function-value fallbacks"), "{}", text(&cold.stderr));
+    mk_edit_waits(&on_dir);
+    let warm = mk_build(&on_dir, &on_cache, &on_vars);
+    let err = text(&warm.stderr);
+    assert!(warm.status.success(), "{err}");
+    assert_eq!(mk_module_d(&cold), mk_module_d(&warm), "the module keys' D moved: {err}");
+    let missed = mk_missed(&warm);
+    assert_eq!(missed, ["far", "zed"], "{err}");
+    // Their end facts and uses verdicts are kept too.
+    let end_missed = mk_lines(&warm, "check end-miss ");
+    assert!(!end_missed.iter().any(|m| m == "low" || m == "mid" || m == "main.lsc"), "{end_missed:?}: {err}");
+    let kept_uses: usize =
+        uses_said(&warm).split(' ').next().unwrap().parse().unwrap_or_else(|_| panic!("{err}"));
+    assert!(kept_uses >= 2, "{}", uses_said(&warm));
+    let kept_bytes = std::fs::read(on_dir.join("out-mk/out")).unwrap();
+    let fresh = mk_build(&on_dir, &on_dir.join("cache-none"), &[("LSC_BUILD_CACHE", "off")]);
+    assert!(fresh.status.success(), "{}", text(&fresh.stderr));
+    let fresh_bytes = std::fs::read(on_dir.join("out-mk/out")).unwrap();
+    assert!(kept_bytes == fresh_bytes, "LSC_MODULE_KEYS=on gave other bytes than a build without the cache");
+}
+
+/// The function-value fallback: `far`, which takes a `(int) -> int`, keys
+/// every free function's waiting bit (`check module key part far ...
+/// waits all <hex>`), which moves when `parse` comes to wait; `mid`'s
+/// part, its own names' bits, does not. The count is logged.
+#[test]
+fn a_group_that_takes_a_function_value_keys_every_waiting_bit() {
+    let directory = scratch("mk-fallback");
+    mk_program(&directory);
+    let cache = directory.join("cache");
+    let vars = [("LSC_MODULE_KEYS", "on"), ("LSC_TEST_CHECK_VERIFY", "module-key-parts")];
+    let before = mk_build(&directory, &cache, &vars);
+    assert!(before.status.success(), "{}", text(&before.stderr));
+    let part = |output: &Output, module: &str| -> String {
+        let prefix = format!("{module} group 0 waits ");
+        mk_lines(output, "check module key part ")
+            .iter()
+            .find_map(|l| l.strip_prefix(&prefix).map(str::to_string))
+            .unwrap_or_else(|| panic!("no waits part of {module}: {}", text(&output.stderr)))
+    };
+    assert!(part(&before, "far").starts_with("all "), "{}", part(&before, "far"));
+    assert!(!part(&before, "mid").starts_with("all "), "{}", part(&before, "mid"));
+    let fallbacks = mk_lines(&before, "check module keys on: ");
+    assert!(fallbacks.iter().any(|l| !l.contains(" 0 function-value fallbacks")), "{fallbacks:?}");
+    mk_edit_waits(&directory);
+    let after = mk_build(&directory, &cache, &vars);
+    assert!(after.status.success(), "{}", text(&after.stderr));
+    assert_ne!(part(&before, "far"), part(&after, "far"));
+    assert_eq!(part(&before, "mid"), part(&after, "mid"));
+}
+
+/// Every new key part holds no position: `low`'s, `mid`'s and `far`'s
+/// waits parts are the same in a program where another
+/// module sits before them, under `on` and `verify`.
+#[test]
+fn the_check_module_key_parts_are_the_same_where_a_module_sits_elsewhere() {
+    for mode in ["on", "verify"] {
+        let vars = [("LSC_MODULE_KEYS", mode), ("LSC_TEST_CHECK_VERIFY", "module-key-parts")];
+        let plain = scratch(&format!("mk-place-{mode}"));
+        mk_program(&plain);
+        let shifted = scratch(&format!("mk-place-shifted-{mode}"));
+        mk_program_shifted(&shifted);
+        let a = mk_build(&plain, &plain.join("cache"), &vars);
+        let b = mk_build(&shifted, &shifted.join("cache"), &vars);
+        assert!(a.status.success(), "{}", text(&a.stderr));
+        assert!(b.status.success(), "{}", text(&b.stderr));
+        let parts = |output: &Output| -> Vec<String> {
+            let mut out: Vec<String> = mk_lines(output, "check module key part ")
+                .into_iter()
+                .filter(|l| l.starts_with("low ") || l.starts_with("mid ") || l.starts_with("far "))
+                // The unchained keys, and the uses keys made of them, hold
+                // the module keys' D(first), which is the program's: their
+                // own place tests are below.
+                .filter(|l| !l.contains(" unchained ") && !l.contains(" uses "))
+                .collect();
+            out.sort();
+            out
+        };
+        let (pa, pb) = (parts(&a), parts(&b));
+        assert!(pa.iter().any(|l| l.contains(" waits ")), "{mode}: no waits part: {}", text(&a.stderr));
+        assert_eq!(pa, pb, "{mode}: a part moved with its module's place");
+    }
+}
+
+/// Under `verify`, today's keys decide and the module keys are checked
+/// beside them: after `parse` comes to wait, `low`'s and `mid`'s runs,
+/// end facts and uses verdicts are new-key-only hits, each compared with
+/// what this check made, with no difference.
+#[test]
+fn verify_compares_the_check_module_keys_new_key_only_hits() {
+    let directory = scratch("mk-verify");
+    mk_program(&directory);
+    let cache = directory.join("cache");
+    let vars = [("LSC_MODULE_KEYS", "verify")];
+    let first = mk_build(&directory, &cache, &vars);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    mk_edit_waits(&directory);
+    let second = mk_build(&directory, &cache, &vars);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    let said = mk_verify_line(&second);
+    let line = said.unwrap_or_else(|| panic!("no verify line: {err}"));
+    let hits: usize = line.split(' ').next().unwrap().parse().unwrap();
+    assert!(hits >= 2, "{line}");
+    assert!(line.contains(&format!("{hits} new-key-only hits ({hits} compared), 0 differences")), "{line}");
+    // Today's key decided: D moved, so no run's own key hit.
+    assert_ne!(mk_d(&first), mk_d(&second), "{err}");
+}
+
+/// Under `verify` in a CI, a new-key-only hit found to differ fails the
+/// check: a run's (`LSC_TEST_CHECK_VERIFY=module-run:mid`), its end facts'
+/// (`module-end:mid`), its uses verdict's (`module-uses:mid`) and its
+/// unchained key read from the pack (`unchained-pack:mid`). (Outside
+/// a CI and our runners a difference is counted and the build goes on; the
+/// runners this suite runs on fail as CI does, `fixInCi`.)
+#[test]
+fn a_check_module_key_difference_fails_the_check_in_ci() {
+    for hook in ["module-run:mid", "module-end:mid", "module-uses:mid", "unchained-pack:mid"] {
+        let directory = scratch(&format!("mk-differ-{}", hook.replace(':', "-")));
+        mk_program(&directory);
+        let cache = directory.join("cache");
+        let first = mk_build(&directory, &cache, &[("LSC_MODULE_KEYS", "verify"), ("CI", "1")]);
+        assert!(first.status.success(), "{hook}: {}", text(&first.stderr));
+        if hook.starts_with("unchained-pack:") {
+            // A body edit in `zed`, checked last: `mid`'s run hits its entry
+            // and takes its unchained key from the pack.
+            edit(&directory, "zed/zed.lsc", "  parse(\"abc\")\n", "  parse(\"abcd\")\n");
+        } else {
+            mk_edit_waits(&directory);
+        }
+        let failed = mk_build(
+            &directory,
+            &cache,
+            &[("LSC_MODULE_KEYS", "verify"), ("CI", "1"), ("LSC_TEST_CHECK_VERIFY", hook)],
+        );
+        let err = text(&failed.stderr);
+        assert!(!failed.status.success(), "{hook}: a difference passed in CI: {err}");
+        assert!(err.contains("lsc2's check module keys kept another result"), "{hook}: {err}");
+    }
+}
+
+/// Kind 5: a body edit that interns a new type in one module moved every
+/// module's uses key today (the env's digest), so the same edit under
+/// `off` keeps fewer records than `on`; under `on` each module's uses key
+/// is made of its runs' unchained keys, which the edit in `far` does not
+/// move for the others, so they keep theirs. The edit's tuple
+/// type, `(int, str, bool, float64)`, is interned nowhere else.
+#[test]
+fn a_new_type_in_one_module_keeps_the_others_uses_verdicts_by_module() {
+    let mut kept_by_mode = Vec::new();
+    for mode in ["off", "on"] {
+        let directory = scratch(&format!("mk-kind5-{mode}"));
+        mk_program(&directory);
+        let cache = directory.join("cache");
+        let vars = [("LSC_MODULE_KEYS", mode)];
+        let first = mk_build(&directory, &cache, &vars);
+        assert!(first.status.success(), "{mode}: {}", text(&first.stderr));
+        let modules: usize =
+            uses_said(&first).split(" of ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        edit(
+            &directory,
+            "far/far.lsc",
+            "  \"far\"\n",
+            "  (_, named, _, _) = (1, \"far\", true, 2.5)\n  named\n",
+        );
+        let second = mk_build(&directory, &cache, &vars);
+        assert!(second.status.success(), "{mode}: {}", text(&second.stderr));
+        let kept: usize = uses_said(&second).split(' ').next().unwrap().parse().unwrap();
+        kept_by_mode.push((mode, kept, modules, uses_said(&second)));
+    }
+    let (_, off_kept, _, off_said) = &kept_by_mode[0];
+    let (_, on_kept, modules, on_said) = &kept_by_mode[1];
+    assert!(on_kept + 2 >= *modules, "on: {on_said}");
+    assert!(
+        off_kept < on_kept,
+        "off kept as many as on, so the edit moved nothing on: off {off_said}, on {on_said}"
+    );
+}
+
+/// The modules' lines `modules at <bases>, lines ...` of a build's log.
+fn mk_bases(output: &Output) -> String {
+    mk_lines(output, "modules at ").first().cloned().unwrap_or_default()
+}
+
+/// Each run's unchained key (`check module key part <module> run <n>
+/// unchained <hex>`) holds no place: main.lsc, checked first, grown past
+/// its slot moves every later module's node ids, and `low`'s, `mid`'s and
+/// `far`'s and `zed`'s unchained keys stay the same, `zed` holding a closure
+/// literal with no expected type.
+#[test]
+fn the_unchained_run_keys_are_the_same_where_a_modules_ids_moved() {
+    let directory = scratch("mk-unchained-place");
+    mk_program(&directory);
+    // A closure literal with no expected type, typed `closure<id>` from
+    // its node until its call: its text is written by its place.
+    edit(
+        &directory,
+        "zed/zed.lsc",
+        "pub fn fetch() -> int:\n",
+        "pub fn literal() -> int:\n  g = x => x\n  g(3)\n\npub fn fetch() -> int:\n",
+    );
+    let cache = directory.join("cache");
+    let vars = [("LSC_MODULE_KEYS", "on"), ("LSC_TEST_CHECK_VERIFY", "module-key-parts")];
+    let before = mk_build(&directory, &cache, &vars);
+    assert!(before.status.success(), "{}", text(&before.stderr));
+    let grown: String = (0..700).map(|i| format!("  _ <= log.out(\"grown {i}\")\n")).collect();
+    edit(&directory, "main.lsc", "fn main[log]():\n", &format!("fn main[log]():\n{grown}"));
+    let after = mk_build(&directory, &cache, &vars);
+    assert!(after.status.success(), "{}", text(&after.stderr));
+    assert_ne!(mk_bases(&before), mk_bases(&after), "main.lsc did not outgrow its slot");
+    let unchained = |output: &Output| -> Vec<String> {
+        let mut out: Vec<String> = mk_lines(output, "check module key part ")
+            .into_iter()
+            .filter(|l| l.contains(" unchained "))
+            .filter(|l| {
+                l.starts_with("low ")
+                    || l.starts_with("mid ")
+                    || l.starts_with("far ")
+                    || l.starts_with("zed ")
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    assert!(!unchained(&before).is_empty(), "{}", text(&before.stderr));
+    assert_eq!(unchained(&before), unchained(&after));
+}
+
+/// An edit that changes what one module's run gives the runs after it (a
+/// new type interned in `low`) moves every later run's chained key, so
+/// today every later module's end facts and uses verdicts are made again;
+/// under `LSC_MODULE_KEYS=on` they are keyed by each run's unchained key
+/// (`checkUnchainedRunKey`), and only `low`'s are.
+#[test]
+fn a_changed_run_keeps_the_end_and_uses_records_of_the_modules_after_it() {
+    let edit_low = |directory: &Path| {
+        edit(directory, "low/low.lsc", "  b.n\n", "  (_, n, _) = (1, b.n, true)\n  n\n");
+    };
+    let mut ended = Vec::new();
+    for mode in ["off", "on"] {
+        let directory = scratch(&format!("mk-ripple-{mode}"));
+        mk_program(&directory);
+        let cache = directory.join("cache");
+        let vars = [("LSC_MODULE_KEYS", mode)];
+        let first = mk_build(&directory, &cache, &vars);
+        assert!(first.status.success(), "{mode}: {}", text(&first.stderr));
+        edit_low(&directory);
+        let second = mk_build(&directory, &cache, &vars);
+        let err = text(&second.stderr);
+        assert!(second.status.success(), "{mode}: {err}");
+        let mut end_missed = mk_lines(&second, "check end-miss ");
+        end_missed.sort();
+        let kept: usize = uses_said(&second).split(' ').next().unwrap().parse().unwrap();
+        ended.push((mode, end_missed, kept, err));
+    }
+    let (_, off_missed, _, off_err) = &ended[0];
+    assert!(off_missed.iter().any(|m| m == "zed"), "today the chain ripples to zed: {off_err}");
+    let (_, on_missed, on_kept, on_err) = &ended[1];
+    assert_eq!(on_missed, &["low"], "{on_err}");
+    let modules: usize = on_err
+        .lines()
+        .find_map(|l| l.strip_prefix("lsc build: check uses: "))
+        .and_then(|r| r.split(" of ").nth(1))
+        .and_then(|r| r.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    assert!(*on_kept + 1 >= modules, "{on_kept} of {modules}: {on_err}");
+}
+
+// The key inputs' classification: every input the digests below write is classified, so an
+// input added to one later is a choice someone made, not a key that
+// silently reads a program-wide or body-derived fact.
+
+/// What a key input is, for a per-module key: the module's own text and
+/// nodes and what its own check or lowering made of them (`Own`); what it
+/// reads of other modules' declarations and signatures (`Interface`); a
+/// fact other functions' bodies decide, such as whether a callee waits or
+/// owns its arguments (`Callee`); or a whole-program state or switch
+/// (`Flag`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyInput {
+    Own,
+    Interface,
+    Callee,
+    Flag,
+}
+use KeyInput::{Callee, Flag, Interface, Own};
+
+/// Each digest function, by its compiler/lsc2 file and its header's start,
+/// with every field of its parameters it reads (`key_inputs_read`) and how
+/// each is classified (`KeyInput`): lowering's G, a run's head, its own
+/// and outer parts, its module key; and check's D(first), run and job
+/// keys, group contents, end facts' and uses verdicts' keys, and the
+/// module keys'.
+/// A digest function's file, its header's start and its inputs' rows.
+type KeyFunction = (&'static str, &'static str, &'static [(&'static str, KeyInput)]);
+
+const KEY_INPUTS: &[KeyFunction] = &[
+    // lowering G: whole-program; its callee facts are the bodies' (waits, owns, takes).
+    (
+        "lower_cache.lsc",
+        "fn globalDigest(",
+        &[
+            ("facts.env", Flag),
+            ("facts.kernels", Flag),
+            ("facts.looks_inside", Flag),
+            ("facts.sigs", Interface),
+            ("l.budgets", Flag),
+            ("l.carried", Flag),
+            ("l.carries", Flag),
+            ("l.data", Flag),
+            ("l.exports", Flag),
+            ("l.frees", Callee),
+            ("l.functions", Flag),
+            ("l.helpers", Flag),
+            ("l.holds", Callee),
+            ("l.labels", Flag),
+            ("l.made", Flag),
+            ("l.named", Flag),
+            ("l.owns", Callee),
+            ("l.params", Flag),
+            ("l.passed", Callee),
+            ("l.returns", Flag),
+            ("l.suspended", Callee),
+            ("l.takes", Callee),
+            ("l.target", Flag),
+            ("l.tasked", Callee),
+            ("l.threads", Flag),
+            ("l.tls", Flag),
+            ("l.traces", Flag),
+            ("l.waiting", Callee),
+            ("l.whole", Flag),
+            ("names.on", Flag),
+            ("part.end", Flag),
+            ("part.first", Flag),
+            ("part.kind", Flag),
+            ("program.fix", Flag),
+            ("program.fix_bridge", Flag),
+            ("program.funcs", Flag),
+            ("program.launch_grants", Flag),
+            ("program.nodes", Flag),
+            ("program.prod", Flag),
+            ("program.reach_dropped", Flag),
+            ("program.runtime_unit", Flag),
+            ("spans.end", Flag),
+        ],
+    ),
+    // lowering G's parts.
+    ("lower_cache.lsc", "fn globalParts(", &[("spans.end", Flag)]),
+    // a lowering run's head (its local digest L(M)).
+    (
+        "lower_cache.lsc",
+        "fn localDigest(",
+        &[
+            ("facts.kernels", Interface),
+            ("facts.services", Interface),
+            ("l.bodies", Own),
+            ("l.checked", Own),
+            ("l.traces", Own),
+            ("names.on", Flag),
+            ("program.funcs", Own),
+            ("program.linked_nodes", Own),
+            ("run.end", Own),
+            ("run.first", Own),
+            ("run.module", Own),
+            ("run.nodes", Own),
+            ("run.nodes_end", Own),
+        ],
+    ),
+    // a lowering run's head: each of its functions.
+    (
+        "lower_cache.lsc",
+        "fn digFunc(",
+        &[
+            ("f.body", Own),
+            ("f.col", Own),
+            ("f.line", Own),
+            ("f.log", Own),
+            ("f.name", Own),
+            ("f.node", Own),
+            ("f.params", Own),
+            ("f.ret", Own),
+            ("f.ret_node", Own),
+            ("np.on", Flag),
+        ],
+    ),
+    // a lowering run's head: each node's facts.
+    (
+        "lower_cache.lsc",
+        "fn digNodeFacts(",
+        &[
+            ("facts.assignment_roots", Own),
+            ("facts.block_params", Own),
+            ("facts.capability_checks", Own),
+            ("facts.capability_masks", Own),
+            ("facts.capability_passes", Own),
+            ("facts.capability_sources", Own),
+            ("facts.closures", Own),
+            ("facts.conforming", Own),
+            ("facts.declared", Own),
+            ("facts.inline_args", Own),
+            ("facts.methods", Own),
+            ("facts.narrowing_ids", Own),
+            ("facts.optional", Own),
+            ("facts.overflow_traps", Own),
+            ("facts.region_caps", Own),
+            ("facts.tests", Own),
+            ("facts.types", Own),
+            ("facts.wait_handles", Own),
+            ("l.checked", Own),
+            ("l.parents", Own),
+            ("l.strings", Own),
+            ("l.traces", Own),
+            ("l.waiting", Callee),
+            ("n.kind", Own),
+            ("program.more", Own),
+            ("program.names", Own),
+            ("type_names.on", Flag),
+        ],
+    ),
+    // a lowering run's head: its nodes.
+    (
+        "lower_cache.lsc",
+        "fn digNodesFacts(",
+        &[
+            ("l.parents", Own),
+            ("l.traces", Own),
+            ("names.on", Flag),
+            ("np.base", Flag),
+            ("np.on", Flag),
+            ("program.nodes", Own),
+        ],
+    ),
+    // fn moduleRunKey(: reads no field of its parameters.
+    ("lower_cache.lsc", "fn moduleRunKey(", &[]),
+    // a lowering run's module key: what it reads of what left G.
+    ("lower_cache.lsc", "fn waitsPart(", &[("l.functions", Callee), ("l.waiting", Callee)]),
+    // a lowering run's module key: its wait reads by name.
+    ("lower_cache.lsc", "fn digWaitReads(", &[("l.waiting", Callee)]),
+    // a lowering run's head: the built-in names it reaches.
+    ("lower_cache.lsc", "fn digBuiltNames(", &[("l.functions", Interface)]),
+    // a lowering run's head: the closures it reaches.
+    (
+        "lower_cache.lsc",
+        "fn digReachedClosures(",
+        &[
+            ("facts.closures", Own),
+            ("facts.copied_closures", Own),
+            ("facts.env", Interface),
+            ("l.waiting", Callee),
+            ("names.on", Flag),
+        ],
+    ),
+    // a lowering run's head: a service it holds.
+    (
+        "lower_cache.lsc",
+        "fn digService(",
+        &[
+            ("names.on", Flag),
+            ("s.bytes", Own),
+            ("s.constructor", Own),
+            ("s.fields", Own),
+            ("s.node", Own),
+            ("s.offsets", Own),
+            ("s.types", Own),
+        ],
+    ),
+    // a lowering run's own part: each node in its slot.
+    (
+        "lower_key_memo.lsc",
+        "fn digOwnNode(",
+        &[
+            ("facts.assignment_roots", Own),
+            ("facts.block_params", Own),
+            ("facts.capability_checks", Own),
+            ("facts.capability_masks", Own),
+            ("facts.capability_passes", Own),
+            ("facts.capability_sources", Own),
+            ("facts.closures", Own),
+            ("facts.conforming", Own),
+            ("facts.declared", Own),
+            ("facts.inline_args", Own),
+            ("facts.methods", Own),
+            ("facts.narrowing_ids", Own),
+            ("facts.optional", Own),
+            ("facts.overflow_traps", Own),
+            ("facts.region_caps", Own),
+            ("facts.tests", Own),
+            ("facts.types", Own),
+            ("facts.wait_handles", Own),
+            ("l.checked", Own),
+            ("l.parents", Own),
+            ("l.strings", Own),
+            ("l.traces", Own),
+            ("l.waiting", Callee),
+            ("n.col", Own),
+            ("n.data", Own),
+            ("n.kids", Own),
+            ("n.kind", Own),
+            ("n.line", Own),
+            ("n.text", Own),
+            ("n.value", Own),
+            ("np.base", Own),
+            ("program.more", Own),
+            ("program.names", Own),
+        ],
+    ),
+    // a lowering run's own part.
+    (
+        "lower_key_memo.lsc",
+        "fn digOwnNodes(",
+        &[("l.parents", Own), ("l.traces", Own), ("np.base", Own), ("program.nodes", Own)],
+    ),
+    // a lowering run's outer part: what it reaches outside its slot.
+    (
+        "lower_key_memo.lsc",
+        "fn digOuter(",
+        &[
+            ("l.checked", Callee),
+            ("l.parents", Callee),
+            ("l.strings", Callee),
+            ("l.traces", Callee),
+            ("np.base", Own),
+            ("program.nodes", Callee),
+        ],
+    ),
+    // a lowering run's own and outer parts, joined.
+    ("lower_key_memo.lsc", "fn reachKey[", &[("names.on", Flag)]),
+    // check D(first)'s typer part: the whole program's start state.
+    (
+        "check_state.lsc",
+        "fn csPutTyperWith(",
+        &[
+            ("t.accessors", Flag),
+            ("t.affine_substitution", Flag),
+            ("t.all_calls", Flag),
+            ("t.allowed_walrus", Flag),
+            ("t.assignment_roots", Flag),
+            ("t.await_bubbles", Flag),
+            ("t.bindings", Flag),
+            ("t.block_params", Flag),
+            ("t.block_scopes", Flag),
+            ("t.body_waits", Callee),
+            ("t.builtin_names", Flag),
+            ("t.call_permits", Flag),
+            ("t.calls", Flag),
+            ("t.capabilities", Flag),
+            ("t.capability_checks", Flag),
+            ("t.capability_masks", Flag),
+            ("t.capability_passes", Flag),
+            ("t.capability_sources", Flag),
+            ("t.case_types", Flag),
+            ("t.case_values", Flag),
+            ("t.closure_captures", Flag),
+            ("t.closure_definitions", Flag),
+            ("t.closure_depth", Flag),
+            ("t.closure_locals", Flag),
+            ("t.closure_params", Flag),
+            ("t.closure_returns", Flag),
+            ("t.closure_task_captures", Flag),
+            ("t.closure_waits", Flag),
+            ("t.closures", Flag),
+            ("t.cond_depth", Flag),
+            ("t.dead_narrowed", Flag),
+            ("t.dead_tests", Flag),
+            ("t.deferred_wait_errors", Flag),
+            ("t.depth", Flag),
+            ("t.detached_processes", Flag),
+            ("t.detached_starts", Flag),
+            ("t.discard_stmt", Flag),
+            ("t.discard_tail", Flag),
+            ("t.dispatch_sites", Flag),
+            ("t.dispatches", Flag),
+            ("t.each_statement", Flag),
+            ("t.elif_if", Flag),
+            ("t.elif_tested", Flag),
+            ("t.explicit_capabilities", Flag),
+            ("t.fallback_hints", Flag),
+            ("t.flow", Flag),
+            ("t.frame_locals", Flag),
+            ("t.frame_tail", Flag),
+            ("t.function_calls", Flag),
+            ("t.function_name", Flag),
+            ("t.generic_calls", Flag),
+            ("t.generic_changes", Flag),
+            ("t.generic_tests", Flag),
+            ("t.gpu", Flag),
+            ("t.gpu_methods", Flag),
+            ("t.head_bindings", Flag),
+            ("t.head_spine", Flag),
+            ("t.held_used", Flag),
+            ("t.held_via", Flag),
+            ("t.in_test", Flag),
+            ("t.int_methods", Flag),
+            ("t.kept_errors", Flag),
+            ("t.kept_reads", Flag),
+            ("t.key_requirements", Flag),
+            ("t.labels_matched", Flag),
+            ("t.layers", Flag),
+            ("t.limits", Flag),
+            ("t.lint_capabilities", Flag),
+            ("t.live_tests", Flag),
+            ("t.locals", Flag),
+            ("t.looks_inside", Flag),
+            ("t.loop_tests", Flag),
+            ("t.loops", Flag),
+            ("t.main_tail", Flag),
+            ("t.map_requirements", Flag),
+            ("t.marked_method", Flag),
+            ("t.method_callees", Flag),
+            ("t.method_ops", Flag),
+            ("t.methods", Flag),
+            ("t.named", Flag),
+            ("t.next_local", Flag),
+            ("t.next_task_scope", Flag),
+            ("t.open_loops", Flag),
+            ("t.optional_results", Flag),
+            ("t.overflow_traps", Flag),
+            ("t.overrides", Flag),
+            ("t.own_probes", Flag),
+            ("t.passed_unused", Flag),
+            ("t.passed_used", Flag),
+            ("t.permit_passes", Flag),
+            ("t.place_receivers", Flag),
+            ("t.place_types", Flag),
+            ("t.probe_epoch", Flag),
+            ("t.probe_epochs", Flag),
+            ("t.probes", Flag),
+            ("t.program", Flag),
+            ("t.proof_errors", Flag),
+            ("t.ranges", Flag),
+            ("t.receiver_arg", Flag),
+            ("t.recording", Flag),
+            ("t.requirement_call", Flag),
+            ("t.resolved_methods", Flag),
+            ("t.rest_lists", Flag),
+            ("t.ret", Flag),
+            ("t.revisions", Flag),
+            ("t.runtime_globals", Flag),
+            ("t.seq_borrow", Flag),
+            ("t.service_call", Flag),
+            ("t.service_fields", Flag),
+            ("t.service_init", Flag),
+            ("t.sibling_permits", Flag),
+            ("t.sigs", Interface),
+            ("t.started_task", Flag),
+            ("t.statement_task", Flag),
+            ("t.task_call", Flag),
+            ("t.task_groups", Flag),
+            ("t.task_origins", Flag),
+            ("t.task_scopes", Flag),
+            ("t.test_errors", Flag),
+            ("t.test_returns", Flag),
+            ("t.type_bounds", Flag),
+            ("t.type_scope", Flag),
+            ("t.types", Flag),
+            ("t.undecided_waits", Flag),
+            ("t.wait_handles", Flag),
+            ("t.wait_sites", Flag),
+            ("t.waiting", Flag),
+            ("t.waiting_methods", Flag),
+            ("t.warnings", Flag),
+            ("t.yielded", Flag),
+        ],
+    ),
+    // check D(first)'s types part.
+    (
+        "check_state.lsc",
+        "fn csPutEnv(",
+        &[
+            ("c.relative", Flag),
+            ("env.aliases", Flag),
+            ("env.builtin_errors", Flag),
+            ("env.cases", Flag),
+            ("env.casts", Flag),
+            ("env.definition_at", Flag),
+            ("env.definitions", Flag),
+            ("env.derived", Flag),
+            ("env.errors", Flag),
+            ("env.field_cache", Flag),
+            ("env.fitting_keys", Flag),
+            ("env.generic_interfaces", Flag),
+            ("env.implementations", Flag),
+            ("env.implemented", Flag),
+            ("env.interface_nodes", Flag),
+            ("env.interfaces", Flag),
+            ("env.interned", Flag),
+            ("env.invariant_params", Flag),
+            ("env.iterator_items", Flag),
+            ("env.key_types", Flag),
+            ("env.kinds", Flag),
+            ("env.measures", Flag),
+            ("env.plain_types", Flag),
+            ("env.program", Flag),
+            ("env.seq_types", Flag),
+            ("env.services", Flag),
+            ("env.storage_types", Flag),
+            ("env.stored_types", Flag),
+            ("env.struct_bounds", Flag),
+            ("env.task_types", Flag),
+            ("env.types", Flag),
+        ],
+    ),
+    // check D(first).
+    (
+        "check_cache.lsc",
+        "fn checkFirstPart(",
+        &[
+            ("layout.bases", Flag),
+            ("layout.end", Flag),
+            ("layout.prefixes", Flag),
+            ("start.env", Flag),
+            ("start.externs", Flag),
+            ("start.library", Flag),
+            ("start.ops", Flag),
+            ("start.program", Flag),
+            ("start.typer", Flag),
+        ],
+    ),
+    // check D(first)'s declarations part.
+    ("check_cache.lsc", "fn checkDeclDigest(", &[("start.program", Interface)]),
+    // a check run's key.
+    ("check_cache.lsc", "fn checkRunKey(", &[("run.fids", Own)]),
+    // a check run's kept job's key.
+    ("check_cache.lsc", "fn checkJobKey(", &[("run.fids", Own)]),
+    // a check group's content: its slot.
+    ("check_cache.lsc", "fn checkSlotDigest(", &[("layout.bases", Own)]),
+    // fn checkOwnedDigest(: reads no field of its parameters.
+    ("check_cache.lsc", "fn checkOwnedDigest(", &[]),
+    // a check group's content: each node.
+    (
+        "check_cache.lsc",
+        "fn csPutOwnNode(",
+        &[
+            ("program.call_labels", Own),
+            ("program.const_uses", Own),
+            ("program.defaults", Own),
+            ("program.filled_left_out", Own),
+            ("program.filled_owners", Own),
+            ("program.more", Own),
+            ("program.names", Own),
+            ("program.nodes", Own),
+            ("program.reordered", Own),
+            ("program.takers", Own),
+            ("tables.rest_lists", Own),
+            ("tables.wait_sites", Own),
+        ],
+    ),
+    // a check group's content: the signatures it can name.
+    ("check_cache.lsc", "fn checkSigDigests(", &[("start.program", Interface), ("start.typer", Interface)]),
+    // a check group's content: the free functions it can name.
+    (
+        "check_cache.lsc",
+        "fn checkNameDigests[",
+        &[("start.program", Interface), ("start.typer", Interface), ("units.bases", Own)],
+    ),
+    // a check group's content: the structs it can reach.
+    (
+        "check_cache.lsc",
+        "fn checkTypeReach[",
+        &[
+            ("start.env", Interface),
+            ("start.program", Interface),
+            ("start.typer", Interface),
+            ("unit_owners.lists", Own),
+            ("units.bases", Own),
+        ],
+    ),
+    // a module's end facts' key.
+    ("check_stops.lsc", "fn checkStopsKey(", &[("cache.own", Flag), ("cache.relocate", Flag)]),
+    // a module's end facts' key: its appended sections.
+    (
+        "check_stops.lsc",
+        "fn checkStopsSections(",
+        &[
+            ("program.names", Own),
+            ("program.nodes", Own),
+            ("typed.calls", Own),
+            ("typed.env", Own),
+            ("typed.methods", Own),
+            ("typed.types", Own),
+        ],
+    ),
+    // a module's uses verdict's key.
+    ("check_stops.lsc", "fn checkUsesKey(", &[("cache.own", Flag)]),
+    // a module's uses verdict's key: today's whole env.
+    (
+        "check_stops.lsc",
+        "fn checkUsesEnvDigest(",
+        &[("env.definitions", Flag), ("env.interned", Flag), ("env.types", Flag)],
+    ),
+    // fn checkUsesFullKey(: reads no field of its parameters.
+    ("check_stops.lsc", "fn checkUsesFullKey(", &[]),
+    // fn checkWaitsDigests(: reads no field of its parameters.
+    ("check_module_keys.lsc", "fn checkWaitsDigests(", &[]),
+    // a check group's content under the module keys: its names' waiting bits.
+    (
+        "check_module_keys.lsc",
+        "fn checkModuleContents[",
+        &[("names.all_waits", Callee), ("names.waits", Callee)],
+    ),
+    // the function-value fallback.
+    ("check_module_keys.lsc", "fn checkTakesFunctionValue(", &[("program.nodes", Own)]),
+    // a run's unchained key under the module keys: what it gave the runs
+    // after it, by type text (its own outputs).
+    (
+        "check_module_keys.lsc",
+        "fn checkCanonicalCross(",
+        &[
+            ("env.field_cache", Own),
+            ("env.fitting_keys", Own),
+            ("env.key_types", Own),
+            ("env.plain_types", Own),
+            ("env.seq_types", Own),
+            ("env.storage_types", Own),
+            ("env.stored_types", Own),
+            ("env.task_types", Own),
+            ("env.types", Own),
+            ("t.closure_definitions", Own),
+            ("t.closures", Own),
+            ("t.detached_starts", Own),
+            ("t.looks_inside", Own),
+            ("t.runtime_globals", Own),
+            ("t.started_task", Own),
+            ("t.test_returns", Own),
+        ],
+    ),
+    // a module's uses key under the module keys: a fixed tag.
+    ("check_module_keys.lsc", "fn checkUsesModuleTag(", &[]),
+    // a run's unchained key: its job key under the module keys' D and its
+    // canonical cross; reads no field of its parameters.
+    ("check_module_keys.lsc", "fn checkUnchainedRunKey(", &[]),
+];
+
+/// The lines of the function of `text` whose header starts with `header`:
+/// from that line up to the next top-level `fn`, `pub fn` or `struct`.
+fn key_function_lines<'a>(text: &'a str, header: &str) -> Option<Vec<&'a str>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|line| line.starts_with(header))?;
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| {
+            line.starts_with("fn ") || line.starts_with("pub fn ") || line.starts_with("struct ")
+        })
+        .map_or(lines.len(), |at| start + 1 + at);
+    Some(lines[start..end].to_vec())
+}
+
+fn key_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The parameter names of the function `lines` (`key_function_lines`):
+/// each `name: ` of its header, up to its `) ->` or `):`.
+fn key_params(lines: &[&str]) -> Vec<String> {
+    let joined: String = lines.iter().take(40).map(|l| l.trim()).collect::<Vec<_>>().join(" ");
+    let header = [") ->", "):"]
+        .iter()
+        .filter_map(|end| joined.find(end))
+        .min()
+        .map_or(joined.as_str(), |at| &joined[..at]);
+    let mut out = Vec::new();
+    for (at, _) in header.match_indices(": ") {
+        let before = &header[..at];
+        let start = before.rfind(|c: char| !key_ident_char(c)).map_or(0, |p| p + 1);
+        let name = &before[start..];
+        let lead = before[..start].chars().last();
+        let lead_ok = matches!(lead, None | Some('(') | Some(' '));
+        if !name.is_empty()
+            && name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            && lead_ok
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Every `<parameter>.<field>` the function `lines` reads that is not a
+/// method call, outside comments, sorted and once each.
+fn key_inputs_read(lines: &[&str]) -> Vec<String> {
+    let params = key_params(lines);
+    let mut out: Vec<String> = Vec::new();
+    for line in lines {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut at = 0;
+        while at < chars.len() {
+            let starts = (chars[at].is_ascii_lowercase() || chars[at] == '_')
+                && (at == 0 || !key_ident_char(chars[at - 1]));
+            if !starts {
+                at += 1;
+                continue;
+            }
+            let mut end = at;
+            while end < chars.len()
+                && (chars[end].is_ascii_lowercase() || chars[end].is_ascii_digit() || chars[end] == '_')
+            {
+                end += 1;
+            }
+            let first: String = chars[at..end].iter().collect();
+            if end < chars.len() && chars[end] == '.' && params.contains(&first) {
+                let field_start = end + 1;
+                let mut field_end = field_start;
+                if field_end < chars.len()
+                    && (chars[field_end].is_ascii_lowercase() || chars[field_end] == '_')
+                {
+                    while field_end < chars.len()
+                        && (chars[field_end].is_ascii_lowercase()
+                            || chars[field_end].is_ascii_digit()
+                            || chars[field_end] == '_')
+                    {
+                        field_end += 1;
+                    }
+                    let whole_word = field_end >= chars.len() || !key_ident_char(chars[field_end]);
+                    let called = field_end < chars.len() && chars[field_end] == '(';
+                    if whole_word && !called {
+                        let field: String = chars[field_start..field_end].iter().collect();
+                        out.push(format!("{first}.{field}"));
+                    }
+                }
+            }
+            at = end.max(at + 1);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What the table (`KEY_INPUTS`) and `files` (each a compiler/lsc2 file's
+/// name and text) disagree on: each input a listed function reads with no
+/// row, each row it no longer reads, and each listed function not found.
+fn key_inputs_unclassified(files: &[(String, String)]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (file, header, rows) in KEY_INPUTS {
+        let Some((_, text)) = files.iter().find(|(name, _)| name == file) else {
+            wrong.push(format!("{file}: not read"));
+            continue;
+        };
+        let Some(lines) = key_function_lines(text, header) else {
+            wrong.push(format!("{file}: no `{header}`"));
+            continue;
+        };
+        let read = key_inputs_read(&lines);
+        for input in &read {
+            if !rows.iter().any(|(listed, _)| listed == input) {
+                wrong.push(format!("{file} `{header}`: reads `{input}`, which has no row"));
+            }
+        }
+        for (listed, _) in rows.iter() {
+            if !read.iter().any(|input| input == listed) {
+                wrong.push(format!("{file} `{header}`: no longer reads `{listed}`: drop its row"));
+            }
+        }
+    }
+    wrong
+}
+
+fn key_input_files() -> Vec<(String, String)> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc2");
+    let mut files = Vec::new();
+    for (file, _, _) in KEY_INPUTS {
+        if files.iter().any(|(name, _): &(String, String)| name == file) {
+            continue;
+        }
+        files.push((file.to_string(), std::fs::read_to_string(dir.join(file)).unwrap()));
+    }
+    files
+}
+
+/// Every input digested into lowering's G, a run's head, its own and outer
+/// parts and module key, and check's D(first), run keys, contents, end and
+/// uses keys has a row that classifies it (`KEY_INPUTS`): a new input
+/// fails here until someone says what it is. Each function is matched by its lines
+/// in its file.
+#[test]
+fn every_key_input_is_classified() {
+    let wrong = key_inputs_unclassified(&key_input_files());
+    assert!(
+        wrong.is_empty(),
+        "{wrong:#?}\nclassify each input a key digests in KEY_INPUTS (tests/compiler_lsc2_check_cache.rs): \
+         own module, interface read, callee fact or program flag; one that is a callee fact or a program \
+         flag reaches a per-module key only through the module keys' own parts"
+    );
+    let rows: usize = KEY_INPUTS.iter().map(|(_, _, rows)| rows.len()).sum();
+    assert!(rows > 300, "the table lost its rows: {rows}");
+    for class in [Own, Interface, Callee, Flag] {
+        assert!(KEY_INPUTS.iter().any(|(_, _, rows)| rows.iter().any(|(_, c)| *c == class)), "{class:?}");
+    }
+}
+
+/// An input added to a digest with no row fails: a copy of check_state.lsc
+/// whose `csPutTyperWith` writes one more field of the typer, and a copy of
+/// lower_cache.lsc whose `globalDigest` writes one more of the lowering.
+#[test]
+fn an_unclassified_key_input_fails() {
+    for (file, header, pasted, input) in [
+        (
+            "check_state.lsc",
+            "fn csPutTyperWith(",
+            "  putInt(mut out, t.brand_new_state)\n",
+            "t.brand_new_state",
+        ),
+        ("lower_cache.lsc", "fn globalDigest(", "  digText(mut out, l.brand_new_fact)\n", "l.brand_new_fact"),
+    ] {
+        let mut files = key_input_files();
+        let (_, text) = files.iter_mut().find(|(name, _)| name == file).unwrap();
+        // The first line of the body: past the header's `) ->` or `):`.
+        let start = text.find(&format!("\n{header}")).unwrap() + 1;
+        let sig_end = [") ->", "):"].iter().filter_map(|end| text[start..].find(end)).min().unwrap();
+        let at = start + sig_end + text[start + sig_end..].find('\n').unwrap() + 1;
+        text.insert_str(at, pasted);
+        let wrong = key_inputs_unclassified(&files);
+        assert!(
+            wrong.iter().any(|w| w.contains(&format!("reads `{input}`, which has no row"))),
+            "{file}: a pasted read of `{input}` passed: {wrong:#?}"
+        );
+    }
+}
+
+/// Writes `files` (path, text) under `directory`, making their folders.
+fn mk_files(directory: &Path, files: &[(&str, &str)]) {
+    for (path, source) in files {
+        let at = directory.join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, source).unwrap();
+    }
+}
+
+/// The output `mk_build` wrote.
+fn mk_out(directory: &Path) -> Vec<u8> {
+    std::fs::read(directory.join("out-mk/out")).unwrap()
+}
+
+/// `on`'s output after `change`, against a build of the same tree with no
+/// cache, and the end-miss lines of the `on` build.
+fn mk_on_after(directory: &Path, change: impl Fn(&Path)) -> (Vec<String>, String) {
+    let cache = directory.join("cache");
+    let vars = [("LSC_MODULE_KEYS", "on")];
+    let first = mk_build(directory, &cache, &vars);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    change(directory);
+    let second = mk_build(directory, &cache, &vars);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    let kept = mk_out(directory);
+    let fresh = mk_build(directory, &directory.join("cache-none"), &[("LSC_BUILD_CACHE", "off")]);
+    assert!(fresh.status.success(), "{}", text(&fresh.stderr));
+    assert!(
+        kept == mk_out(directory),
+        "LSC_MODULE_KEYS=on gave other bytes than a build without the cache: {err}"
+    );
+    (mk_lines(&second, "check end-miss "), err)
+}
+
+/// A type alias in `low` retargeted from `Conn` to `Pool`, both of which
+/// have `peek`: `mid`, unchanged, calls `peek` on a `Handle`. Its kept
+/// job's key leaves the aliases to its recorded reads, so a key made from
+/// it alone would keep `mid`'s end facts naming `Conn.peek`. Under
+/// `LSC_MODULE_KEYS=on` the unchained key holds the module keys' D, which
+/// the alias moves: `mid`'s end facts are made again, and the build gives
+/// the bytes a build without the cache gives.
+#[test]
+fn an_alias_retargeted_elsewhere_moves_the_unchained_key() {
+    let directory = scratch("mk-alias");
+    mk_program(&directory);
+    edit(
+        &directory,
+        "low/low.lsc",
+        "pub fn boxed(",
+        "pub struct Conn:\n  n: int\n\n  fn peek(self) -> int:\n    self.n\n\npub struct Pool:\n  n: int\n\n  \
+         fn peek(self) -> int:\n    self.n.add(1, saturate)\n\npub type Handle = Conn\n\npub fn make() -> Handle:\n  \
+         Conn(n: 5)\n\npub fn boxed(",
+    );
+    edit(
+        &directory,
+        "mid/mid.lsc",
+        "pub fn relay() -> int:\n",
+        "pub fn peeked(h: low.Handle) -> int:\n  h.peek()\n\npub fn relay() -> int:\n",
+    );
+    edit(
+        &directory,
+        "main.lsc",
+        "fn main[log]():\n",
+        "fn main[log]():\n  _ <= log.out(mid.peeked(low.make()).text())\n",
+    );
+    let (end_missed, err) = mk_on_after(&directory, |d| {
+        edit(d, "low/low.lsc", "pub type Handle = Conn\n", "pub type Handle = Pool\n");
+        edit(d, "low/low.lsc", "  Conn(n: 5)\n", "  Pool(n: 5)\n");
+    });
+    assert!(end_missed.iter().any(|m| m == "mid"), "{end_missed:?}: {err}");
+}
+
+/// A method that comes to wait (`low.Box.get`), with the calls that wait
+/// on it: under `LSC_MODULE_KEYS=on` the module keys' D holds methods'
+/// waiting bits, so the end facts of `mid`, which reads it, are made
+/// again, and the build gives the bytes a build without the cache gives.
+#[test]
+fn a_method_made_to_wait_moves_the_unchained_keys() {
+    let directory = scratch("mk-method-waits");
+    mk_program(&directory);
+    edit(
+        &directory,
+        "low/low.lsc",
+        "pub fn boxed(",
+        "pub struct Cell:\n  n: int\n\n  fn get(self) -> int:\n    self.n\n\npub fn total(c: Cell) -> int:\n  c.get()\n\n\
+         pub fn boxed(",
+    );
+    edit(
+        &directory,
+        "mid/mid.lsc",
+        "pub fn relay() -> int:\n",
+        "pub fn sum() -> int:\n  low.total(low.Cell(n: 2))\n\npub fn relay() -> int:\n",
+    );
+    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  _ <= log.out(mid.sum().text())\n");
+    let (end_missed, err) = mk_on_after(&directory, |d| {
+        edit(
+            d,
+            "low/low.lsc",
+            "  fn get(self) -> int:\n    self.n\n",
+            "  fn get(self) -> int:\n    ch = Channel<int>(capacity: 1)\n    _ <= ch.send(1)\n    _ <= ch.receive()\n    self.n\n",
+        );
+        edit(d, "low/low.lsc", "  c.get()\n", "  got <= c.get()\n  got\n");
+        edit(
+            d,
+            "mid/mid.lsc",
+            "  low.total(low.Cell(n: 2))\n",
+            "  got <= low.total(low.Cell(n: 2))\n  got\n",
+        );
+        edit(
+            d,
+            "main.lsc",
+            "  _ <= log.out(mid.sum().text())\n",
+            "  s <= mid.sum()\n  _ <= log.out(s.text())\n",
+        );
+    });
+    assert!(end_missed.iter().any(|m| m == "mid"), "{end_missed:?}: {err}");
+}
+
+/// The unchained keys write the types a run gave the runs after it by
+/// text, not by their index in the joined program's type table: `low`, an
+/// earlier module, interns one more type, so every later type's index
+/// moves, and `zed`, which interns one too, keeps its unchained keys.
+#[test]
+fn the_unchained_run_keys_are_the_same_where_an_earlier_module_interns_a_type() {
+    let directory = scratch("mk-unchained-types");
+    mk_program(&directory);
+    edit(
+        &directory,
+        "zed/zed.lsc",
+        "pub fn fetch() -> int:\n",
+        "pub fn mixed() -> str:\n  (_, named, _) = (2, \"zed\", 2.5)\n  named\n\npub fn fetch() -> int:\n",
+    );
+    let cache = directory.join("cache");
+    let vars = [("LSC_MODULE_KEYS", "on"), ("LSC_TEST_CHECK_VERIFY", "module-key-parts")];
+    let before = mk_build(&directory, &cache, &vars);
+    assert!(before.status.success(), "{}", text(&before.stderr));
+    edit(&directory, "low/low.lsc", "  b.n\n", "  (_, n, _, _) = (1, b.n, true, 2.5)\n  n\n");
+    let after = mk_build(&directory, &cache, &vars);
+    assert!(after.status.success(), "{}", text(&after.stderr));
+    let zed = |output: &Output| -> Vec<String> {
+        let mut out: Vec<String> = mk_lines(output, "check module key part ")
+            .into_iter()
+            .filter(|l| l.starts_with("zed ") && l.contains(" unchained "))
+            .collect();
+        out.sort();
+        out
+    };
+    assert!(!zed(&before).is_empty(), "{}", text(&before.stderr));
+    assert_eq!(zed(&before), zed(&after), "{}", text(&after.stderr));
+}
+
+/// A uses verdict the module key keeps skips the module's walk, whose one
+/// side effect is the types it interns: `mid` holds `Pair<Weird>`, whose
+/// field type `List<Weird>` `far` alone interns in build A, and build B
+/// drops `far`'s use and interns a type nowhere else interned, so today's
+/// uses key (the whole env's digest) misses for every module. Under `verify` (as in CI) a verdict only the module
+/// key holds is checked against that walk (`checkModuleUses`): `mid`'s is a
+/// new-key-only hit in B, compared, with no difference, as the walk interns
+/// nothing there. A walk that did is
+/// a difference, which fails the build (the `module-uses` case of
+/// `a_check_module_key_difference_fails_the_check_in_ci`).
+#[test]
+fn verify_compares_a_kept_uses_verdict_with_the_walk_and_finds_it_clean() {
+    let directory = scratch("mk-uses-intern");
+    mk_files(
+        &directory,
+        &[
+            ("low/low.lsc", "pub struct Weird:\n  w: int\n\npub struct Pair<T>:\n  items: List<T>\n"),
+            ("mid/mid.lsc", "import low\n\npub fn count(p: low.Pair<low.Weird>) -> int:\n  0\n"),
+            (
+                "far/far.lsc",
+                "import low\n\npub fn many() -> int:\n  ws: List<low.Weird> = [low.Weird(w: 1)]\n  ws.length()\n",
+            ),
+            ("main.lsc", "import mid\nimport far\n\nfn main[log]():\n  _ <= log.out(far.many().text())\n"),
+        ],
+    );
+    let cache = directory.join("cache");
+    let vars = [("LSC_MODULE_KEYS", "verify"), ("CI", "1")];
+    let a = mk_build(&directory, &cache, &vars);
+    assert!(a.status.success(), "{}", text(&a.stderr));
+    edit(
+        &directory,
+        "far/far.lsc",
+        "  ws: List<low.Weird> = [low.Weird(w: 1)]\n  ws.length()\n",
+        "  (_, w, _, _) = (1, low.Weird(w: 1).w, true, 2.5)\n  w\n",
+    );
+    let b = mk_build(&directory, &cache, &vars);
+    let err = text(&b.stderr);
+    assert!(b.status.success(), "{err}");
+    let said = mk_verify_line(&b).unwrap_or_else(|| panic!("no verify line: {err}"));
+    assert!(said.contains(" 0 differences"), "{said}");
+    // `mid`'s uses verdict was a new-key-only hit, and its walk compared clean.
+    let uses = said
+        .split(", uses ")
+        .nth(1)
+        .and_then(|rest| rest.split(':').next())
+        .unwrap_or_else(|| panic!("no uses part: {said}"));
+    let counts: Vec<usize> = uses.split('/').map(|n| n.parse().unwrap()).collect();
+    assert!(counts[0] >= 1, "no uses verdict was a new-key-only hit: {said}");
+    assert_eq!(counts[1], 0, "{said}");
+    let hits: usize = said.split(' ').next().unwrap().parse().unwrap();
+    assert!(said.contains(&format!("{hits} new-key-only hits ({hits} compared)")), "{said}");
+}
+
+/// A run checked in order, not merged from its job, reads what earlier
+/// runs wrote (their closures and closure definitions, detached starts),
+/// which neither its content nor its cross holds: its end facts and uses
+/// verdict keep its chained key (`checkModuleChained`). `mid` passes a
+/// closure literal to `low`'s block function `twice`, whose body changes:
+/// under `LSC_MODULE_KEYS=on`, `mid`'s end facts are made again, the build
+/// gives the bytes a build without the cache gives, and the count of runs
+/// on their chained keys is logged.
+#[test]
+fn a_run_that_reads_an_earlier_modules_closure_keeps_the_later_records_correct() {
+    let directory = scratch("mk-closure-reads");
+    mk_program(&directory);
+    edit(
+        &directory,
+        "low/low.lsc",
+        "pub fn boxed(",
+        "pub fn twice(x: int, f: (int) -> int) -> int:\n  f(f(x))\n\npub fn boxed(",
+    );
+    edit(
+        &directory,
+        "mid/mid.lsc",
+        "pub fn relay() -> int:\n",
+        "pub fn plusTwo(x: int) -> int:\n  low.twice(x): y => y.add(1, saturate)\n\npub fn relay() -> int:\n",
+    );
+    edit(
+        &directory,
+        "main.lsc",
+        "fn main[log]():\n",
+        "fn main[log]():\n  _ <= log.out(mid.plusTwo(1).text())\n",
+    );
+    let (end_missed, err) = mk_on_after(&directory, |d| {
+        edit(d, "low/low.lsc", "  f(f(x))\n", "  f(f(f(x)))\n");
+    });
+    assert!(end_missed.iter().any(|m| m == "mid"), "{end_missed:?}: {err}");
+    let chained: usize = err
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("lsc build: check module keys on: runs on their chained keys for end and uses: ")
+        })
+        .find_map(|rest| rest.split(" checked in order").next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no chained count: {err}"));
+    assert!(chained >= 1, "no run checked in order took its chained key: {err}");
+}
+
+/// The two numbers of a build's `check module keys on: runs on their
+/// chained keys for end and uses: N checked in order, M hits ...` line.
+fn mk_chained_counts(err: &str) -> (usize, usize) {
+    let rest = err
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("lsc build: check module keys on: runs on their chained keys for end and uses: ")
+        })
+        .unwrap_or_else(|| panic!("no chained count: {err}"));
+    let in_order = rest.split(" checked in order").next().and_then(|n| n.parse().ok());
+    let no_pack = rest.split(", ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok());
+    match (in_order, no_pack) {
+        (Some(a), Some(b)) => (a, b),
+        _ => panic!("chained counts unreadable: {rest}"),
+    }
+}
+
+/// Removes the unchained keys' pack from `cache`: each stored entry whose
+/// bytes name its kind (`checkUnchainedPackKind`). Returns how many.
+fn mk_remove_unchained_pack(cache: &Path) -> usize {
+    let kind = b"check-unchained-pack";
+    let mut removed = 0;
+    let mut stack = vec![cache.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(path);
+            } else if std::fs::read(&path).is_ok_and(|b| b.windows(kind.len()).any(|w| w == kind)) {
+                std::fs::remove_file(&path).unwrap();
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Hits whose chained key the unchained keys' pack holds no value for keep
+/// their chained key and are counted apart from the runs checked in order
+/// (`checkModuleChained`'s `no_pack`): an `on` build after the pack is
+/// removed counts them, and the next `on` build counts the same hits there
+/// again, since a hit with no pack value gives the pack none, and counts
+/// no more runs as checked in order.
+#[test]
+fn hits_the_unchained_pack_has_no_value_for_are_counted_apart() {
+    let directory = scratch("mk-chained-no-pack");
+    mk_program(&directory);
+    let cache = directory.join("cache");
+    let on = [("LSC_MODULE_KEYS", "on")];
+    let warm = mk_build(&directory, &cache, &on);
+    assert!(warm.status.success(), "{}", text(&warm.stderr));
+    assert!(mk_remove_unchained_pack(&cache) >= 1, "no unchained pack was stored");
+    edit(&directory, "zed/zed.lsc", "  text.length()\n", "  text.length().add(1, saturate)\n");
+    let first = mk_build(&directory, &cache, &on);
+    let err = text(&first.stderr);
+    assert!(first.status.success(), "{err}");
+    let (in_order, no_pack) = mk_chained_counts(&err);
+    assert!(no_pack >= 1, "no hit without a pack value was counted: {err}");
+    edit(
+        &directory,
+        "zed/zed.lsc",
+        "  text.length().add(1, saturate)\n",
+        "  text.length().add(2, saturate)\n",
+    );
+    let second = mk_build(&directory, &cache, &on);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    let (in_order_next, no_pack_next) = mk_chained_counts(&err);
+    assert_eq!(no_pack_next, no_pack, "the hits with no pack value left their count: {err}");
+    assert!(in_order_next <= in_order, "hits with no pack value were counted as checked in order: {err}");
+}
+
+/// The verify line's count of hits whose unchained key was made again,
+/// and of the hits that had one from the pack.
+fn mk_pack_compared(output: &Output) -> (usize, usize) {
+    let line = mk_verify_line(output).unwrap_or_else(|| panic!("no verify line: {}", text(&output.stderr)));
+    let part = line
+        .split("; ")
+        .find(|p| p.contains("unchained keys from the pack made again"))
+        .unwrap_or_else(|| panic!("no pack count: {line}"));
+    let words: Vec<&str> = part.split(' ').collect();
+    (words[0].parse().unwrap(), words[2].parse().unwrap())
+}
+
+/// Under verify, `LSC_MODULE_KEYS_SAMPLE=all`, as the nightly verify build
+/// sets it, makes every hit's unchained key again and compares it with the
+/// pack's (compared equals hits); unset, one hit in 16 is.
+#[test]
+fn the_verify_sample_all_compares_every_hits_unchained_key() {
+    let directory = scratch("mk-sample-all");
+    mk_program(&directory);
+    let cache = directory.join("cache");
+    let first = mk_build(&directory, &cache, &[("LSC_MODULE_KEYS", "verify")]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    edit(&directory, "main.lsc", "fn main[log]():\n", "fn main[log]():\n  _ <= log.out(\"a\")\n");
+    let all =
+        mk_build(&directory, &cache, &[("LSC_MODULE_KEYS", "verify"), ("LSC_MODULE_KEYS_SAMPLE", "all")]);
+    assert!(all.status.success(), "{}", text(&all.stderr));
+    let (compared, hits) = mk_pack_compared(&all);
+    assert!(hits > 0, "{}", text(&all.stderr));
+    assert_eq!(compared, hits, "{}", text(&all.stderr));
+    edit(&directory, "main.lsc", "  _ <= log.out(\"a\")\n", "  _ <= log.out(\"b\")\n");
+    let sampled = mk_build(&directory, &cache, &[("LSC_MODULE_KEYS", "verify")]);
+    assert!(sampled.status.success(), "{}", text(&sampled.stderr));
+    let (compared, hits) = mk_pack_compared(&sampled);
+    assert!(compared <= hits, "{}", text(&sampled.stderr));
+}
+
+/// `LSC_MODULE_KEYS_SAMPLE` takes `16` or `all`; any other value stops lsc
+/// before any work, as every `LSC_*` switch's does, and the build's log
+/// says the sample it took.
+#[test]
+fn the_verify_sample_switch_refuses_another_value_and_says_its_mode() {
+    let directory = scratch("mk-sample-refused");
+    mk_program(&directory);
+    let cache = directory.join("cache");
+    let refused =
+        mk_build(&directory, &cache, &[("LSC_MODULE_KEYS", "verify"), ("LSC_MODULE_KEYS_SAMPLE", "half")]);
+    let err = text(&refused.stderr);
+    assert!(!refused.status.success(), "{err}");
+    assert!(err.contains("LSC_MODULE_KEYS_SAMPLE=half is not a mode"), "{err}");
+    for (step, (value, said)) in [("all", "sample all"), ("16", "sample 16")].into_iter().enumerate() {
+        // An edit before each build: the sample enters no key, so the same
+        // tree would be a whole-build hit and run no check.
+        edit(
+            &directory,
+            "main.lsc",
+            "fn main[log]():\n",
+            &format!("fn main[log]():\n  _ <= log.out(\"{step}\")\n"),
+        );
+        let output =
+            mk_build(&directory, &cache, &[("LSC_MODULE_KEYS", "verify"), ("LSC_MODULE_KEYS_SAMPLE", value)]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert!(
+            mk_lines(&output, "check module keys verify: ").iter().any(|l| l.ends_with(said)),
+            "{value}: {}",
+            text(&output.stderr)
+        );
+    }
 }

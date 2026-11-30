@@ -154,6 +154,9 @@ function $bytesFromU8(u8, len) {
 const $stringBytesShort = 64;
 const $stringBytesKept = 4;
 let $stringBytesFirst = null;
+// Counts the records `$stringBytes` has added, so a reader that found no
+// record for a string asks again only after a new one (`$unitAscii`).
+let $stringBytesAdded = 0;
 let $stringBytesString = null;
 let $stringBytesValue = null;
 
@@ -235,8 +238,23 @@ function $stringBytes(s) {
   // Drops the least recently used record when all are held.
   if (count >= $stringBytesKept && beforeLast !== null) beforeLast.next = null;
   const w = $stringBytesOf(s);
-  $stringBytesFirst = { __proto__: null, s, w, next: $stringBytesFirst };
+  // UTF-8 length equals UTF-16 length exactly when `s` is all ASCII: any
+  // other code unit, a lone surrogate included, makes the UTF-8 side longer.
+  const ascii = $bytesRecord(w).len === s.length;
+  $stringBytesFirst = { __proto__: null, s, w, ascii, next: $stringBytesFirst };
+  $stringBytesAdded++;
   return w;
+}
+
+// Whether `s` is ASCII, as far as `$stringBytes` knows: true or false for
+// a string whose bytes it holds (one of `$stringBytesShort` units or
+// more), null for any other. It moves no record. `$unitIndex` reads it so
+// that slicing a long ASCII text whose bytes were taken (lib/json's
+// `Doc.string` takes `source.bytes()`, then slices `source` at byte
+// offsets) converts no offset (jsgen-runtime-strings.js, `$unitAscii`).
+function $stringBytesAscii(s) {
+  for (let r = $stringBytesFirst; r !== null; r = r.next) if (r.s === s) return r.ascii;
+  return null;
 }
 
 // `"text".bytes()` of a string literal: its helper (js_gen.lsc,

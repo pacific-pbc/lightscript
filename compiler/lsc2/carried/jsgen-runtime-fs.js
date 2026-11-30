@@ -4553,6 +4553,27 @@ function $fsOpRename(c, from, to, noReplace) {
   return $fsRunPath((op) => $fsRenameOp(op, c, from, to, noReplace), from, $fsEmptyPath, to);
 }
 
+// `fs.link(existing, new)` and `fs.clone(from, to)` are native only for
+// now: node has no linkat or FICLONE relative to a checked descriptor, so
+// neither can be held to a narrowing as native holds it. Each is
+// `unsupported` on node, with nothing made.
+const $msgLinkNode = "fs.link is native only: node can't make the link under the narrowing's checks";
+const $msgCloneNode = "fs.clone is native only: node has no clone of its own";
+function* $fsNativeOnlyOp(op, message) {
+  return $ioErrorText(message, "unsupported");
+}
+
+// Each error names the path native's does: `new` for fs.link, and `to`
+// for fs.clone's `unsupported` (an empty `from` is `from`'s).
+function $fsOpLink(c, from, to) {
+  return $fsRunPath((op) => $fsNativeOnlyOp(op, $msgLinkNode), to, $fsEmptyPath, from);
+}
+
+function $fsOpClone(cr, cw, from, to) {
+  if (from === "") return $fsRun($fsEmptyPath, from);
+  return $fsRunPath((op) => $fsNativeOnlyOp(op, $msgCloneNode), to, $fsEmptyPath);
+}
+
 function $fsOpSwap(c, a, b) {
   return $fsRunPath((op) => $fsSwapOp(op, c, a, b), a, $fsEmptyPath, b);
 }

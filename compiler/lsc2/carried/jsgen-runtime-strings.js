@@ -59,7 +59,36 @@ function $unitRecord(s, next) {
     // (two code units): while it holds none, character k is code unit k
     // (`$charUnit`).
     astral: false,
+    // Whether `s` is all ASCII, so byte offset b is code unit b
+    // (`$unitAscii`), and whether that is settled.
+    ascii: false,
+    asciiKnown: false,
+    // `$stringBytesAdded` when `$stringBytes` last held no record of `s`.
+    asciiAsked: -1,
   };
+}
+
+// Whether `s`, whose record is `r`, is all ASCII: then every byte offset
+// is a character boundary and the code unit of the same number, and
+// `$unitIndex`, `$byteIndex` and `$charUnit` answer without a scan. It is
+// settled by `$stringBytes`' record of `s`, when one is held
+// (`$stringBytesAscii`), or by a scan that reaches the end (`$unitExtend`).
+// Until then it reads false and the lookups scan as before, so the answers
+// never differ, only their cost. `$stringBytes` is asked again only after
+// it has added a record since it last held none of `s`, so a long string
+// whose bytes are never taken pays one counter compare a lookup, not a
+// walk of its records with a string compare each.
+function $unitAscii(r, s) {
+  if (r.asciiKnown) return r.ascii;
+  if (r.asciiAsked === $stringBytesAdded) return false;
+  const known = $stringBytesAscii(s);
+  if (known === null) {
+    r.asciiAsked = $stringBytesAdded;
+    return false;
+  }
+  r.ascii = known;
+  r.asciiKnown = true;
+  return known;
 }
 
 // The record for `s`, moved to the front; a new one replaces the least
@@ -139,6 +168,12 @@ function $unitExtend(r, s, stopByte, stopUnit, stopChars) {
   r.edgeByte = at;
   r.edgeUnit = i;
   r.edgeChars = chars;
+  // UTF-8 length equals UTF-16 length exactly when `s` is all ASCII: any
+  // other code unit, a lone surrogate included, makes the UTF-8 side longer.
+  if (i >= n && !r.asciiKnown) {
+    r.ascii = at === n;
+    r.asciiKnown = true;
+  }
 }
 
 // The UTF-16 index of UTF-8 byte offset `b` (a `number`), or -1 when it
@@ -159,6 +194,7 @@ function $unitIndex(s, b) {
     return at === b ? i : -1;
   }
   const r = $unitFind(s);
+  if ($unitAscii(r, s)) return b <= n ? b : -1;
   let at;
   let i;
   if (b >= r.edgeByte) {
@@ -215,6 +251,7 @@ function $byteIndex(s, i) {
     return at;
   }
   const r = $unitFind(s);
+  if ($unitAscii(r, s)) return i;
   if (i >= r.edgeUnit) {
     $unitExtend(r, s, 2147483647, i, 2147483647);
     return r.edgeByte;
@@ -617,6 +654,7 @@ function $charUnit(s, k) {
     return i;
   }
   const r = $unitFind(s);
+  if ($unitAscii(r, s)) return k;
   if (k <= r.edgeChars) {
     if (!r.astral) return k;
     const m = (k / $unitStride) | 0;
