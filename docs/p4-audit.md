@@ -63,6 +63,14 @@ with their changes folded in; P4a is built.
    4. `Unsigned`: a package that was signed and now comes unsigned, from a
       registry with no log (the project lead). The loss of a signature is a
       change of its own; a key new to the lock is `NewKey`.
+   5. `KnownSurface(pkg: "lsc/json", version: "0.2.0", carried:
+      "sha256:…")` is no lock change: it tells `lsc check` that the
+      package's `lsc/json` row, at that release, differs in public surface
+      from the built-in copy whose typed surface `carried` fingerprints, on
+      purpose, so the check's warning stays quiet until either changes
+      (`lsc doc reference`, "A package outside `lib/`", item 3). The gates
+      pass it by; `lsc check` warns of each one that quiets nothing
+      (the cases are listed there).
 4. An acceptance that matches no change (the project lead):
    1. stale, when the new lock records its change: a warning names the
       line, so the next `lock` and CI's `lock --check` stay green after an

@@ -962,7 +962,10 @@ fn off_links_every_module_and_keeps_no_executable() {
     let err = text(&first.stderr);
     assert!(err.lines().any(|line| line == "lsc build: cache lookup skipped: LSC_LINK_CACHE=off"), "{err}");
     assert!(err.lines().any(|line| line == "lsc build: not stored: LSC_LINK_CACHE=off"), "{err}");
-    assert!(!err.contains("link cache"), "{err}");
+    // No module's link cache line; the codecs' says why they were linked.
+    for line in err.lines().filter(|line| line.starts_with("lsc build: link cache ")) {
+        assert_eq!(line, "lsc build: link cache codecs: linked (link cache off)", "{err}");
+    }
     assert!(link_entries(&directory).is_empty());
     outcome(&directory, &[]);
     let (again, second) = outcome(&directory, &off);
@@ -1017,30 +1020,51 @@ fn a_kept_warnings_and_fields_request_replays() {
 }
 
 /// What the link said of the json codecs' kept link (codec_kept.lsc):
-/// "kept", "linked", "compared" or "off", or none.
+/// "kept", "linked" or "compared", or none; a linked one's reason is left off
+/// (`codecs_line` has it).
 fn codecs_said(output: &Output) -> Option<String> {
+    codecs_line(output).map(|line| match line.split_once(" (") {
+        Some((verdict, _)) => verdict.to_string(),
+        None => line,
+    })
+}
+
+/// The whole line the link said of them: the verdict and, where it linked
+/// and did not keep them, `linked (<why>)`.
+fn codecs_line(output: &Output) -> Option<String> {
     text(&output.stderr)
         .lines()
         .find_map(|line| line.strip_prefix("lsc build: link cache codecs: "))
         .map(str::to_string)
 }
 
+/// Cuts every kept-codecs entry in `directory`'s cache short, so none
+/// decodes; whether it found one.
+fn damage_kept_codecs(directory: &Path) -> bool {
+    let magic = b"lsc2 codec kept\n";
+    let mut found = false;
+    let mut todo = vec![directory.join("cache")];
+    while let Some(folder) = todo.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if let Some(bytes) = std::fs::read(&path).ok().filter(|b| b.starts_with(magic)) {
+                std::fs::write(&path, &bytes[..magic.len() + 3]).unwrap();
+                found = true;
+            }
+        }
+    }
+    found
+}
+
 /// Each build's bytes are a build without the cache's, and the build under
 /// `LSC_LINK_CACHE=verify` and under `LSC_LINK_CODECS=verify` passes.
 fn codecs_equal_fresh(directory: &Path, kept: &[u8], step: &str) {
-    codecs_equal_fresh_with(directory, kept, step, true);
-}
-
-/// `codecs_equal_fresh`, with `LSC_LINK_CACHE=verify`'s build only where
-/// `link_verify`: a program whose module makes a typed route fails that one
-/// on `call_labels` on main as well (a follow-up in the PR file).
-fn codecs_equal_fresh_with(directory: &Path, kept: &[u8], step: &str, link_verify: bool) {
     let (fresh, _) = outcome(directory, &[("LSC_BUILD_CACHE", "off")]);
     assert!(kept == fresh, "{step}: the kept codecs gave other bytes");
-    if link_verify {
-        let (verified, _) = outcome(directory, &[("LSC_LINK_CACHE", "verify")]);
-        assert!(verified == fresh, "{step}: LSC_LINK_CACHE=verify gave other bytes");
-    }
+    let (verified, _) = outcome(directory, &[("LSC_LINK_CACHE", "verify")]);
+    assert!(verified == fresh, "{step}: LSC_LINK_CACHE=verify gave other bytes");
     let (codecs, _) = outcome(directory, &[("LSC_LINK_CODECS", "verify")]);
     assert!(codecs == fresh, "{step}: LSC_LINK_CODECS=verify gave other bytes");
 }
@@ -1113,8 +1137,74 @@ fn the_json_codecs_link_is_kept_until_what_it_reads_changes() {
 
     // `off` links the codecs every build and says so.
     let (bytes, built) = outcome(&directory, &[("LSC_LINK_CODECS", "off")]);
-    assert_eq!(codecs_said(&built).as_deref(), Some("off"), "{}", text(&built.stderr));
+    assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
+    assert_eq!(codecs_line(&built).as_deref(), Some("linked (off)"));
     codecs_equal_fresh(&directory, &bytes, "off");
+}
+
+/// Whenever the codecs are linked and not kept, the cache's log says why
+/// beside the verdict, `linked (<why>)`: no entry, a part of the key that
+/// moved, an entry that does not decode, a switch, `verify` (Nov 30).
+#[test]
+fn the_cache_log_says_why_the_codecs_were_linked() {
+    let directory = scratch_dir("codecs-why");
+    program(&directory);
+    edit(
+        &directory,
+        "shapes/shapes.lsc",
+        "pub fn describe",
+        "pub struct Other:\n  n: int\n\npub fn describe",
+    );
+    let line = |built: &Output| codecs_line(built).unwrap_or_else(|| text(&built.stderr));
+
+    // A first build has no entry.
+    let (_, cold) = outcome(&directory, &[]);
+    assert_eq!(line(&cold), "linked (no entry)");
+
+    // An unrelated edit keeps them, and says no reason.
+    edit(&directory, "late/late.lsc", "\"late\"", "\"late!\"");
+    let (_, warm) = outcome(&directory, &[]);
+    assert_eq!(line(&warm), "kept");
+
+    // A field more of a struct that has a codec moves the key: it names the
+    // part (G, what every module's structs are, or the codecs' source).
+    edit(&directory, "shapes/shapes.lsc", "  y: int = 2\n", "  y: int = 2\n  z: int = 0\n");
+    let (_, built) = outcome(&directory, &[]);
+    let why = line(&built);
+    assert!(why.starts_with("linked (key: ") && why.ends_with(')'), "{why}");
+
+    // `verify` on a build whose key moved says so as well.
+    edit(&directory, "shapes/shapes.lsc", "  z: int = 0\n", "  z: int = 1\n  w: int = 0\n");
+    let (_, built) = outcome(&directory, &[("LSC_LINK_CODECS", "verify")]);
+    let why = line(&built);
+    assert!(why.starts_with("linked (verify, key: "), "{why}");
+
+    // An entry cut short.
+    let (_, kept) = outcome(&directory, &[]);
+    assert_eq!(line(&kept), "kept");
+    assert!(damage_kept_codecs(&directory), "no kept entry to damage");
+    edit(&directory, "late/late.lsc", "\"late!\"", "\"late!!\"");
+    let (_, built) = outcome(&directory, &[]);
+    // The cache's own check of an entry's bytes may refuse it first, as no
+    // entry; one it passes that does not decode says so.
+    let why = line(&built);
+    assert!(why == "linked (no entry)" || why == "linked (entry failed to decode)", "{why}");
+
+    // The switches.
+    let (_, built) = outcome(&directory, &[("LSC_LINK_CODECS", "off")]);
+    assert_eq!(line(&built), "linked (off)");
+    edit(&directory, "late/late.lsc", "\"late!!\"", "\"late!!!\"");
+    let (_, built) = outcome(&directory, &[("LSC_LINK_CACHE", "off")]);
+    assert_eq!(line(&built), "linked (link cache off)");
+    edit(&directory, "late/late.lsc", "\"late!!!\"", "\"late!!!!\"");
+    let (_, built) = outcome(&directory, &[("LSC_CODEC_TREE", "off")]);
+    assert_eq!(line(&built), "linked (codec tree off)");
+
+    // `LSC_LINK_CACHE=off` on an empty cache says the switch, not that there
+    // is no entry.
+    std::fs::remove_dir_all(directory.join("cache")).unwrap();
+    let (_, built) = outcome(&directory, &[("LSC_LINK_CACHE", "off")]);
+    assert_eq!(line(&built), "linked (link cache off)");
 }
 
 const ROUTED: &str = "import lsc/web
@@ -1147,13 +1237,13 @@ fn a_program_with_a_typed_route_keeps_its_codecs() {
     std::fs::write(directory.join("main.lsc"), ROUTED).unwrap();
     let (cold_bytes, cold) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&cold).as_deref(), Some("linked"), "{}", text(&cold.stderr));
-    codecs_equal_fresh_with(&directory, &cold_bytes, "cold", false);
+    codecs_equal_fresh(&directory, &cold_bytes, "cold");
 
     // An unrelated body keeps the codecs.
     edit(&directory, "early/early.lsc", "\"failed\"", "\"failed!\"");
     let (bytes, built) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
-    codecs_equal_fresh_with(&directory, &bytes, "an unrelated body", false);
+    codecs_equal_fresh(&directory, &bytes, "an unrelated body");
 
     // A route's reply type.
     edit(
@@ -1164,13 +1254,13 @@ fn a_program_with_a_typed_route_keeps_its_codecs() {
     );
     let (bytes, built) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
-    codecs_equal_fresh_with(&directory, &bytes, "a reply field", false);
+    codecs_equal_fresh(&directory, &bytes, "a reply field");
 
     // A route's path is in the codecs' source (its request's pieces).
     edit(&directory, "main.lsc", "\"/v1/ack\"", "\"/v1/acked\"");
     let (bytes, built) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
-    codecs_equal_fresh_with(&directory, &bytes, "a route's path", false);
+    codecs_equal_fresh(&directory, &bytes, "a route's path");
 
     // A second route and its call.
     edit(
@@ -1181,20 +1271,20 @@ fn a_program_with_a_typed_route_keeps_its_codecs() {
     );
     let (bytes, built) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
-    codecs_equal_fresh_with(&directory, &bytes, "a route more", false);
+    codecs_equal_fresh(&directory, &bytes, "a route more");
 
     // A route renamed: its struct and call.
     let was = std::fs::read_to_string(directory.join("main.lsc")).unwrap();
     std::fs::write(directory.join("main.lsc"), was.replace("NackAsk", "NackedAsk")).unwrap();
     let (bytes, built) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
-    codecs_equal_fresh_with(&directory, &bytes, "a route renamed", false);
+    codecs_equal_fresh(&directory, &bytes, "a route renamed");
 
     // And keeps them again with the routes as they are.
     edit(&directory, "early/early.lsc", "\"failed!\"", "\"failed!!\"");
     let (bytes, built) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
-    codecs_equal_fresh_with(&directory, &bytes, "an unrelated body again", false);
+    codecs_equal_fresh(&directory, &bytes, "an unrelated body again");
 }
 
 /// A function added anywhere (`LinkGlobals.codec` and `LinkPointees.codec`: G and

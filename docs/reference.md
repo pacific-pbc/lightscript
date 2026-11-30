@@ -3986,7 +3986,11 @@ pub fn area(side: int in 0..1000) -> int:
    from another module of the same package is an error, `` `dot` in
    module `geometry` is not `pub`: another module can use only its `pub`
    items ``, whose help names `pub(package)` and `pub`, and `lsc fix`: its
-   `pub-between-modules` rule writes `pub` before the item's declaration. Another package's item
+   `pub-between-modules` rule writes `pub(package)` before the item's declaration
+   (`pub` where a `pub` item names it in what it exports), and its
+   `package-only` rule (`lsc fix --rule package-only`, never a plain fix) narrows a `pub` item that only the modules of its
+   package use to `pub(package)` where the repo's `lightscript.package-uses`
+   shows no other package names it. Another package's item
    that is not `pub` is the error `` … another package can use only its
    `pub` items ``, which `lsc fix` does not repair.
    The files of one module see all of its items. A struct's fields and
@@ -4463,7 +4467,7 @@ unset
 | `listen.inherited(name)` | listen and net, both whole | `Listener \| IoError`, waits: the listening socket that systemd's socket activation handed over under `name` (LISTEN_FDS, LISTEN_PID and LISTEN_FDNAMES); a TCP one may be bound beyond 127.0.0.1; native Linux only ("Inherited sockets" below) |
 | `args.list()` | args | `List<str>`, the arguments after the program |
 | `args.executable()` | args | `str \| null`: the running program's file, as the system names it, not the name it was started by; still its path once another file was renamed over it while it ran (and on Linux once it was removed), so a program that starts itself again starts what is at that path now |
-| `args.executableIdentity()` | args | `FileInfo \| null`: the file the running program was loaded from, as the system holds it, not whatever file is at its path now: its `device` and `inode` stay the same after another file is renamed over the path (or, on Linux, once it is removed), so `id.device == st.device and id.inode == st.inode`, with `st` from `fs.info(path, follow: true)`, says whether the file at `path` is still the one running; native Linux (stat of /proc/self/exe) and macOS (the kernel's file of its own code's memory region); `null` where the system can't say, as on node or without /proc, never a stat of the path |
+| `args.executableIdentity()` | args | `FileInfo \| null`: the file the running program was loaded from, as the system holds it, not whatever file is at its path now: its `device` and `inode` stay the same after another file is renamed over the path (or, on Linux, once it is removed), so `id.device == st.device and id.inode == st.inode`, with `st` from `fs.info(path, follow: true)`, says whether the file at `path` is still the one running. `device` and `inode` name the file, not its bytes: a write into the same file leaves both equal (macOS lets `cp new prog` write in place over a running `prog`; Linux normally refuses that write with ETXTBSY). The other fields are the file's at the call, not at load: to catch a write in place, keep the identity taken at the start and compare its `changedNs` and `size` with a later call's, as file-handle.md, "Held identity", item 3, compares two `FileInfo`s of one file. A program that `proc.start(image:)` started on Linux runs from an in-memory file and has that file's identity, which no path names, while its `args.executable()` is the path its starter gave: comparing the identity with `fs.info(args.executable())` says "replaced" from the first call. `args` alone gives the program file's whole stat (owner, group, mode, size and times), with no `fs.read` grant and no narrowing. Native Linux (stat of /proc/self/exe, beneath a /proc that is a procfs) and macOS (the kernel's file of its own code's memory region); `null` where the system can't say, as on node, without /proc or where /proc is not a procfs, never a stat of the path |
 | `args.script()` | args | `str \| null` |
 | `env.get(name)` | env | `str \| null \| IoError`: the value, `null` where no entry has the name, or an `InvalidDataError`, "the value of NAME is not UTF-8", for a value that is not UTF-8, never U+FFFD. A name matches an entry's own bytes, so one that is not UTF-8 matches no name. `env` reads a snapshot of the environment taken when the program starts, under the `env` capability, so a native read does no I/O; on node on Linux, the first `env.getRaw` of a name that is not empty and holds no `=` or NUL, or the first `env.get` of a name the environment holds, reads /proc/self/environ once (item 5). On node off Linux, or on Linux where /proc/self/environ can't be read (as under node's permission model), a value that is not UTF-8 reads as node decoded it, U+FFFD and all, not as the error; a name that is not UTF-8 still matches no name, since node's `process.env` holds no entry for it (docs/m9-runtime.md). |
 | `env.userName()` | env | `str \| null`; no error member: the account's name, not the environment's, so `env.with` does not change it |
@@ -9187,7 +9191,31 @@ for a directory that has a `package.lsc`.
    own, and every `lsc/...` no row names stays the built-in one. Where
    the row and the built-in copy differ in public surface, or the row
    replaces a folder `lsc/<x>` of the package's own, `lsc check` says so
-   in a warning, and goes on; a release's own rows are not warned about.
+   in a warning, and goes on; a release's own rows are not warned about,
+   and a release that ships its own `lsc/<x>/` files beside such a row
+   builds with the row's, so those files are dead weight in it. The
+   surfaces are compared as `lsc pkg diff` compares two releases, typed,
+   so a re-spelling that changes no type is no difference and a change
+   behind a private alias is one; the warning names the change's kind
+   and its lines, and where a copy does not load it compares the `pub`
+   items as written. A package that keeps a different `lsc/<x>` on
+   purpose adds the entry the warning names to its `accept:`,
+   `KnownSurface(pkg: "lsc/json", version: "0.2.0", carried:
+   "sha256:<16 hex digits>")`: `version` is the row's release and
+   `carried` a fingerprint of the built-in copy's typed surface, the one
+   the warning compares, so the warning stays quiet until either
+   changes and then names the entry to replace. `lsc check` also warns
+   of each `KnownSurface` that quiets nothing: one whose `pkg` no row of
+   the package takes, one beside the entry that quiets its row (a copy
+   of it included), one whose row now has the built-in copy's surface,
+   one beside the entry the warning names to replace, and one for a row
+   compared with no built-in copy (lsc carries none, the package's own
+   `lsc/` folder or a dependency named `lsc` takes its place, or the row
+   reads no release).
+   `lsc pkg lock` passes `KnownSurface` by; a deps.lsc's `Accept`
+   refuses it. `lsc pkg publish` drops it from the published
+   package.lsc, since a release's entries are never read and an older
+   lsc would refuse a manifest that holds one; the source keeps it.
    Two rows of one `lsc/<x>` are an error naming both; an
    `import lsc/<x>` that neither a row nor the built-in packages name is
    an error naming the row to add. In a package whose `package.lsc` names
@@ -13445,6 +13473,7 @@ here.
 | `LSC_MODULE_INTERFACES` | `off`, `verify` | off, verify in CI and on our runners | Whether a build also works out what each module reads of its imports and logs each place that disagrees with the check's module stamp; it keys nothing and changes no output; `off` works out nothing, the kill switch. |
 | `LSC_NODE_GAPS` | `on`, `off` | `on` | Whether a native `lsc check` or `lsc run` of a program whose `// targets:` line names node warns of constructs `--target node` cannot build; `off` keeps quiet. |
 | `LSC_OUTPUT_EXCHANGE` | `on`, `off` | `on` | How a native build puts its program at `-o`: `on` swaps it with the old file in one step; `off` renames it over the old one, as before, the kill switch. |
+| `LSC_PACKAGE_ONLY` | `on`, `off` | `on` | Whether `lsc fix` writes `pub(package)`, narrowing, under `--rule package-only`, the `pub` items that only their package's modules use (from the repo's `lightscript.package-uses`) and declaring a new sibling use `pub(package)`; `off` writes `pub` as before and narrows nothing, the kill switch. |
 | `LSC_QUOTE_NEXT` | `on`, `off` | `on` | Whether a one-file build or check stopped by a single-quoted string also shows the first error the quote hides; `off` shows only the quote's error, the kill switch. |
 | `LSC_REACHED_CHECK` | `auto`, `reached`, `full` | `auto` | Which type check a reached-only build (`lsc test`, `lsc run --dev`) runs: `auto` takes the kept full check where most library bodies are reached; `reached` always checks only the reached bodies; `full` always takes the full check. |
 | `LSC_REACHED_ONLY` | `off`, `verify`, `on` | `on` | Whether `lsc test` and `lsc run --dev` lower only the functions reached from `main`: `off` lowers every function, and `verify` cuts again walking every kept function and fails where the two differ. |

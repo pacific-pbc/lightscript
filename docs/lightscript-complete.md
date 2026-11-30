@@ -59,17 +59,6 @@ one line
    `service`, `const limit = 64` and `import`.
 3. Functions are camelCase; parameters, fields and bindings snake_case.
 
-## Reserved words
-
-1. Keywords, never a name: `fn` `if` `elif` `else` `while` `for`
-   `return` `yield` `break` `continue` `pass` `let` `now` `true` `false`
-   `and` `or` `not` `in` `struct` `interface` `impl` `fits` `enum` `match`
-   `type` `mut` `error` `is` `null` `None` `End` `task` `service`.
-2. Don't name a local or parameter after a capability (`fs`, `log`...):
-   it hides the capability. Top-level items take no built-in name
-   (`int`, `Watch`...; `lsc doc names`); `lsc fix` renames them. No
-   variable is named `print`. A built-in method beats your function of its name.
-
 ## Values and bindings
 
 ```lsc
@@ -1552,6 +1541,11 @@ fn main():
    to a local hides the capability. A built-in method beats your function
    of its name: call yours as `join(words, ",")`. Rename with
    `lsc refactor rename`, never `sed`.
+3. These words are reserved by the language, so none can be a name:
+   `fn` `if` `elif` `else` `while` `for` `return` `yield` `break`
+   `continue` `pass` `let` `now` `true` `false` `and` `or` `not` `in`
+   `struct` `interface` `impl` `fits` `enum` `match` `type` `mut`
+   `error` `is` `null` `None` `End` `task` `service`.
 
 ## Testing
 

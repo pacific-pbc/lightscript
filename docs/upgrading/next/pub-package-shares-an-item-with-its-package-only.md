@@ -25,8 +25,8 @@ pr: 35259
    `Hook` `pub`, or `f` `pub(package)`".
 3. What to do. Nothing breaks: no program has `pub(package)` yet. Write it
    on an item that only the modules of its package use, in place of the
-   `pub` that `lsc fix`'s `pub-between-modules` rule wrote. A later change
-   to `lsc fix` writes it, and narrows the items no other package names.
+   `pub` that `lsc fix`'s `pub-between-modules` rule wrote. `lsc fix` writes it for a new sibling use, and
+   `lsc fix --rule package-only` narrows the items no other package names.
 4. Why. `pub` was one level: the mark that lets a sibling module see an
    item also let every other package see it.
 5. Way back. The switch `lightscript/package-visibility`: a change that

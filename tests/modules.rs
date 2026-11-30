@@ -180,7 +180,7 @@ type Kind = .big | .small
 
 pub type Size = .large | .tiny
 ";
-    let message = "error: `{}` in module `frames` is not `pub`: another module can use only its `pub` items\n  help: write `pub(package)` before it to share it with this package's modules, or `pub` to export it; `lsc fix` adds the `pub`";
+    let message = "error: `{}` in module `frames` is not `pub`: another module can use only its `pub` items\n  help: write `pub(package)` before it to share it with this package's modules, or `pub` to export it; `lsc fix` adds `pub(package)`";
     for (name, main, at, item) in [
         (
             "same-package-qualified",
@@ -228,7 +228,7 @@ pub type Size = .large | .tiny
             ("frames/f.lsc", frames),
         ],
         &["check", "--dev", "main.lsc"],
-        "main.lsc:5:10: error: `double` for `frames.Purchase`, in module `frames`, is not `pub`: another module can use only its `pub` items\n  help: write `pub(package)` before it to share it with this package's modules, or `pub` to export it; `lsc fix` adds the `pub`",
+        "main.lsc:5:10: error: `double` for `frames.Purchase`, in module `frames`, is not `pub`: another module can use only its `pub` items\n  help: write `pub(package)` before it to share it with this package's modules, or `pub` to export it; `lsc fix` adds `pub(package)`",
     );
     // A `pub` item, a case of a `pub` type and the module's own items stay
     // in reach.
@@ -276,8 +276,8 @@ pub fn quarter(p: Point) -> int: p.half() / 2
     assert_eq!(stdout(&output), "16\n2\n");
 }
 
-/// `lsc fix`'s `pub-between-modules` rule: `pub ` goes before each item
-/// another module of its package uses, on its declaration's own line, so
+/// `lsc fix`'s `pub-between-modules` rule: `pub(package) ` goes before each
+/// item another module of its package uses, on its declaration's own line, so
 /// a doc comment and an attribute above it stay; a method call of such a
 /// function takes it too, through the check's error; a second run changes
 /// nothing.
@@ -338,28 +338,28 @@ fn g[log](): print(util.half(1.0))
 ";
     let want = "// The purchase.
 @wire(unknown: reject)
-pub struct Purchase:
+pub(package) struct Purchase:
   id: int in 0..1000
   note: str
 
-pub const limit = 64
+pub(package) const limit = 64
 
 /// Doubles it.
-pub fn double(o: Purchase) -> int: o.id * 2
+pub(package) fn double(o: Purchase) -> int: o.id * 2
 
-pub fn triple(o: Purchase) -> int: o.id * 3
+pub(package) fn triple(o: Purchase) -> int: o.id * 3
 
-pub error struct Oops:
+pub(package) error struct Oops:
   why: str
 
-pub gpu fn half(x: float32) -> float32: x * 0.5
+pub(package) gpu fn half(x: float32) -> float32: x * 0.5
 
-pub type Count = int in 0..100
+pub(package) type Count = int in 0..100
 
-pub interface Named:
+pub(package) interface Named:
   fn name(self) -> str
 
-pub service Tally:
+pub(package) service Tally:
   let n: int in 0..10 = 1
 
   fn get() -> int: n

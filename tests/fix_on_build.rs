@@ -177,7 +177,7 @@ fn a_failed_check_runs_lsc_fix_and_checks_again() {
 
 /// `pub` between modules: a check that fails only for another module's
 /// item that is not `pub` runs `lsc fix --errors-only`, whose
-/// `pub-between-modules` rule declares it `pub`, and passes, exiting 3.
+/// `pub-between-modules` rule declares it `pub(package)`, and passes, exiting 3.
 #[test]
 fn a_failed_check_declares_pub_what_another_module_uses() {
     let module = "pub struct Purchase:\n  id: int in 0..1000\n\nfn double(o: Purchase) -> int: o.id * 2\n";
@@ -195,7 +195,7 @@ fn a_failed_check_declares_pub_what_another_module_uses() {
     let err = text(&out.stderr);
     assert!(passed_after_fix(&out), "{}", said(&out));
     assert!(err.contains("lsc fix: pub-between-modules at 1 place"), "{err}");
-    assert_eq!(read(&dir, "frames/f.lsc"), module.replace("\nfn double", "\npub fn double"));
+    assert_eq!(read(&dir, "frames/f.lsc"), module.replace("\nfn double", "\npub(package) fn double"));
     let again = lsc(&dir, &["check", "main.lsc"], &[]);
     assert!(again.status.success(), "{}", said(&again));
 }

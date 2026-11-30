@@ -121,7 +121,7 @@ fn a_path_dependencys_use_of_its_own_unmarked_item_names_its_own_checkout() {
     let err = stderr(&output);
     assert!(err.contains("`doubled` in module `"), "{err}");
     assert!(err.contains("is not `pub`: another module can use only its `pub` items"), "{err}");
-    assert!(err.contains("own checkout, and `lsc fix` there adds the `pub`"), "{err}");
+    assert!(err.contains("own checkout, and `lsc fix` there adds `pub(package)`"), "{err}");
     // `lsc fix` on the program leaves the dependency's file as it was.
     let _ = lsc(&dir, &["fix", "app"]);
     assert_eq!(
@@ -167,7 +167,7 @@ pub service Tally:
     let err = stderr(&output);
     assert!(err.contains("`doubled` for `"), "{err}");
     assert!(err.contains("is not `pub`: another module can use only its `pub` items"), "{err}");
-    assert!(err.contains("own checkout, and `lsc fix` there adds the `pub`"), "{err}");
+    assert!(err.contains("own checkout, and `lsc fix` there adds `pub(package)`"), "{err}");
     let _ = lsc(&dir, &["fix", "app"]);
     assert_eq!(std::fs::read_to_string(dir.join("greet/count/count.lsc")).unwrap(), COUNT);
     // Once the dependency's own fix declares it `pub`, the program runs.

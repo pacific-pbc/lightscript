@@ -177,7 +177,7 @@ gets a dependency on the command line with `--dep name=dir`.
    `` `helper` in module `http` is not `pub`: another package can use only its `pub` items ``,
    and in the same package
    `` `helper` in module `util` is not `pub`: another module can use only its `pub` items ``,
-   with the help `` write `pub(package)` before it to share it with this package's modules, or `pub` to export it; `lsc fix` adds the `pub` `` (compiler/lsc2/fix_pub.lsc).
+   with the help `` write `pub(package)` before it to share it with this package's modules, or `pub` to export it; `lsc fix` adds `pub(package)` `` (compiler/lsc2/fix_pub.lsc).
    Method-call syntax follows the same rule:
    `` `secret` for `http.Request` is not `pub`: another package can use only its `pub` items ``,
    and in the same package
@@ -189,7 +189,12 @@ gets a dependency on the command line with `--dep name=dir`.
    that says it is `pub(package)`, to every other package. A `pub` item may
    not name a `pub(package)` type in its signature, fields or aliased type.
    The switch `lightscript/package-visibility` (`packageVisibilityOn()`)
-   reads `pub(package)` as `pub` when off.
+   reads `pub(package)` as `pub` when off. `lsc fix` writes it: its
+   `pub-between-modules` rule for a new use by a sibling module, and its
+   `package-only` rule (`lsc fix --rule package-only`, never a plain fix) on a `pub` item that only the modules of its package
+   use and no other package in the workspace names, as the repo's
+   `lightscript.package-uses` lists (compiler/lsc2/fix_package_only.lsc;
+   `LSC_PACKAGE_ONLY=off` is its kill switch).
 3. Fields are all visible wherever the struct is.
 
 ## Names in diagnostics and IR

@@ -1,10 +1,12 @@
 # LightScript in one page
 
-LightScript is a compiled language with Python-like blocks. The checker
-proves that integer arithmetic does not overflow and each index is in
-bounds. A function names the capabilities it uses, such as files or the
-network. `lsc doc guide` prints this page; the full reference is `lsc doc`
-(docs/reference.md).
+LightScript is a compiled language with indented, Python-like blocks.
+The compiler proves that integer arithmetic can't overflow and that every
+index is in bounds, and each function names what it may touch, such as
+files or the network. This page tours the language from a first program
+to tasks and tests; each program prints the output under it and each
+error its message. `lsc doc guide` prints this page, and `lsc doc` the
+full reference (docs/reference.md).
 
 ## Hello world
 
@@ -17,8 +19,9 @@ fn main[log]():
 hello
 ```
 
-1. `main` is the entry point. `_ <= log.out(x)` needs `[log]` and
-   prints, dropping its error; `log.err` writes to stderr.
+1. The program starts at `main`. `[log]` lets it write output:
+   `log.out` writes a line to stdout and `log.err` to stderr. `_ <=`
+   waits for the write and ignores its result.
 
 ## Program shape
 
@@ -45,20 +48,6 @@ one line
    `service`, `const limit = 64` and `import`.
 3. Functions are camelCase; parameters, fields and bindings are
    snake_case; `lsc` warns otherwise.
-
-## Reserved words
-
-1. Keywords, never a name: `fn` `if` `elif` `else` `while` `for`
-   `return` `yield` `break` `continue` `pass` `let` `now` `true` `false`
-   `and` `or` `not` `in` `struct` `interface` `impl` `fits` `enum` `match`
-   `type` `mut` `error` `is` `null` `None` `End` `task` `service`.
-2. Don't name a local or parameter after a capability (`fs`, `log`...):
-   it hides the capability. Your top-level items take no built-in name
-   (`int`, `Watch`...; `lsc doc names`); `lsc fix` renames them. No
-   variable is named `print` or `debugText`. A built-in method beats your
-   function of its name. `await`, `.then`, `import`, `pub`, `as` and
-   `catch` (after a value) mean something only in their place.
-   `lsc doc keywords` lists them all but `catch`.
 
 ## Values and bindings
 
@@ -94,7 +83,7 @@ x9
 2. `mut` does not apply to a `str` or a number: use `let`.
 3. Only `f'...'` interpolates `${expr}`; `{x}` in one is an error, and
    `\{x}` keeps the braces. `raw'...'` keeps backslashes.
-4. A tuple is read by destructuring, never `pair.0`: `(a, b) = pair`;
+4. Read a tuple by destructuring it (`pair.0` is an error): `(a, b) = pair`;
    in a closure, `ps.sortedBy(((n, _)) => n)`; in a loop,
    `for i, (k, v) in xs.enumerate():`; waited, `(a, b) <= f()`.
 
@@ -189,54 +178,6 @@ fn main[log]():
    `math.pi` and the others are in the `math` namespace; `sqrt` is a
    method.
 
-## Units
-
-```lsc
-unit chicken
-unit MegabyteChicken = mb * chicken
-
-fn main[log]():
-  size = 3_mb
-  _ <= log.out(f'${size + 4_mb} ${size * 4_chicken} ${size / 1_mb}')
-  _ <= log.out(f'${1500_ms.to(s, truncate)} ${2_s.to(ms)} ${64_mb.to(mib, round)}')
-```
-
-```output
-7 mb 12 MegabyteChicken 3
-1 s 2000 ms 61 mib
-```
-
-1. `3_mb` is an `int<mb>`. Built-in units: `b`, `kb`, `mb`, `gb`, `kib`,
-   `mib`, `gib`, `ns`, `us`, `ms`, `s`, `min`, `h`. `+`, `-` and the
-   comparisons need one unit on both sides; write `d > 0_ms`.
-2. `*` and `/` of two units need a unit for the result: declare it at the
-   top level, as `unit MegabyteChicken = mb * chicken`.
-3. `x.to(u)` converts; to a coarser unit it names `truncate`, `round`,
-   `floor` or `ceil`. `x / 1_mb` is the plain count.
-
-## Money
-
-```lsc
-fn main[log]():
-  price = 19.99_usd
-  _ <= log.out(f'${price * 3} ${price.mulRatio(825, 10_000, halfEven)}')
-  _ <= log.out(10.00_usd.split(3).map(part => part.text()).join(", "))
-  _ <= log.out(f'${price.minor()} ${1234 * 0.01_usd}')
-```
-
-```output
-59.97 usd 1.65 usd
-3.34 usd, 3.33 usd, 3.33 usd
-1999 12.34 usd
-```
-
-1. `19.99_usd` is a `Money<usd>`: an exact `int` count of cents. Each ISO
-   4217 code is a currency, in lower case, and a literal has its decimal
-   places or none: `5_usd`, `500_jpy`. Money never uses floats.
-2. `+`, `-` and comparisons take one currency; `*` takes a plain count.
-   `/` and `%` are errors: `mulRatio(n, d, mode)` and `split(n)` name how
-   a fraction of a cent goes. Modes: `halfEven`, `halfUp`, `down`, `up`.
-
 ## Strings
 
 ```lsc
@@ -286,136 +227,6 @@ two
    ASCII digits only.
 5. A string over several lines drops its common indentation and its first
    and last line breaks.
-6. `String` is an error now; `lsc fix` writes `str`.
-
-## Bytes
-
-```lsc
-fn checksum(b: Bytes) -> int:
-  let t = 0
-  let i = 0
-  while i < b.length():
-    now t = t.add(int(b[i]), saturate)
-    now i = i + 1
-  t
-
-fn main[log]():
-  b = "hi".bytes()
-  _ <= log.out(checksum(b))
-  _ <= log.out(b.hex())
-  _ <= log.out(int(b.get(1) ?: 0))
-  mut buf = Bytes.withCapacity(8)
-  now buf.push(104)
-  now buf.pushU32Be(258)
-  _ <= log.out(buf.u32Be(1) ?: 0)
-  _ <= log.out((b + buf).length())
-  x: uint8 = 250
-  _ <= log.out(x.add(10, wrap))
-```
-
-```output
-209
-6869
-105
-258
-7
-4
-```
-
-1. `b[i]` is a `uint8`: write `int(b[i])` to add it to an `int`.
-2. A `for` loop does not take Bytes. Index them in a `while` loop.
-3. `b.text()` gives `str | Utf8Error`.
-4. The codecs are `u16`, `u32`, `u64`, `i16`, `i32`, `i64`, `f32` and
-   `f64`, with `Be` or `Le`: `b.i64Le(i)`, `now b.pushU16Be(x)`.
-
-## Lists
-
-```lsc
-fn main[log]():
-  mut xs: List<int in 0..9> = [3, 1, 2]
-  now xs.push(4)
-  _ <= log.out(xs.length())
-  _ <= log.out(xs.get(9) ?: -1)
-  if xs.length() > 0: _ <= log.out(xs[0])
-  i = 1
-  if i < xs.length(): now xs[i] = 7
-  last = now xs.pop()
-  _ <= log.out(last ?: -1)
-  _ <= log.out(xs.contains(7))
-  _ <= log.out(xs.sorted() == [2, 3, 7])
-  let total = 0
-  for d in xs.map(x => x * 2):
-    now total = total.add(d, saturate)
-  _ <= log.out(total)
-  _ <= log.out([for x in xs: if x > 2: x].length())
-  words = ["pear", "fig", "apple"]
-  _ <= log.out(words.sortedBy(w => w.length()).get(0) ?: "")
-  if [first, ...rest] := words: _ <= log.out(first + " " + rest.length().text())
-```
-
-```output
-4
--1
-3
-4
-true
-true
-24
-2
-fig
-pear 2
-```
-
-1. `xs.get(i)` gives `T | null` and needs no proof.
-2. `xs[i]` needs a proof that `0 <= i < xs.length()`: an `if` or `while`
-   condition around it, while neither `xs` nor `i` changes. `xs` must be
-   a local name; for a field, bind it first: `items = self.items`.
-3. The methods: `length`, `get`, `slice`, `contains`, `concat`, `map`,
-   `parallelMap`, `sorted`, `sortedBy`, `sortedWith`, `push`, `tryPush`,
-   `pop`, `insert`, `remove`, `reserve`.
-4. A List has no `text()`: use `join`.
-5. `[for x in xs: if c: x]` filters. With `elif`, an `if` item takes
-   `| c: x` arms under `if:`.
-
-## Maps
-
-```lsc
-fn main[log]():
-  mut ages = Map<str, int>()
-  now ages["ana"] = 31
-  now ages["bo"] = 40
-  _ <= log.out(ages.get("ana") ?: 0)
-  _ <= log.out(ages.has("cy"))
-  now ages.remove("bo")
-  for name, age in ages:
-    _ <= log.out(name + "=" + age.text())
-  mut counts = Map("a": 1)
-  c = counts.get("a") ?: 0
-  if c < 1000: now counts["a"] = c + 1
-  _ <= log.out(counts.get("a") ?: 0)
-  _ <= log.out(counts.keys().length())
-```
-
-```output
-31
-false
-ana=31
-2
-1
-```
-
-1. `Map("ana": 31, "bo": 40)` makes a Map from pairs, `key: value`. A
-   key is any value but a bare name: `ana: 31` is an error, `"ana": 31`
-   keys the string and `(ana): 31` the binding's value. Over several
-   lines, write one pair per line inside the `( )`.
-2. The pairs give the type, or write it: `Map<str, int | null>("a":
-   1)`. An empty Map is `Map<str, int>()`. `Map(xs)` takes a List of
-   `(key, value)` tuples that code builds.
-3. A Map keeps insertion order. A repeated key keeps its first place and
-   its last value. `for k in m` gives the keys.
-4. A key is an integer, `str`, bool, a tuple of them, or a struct
-   declared `impl Key`.
-5. `m.keys()`, `m.values()` and `m.entries()` give Lists.
 
 ## Control flow
 
@@ -528,6 +339,95 @@ fn main[log]():
 4. No function may share a called built-in method's name, as `get`.
 5. `divmod~` ending a line takes one argument per line below it.
 
+## Lists
+
+```lsc
+fn main[log]():
+  mut xs: List<int in 0..9> = [3, 1, 2]
+  now xs.push(4)
+  _ <= log.out(xs.length())
+  _ <= log.out(xs.get(9) ?: -1)
+  if xs.length() > 0: _ <= log.out(xs[0])
+  i = 1
+  if i < xs.length(): now xs[i] = 7
+  last = now xs.pop()
+  _ <= log.out(last ?: -1)
+  _ <= log.out(xs.contains(7))
+  _ <= log.out(xs.sorted() == [2, 3, 7])
+  let total = 0
+  for d in xs.map(x => x * 2):
+    now total = total.add(d, saturate)
+  _ <= log.out(total)
+  _ <= log.out([for x in xs: if x > 2: x].length())
+  words = ["pear", "fig", "apple"]
+  _ <= log.out(words.sortedBy(w => w.length()).get(0) ?: "")
+  if [first, ...rest] := words: _ <= log.out(first + " " + rest.length().text())
+```
+
+```output
+4
+-1
+3
+4
+true
+true
+24
+2
+fig
+pear 2
+```
+
+1. `xs.get(i)` gives `T | null` and needs no proof.
+2. `xs[i]` needs a proof that `0 <= i < xs.length()`: an `if` or `while`
+   condition around it, while neither `xs` nor `i` changes. `xs` must be
+   a local name; for a field, bind it first: `items = self.items`.
+3. The methods: `length`, `get`, `slice`, `contains`, `concat`, `map`,
+   `parallelMap`, `sorted`, `sortedBy`, `sortedWith`, `push`, `tryPush`,
+   `pop`, `insert`, `remove`, `reserve`.
+4. A List has no `text()`: use `join`.
+5. `[for x in xs: if c: x]` filters. With `elif`, an `if` item takes
+   `| c: x` arms under `if:`.
+
+## Maps
+
+```lsc
+fn main[log]():
+  mut ages = Map<str, int>()
+  now ages["ana"] = 31
+  now ages["bo"] = 40
+  _ <= log.out(ages.get("ana") ?: 0)
+  _ <= log.out(ages.has("cy"))
+  now ages.remove("bo")
+  for name, age in ages:
+    _ <= log.out(name + "=" + age.text())
+  mut counts = Map("a": 1)
+  c = counts.get("a") ?: 0
+  if c < 1000: now counts["a"] = c + 1
+  _ <= log.out(counts.get("a") ?: 0)
+  _ <= log.out(counts.keys().length())
+```
+
+```output
+31
+false
+ana=31
+2
+1
+```
+
+1. `Map("ana": 31, "bo": 40)` makes a Map from pairs, `key: value`. A
+   key is any value but a bare name: `ana: 31` is an error, `"ana": 31`
+   keys the string and `(ana): 31` the binding's value. Over several
+   lines, write one pair per line inside the `( )`.
+2. The pairs give the type, or write it: `Map<str, int | null>("a":
+   1)`. An empty Map is `Map<str, int>()`. `Map(xs)` takes a List of
+   `(key, value)` tuples that code builds.
+3. A Map keeps insertion order. A repeated key keeps its first place and
+   its last value. `for k in m` gives the keys.
+4. A key is an integer, `str`, bool, a tuple of them, or a struct
+   declared `impl Key`.
+5. `m.keys()`, `m.values()` and `m.entries()` give Lists.
+
 ## Structs and methods
 
 ```lsc
@@ -607,6 +507,8 @@ none
 3. `x is T` narrows. `:=` binds inside an `if` or `while` condition, and
    the condition fails on null.
 4. `e?` inside a list literal skips the item when `e` is null.
+5. `xs.get(0)`, `xs.last()`, `s.slice(i, j)` and `stack.pop()` may be
+   `null`: write `xs.get(0) ?: ""`. `!` is for errors, not `null`.
 
 ## Errors
 
@@ -649,8 +551,9 @@ missing b
 
 1. `error struct` declares an error type. A function returns it as one
    member of a union. There are no exceptions and no `Result`.
-2. `e!` returns `e`'s errors, which the return type must hold, and gives
-   the rest. No statement may drop one: `f()!` or `_ = f()`.
+2. `e!` gives `e`'s value, or returns its error from the function, whose
+   return type must include it. An error is never dropped silently: write
+   `f()!` to pass it on, or `_ = f()` to ignore it.
 3. `main` may return errors, or an `int in 0..255` exit status. It
    prints an error and its trace on stderr (here `TooBig`) and exits
    with status 1.
@@ -744,9 +647,7 @@ one
 3. Built-in interfaces: `Key` (map keys), `Order` (`compare`, for
    `sorted`), `Text` (`text()`, for `f'${x}'`) and `Iterator<T>`
    (`fn next(mut self) -> T | End`, for `for`).
-4. A `.js.lsc` file may hold `js.Value` (any JS value) and call a
-   `f: (int) -> null` interface field.
-5. `interface Store<T>:` is generic; `Store<int>` and `Store<str>`
+4. `interface Store<T>:` is generic; `Store<int>` and `Store<str>`
    differ (`lsc doc generics`).
 
 ## Recursive types and generators
@@ -790,84 +691,86 @@ fn main[log]():
 2. A function that returns `Seq<T>` and uses `yield` is a generator.
    `.collect()` makes a List.
 
-## Tasks, channels and services
+## Modules
 
 ```lsc
-fn fib(n: int in 0..40) -> int:
-  if n < 2: return n
-  fib(n - 1).add(fib(n - 2), saturate)
+import geometry
+import geometry.{area}
 
-fn produce(ch: Channel<int in 0..9>):
-  items: List<int in 0..9> = [1, 2, 3]
-  for i in items:
-    _ <= ch.send(i)
-  now ch.close()
+fn main[log]():
+  p = geometry.Point(x: 2, y: 3)
+  _ <= log.out(geometry.dot(p, p))
+  _ <= log.out(area(4))
+// file: geometry/point.lsc
+pub struct Point:
+  x: int in -1000..1000
+  y: int in -1000..1000
 
-service Counter:
-  let count: int in 0..1000 = 0
+pub fn dot(a: Point, b: Point) -> int:
+  a.x * b.x + a.y * b.y
 
-  fn add(n: int in 0..10) -> int:
-    if count <= 990: now count = count + n
-    count
-
-fn main[log, task]():
-  h = task fib(20)
-  x <= h
-  _ <= log.out(x)
-  [a, b] <= [task fib(10), task fib(15)]
-  _ <= log.out(a.add(b, saturate))
-  ch = Channel<int in 0..9>(capacity: 4)
-  p = task produce(ch)
-  let total = 0
-  while v <:= ch.receive():
-    now total = total.add(v, saturate)
-  await p
-  _ <= log.out(total)
-  ns: List<int in 0..40> = [5, 6, 7]
-  _ <= log.out(ns.parallelMap(n => fib(n)).length())
-  c = Counter()
-  await c.add(3)
-  n <= c.add(4)
-  _ <= log.out(n)
+pub fn area(side: int in 0..1000) -> int:
+  side * side
 ```
 
 ```output
-6765
-665
-6
-3
-7
+13
+16
 ```
 
-1. `task f(x)` starts a task and needs the `task` capability. Every task
-   must be waited for.
-2. `x <= h` waits and binds the result; an `await h` statement drops it.
-   As a block's last line, `x <= y` with `x` bound and no call on the
-   right compares. A task block waits for each task it starts; on a
-   failure, `tasks.all:` asks the others to stop and `tasks.settle:`
-   lets each end first. A loop goes inside the block:
+1. The lines after `// file: geometry/point.lsc` are that file, beside
+   `main.lsc`. Run the program with `lsc run dir/`.
+2. All `.lsc` files in one directory share one namespace. An import binds
+   only in its own file; `lsc fix` adds missing ones. `import a/b` names
+   the directory `a/b` beside the sources.
+3. Another module sees only `pub` names, and a module of the item's own
+   package sees its `pub(package)` names too.
 
-   ```lsc-fragment
-   fn fetchAll[clock, task](ids: List<int>) -> int | IoError:
-     tasks.all:
-       for id in ids:
-         task fetch(id)!
-     ids.length()
-   ```
+## Packages and the standard library
 
-   `tasks.all:` is a block call.
-3. Built-in I/O takes `<=` or `await`: files, sockets, processes, log
-   writes, draws and `clock.sleepMs`.
-4. A call of your own function that waits takes `<=` or `await`, or
-   `.await` inside a line. It waits when any path of its body may wait,
-   as `drain`'s `<:=` does, or when it holds `fs` or `signals`; one that
-   holds `proc`, `net`, `listen`, `gpu` or `camera` may take `<=`. On any
-   other, `<=` is "nothing to wait for", and `lsc fix` drops it.
-5. `ch.receive()` gives null once the channel is closed and empty.
-   `while v <:= ...` loops until then.
-6. A `service` holds `let` state and runs one call at a time.
-7. `task(stack: 1048576) f(x)` gives a deep task a 1 MiB first stack
-   (4 KiB to 1 GiB).
+```lsc
+import lsc/json
+
+fn main[log]() -> null | json.JsonError:
+  doc = json.parse("{\"name\": \"ada\", \"tags\": [\"x\", \"y\"]}")!
+  root = doc.root()
+  _ <= log.out(doc.getString(root, "name")!)
+  tags = doc.get(root, "tags") ?: -1
+  for i in doc.items(tags):
+    _ <= log.out(doc.string(i)!)
+  mut w = json.jsonWriter()
+  now w.objectStart()
+  now w.key("ok")
+  now w.bool(true)
+  now w.end()
+  _ <= log.out(w.text()!)
+  null
+```
+
+```output
+ada
+x
+y
+{"ok":true}
+```
+
+1. The standard packages are built into `lsc`, with no flag: `lsc/json`,
+   `lsc/jsonpath`, `lsc/regex`, `lsc/http`, `lsc/csv`, `lsc/flags`,
+   `lsc/ui` and more; `lsc doc libraries` lists them. Base64 is `b.base64()`
+   on `Bytes`.
+2. A JSON `Doc` names each node by an `int`.
+3. A package in another directory comes in with
+   `lsc run main.lsc --dep mylib=../mylib`, then `import mylib`
+   (`lsc doc libraries` has the other forms).
+4. With a `package.lsc`, the standard packages stay, unless it names a
+   dependency `lsc` or holds an `lsc/` folder; an `lsc/x` row replaces `lsc/x`.
+5. `lsc pkg add app lsc/json` adds a registry package to
+   `app/package.lsc` at its newest release at least 3 days old, granted
+   exactly the capabilities it declares, which it prints, and locks it.
+   `lsc pkg update app lsc/json` raises it within its line;
+   `lsc/json@1.2.0` names a version of any age, and `lsc/json@2` a line.
+6. Browser frontends use `lsc/ui`, not React, JSX or npm: a pure
+   `view` and `update`, drawn by `lsc/page` on the `dom` target.
 
 ## Capabilities and files
 
@@ -978,92 +881,174 @@ fn main[stdio, log]() -> null | IoError:
 
 `stdio.input` and `stdio.output` are Streams for fd 0 and fd 1; the test
 runs this with an empty stdin. `reader().readText()` reads it all.
-`stdio` is a capability, never imported.
+`stdio` is a capability, so nothing is imported.
 
-`!` passes up an error. `?:` gives a `null` a value: `xs.get(0)`,
-`xs.last()`, `s.slice(i, j)` and `stack.pop()` may be `null`, so write
-`xs.get(0) ?: ""`, never `xs.get(0)!`.
-
-## Modules
+## Tasks, channels and services
 
 ```lsc
-import geometry
-import geometry.{area}
+fn fib(n: int in 0..40) -> int:
+  if n < 2: return n
+  fib(n - 1).add(fib(n - 2), saturate)
+
+fn produce(ch: Channel<int in 0..9>):
+  items: List<int in 0..9> = [1, 2, 3]
+  for i in items:
+    _ <= ch.send(i)
+  now ch.close()
+
+service Counter:
+  let count: int in 0..1000 = 0
+
+  fn add(n: int in 0..10) -> int:
+    if count <= 990: now count = count + n
+    count
+
+fn main[log, task]():
+  h = task fib(20)
+  x <= h
+  _ <= log.out(x)
+  [a, b] <= [task fib(10), task fib(15)]
+  _ <= log.out(a.add(b, saturate))
+  ch = Channel<int in 0..9>(capacity: 4)
+  p = task produce(ch)
+  let total = 0
+  while v <:= ch.receive():
+    now total = total.add(v, saturate)
+  await p
+  _ <= log.out(total)
+  ns: List<int in 0..40> = [5, 6, 7]
+  _ <= log.out(ns.parallelMap(n => fib(n)).length())
+  c = Counter()
+  await c.add(3)
+  n <= c.add(4)
+  _ <= log.out(n)
+```
+
+```output
+6765
+665
+6
+3
+7
+```
+
+1. `task f(x)` starts a task and needs the `task` capability. Every task
+   must be waited for.
+2. `x <= h` waits and binds the result; an `await h` statement drops it.
+   As a block's last line, `x <= y` with `x` bound and no call on the
+   right compares. A task block waits for each task it starts; on a
+   failure, `tasks.all:` asks the others to stop and `tasks.settle:`
+   lets each end first. A loop goes inside the block:
+
+   ```lsc-fragment
+   fn fetchAll[clock, task](ids: List<int>) -> int | IoError:
+     tasks.all:
+       for id in ids:
+         task fetch(id)!
+     ids.length()
+   ```
+
+   `tasks.all:` is a block call.
+3. Built-in I/O takes `<=` or `await`: files, sockets, processes, log
+   writes, draws and `clock.sleepMs`.
+4. A call of your own function that waits takes `<=` or `await`, or
+   `.await` inside a line. It waits when any path of its body may wait,
+   as `drain`'s `<:=` does, or when it holds `fs` or `signals`; one that
+   holds `proc`, `net`, `listen`, `gpu` or `camera` may take `<=`. On any
+   other, `<=` is "nothing to wait for", and `lsc fix` drops it.
+5. `ch.receive()` gives null once the channel is closed and empty.
+   `while v <:= ...` loops until then.
+6. A `service` holds `let` state and runs one call at a time.
+7. `task(stack: 1048576) f(x)` gives a deep task a 1 MiB first stack
+   (4 KiB to 1 GiB).
+
+## Bytes
+
+```lsc
+fn checksum(b: Bytes) -> int:
+  let t = 0
+  let i = 0
+  while i < b.length():
+    now t = t.add(int(b[i]), saturate)
+    now i = i + 1
+  t
 
 fn main[log]():
-  p = geometry.Point(x: 2, y: 3)
-  _ <= log.out(geometry.dot(p, p))
-  _ <= log.out(area(4))
-// file: geometry/point.lsc
-pub struct Point:
-  x: int in -1000..1000
-  y: int in -1000..1000
-
-pub fn dot(a: Point, b: Point) -> int:
-  a.x * b.x + a.y * b.y
-
-pub fn area(side: int in 0..1000) -> int:
-  side * side
+  b = "hi".bytes()
+  _ <= log.out(checksum(b))
+  _ <= log.out(b.hex())
+  _ <= log.out(int(b.get(1) ?: 0))
+  mut buf = Bytes.withCapacity(8)
+  now buf.push(104)
+  now buf.pushU32Be(258)
+  _ <= log.out(buf.u32Be(1) ?: 0)
+  _ <= log.out((b + buf).length())
+  x: uint8 = 250
+  _ <= log.out(x.add(10, wrap))
 ```
 
 ```output
-13
-16
+209
+6869
+105
+258
+7
+4
 ```
 
-1. The lines after `// file: geometry/point.lsc` are that file, beside
-   `main.lsc`. Run the program with `lsc run dir/`.
-2. All `.lsc` files in one directory share one namespace. An import binds
-   only in its own file; `lsc fix` adds missing ones. `import a/b` names
-   the directory `a/b` beside the sources.
-3. Another module sees only `pub` names, and a module of the item's own
-   package sees its `pub(package)` names too.
+1. `b[i]` is a `uint8`: write `int(b[i])` to add it to an `int`.
+2. A `for` loop does not take Bytes. Index them in a `while` loop.
+3. `b.text()` gives `str | Utf8Error`.
+4. The codecs are `u16`, `u32`, `u64`, `i16`, `i32`, `i64`, `f32` and
+   `f64`, with `Be` or `Le`: `b.i64Le(i)`, `now b.pushU16Be(x)`.
 
-## Packages and the standard library
+## Units
 
 ```lsc
-import lsc/json
+unit chicken
+unit MegabyteChicken = mb * chicken
 
-fn main[log]() -> null | json.JsonError:
-  doc = json.parse("{\"name\": \"ada\", \"tags\": [\"x\", \"y\"]}")!
-  root = doc.root()
-  _ <= log.out(doc.getString(root, "name")!)
-  tags = doc.get(root, "tags") ?: -1
-  for i in doc.items(tags):
-    _ <= log.out(doc.string(i)!)
-  mut w = json.jsonWriter()
-  now w.objectStart()
-  now w.key("ok")
-  now w.bool(true)
-  now w.end()
-  _ <= log.out(w.text()!)
-  null
+fn main[log]():
+  size = 3_mb
+  _ <= log.out(f'${size + 4_mb} ${size * 4_chicken} ${size / 1_mb}')
+  _ <= log.out(f'${1500_ms.to(s, truncate)} ${2_s.to(ms)} ${64_mb.to(mib, round)}')
 ```
 
 ```output
-ada
-x
-y
-{"ok":true}
+7 mb 12 MegabyteChicken 3
+1 s 2000 ms 61 mib
 ```
 
-1. The standard packages are built into `lsc`, with no flag: `lsc/json`,
-   `lsc/jsonpath`, `lsc/regex`, `lsc/http`, `lsc/csv`, `lsc/flags`,
-   `lsc/ui` and more; `lsc doc libraries` lists them. Base64 is `b.base64()`
-   on `Bytes`.
-2. A JSON `Doc` names each node by an `int`.
-3. A package in another directory comes in with
-   `lsc run main.lsc --dep mylib=../mylib`, then `import mylib`
-   (`lsc doc libraries` has the other forms).
-4. With a `package.lsc`, the standard packages stay, unless it names a
-   dependency `lsc` or holds an `lsc/` folder; an `lsc/x` row replaces `lsc/x`.
-5. `lsc pkg add app lsc/json` adds a registry package to
-   `app/package.lsc` at its newest release at least 3 days old, granted
-   exactly the capabilities it declares, which it prints, and locks it.
-   `lsc pkg update app lsc/json` raises it within its line;
-   `lsc/json@1.2.0` names a version of any age, and `lsc/json@2` a line.
-6. A new browser frontend is `lsc/ui`, never React, JSX or npm: a pure
-   `view` and `update`, drawn by `lsc/page` on the `dom` target.
+1. `3_mb` is an `int<mb>`. Built-in units: `b`, `kb`, `mb`, `gb`, `kib`,
+   `mib`, `gib`, `ns`, `us`, `ms`, `s`, `min`, `h`. `+`, `-` and the
+   comparisons need one unit on both sides; write `d > 0_ms`.
+2. `*` and `/` of two units need a unit for the result: declare it at the
+   top level, as `unit MegabyteChicken = mb * chicken`.
+3. `x.to(u)` converts; to a coarser unit it names `truncate`, `round`,
+   `floor` or `ceil`. `x / 1_mb` is the plain count.
+
+## Money
+
+```lsc
+fn main[log]():
+  price = 19.99_usd
+  _ <= log.out(f'${price * 3} ${price.mulRatio(825, 10_000, halfEven)}')
+  _ <= log.out(10.00_usd.split(3).map(part => part.text()).join(", "))
+  _ <= log.out(f'${price.minor()} ${1234 * 0.01_usd}')
+```
+
+```output
+59.97 usd 1.65 usd
+3.34 usd, 3.33 usd, 3.33 usd
+1999 12.34 usd
+```
+
+1. `19.99_usd` is a `Money<usd>`: an exact `int` count of cents. Each ISO
+   4217 code is a currency, in lower case, and a literal has its decimal
+   places or none: `5_usd`, `500_jpy`. Money never uses floats.
+2. `+`, `-` and comparisons take one currency; `*` takes a plain count.
+   `/` and `%` are errors: `mulRatio(n, d, mode)` and `split(n)` name how
+   a fraction of a cent goes. Modes: `halfEven`, `halfUp`, `down`, `up`.
 
 ## Testing
 
@@ -1137,9 +1122,6 @@ lsc doc integers lists           # reference topics; `lsc doc` lists them
    source on `lsc run`. After it, they go to the program.
 3. A failed compile ends with the `lsc doc` topic for it. Most
    errors carry a `help:` line with the fix.
-4. `lsc fix` logs each edit to `.lightscript/fix.log` and prints a
-   count per rule. It exits 1 while something is left to fix;
-   `--check` and `--exit-changed` exit 3 on an edit.
 
 ## Common errors
 
@@ -1191,6 +1173,22 @@ fn main[fs]():
 fn main():
   print(1)
 ```
+
+## Reserved words
+
+1. These keywords can't name a binding, parameter, function or type:
+   `fn` `if` `elif` `else` `while` `for` `return` `yield` `break`
+   `continue` `pass` `let` `now` `true` `false` `and` `or` `not` `in`
+   `struct` `interface` `impl` `fits` `enum` `match` `type` `mut` `error`
+   `is` `null` `None` `End` `task` `service`.
+2. `await`, `.then`, `import`, `pub`, `as` and `catch` (after a value)
+   are keywords only in those places. `lsc doc keywords` lists them all
+   except `catch`.
+3. A local or parameter named after a capability (`fs`, `log`) hides
+   that capability. Top-level types and functions can't reuse a built-in
+   name such as `int` or `Watch` (`lsc doc names` lists them; `lsc fix`
+   renames yours). No variable may be called `print` or `debugText`, and
+   a built-in method wins over your function of the same name.
 
 ## Deeper docs
 

@@ -9,6 +9,10 @@
 //!    path's.
 //! 2. The file removed while the program waits (Linux): its identity is
 //!    still the removed file's, and the path has none.
+//! 3. A /proc that is no procfs: null, never a stat of /proc/self/exe.
+//!    The runtime's test hook (runtime/io.lsc, `heldTestMissing`), only in
+//!    a build with the test-only `--test-clock-hook`, reads /proc's file
+//!    system type as 0 when LSC_TEST_ATTACH_MISSING holds 8.
 //!
 //! runtime/tests/executable_identity.test.lsc checks the rename on every
 //! native target, macOS too.
@@ -66,9 +70,17 @@ fn main[args, fs, stdio, log]() -> null | IoError:
 
 /// `WAITER` built in `dir` as `name`, with a cache of its own.
 fn build(dir: &Path, name: &str) -> PathBuf {
+    build_with(dir, name, &[])
+}
+
+/// `WAITER` built in `dir` as `name` with `extra` flags before the source.
+fn build_with(dir: &Path, name: &str, extra: &[&str]) -> PathBuf {
     std::fs::write(dir.join("waiter.lsc"), WAITER).unwrap();
+    let mut args = vec!["build"];
+    args.extend_from_slice(extra);
+    args.extend(["waiter.lsc", "-o", name]);
     let out = Command::new(lsc_test_compiler::path())
-        .args(["build", "waiter.lsc", "-o", name])
+        .args(&args)
         .current_dir(dir)
         .env("XDG_CACHE_HOME", dir.join(".cache"))
         .env("LSC_DIAGNOSTICS_LOG", "off")
@@ -132,4 +144,25 @@ fn a_removed_binary_keeps_its_identity() {
     let (before, after) = around(&program, || std::fs::remove_file(&program).unwrap());
     assert_eq!(before, format!("before {old} / {old}\n"));
     assert_eq!(after, format!("after {old} / none\n"), "after the remove");
+}
+
+#[test]
+fn a_proc_that_is_no_procfs_gives_null() {
+    let dir = fresh("no-procfs");
+    let program = build_with(&dir, "prog", &["--dev", "--test-clock-hook"]);
+    let own = id_of(&program);
+    let run = |missing: Option<&str>| -> String {
+        let mut command = Command::new(&program);
+        command.arg(&program).stdin(Stdio::null());
+        if let Some(digits) = missing {
+            command.env("LSC_TEST_ATTACH_MISSING", digits);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{missing:?}: {}{}", text(&out.stdout), text(&out.stderr));
+        text(&out.stdout)
+    };
+    // The same build answers while /proc is a procfs.
+    assert_eq!(run(None), format!("before {own} / {own}\n"), "with procfs");
+    // Digit 8 makes /proc no procfs: null, while the path still has a file.
+    assert_eq!(run(Some("8")), format!("before none / {own}\n"), "with no procfs");
 }

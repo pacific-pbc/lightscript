@@ -125,7 +125,164 @@ fn pkgPublishRoot(set: PackageSet) -> Manifest | null:
 // which sign the release, and takes the log's write lock.
 // `confusable_ok` is the operator's review of a new package name
 // that resembles an existing one.
+//
+// A `KnownSurface` in the root's `accept:` is dropped from the published
+// package.lsc (`pkgPublishStaged`): it quiets `lsc check` for the
+// package's own rows, a release's entries are never read
+// (pkg_sources.lsc, `pkgLscRowWarnings`), and an lsc that predates it
+// refuses a manifest that holds one, so a release never carries one.
 fn pkgPublish[args, clock, env, fs.read, fs.write, log, proc, random, task](
+  dir: str
+  set: PackageSet
+  loaded: Loaded
+  target: str
+  registry: str
+  signers: List<str>
+  log_key: str | null
+  confusable_ok: List<str>
+) -> str | CompileError | Diagnostic:
+  root = pkgPublishRoot(set) ?: return CompileError(message: "no package.lsc")
+  let known = false
+  for a in root.accept:
+    if a.kind == "KnownSurface": now known = true
+  if not known:
+    published <= pkgPublishFrom(dir, set, loaded, target, registry, signers, log_key, confusable_ok)
+    return published
+  scratch <= pkgScratch("lsc-publish")
+  if scratch is CompileError: return scratch
+  staged <= pkgPublishStaged(dir, under(scratch, "package"))
+  if staged is CompileError:
+    await pkgScratchDone(scratch)
+    return staged
+  published <= pkgPublishFrom(
+    staged
+    set
+    loaded
+    target
+    registry
+    signers
+    log_key
+    confusable_ok
+  )
+  await pkgScratchDone(scratch)
+  published
+
+// A copy of the package in `dir` at `to`, its package.lsc without the
+// `KnownSurface` entries of its `accept:` (`pkgManifestWithoutKnownSurface`);
+// `to`, or the error.
+fn pkgPublishStaged[fs.read, fs.write, proc](dir: str, to: str) -> str | CompileError:
+  snapped <= pkgSnapshot(dir)
+  if snapped is CompileError: return snapped
+  mut files: List<(str, Bytes)> = []
+  for file in snapped.files:
+    (path, bytes) = file
+    if path != "package.lsc":
+      now files.push(file)
+      continue
+    text = bytes.text()
+    if text is Utf8Error: return CompileError(message: "package.lsc is not UTF-8")
+    stripped = pkgManifestWithoutKnownSurface(text)
+    if stripped is CompileError: return stripped
+    now files.push((path, stripped.bytes()))
+  hash = pkgHashFiles(files)
+  if hash is CompileError: return hash
+  written <= pkgWriteAtomically(PkgSnapshot(files: files, hash: hash), to)
+  if written is CompileError: return written
+  to
+
+// The manifest `source` with each `KnownSurface(...)` item of its
+// `accept:` list cut out; each entry is cut with a comma next to it where one is left to cut, so
+// the list stays well formed, and on its line the spaces after it; every
+// newline and comment stays, so no later line of package.lsc moves.
+// Checked to parse to the same manifest less those entries
+// (`pkgEditCheck`); where it does not, publish refuses with its own error.
+fn pkgManifestWithoutKnownSurface(source: str) -> str | CompileError:
+  parsed = parseManifest(source)
+  if parsed is Diagnostic: return CompileError(message: f'package.lsc: ${parsed.message}')
+  doc = pkgEditRead(source)!
+  field = pkgEditField(doc, "accept") ?: return source
+  open = field.start
+  close = pkgEditCloseOf(doc, open)
+  bytes = source.bytes()
+  // Byte ranges to cut, each `(from, to)`, in source order, apart.
+  mut cuts: List<(int, int)> = []
+  mut spent: List<int> = []
+  // The comma after the last item kept, while only entries follow it.
+  let kept_comma = -1
+  for item in pkgEditItems(doc, open, close):
+    next = item.last.add(1, saturate)
+    if pkgEditToken(doc, item.first).text != "KnownSurface":
+      now kept_comma = if pkgEditToken(doc, next).kind == ",": next else: -1
+      continue
+    start = pkgEditTokenOffset(doc, item.first)
+    end = pkgEditEndOf(doc, item.last)
+    prev = item.first.sub(1, saturate)
+    if pkgEditToken(doc, next).kind == ",":
+      // Its comma, and the spaces after it on its line.
+      now spent.push(next)
+      now cuts.push((start, pkgEditCommaCutEnd(doc, bytes, next)))
+    elif pkgEditToken(doc, prev).kind == "," and not spent.contains(prev):
+      // The last item: the comma before it, with the spaces up to it on
+      // one line, else the comma alone. Marked spent so no later entry
+      // cuts it again. In every layout the parser takes, that second cut
+      // would be the same range, which changes nothing: the mark guards
+      // `[A, K1` then `K2]`, which the parser refuses (pkg_lsc_rows.test.lsc,
+      // "one line with commas, then a newline"), where the second cut would
+      // be shorter and bring K1's text back.
+      now spent.push(prev)
+      comma = pkgEditTokenOffset(doc, prev)
+      gap = sliceText(bytes, pkgEditEndOf(doc, prev), start)
+      if gap.contains("\n"):
+        now cuts.push((comma, pkgEditEndOf(doc, prev)))
+        now cuts.push((start, end))
+      else:
+        now cuts.push((comma, end))
+    else:
+      now cuts.push((start, end))
+      // The last of several entries after a kept item, at the list's end:
+      // that item's comma goes too, so `[A, K, K]` publishes as `[A]`.
+      if next == close and kept_comma >= 0 and not spent.contains(kept_comma):
+        now spent.push(kept_comma)
+        now cuts.push(
+          (pkgEditTokenOffset(doc, kept_comma), pkgEditCommaCutEnd(doc, bytes, kept_comma))
+        )
+  sorted_cuts = cuts.sortedWith((a, b) => pkgCutStart(a).compare(pkgCutStart(b)))
+  let out = ""
+  let at = 0
+  for cut in sorted_cuts:
+    (from, to) = cut
+    now out = out + sliceText(bytes, at, from)
+    now at = to
+  now out = out + sliceText(bytes, at, bytes.length())
+  mut accept: List<PkgAccept> = []
+  for a in parsed.accept:
+    if a.kind != "KnownSurface": now accept.push(a)
+  checked = pkgEditCheck(out, Manifest(...parsed, accept: accept))
+  // No layout the manifest parser takes reaches this at this writing (the
+  // cases of pkg_lsc_rows.test.lsc's "drops a KnownSurface ..."); it holds
+  // a layout the cuts above do not foresee to a clear refusal, never a
+  // published package.lsc that does not parse.
+  if checked is CompileError:
+    return CompileError(
+      message: f'lsc pkg publish cannot drop `KnownSurface` from this package.lsc\'s `accept:` list as it is laid out (${checked.message}): put each item of the list on a line of its own, or remove the `KnownSurface` entries before publishing'
+    )
+  out
+
+// Where a cut through the comma token `comma` ends: after the spaces
+// that follow it on its line, else just after the comma.
+fn pkgEditCommaCutEnd(doc: PkgEditDoc, bytes: Bytes, comma: int) -> int:
+  comma_end = pkgEditEndOf(doc, comma)
+  after = pkgEditTokenOffset(doc, comma.add(1, saturate))
+  gap = sliceText(bytes, comma_end, after)
+  if gap.contains("\n"): comma_end else: after
+
+// A cut's first byte, for sorting.
+fn pkgCutStart(cut: (int, int)) -> int:
+  (from, _) = cut
+  from
+
+// `lsc pkg publish` once a `KnownSurface` is dropped (`pkgPublish`).
+fn pkgPublishFrom[args, clock, env, fs.read, fs.write, log, proc, random, task](
   dir: str
   set: PackageSet
   loaded: Loaded

@@ -1,235 +1,175 @@
-# lsc
+# LightScript
 
-LightScript v2: a new compiled language. `lsc` is lsc2, the self-hosted
-compiler, written in LightScript (compiler/lsc2). It writes native code
-for x86_64 and arm64 itself, with no LLVM and no clang, and JavaScript
-for node and the browser. The Rust compiler that bootstrapped it is
-gone from main; git history keeps it, and its last release is named in
-docs/upgrading/next/the-rust-lsc-is-gone.md.
+LightScript is a compiled language with Python-like syntax whose compiler
+catches the bugs that usually reach production: integer overflow,
+out-of-bounds indexes, unhandled errors and missing values. Each function
+also names what it may touch, such as files, the network or the clock.
+`lsc` compiles it to native code for x86_64 and arm64, with no LLVM, and to
+JavaScript for node and the browser.
 
-Start with [docs/reference.md](docs/reference.md): the language, capabilities, library and commands on one page.
+## A first look
 
-New to LightScript, or a coding agent? Read [docs/lightscript.md](docs/lightscript.md) first: the language by example, under 10,000 tokens.
+This program prices shopping carts that arrive as JSON. Save it as
+`main.lsc` and run `lsc run main.lsc`.
+
+```lsc
+import lsc/json
+
+// A struct is a plain value. A range type bounds an integer, so the
+// compiler can prove that `qty * cents` never overflows.
+struct Item:
+  name: str
+  qty: int in 1..100
+  cents: int in 0..100_000
+
+struct Cart:
+  customer: str
+  items: List<Item>
+  coupon: str | null
+
+struct PercentOff:
+  percent: int in 0..100
+
+struct AmountOff:
+  cents: int in 0..10_000
+
+// A union: a discount is a percentage, a fixed amount, or none.
+type Discount = PercentOff | AmountOff | .none
+
+// An error is a value, returned as one member of a union.
+error struct UnknownCoupon:
+  code: str
+
+fn discountFor(code: str | null) -> Discount | UnknownCoupon:
+  if code:
+    | is null: .none
+    | == "TEN": PercentOff(percent: 10)
+    | == "FIVER": AmountOff(cents: 500)
+    | else: UnknownCoupon(code: code)
+
+fn subtotal(items: List<Item>) -> int:
+  let sum = 0
+  for item in items:
+    now sum = sum.add(item.qty * item.cents, saturate)
+  sum
+
+fn total(cart: Cart) -> int | UnknownCoupon:
+  sum = subtotal(cart.items)
+  discount = discountFor(cart.coupon)!
+  off = if discount:
+    | is PercentOff: sum.mul(discount.percent, saturate) / 100
+    | is AmountOff: discount.cents
+    | == .none: 0
+  sum.sub(off, saturate).max(0)
+
+fn dollars(cents: int) -> str:
+  rest = cents % 100
+  pad = if rest < 10: "0" else: ""
+  f'$${cents / 100}.${pad}${rest}'
+
+fn describe(cart: Cart) -> str:
+  names = cart.items.map(item => item.name).join(", ")
+  t = total(cart)
+  if t:
+    | is int: f'${cart.customer} (${names}): ${dollars(t)}'
+    | is UnknownCoupon: f'${cart.customer}: no coupon called ${t.code}'
+
+fn main[log]() -> null | json.DecodeError:
+  carts = json.decode<List<Cart>>(raw'
+    [
+      {"customer": "ada", "coupon": "TEN", "items": [
+        {"name": "tea", "qty": 3, "cents": 450},
+        {"name": "scone", "qty": 2, "cents": 325}]},
+      {"customer": "bo", "coupon": "FIVER", "items": [{"name": "cake", "qty": 1, "cents": 600}]},
+      {"customer": "cy", "coupon": null, "items": [{"name": "pie", "qty": 4, "cents": 250}]},
+      {"customer": "dee", "coupon": "FREE", "items": []}
+    ]
+  ')!
+  lines = [for cart in carts: describe(cart)]
+  // Decoding checks the types' ranges too: a qty of 0 is refused.
+  bad = json.decode<Item>(raw'{"name": "pie", "qty": 0, "cents": 99}')
+  note = if bad is json.DecodeError: bad.message else: "decoded"
+  _ <= log.out([...lines, note].join("\n"))
+  null
+```
+
+It prints:
+
+```output
+ada (tea, scone): $18.00
+bo (cake): $1.00
+cy (pie): $10.00
+dee: no coupon called FREE
+$.qty: expected an int in 1..100, found a number out of range
+```
+
+What it shows:
+
+1. **Proven arithmetic.** `qty` is at most 100 and `cents` at most
+   100,000, so `item.qty * item.cents` compiles as it is. A running sum
+   has no such bound, so the code says what happens at the limit:
+   `sum.add(x, saturate)` stops at the largest `int`.
+2. **Unions and exhaustive `if`.** A `Discount` is one of three cases, and
+   `if discount:` must handle every one of them, or it doesn't compile.
+3. **Errors as values.** `discountFor` returns a discount or an
+   `UnknownCoupon`. `!` passes an error up to the caller, and `describe`
+   handles it. There are no exceptions, and no error is dropped silently.
+4. **No null surprises.** `coupon: str | null` may be missing, and the
+   compiler makes the code check before using it.
+5. **Capabilities.** `main[log]` may write output and nothing else: no
+   files, no network, no clock. A function that reads files says
+   `[fs.read]`, and its caller can narrow that to one folder.
+6. **A batteries-included library.** `json.decode<List<Cart>>` checks the
+   JSON against the types, ranges included, and says where it failed.
+
+## Install
+
+`lsc` is one binary per platform, with the standard library and these
+docs built in. No release is published publicly yet, so there is no
+public download, and `lsc update` has no public release feed to install
+from; [docs/install.md](docs/install.md) has the status and how to build
+`lsc` from this repository.
 
 ## Use
 
-1. Get a release: `lsc update` from any lsc, or the release the
-   promoted pointer names (`lsc-<target>`), checked against its
-   line in the release hash list.
-2. `lsc run examples/fib.lsc`
-
-To build lsc from this checkout, lsc builds itself from a seed: the
-release the bootstrap pin names, which must build
-compiler/lsc2; a recent lsc usually
-does too.
-
-```
-<seed> build compiler/lsc2 -o stage1
-./stage1 --write-home --commit $(git rev-parse HEAD) -o home
-./stage1 build --home home compiler/lsc2 -o lsc
-./lsc --version     # lsc <the commit>
+```sh
+lsc run main.lsc            # compile (cached) and run
+lsc check main.lsc          # type-check only
+lsc build main.lsc -o app   # a native binary
+lsc test                    # run every test under this folder
+lsc fmt --write main.lsc    # format in place
+lsc doc guide               # the language in one page
 ```
 
-`--write-home` packs lib/, runtime/ and the other files lsc carries into
-the binary, so it prints `lsc <commit>`, which a project pin checks. A
-release builds the same chain with `LSC_BUILD_CACHE=off` and `--target
-<target>` for each target, and stage 2 must build stage 3 byte for byte
-(the release tool). Upgrading from an older lsc:
-[docs/upgrading/2026-11.md](docs/upgrading/2026-11.md).
+A `.lsc` file whose first line is `#!/usr/bin/env -S lsc run` runs as a
+script once it is executable, and a second run of an unchanged script
+skips the compile ([docs/script-mode.md](docs/script-mode.md)).
+`lsc --help` lists every command.
 
-Commands: `lsc check`, `lsc build [-o out]`, `lsc run`, and
-`lsc test`, which finds the `test_*.lsc` programs and `tests/` folders under
-a folder and runs them in parallel (`lsc doc testing`). `lsc --help` lists
-them all.
+## Learn the language
 
-A `.lsc` file whose line 1 is `#!/usr/bin/env -S lsc run` runs directly once
-it is executable. `lsc run` caches the native build in
-`${XDG_CACHE_HOME:-$HOME/.cache}/lsc/run/`, so a second run of an unchanged
-script skips the compile (docs/script-mode.md).
+1. [docs/lightscript.md](docs/lightscript.md): the language in one page,
+   by example (`lsc doc guide`). Start here.
+2. [docs/reference.md](docs/reference.md): the full reference for the
+   language, capabilities, standard library and commands (`lsc doc`).
+3. [docs/lightscript-complete.md](docs/lightscript-complete.md): every
+   feature with a short example, sized for a coding agent's context.
+4. [docs/upgrading/](docs/upgrading/): what changed between releases, and
+   `lsc migrate`, which updates your code.
+5. [editors/README.md](editors/README.md): syntax highlighting for
+   VS Code.
 
-## Moving a consumer's pin
+## Build and test
 
-The repository has an internal tool that moves one consumer project to a new
-lsc commit. It works in the consumer's checkout and leaves the result
-uncommitted: the project's pin files and their sha256s, its vendored lib/
-copies and their digests, downstream compiler manifests, `lsc migrate` across
-its LightScript sources, the re-locks that follow, and `lsc check`. It can
-also check each source with the lsc pinned now, and list each one that passed
-then and fails now. It needs the commit's release binaries built first
-(docs/install.md). Its report lists anything only the consumer's owner can
-decide, and the owner commits the change. This tool is not part of the public
-copy.
+`lsc` is written in LightScript and builds itself: a pinned release
+compiles the compiler, which then rebuilds itself and must produce the
+same bytes. [docs/install.md](docs/install.md) has the steps.
 
-## The language today (milestones M1 to M26)
+`cargo nextest run` runs the test suites in `tests/`. Every program in
+`tests/programs/` must print its `// expect:` lines, every program in
+`tests/errors/` must fail with its `// error:` message, and the examples
+in this README and the language docs must print what they show.
 
-A short tour. Each milestone's doc in [docs/](docs/) has the full rules. Save the program as
-`main.lsc`; `lsc run main.lsc` prints the lines below it.
+## License
 
-```lsc
-fn fib(n: int in 0..90) -> int:
-  if n < 2:
-    return n
-  fib(n - 1).add(fib(n - 2), saturate)
-
-fn main[log]():
-  limit = 10          // a constant
-  let i = 0           // a mutable binding
-  while i < limit:    // inside the loop, i is in 0..9
-    _ <= log.out(fib(i))
-    now i = i + 1
-```
-
-```output
-0
-1
-1
-2
-3
-5
-8
-13
-21
-34
-```
-
-1. Types: `bool`; `int8` to `int64` and `uint8` to `uint64`; `int` is
-   `int64`. A range type narrows an integer type: `int in 0..90`
-   (inclusive) or `int in 0..<90`.
-2. `x = e` declares a constant. `let x = e` declares a mutable binding.
-   `now x = e` reassigns it. A name cannot be declared twice in one
-   function.
-3. A block is `{ ... }`, or `:` and then one statement on the same line,
-   or `:` and an indented block on the lines below.
-4. `if` / `elif` / `else` is an expression. A block's value is its last
-   expression.
-5. `while`, `break`, `continue`, `return`.
-6. `and`, `or`, `not`. Comparisons do not chain.
-7. The language has no traps and no panics. An integer operation compiles
-   only if the compiler proves that it cannot overflow or divide by zero.
-   The proof follows ranges through conditions and loops:
-   `if b != 0: a / b` compiles when `a` cannot be the minimum.
-   Otherwise the code names the behavior: `a.add(b, wrap)`,
-   `a.mul(b, saturate)`, `x.to(uint8, wrap)`. Checked operations such as
-   `a.add(b, checked)` return the integer or `null` on overflow. The rules are in
-   [docs/m2-integers.md](docs/m2-integers.md).
-8. Any function takes method syntax: `x.f(y)` calls `f(x, y)`. Any keyword
-   is a name after `.` or `?.`: `result.error()`, `clock.now`. A method in
-   a struct, interface or service may take a keyword's name
-   (`fn error(self)`), and so may a field where it is declared and in a
-   struct literal (`now: int`, `Clock(now: 1)`). Elsewhere keywords stay
-   reserved.
-9. Structs are values with immutable fields by default; `mut` marks a
-   field, a binding, or a parameter; `now` marks every write. Methods sit
-   in the struct body. `type` names an alias. See
-   [docs/m3-structs.md](docs/m3-structs.md).
-10. A union `A | B` holds either type. `type Shape = Circle | Square | Empty`
-    names a union of structs; `struct Empty {}` and `Empty()` need no fields.
-    Optional values use `T | null`; `None` aliases `null` in values and types.
-    `x is T`, `x is not T`, `x == null`, and `x != null` narrow local names.
-11. A pipe-case `if` selects and narrows a subject. Cases must cover every
-    union member, or include `| else`:
-
-    ```lsc-fragment
-    fn label(value: int | null) -> String:
-      if value:
-        | is null: "missing"
-        | > 5: "large"
-        | else: "small"
-    ```
-
-    A subjectless `if:` uses complete conditions after each `|`.
-12. `error struct ParseError:` declares an error type. A return type such as
-    `int | ParseError` permits either a value or an error. `result!` returns
-    an error member from the current function, or yields the non-error value.
-    The function's return type must include each error that can bubble.
-13. `value ?: fallback` supplies a value for `null`. `value?.field` and
-    `value?.method()` propagate `null`. `now cached ?= value` assigns only
-    when a `let` binding is `null`. `return`, `break`, and `continue` are
-    expressions, so a fallback can use `value ?: return error`.
-14. Generics use angle brackets: `struct Pair<A, B>:`, `List<int>`, and
-    `fn first<T>(xs: List<T>) -> T | null:`. Calls infer type arguments;
-    explicit type arguments appear only in types, and in the empty map
-    `Map<K, V>()` and `Channel<T>(capacity: n)`. See [M3c](docs/m3c-unions.md).
-15. `name := expression` binds in an `if`, `while`, or pipe-case head. A
-    nullable expression succeeds when non-null and narrows the binding.
-    `{a, b} := value` takes struct fields; `[x, y] := values` takes list
-    elements and fails when the list is too short. `pass` is the empty
-    statement; `lsc fix` rewrites its old spellings `...` and `…`.
-    `...` is spread and rest, as in TypeScript (a design choice of Oct 11 2026):
-    `[a, ...xs]`, `fn f(...xs: List<int>)` called as `f(1, ...ys)`,
-    `Point(...p, x: 1)`, and `[first, ...rest] := xs`. See
-    [spread and rest](docs/spread-and-rest.md).
-16. `String` holds UTF-8 bytes. `List<T>` holds copy-on-write values:
-    `mut xs: List<int> = []`, `now xs.push(1)`, and `for x in xs: _ <= log.out(x)`.
-    An index requires a bounds proof; `xs.get(i)` returns `T | null`.
-    Strings and lists use the process memory budget. See [M4](docs/m4-strings-lists.md).
-    `<`, `<=`, `>` and `>=` order two strings by code point, as
-    `a.compare(b)` does.
-17. `lsc fmt` prints canonical syntax; `--write` preserves comments and
-    validates identical LLVM IR before replacement. A library with no
-    `fn main` validates as a library. See [M6](docs/m6-formatter.md).
-18. `print` is a builtin for dev code. It prints any value that holds
-    data (`Point(x: 1, y: -2)`, `["a", "b"]`, `{"k": 1}`) and needs no
-    capability. Prod output goes through `log.out` and `log.outBytes`,
-    which need `log`. `build` is prod unless `--dev` is given (a design choice of Oct
-    11 2026), and `check` and `ir` follow it. `run` is prod unless
-    `--dev` is given too: that is a maintainer's proposal, not yet a
-    ruling. `lsc fix --prod`
-    rewrites `print` to `log.out`. A prod build refuses `print`
-    ([M5](docs/m5-capabilities.md)).
-19. Literals. `"..."` is a string, with escapes and no interpolation.
-    `f'...'` is a string with the same escapes and `${...}`
-    interpolation; `\'` escapes its quote. `char'x'` is the integer code
-    point of one character. `raw'...'` is a raw string, with no escapes
-    and no interpolation; add `#` signs to hold a `'`. A plain `'...'` is
-    reserved.
-
-    ```lsc-fragment
-    greeting = f'hello ${name}, it\'s ${count} "items"'
-    if c == char'(':                  // char'(' is 40
-      now depth = depth + 1
-    replacement = raw'\${name}'        // the text \${name}, as written
-    program = raw#'.items[] | select(.name == 'x')'#
-    ```
-
-    The old spellings `c'x'`, `r'...'` and an interpolating `"..."` are
-    compile errors; `lsc fmt` rewrites them. See [M2](docs/m2-integers.md)
-    for `char'x'` and [M23](docs/m23-strings.md) for `f'...'` and raw
-    strings.
-
-    A string whose opening quote ends its line is multiline. It runs to a
-    line of only indentation and the closing quote. Its lines lose their
-    smallest indentation, and join with `\n`, with none after the last:
-
-    ```lsc-fragment
-    my_string = "
-      hello world
-        this is my text
-      i hope you like it!
-    "
-    // "hello world\n  this is my text\ni hope you like it!"
-    ```
-
-    `f'...'`, `raw'...'` and `raw#'...'#` work the same way. See
-    [M23](docs/m23-strings.md), item 17 of the string operations.
-
-## Tests
-
-The suites in `tests/*.rs` are a Rust test harness for now (a
-tests-only Cargo package, still named `lsc`); moving them to LightScript
-is planned. `cargo nextest run` compiles and runs every program in
-`tests/programs/`, and compares its output with its `// expect:` lines.
-Every program in `tests/errors/` must fail with its `// error:` message.
-No generated program may contain a trap.
-
-Every test that runs the `lsc` binary runs the lsc under test
-(`tests/support/lsc_test_compiler.rs`): the file `LSC_TEST_COMPILER`
-names, else lsc2's stage 2 built from this checkout by
-`tests/support/lsc2_build.rs`,
-whose stage 1 is built by the seed `LSC_TEST_SEED` names, else by the
-`lsc` on `PATH`. CI sets both: stage 2 of the run's commit, and the
-release the bootstrap pin names. Name the file `lsc`, since
-the script-mode tests put its folder on `PATH` for
-`#!/usr/bin/env -S lsc run`. An empty value counts as unset, a relative
-path is taken from the repository root, where cargo runs the tests, and
-a path that names no file stops each test that runs `lsc`.
+Apache-2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE).

@@ -968,8 +968,8 @@ fn inside_a_package_import_lsc_x_names_its_lsc_x_row() {
     let warned = stderr(&checked);
     assert!(
         warned.contains("warning: tool/package.lsc: the row `Dep(name: \"jsonrow\", pkg: \"lsc/json\", version: \"0.2\")` takes `lsc/json` at lsc/json@0.2.0, in place of the `lsc/json` that lsc ")
-            && warned.contains("carries, and the two differ in public surface (")
-            && warned.contains("`import lsc/json` in this package names the row's"),
+            && warned.contains("carries, and the two differ in public surface (from the carried copy to the row's, a breaking change: removes `")
+            && warned.contains("`import lsc/json` in this package names the row's; to keep the row on purpose, add `KnownSurface(pkg: \"lsc/json\", version: \"0.2.0\", carried: \"sha256:"),
         "{warned}"
     );
     assert_eq!(w.ok(&["run", "--dev", "tool"]), "row 0.2:a\n");
@@ -1075,6 +1075,220 @@ fn an_lsc_row_with_the_carried_surface_is_not_warned_about() {
     assert_eq!(w.ok(&["run", "--dev", "tool"]), "\"a\"\n");
 }
 
+/// A row whose root module re-spells the carried `lsc/json`'s surface
+/// without changing a type (a private alias for `str` in `quote`) has the
+/// same typed surface: `lsc check` says nothing, where a comparison of the
+/// text would.
+#[test]
+fn an_lsc_row_that_only_re_spells_the_carried_surface_is_not_warned_about() {
+    let w = lsc_rows_published("an_lsc_row_that_only_re_spells_the_carried_surface_is_not_warned_about");
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/json");
+    std::fs::create_dir_all(w.path("src/jsonalias")).unwrap();
+    for entry in std::fs::read_dir(&lib).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_file() && name.ends_with(".lsc") && !name.ends_with(".test.lsc") && name != "package.lsc" {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let text =
+                text.replace("pub fn quote(s: str) -> str:", "pub fn quote(s: QuoteText) -> QuoteText:");
+            std::fs::write(w.path("src/jsonalias").join(&name), text).unwrap();
+        }
+    }
+    let doc = w.path("src/jsonalias/doc.lsc");
+    let text = std::fs::read_to_string(&doc).unwrap();
+    std::fs::write(&doc, format!("{text}\n// `quote`'s text, spelled otherwise.\ntype QuoteText = str\n"))
+        .unwrap();
+    std::fs::write(w.path("src/jsonalias/package.lsc"), manifest("lsc/json", "0.3.0", "", "")).unwrap();
+    w.ok(&["pkg", "publish", "--registry", "reg", "src/jsonalias"]);
+    lsc_row_tool(&w, "Dep(name: \"json\", pkg: \"lsc/json\", version: \"0.3\")", LSC_ROW_MAIN);
+    w.ok(&["pkg", "lock", "tool"]);
+    let checked = w.lsc(&["check", "tool"]);
+    assert!(checked.status.success(), "{}", stderr(&checked));
+    assert!(!stderr(&checked).contains("warning"), "{}", stderr(&checked));
+}
+
+/// The `KnownSurface` the warning names, added to the package.lsc's
+/// `accept:`, keeps `lsc check` quiet, and `lsc pkg lock` passes it by;
+/// once the row moves to another release the warning comes back, naming
+/// the entry to replace, and once the row is gone the entry is named as
+/// quieting nothing.
+#[test]
+fn a_known_surface_acceptance_quiets_the_lsc_row_warning_until_the_row_moves() {
+    let w = lsc_rows_published("a_known_surface_acceptance_quiets_the_lsc_row_warning_until_the_row_moves");
+    let row02 = "Dep(name: \"json\", pkg: \"lsc/json\", version: \"0.2\")";
+    lsc_row_tool(&w, row02, LSC_ROW_MAIN);
+    w.ok(&["pkg", "lock", "tool"]);
+    let warned = stderr(&w.lsc(&["check", "tool"]));
+    let start = warned.find("add `KnownSurface(").expect(&warned) + "add `".len();
+    let end = start + warned[start..].find('`').expect(&warned);
+    let known = warned[start..end].to_string();
+    assert!(
+        known.starts_with("KnownSurface(pkg: \"lsc/json\", version: \"0.2.0\", carried: \"sha256:"),
+        "{known}"
+    );
+    let with_accepts = |deps: &str, accept: &str| {
+        std::fs::write(
+            w.path("tool/package.lsc"),
+            format!(
+                "Package(name: \"pacific/tool\", version: \"0.1.0\", capabilities: [log], registry: \"../reg\", deps: [{deps}], accept: [{accept}])\n"
+            ),
+        )
+        .unwrap();
+    };
+    let with_accept = |deps: &str| with_accepts(deps, &known);
+    with_accept(row02);
+    w.ok(&["pkg", "lock", "tool"]);
+    let quiet = w.lsc(&["check", "tool"]);
+    assert!(quiet.status.success(), "{}", stderr(&quiet));
+    assert!(!stderr(&quiet).contains("warning"), "{}", stderr(&quiet));
+    // An old entry kept beside the one that quiets the row quiets nothing.
+    let old = "KnownSurface(pkg: \"lsc/json\", version: \"0.1.0\", carried: \"sha256:0123456789abcdef\")";
+    with_accepts(row02, &format!("{old}, {known}"));
+    let beside = stderr(&w.lsc(&["check", "tool"]));
+    assert!(
+        beside.contains(&format!(
+            "warning: tool/package.lsc: `{old}` in its `accept:` names another release or carried copy of the row for `lsc/json`, which `{known}` already quiets: remove it"
+        )) && !beside.contains("differ in public surface"),
+        "{beside}"
+    );
+    // The entry that quiets the row, pasted twice: one line, for the copy.
+    with_accepts(row02, &format!("{known}, {known}"));
+    let twice = stderr(&w.lsc(&["check", "tool"]));
+    let line = format!("warning: tool/package.lsc: `{known}` is in its `accept:` twice: remove the copy");
+    assert_eq!(twice.matches(&line).count(), 1, "{twice}");
+    assert!(!twice.contains("names another release"), "{twice}");
+    with_accept("Dep(name: \"json\", pkg: \"lsc/json\", version: \"1.0\")");
+    w.ok(&["pkg", "lock", "tool"]);
+    let again = stderr(&w.lsc(&["check", "tool"]));
+    assert!(
+        again.contains(&format!(
+            "to keep the row on purpose, replace `{known}` in the `accept:` of tool/package.lsc"
+        )) && again.contains("with `KnownSurface(pkg: \"lsc/json\", version: \"1.0.0\", carried: \"sha256:"),
+        "{again}"
+    );
+    // Two stale entries for a row that differs: the line names the first
+    // to replace, and the other is said too.
+    let row10 = "Dep(name: \"json\", pkg: \"lsc/json\", version: \"1.0\")";
+    with_accepts(row10, &format!("{known}, {old}"));
+    let two = stderr(&w.lsc(&["check", "tool"]));
+    assert!(
+        two.contains(&format!("replace `{known}` in the `accept:` of tool/package.lsc"))
+            && two.contains(&format!(
+                "warning: tool/package.lsc: `{old}` in its `accept:` also names another release or carried copy of the row for `lsc/json`, so it quiets nothing: remove it"
+            )),
+        "{two}"
+    );
+    // The row removed, the entry left: it quiets nothing, and the check
+    // says so.
+    with_accept("");
+    w.ok(&["pkg", "lock", "tool"]);
+    let orphan = w.lsc(&["check", "tool"]);
+    assert!(orphan.status.success(), "{}", stderr(&orphan));
+    assert!(
+        stderr(&orphan).contains(&format!(
+            "warning: tool/package.lsc: `{known}` in its `accept:` names `lsc/json`, which no row of this package takes, so it quiets nothing: remove it"
+        )),
+        "{}",
+        stderr(&orphan)
+    );
+}
+
+/// A `KnownSurface` for a row that has moved to a release with the carried
+/// `lsc/json`'s surface quiets nothing: `lsc check` says so.
+#[test]
+fn a_known_surface_for_a_row_with_the_carried_surface_is_named_as_quieting_nothing() {
+    let w =
+        lsc_rows_published("a_known_surface_for_a_row_with_the_carried_surface_is_named_as_quieting_nothing");
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/json");
+    std::fs::create_dir_all(w.path("src/jsoncopy")).unwrap();
+    for entry in std::fs::read_dir(&lib).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_file() && name.ends_with(".lsc") && !name.ends_with(".test.lsc") && name != "package.lsc" {
+            std::fs::copy(&path, w.path("src/jsoncopy").join(&name)).unwrap();
+        }
+    }
+    std::fs::write(w.path("src/jsoncopy/package.lsc"), manifest("lsc/json", "0.3.0", "", "")).unwrap();
+    w.ok(&["pkg", "publish", "--registry", "reg", "src/jsoncopy"]);
+    let known = "KnownSurface(pkg: \"lsc/json\", version: \"0.2.0\", carried: \"sha256:0123456789abcdef\")";
+    let second = "KnownSurface(pkg: \"lsc/json\", version: \"1.0.0\", carried: \"sha256:fedcba9876543210\")";
+    std::fs::create_dir_all(w.path("tool")).unwrap();
+    std::fs::write(
+        w.path("tool/package.lsc"),
+        format!(
+            "Package(name: \"pacific/tool\", version: \"0.1.0\", capabilities: [log], registry: \"../reg\", deps: [Dep(name: \"json\", pkg: \"lsc/json\", version: \"0.3\")], accept: [{known}, {second}])\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(w.path("tool/main.lsc"), LSC_ROW_MAIN).unwrap();
+    w.ok(&["pkg", "lock", "tool"]);
+    let checked = w.lsc(&["check", "tool"]);
+    assert!(checked.status.success(), "{}", stderr(&checked));
+    // Each stale entry is named, not only the last.
+    for entry in [known, second] {
+        assert!(
+            stderr(&checked).contains(&format!(
+                "warning: tool/package.lsc: `{entry}` in its `accept:` names the row for `lsc/json`, which now has the public surface of the `lsc/json` this lsc carries, so it quiets nothing: remove it"
+            )),
+            "{}",
+            stderr(&checked)
+        );
+    }
+}
+
+/// `lsc pkg publish` drops a `KnownSurface` from the published package.lsc:
+/// a release's entries are never read, and an lsc that predates them
+/// refuses a manifest that holds one. The source keeps it, and a consumer
+/// builds with the release.
+#[test]
+fn publish_drops_a_known_surface_from_the_released_manifest() {
+    let w = lsc_rows_published("publish_drops_a_known_surface_from_the_released_manifest");
+    let known = "KnownSurface(pkg: \"lsc/json\", version: \"0.2.0\", carried: \"sha256:0123456789abcdef\")";
+    std::fs::create_dir_all(w.path("src/kept")).unwrap();
+    std::fs::write(
+        w.path("src/kept/package.lsc"),
+        format!(
+            "Package(\n  name: \"pacific/kept\"\n  version: \"0.1.0\"\n  capabilities: []\n  deps: [Dep(name: \"json\", pkg: \"lsc/json\", version: \"0.2\")]\n  accept: [{known}, NewPackage(pkg: \"lsc/greeting\")]\n)\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(w.path("src/kept/k.lsc"), "import lsc/json\n\npub fn q() -> str: json.quote(\"a\")\n")
+        .unwrap();
+    w.ok(&["pkg", "publish", "--registry", "reg", "src/kept"]);
+    assert!(std::fs::read_to_string(w.path("src/kept/package.lsc")).unwrap().contains(known));
+    // Each copy of the release's package.lsc in the registry: none holds it,
+    // and the other acceptance stays.
+    let mut found = 0;
+    let mut stack = vec![w.path("reg")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().is_some_and(|n| n == "package.lsc") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                if text.contains("pacific/kept") {
+                    found += 1;
+                    assert!(!text.contains("KnownSurface"), "{}: {text}", path.display());
+                    assert!(
+                        text.contains("accept: [NewPackage(pkg: \"lsc/greeting\")]"),
+                        "{}: {text}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    assert!(found > 0, "no published package.lsc of pacific/kept under reg");
+    lsc_row_tool(
+        &w,
+        "Dep(name: \"kept\", pkg: \"pacific/kept\", version: \"0.1\")",
+        "import kept\n\nfn main[log]():\n  _ <= log.out(kept.q())\n",
+    );
+    w.ok(&["pkg", "lock", "tool"]);
+    assert_eq!(w.ok(&["run", "--dev", "tool"]), "row 0.2:a\n");
+}
+
 /// A package that pins `lsc/json` and passes its row's `Doc` to a carried
 /// package that takes the carried `json.Doc` gets a type error at the
 /// call: the two are separate packages.
@@ -1089,16 +1303,31 @@ fn a_rows_type_passed_to_a_carried_package_is_a_type_error() {
     )
     .unwrap();
     w.ok(&["pkg", "publish", "--registry", "reg", "src/docjson"]);
+    // A package of the tool's own, which has no `lsc/json` row, so its
+    // `json.Doc` is the carried one: the test names no carried package's
+    // signature.
+    std::fs::create_dir_all(w.path("tool/deps/take")).unwrap();
+    std::fs::write(w.path("tool/deps/take/package.lsc"), manifest("pacific/take", "0.1.0", "", "")).unwrap();
+    std::fs::write(
+        w.path("tool/deps/take/take.lsc"),
+        "import lsc/json\n\npub fn size(d: json.Doc) -> int: 1\n",
+    )
+    .unwrap();
     lsc_row_tool(
         &w,
-        "Dep(name: \"json\", pkg: \"lsc/json\", version: \"0.4\")",
-        "import lsc/catalog_server\nimport lsc/json\n\nfn main[log]():\n  _ <= log.out(catalog_server.docText(json.make(), 0, \"k\"))\n",
+        "Dep(name: \"json\", pkg: \"lsc/json\", version: \"0.4\"), Dep(name: \"take\", path: \"deps/take\")",
+        "import lsc/json\nimport take\n\nfn main[log]():\n  n = take.size(json.make())\n  _ <= log.out(f'${n}')\n",
     );
     w.ok(&["pkg", "lock", "tool"]);
     let checked = w.lsc(&["check", "tool"]);
     assert!(!checked.status.success(), "check passed");
     let err = stderr(&checked);
-    assert!(err.contains("tool/main.lsc:5:43: error: expected `lsc/json.Doc`, found `json.Doc`"), "{err}");
+    assert!(err.contains("tool/main.lsc:5:21: error: expected `lsc/json.Doc`, found `json.Doc`"), "{err}");
+    // The help says which is the row's, with its version line.
+    assert!(
+        err.contains("help: `json` is this package's row for `lsc/json`, version line 0.4, and `lsc/json` the copy this lsc carries"),
+        "{err}"
+    );
 }
 
 /// Inside a package, an `import lsc/<x>` that neither a row nor a carried
@@ -1153,6 +1382,10 @@ fn deps_lsc_registry_refusals() {
         "`key` is not a field of `NewPackage`: use pkg",
     );
     refused(&accept("Trust(pkg: \"lsc/util\")"), "is not an acceptance");
+    refused(
+        &accept("KnownSurface(pkg: \"lsc/json\", version: \"0.2.0\", carried: \"sha256:0123456789abcdef\")"),
+        "`KnownSurface` is package.lsc's: a deps.lsc takes no `lsc/...` row",
+    );
     refused(
         &DEPS_LSC.replace("]\n", "  Accept(accept: [])\n  Accept(accept: [])\n]\n"),
         "deps.lsc names one `Accept(accept: [...])`: put every acceptance in it",

@@ -6013,12 +6013,13 @@ fn a_check_and_a_build_share_the_json_codecs_entry() {
 }
 
 /// What a check said of the json codecs' kept link (codec_kept.lsc):
-/// "kept", "linked", "compared" or "off", or none.
+/// "kept", "linked" or "compared", or none; a linked one's reason
+/// (`linked (no entry)`) is left off.
 fn check_codecs_said(output: &Output) -> Option<String> {
     text(&output.stderr)
         .lines()
         .find_map(|line| line.strip_prefix("lsc check: link cache codecs: "))
-        .map(str::to_string)
+        .map(|line| line.split(" (").next().unwrap_or(line).to_string())
 }
 
 /// `lsc check` keeps the json codecs' link as `lsc build` does: the first
@@ -6059,7 +6060,7 @@ fn a_warm_check_keeps_the_json_codecs_link() {
     assert_eq!(check_printed(&verified), check_printed(&off));
     let disabled = check_with_env(&directory, "on", &[], &[("LSC_LINK_CODECS", "off")]);
     assert!(disabled.status.success(), "{}", text(&disabled.stderr));
-    assert_eq!(check_codecs_said(&disabled).as_deref(), Some("off"), "{}", text(&disabled.stderr));
+    assert_eq!(check_codecs_said(&disabled).as_deref(), Some("linked"), "{}", text(&disabled.stderr));
 }
 
 /// Under `LSC_LINK_CACHE=verify`, every module's kept link was read back

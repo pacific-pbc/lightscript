@@ -361,8 +361,9 @@ fn keepsRuns(target: str) -> bool:
 
 // `entered`'s runs as a static executable for `target`, as `executable`
 // makes it from their ops joined in order, byte for byte: each run is
-// encoded as a part of its own, or several where it holds more than an
-// eighth of the ops, and the parts joined in order. Each run begins at an
+// encoded as a part of its own, or several where it holds more than a
+// 64th of the ops on x86_64 (an eighth on arm64: `runPieces`), and the
+// parts joined in order. Each run begins at an
 // `Enter`, as every cut of the encoder's must.
 // `entered` holds no `--no-traps` or `--symbols` names (`lowerDone`), so
 // the executable has no symbol table, as `executable`'s has none then.
@@ -384,7 +385,7 @@ fn executableRuns[clock, fs.read, fs.write, log, task, env](
   | elf.ElfError
   | macho.MachoError
 ):
-  pieces = runPieces(entered)
+  pieces = runPieces(entered, in_order: target != "x86_64-linux")
   // Each checked body's marker takes its entry's site, which the start
   // reads from the ops (`codegen.markerSites`): here from the runs, as
   // `entered.code.ops` is empty.
@@ -599,22 +600,37 @@ fn x86PartsChecked[task](
   )
 
 // `pieces` encoded as parts at once (`codegen.x86PartKept`), each with
-// `keep`'s kept units, in order.
+// `keep`'s kept units, started largest first and returned in order.
 fn x86PartsKept[task](
   start: codegen.X86Start
   pieces: List<RunPiece>
   regalloc: bool
   keep: codegen.X86Keep
 ) -> List<codegen.X86KeptPart> | codegen.CodegenError | x86_64.LabelError:
+  // Started largest first (`largestFirst`), and put back in order.
+  order = largestFirst(pieces)
+  mut ordered: List<RunPiece> = []
+  for at in order:
+    if piece := pieces.get(at): now ordered.push(piece)
   mut handles: List<Task<codegen.X86KeptPart | codegen.CodegenError | x86_64.LabelError>> = []
-  for piece in pieces:
+  for piece in ordered:
     now handles.push(
       task codegen.x86PartKept(start, piece.code, piece.first, piece.end, regalloc, keep)
     )
   encoded <= handles
+  // Back in the pieces' order, so the first failing piece's error is the
+  // build's, as the serial walk fails there.
+  mut started = Map<int, int>()
+  let k = 0
+  for at in order:
+    now started[at] = k
+    now k = k.add(1, saturate)
   mut out: List<codegen.X86KeptPart> = []
-  for one in encoded:
+  let i = 0
+  while i < pieces.length():
+    one = encoded.get(started.get(i) ?: -1) ?: return codegen.missing(f'encode piece ${i}')
     if one is codegen.X86KeptPart: now out.push(one) else: return one
+    now i = i.add(1, saturate)
   out
 
 // A part `executableRuns` encodes: ops `first` to `end` of `code`, whose
@@ -625,21 +641,31 @@ struct RunPiece:
   end: int
 
 // `entered`'s runs as parts: each run whole, or, where it holds more than
-// an eighth of all the ops, cut at its `Enter`s into pieces of about a
-// sixteenth (`codegen.x86Parts`), so no part holds the encoding up. Either
-// way a function whose `asm` asks for a wider boundary than `codeAlign()`,
-// or that holds a small loop, starts a piece (`codegen.unitAlign`,
-// `codegen.x86Parts`), so that the join puts it there.
-fn runPieces(entered: EnteredCode) -> List<RunPiece>:
+// `pieceShare` of all the ops, cut at its `Enter`s into pieces of about
+// that, each at most one function over (`codegen.x86Parts`), so no part
+// holds the encoding up. For arm64 (`in_order`), whose parts start in order
+// and whose runs are not laid runtime first, the rule is the one before
+// the 64th: a run over an eighth of the ops is cut into pieces of about a
+// 16th. Either way a function whose `asm` asks for a wider boundary than
+// `codeAlign()`, or that holds a small loop, starts a piece
+// (`codegen.unitAlign`, `codegen.x86Parts`), so that the join puts it
+// there. Under the runtime-first layout each run holds one rank
+// (units.lsc, `runtimeFirstRuns`), so a cut stays within a rank. The bytes
+// are the same for any cuts (`codegen.x86Part`), and a kept unit's key is
+// its own ops' (keep_x86.lsc, `unitKey`), so a piece cut elsewhere keeps
+// its units.
+fn runPieces(entered: EnteredCode, in_order: bool = false) -> List<RunPiece>:
   let total = 0
   for run in entered.runs:
     now total = total.add(run.length(), saturate)
-  share = total / 16
+  parts: int in 1..64 = if in_order: 16 else: pieceShare()
+  share = total / parts
+  over = if in_order: share.mul(2, saturate) else: share
   mut out: List<RunPiece> = []
   for run in entered.runs:
     code = codegen.Code(...entered.code, ops: run)
     let jobs = 1
-    if share > 0 and run.length() > share.mul(2, saturate):
+    if share > 0 and run.length() > over:
       now jobs = run.length().add(share.sub(1, saturate), saturate) / share
     cuts = codegen.x86Parts(code, jobs)
     let i = 1
@@ -649,6 +675,43 @@ fn runPieces(entered: EnteredCode) -> List<RunPiece>:
       now out.push(RunPiece(code: code, first: first, end: end))
       now i = i.add(1, saturate)
   out
+
+// The share of all the ops that bounds a piece (`runPieces`): a 64th. A
+// warm edit of a big program (16.86M ops at 16 workers, Nov 29 2026)
+// encodes about a 16th of the ops on each worker, and one piece of 550k
+// ops (3.3%, under the eighth over which a run was cut before) took 467 to 716
+// ms on one worker, so the encoding ended when it did, 0.25 to 0.33 s
+// after the rest. A 64th is a quarter of a worker's share: started first
+// (`largestFirst`), the biggest piece ends well inside the others' time.
+// It is a fixed share, not the worker count, so the cuts, and with them
+// each part's sample and early cutoff draw, are the same on every host.
+fn pieceShare() -> int in 1..64:
+  64
+
+// The places of `pieces` in the order their tasks start: the most ops
+// first, ties in their order, so the longest piece does not start last
+// behind thousands of short ones and hold the encoding up after the
+// rest are done. The tasks' queue is first in, first out (runtime's
+// tasks.lsc, `enqueue`).
+fn largestFirst(pieces: List<RunPiece>) -> List<int>:
+  mut places: List<int> = []
+  let i = 0
+  while i < pieces.length():
+    now places.push(i)
+    now i = i.add(1, saturate)
+  places.sortedWith((a, b) => pieceOrder(pieces, a, b))
+
+// `largestFirst`'s order of pieces `a` and `b`: by ops, the most first,
+// then by place.
+fn pieceOrder(pieces: List<RunPiece>, a: int, b: int) -> int:
+  x = runPieceOps(pieces.get(a))
+  y = runPieceOps(pieces.get(b))
+  if x != y: return y.compare(x)
+  a.compare(b)
+
+fn runPieceOps(piece: RunPiece | null) -> int:
+  got = piece ?: return 0
+  got.end.sub(got.first, saturate)
 
 // `code` as a static executable for `target`, with the register
 // allocator on where `regalloc` holds (`--regalloc`), timed as `encode`

@@ -8,7 +8,7 @@ package replaces that loop.
 ## Scope
 
 1. The package: `lib/which/package.lsc`, name `lsc/which`, version
-   `0.1.2`, capability `fs.read`. Code imports it as `which`, with
+   `0.2.0`, capability `fs.read`. Code imports it as `which`, with
    `Dep(name: "which", path: ..., grant: [fs.read])`.
 2. `which.which(name: String, path: String) -> String | null` waits for
    I/O, as `fs.info` does: `found <= which.which("jq", path)`.
