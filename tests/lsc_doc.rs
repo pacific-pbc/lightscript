@@ -547,7 +547,7 @@ fn a_symbol_prints_its_own_doc() {
         (
             "stdio.output.writeSecret",
             "## stdio.output.writeSecret, from `lsc doc capabilities` and `lsc doc secrets`",
-            "| `stdio.output.writeSecret(s)` | stdio |",
+            "| `stdio.output.writeSecret(s)` | stdio.output |",
         ),
         // "Floats" item 7 (S2-15) documents it, by the type's own name.
         ("float64.fromText", "## float64.fromText, from `lsc doc floats`", "`float64.fromText(s)` and"),
@@ -556,7 +556,7 @@ fn a_symbol_prints_its_own_doc() {
         (
             "stdio.input",
             "## stdio.input, from `lsc doc capabilities`, `lsc doc streams`, `lsc doc processes` and `lsc doc csv`",
-            "| `stdio.input`, `stdio.output`, `stdio.error` |",
+            "| `stdio.input` | stdio | `Stream` for fd 0 |",
         ),
         ("camera.list", "## camera.list, from `lsc doc capabilities`", "| `camera.list()`"),
         (

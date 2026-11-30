@@ -47,6 +47,22 @@ Two things in the harness changed on Nov 7, before run 9:
    records each side's sha256 and `--version`. Run 9 ran stage 2 that
    way, in its build form.
 
+**Nov 30 2026, the nightly against Go.** The nightly benchmark
+(a nightly benchmark) of 2:30 AM ET:
+benchmark host A, 16 jobs, release lsc eb932fb8 (main 18b51aa9 then). lsc
+builds app in a median 0.035 s no-op, 1.119 s after the one-function
+edit and 2.598 s cold; Go takes 0.111 s, 1.411 s and 7.691 s on
+miniflux, a different program. So 0.315 times Go's time no-op, 0.338
+cold and 0.793 after an edit. After an edit that moves ids (T2M), lsc
+takes 1.143 s, 0.810 times Go's edit time. After an edit that adds a
+function (T2A), lsc takes 1.232 s, 0.873 times Go's time for the same.
+On today's larger app (at 45d73c24), lsc takes 14.230 s after a
+one-function edit (T2C), 10.085 times Go's edit time, and 16.607 s after
+one that moves ids (T2MC), 11.770 times. Load, read before and after
+each run, 1.33 to 6.69. No run started over the harness's load limit of
+8.00, checked before each run. Written by the nightly's land step
+(a script in the nightly benchmark).
+
 **Nov 25 2026, the nightly against Go.** The nightly benchmark
 (a nightly benchmark) of 2:30 AM ET:
 benchmark host A, 16 jobs, release lsc b5137f6a (main 5466b32f then). lsc

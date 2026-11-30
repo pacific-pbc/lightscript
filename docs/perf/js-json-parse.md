@@ -79,6 +79,43 @@ The decisions on this read:
    - (b) skip `$listCopy` when a `mut` local list moves into a returned struct (it is dead after the move).
 4. **The `jsonTape` intrinsic waits for item 2.** Item 2 is built, and the intrinsic is not planned: JS jsonbench work stopped on Nov 24.
 
+## Number-represented tape (Nov 30)
+
+Item 2 is built in the compiler: a range type within ±(2^53 - 1) is a JS `number` in parameters, results and struct fields. lib/json now states such ranges, so its parse runs on numbers on node:
+
+- `JsonAt` is `int in 0..2^53-1`, not `0..int.max`. A text is far shorter: the checker's range for `length()` is under 2^31, and no memory holds 2^53 bytes.
+- A tape node's offsets, tag, next node and parent, and a frame's node and state, are `JsonSpan`, `int in -1..2^53-1`.
+- A node's `count` and `slot` stay `int`. Their `wrap` step is one instruction natively, and a count kept in a range type costs a test for each value: 0.4% more instructions on jsonbench under callgrind.
+- `jsonTape` and the raw scans write `at` and `tag` with no `if` value. A write of an `if` value makes a local a `bigint` on JS, so each writes a binding of its own instead. A write in each branch cost about 16 instructions per container natively. `jsonByte` returns `int in 0..255`.
+
+This is variant B's types without its per-step `jsonAt` clamps: the `+` steps are proven from `at < n`, as before.
+
+Measured on a bench host (7 cpus, node v26.4.0, load 1.2 to 2.8), 15 runs of each build, alternated, as [run6-number-ints.log](js-json-parse/run6-number-ints.log). "old" and "aa" are main's lib/json, built twice; "new" is this one. Both compilers were built in the job from one tree that differed only in lib/json. Medians of the runs, each run's median over warm rounds 1 to 8 for the queue bench:
+
+| measure | old | new | new/old | aa/old |
+|---|---|---|---|---|
+| node, queue `parse` (µs) | 1,406 | 710 | 0.505 | 0.993 |
+| node, queue `decode` (µs) | 3,588 | 3,088 | 0.861 | 1.012 |
+| node, queue `decodedoc` (µs) | 1,846 | 2,080 | 1.127 | 1.002 |
+| node, queue `restore` (µs) | 3,204 | 2,436 | 0.760 | 1.042 |
+| node, jsonbench parse (ms) | 549 | 299 | 0.545 | 0.998 |
+| node, jsonbench parse and write (ms) | 1,842 | 1,541 | 0.837 | 1.005 |
+| native, queue `parse` (µs) | 87 | 90 | 1.034 | 1.000 |
+| native, queue `decode` (µs) | 353 | 348 | 0.987 | 1.000 |
+| native, jsonbench parse (ms) | 26 | 26 | 1.000 | 1.000 |
+
+Outputs were identical on every build and target. Against the engine's own `JSON.parse`:
+
+- On the queue text, JSON.parse took 200 to 212 µs warm, so lsc's gap went from 6.8x to 3.4x.
+- On jsonbench, JSON.parse's first pass took 69 to 71 ms, so the gap went from 7.8x to 4.3x.
+
+Natively, instruction counts are unchanged. callgrind gave 176,220,118 old and 176,214,745 new instructions for the queue bench, and 449.7 and 449.5 million for 20,000 jsonbench lines. `perf stat` on the queue bench gave the same instructions with 0.9% more cycles and 10% more branch misses. So the 3% on native queue `parse` is code layout and branch prediction, not more work.
+
+What is left on node:
+
+- `decodedoc` is slower. A generated codec takes its node as a plain `int` and steps a member's key offset with `saturate`, so each read of a now-numeric field converts to a `bigint`. That needs the codec generator to state ranges as well.
+- The rest is section 1's: `TextEncoder` and the byte buffer for `text.bytes()`, node allocation, the `top_count` step and `depth` as `bigint`s, and string slicing.
+
 ## Harness
 
 Each run was one job on an isolated CI build host, from a scratch commit of main 5e62571e1b6 that carried the harness; the scratch commit was never pushed. What is committed:

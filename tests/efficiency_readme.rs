@@ -7,8 +7,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-/// Files in bench/efficiency/ that are deliberately not programs. None today.
-const NOT_PROGRAMS: &[&str] = &[];
+/// Files in bench/efficiency/ that need no row: testrunner_affected.lsc reads
+/// a private tree and is not in the public copy, so the README leaves it out.
+const NOT_PROGRAMS: &[&str] = &["testrunner_affected.lsc"];
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

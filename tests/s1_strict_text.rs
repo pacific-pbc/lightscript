@@ -4,7 +4,7 @@
 //! not UTF-8. Reading text from I/O fails with `IoError`: `fs.readTextStrict`
 //! keeps its type, `String | IoError`, and gives an `IoError` of kind
 //! `invalidData`, "invalid UTF-8 at byte <n>", naming the path, as Rust's
-//! `fs::read_to_string` gives `InvalidData` (the lightscript lead, November
+//! `fs::read_to_string` gives `InvalidData` (the maintainers, November
 //! 2026). `fs.readTextLossy` and `b.textLossy()` put one U+FFFD in place of
 //! each maximal subpart of a bad sequence (the Unicode Standard, section
 //! 3.9, which the WHATWG decoder and Rust's `String::from_utf8_lossy`

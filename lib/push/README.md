@@ -127,7 +127,7 @@ subscription is bound to the key it subscribed with.
    no environment variable and no argv for the key. A systemd unit loads
    it with `LoadCredentialEncrypted=`, sealed from the key's copy in
    1Password, and the app reads `$CREDENTIALS_DIRECTORY/<name>`:
-   `credentialKeyFile(credentials_dir, "vapid-porter")` for Porter,
+   `credentialKeyFile(credentials_dir, "vapid-app")` for an app named `app`,
    `vapid-prod` by default.
 4. The JWT: `aud` the endpoint's origin, `exp` 12 hours ahead
    (`Vapid.lifetime_s`), `sub` the app's contact (`https:` or `mailto:`,

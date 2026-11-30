@@ -101,13 +101,13 @@ lsc check main.lsc        # parse and type-check without building
 lsc build main.lsc -o app # build a native binary (--target node --main for a Node program)
 lsc test                  # run *.test.lsc files, test_*.lsc programs and tests/ folders
 lsc fmt --write main.lsc  # format source files
-lsc migrate               # after moving to a newer lsc: apply and record due migrations
+lsc migrate               # after moving to a newer lsc: record it, or name a due migration
 lsc fix main.lsc          # apply the rewrites compile errors suggest
 lsc doc                   # print the reference (lsc doc guide for the one-page guide)
 lsc --help                # list all commands and flags
 ```
 
-`lsc run` caches native builds in `${XDG_CACHE_HOME:-$HOME/.cache}/lsc/run/`, so running an unchanged program again skips compilation. A `.lsc` file starting with `#!/usr/bin/env -S lsc run` can also be marked executable and run directly, as described in [docs/script-mode.md](docs/script-mode.md). For breaking changes across releases, see [docs/upgrading/](docs/upgrading/): each breaking change produces a compile error that says what to write, and `lsc migrate` and `lsc fix` apply what they can.
+`lsc run` caches native builds in `${XDG_CACHE_HOME:-$HOME/.cache}/lsc/run/`, so running an unchanged program again skips compilation. A `.lsc` file starting with `#!/usr/bin/env -S lsc run` can also be marked executable and run directly, as described in [docs/script-mode.md](docs/script-mode.md). For breaking changes across releases, see [docs/upgrading/](docs/upgrading/): each breaking change produces a compile error that says what to write, and `lsc fix` applies what it can; `lsc migrate` records the lsc your project has moved to.
 
 ## Building from source
 

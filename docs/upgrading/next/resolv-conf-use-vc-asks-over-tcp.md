@@ -7,7 +7,7 @@ pr: 7429
 # resolv.conf's `options use-vc` has name lookups ask over TCP
 
 From a downstream cloud project's build, for a chat app's "public web"
-egress mode, with the LightScript lead's go (Nov 13 2026).
+egress mode, with the maintainers' go (Nov 13 2026).
 
 1. What changed. The runtime's own resolver (runtime/resolver.lsc), which
    `net.connect` and every lookup of a host name use in a native program

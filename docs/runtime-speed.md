@@ -12,6 +12,14 @@ numbers. The compile-time half is [docs/compile-speed.md](compile-speed.md).
 
 Moved from AGENTS.md design goal 6 on Nov 15. Newest first.
 
+The Nov 30 nightly (a nightly benchmark, 2:30 AM
+ET; benchmark host A, 16 cores; load 0.68 to 1.94; release lsc eb932fb8, main
+18b51aa9 then; 11 runs of each program): lsc's programs take a median
+0.974 times Rust's time over 35 programs, and 0.576 times Go's over the
+29 that have a Go port. 19 of the 35 beat Rust; none over 2 times; the
+slowest is concat at 1.423. Written by the nightly's land step
+(a script in the nightly benchmark).
+
 assort, Nov 26 (written by hand, not by the nightly): the real-world case of fs.readText's one-call open. LightScript assort's `validate` went from 79 ms against Rust's 68 to 59 against 62 with that change and the ab2cb970 libraries, on lsc-0fb1a9c9 (the assort port lane, 1:27 AM ET, a PR host, sides alternated, medians of 15 runs, 1-minute load about 43). `gate --json` 57 against 61 ms, `export` 111 against 119, `render` 53 against 60: faster than Rust on every timed command.
 
 The Nov 25 nightly (the nightly benchmark run, 2:30 AM

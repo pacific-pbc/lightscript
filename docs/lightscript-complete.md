@@ -1153,8 +1153,8 @@ no args
    fs.read.under=./data --grant log prog.lsc` gives `main` less. `lsc fix`
    drops an unused one.
 2. The names: `fs` (`fs.read`, `fs.write`), `log` (`log.stdout`,
-   `log.stderr`), `clock`, `random`, `task`, `proc` (`proc.read`), `net`, `listen`, `args`, `env`, `stdio`, `signals`, `mem`, `gpu`,
-   `camera`, `keychain` (macOS), `dom` and `storage` (browser only).
+   `log.stderr`), `clock`, `random`, `task`, `proc` (`proc.read`), `net`, `listen`, `args`, `env`, `stdio` (`stdio.output`,
+   `stdio.error`), `signals`, `mem`, `gpu`, `camera`, `keychain` (macOS), `dom` and `storage` (browser only).
 3. A caller may pass less: `fs.under(p)`, `fs.read.under(p)`,
    `fs.write.under(p)`, `proc.only(path)`, `net.only(host, Port(80))`,
    `env.with(["K=v"])` (for tests). A call outside the narrowing is a

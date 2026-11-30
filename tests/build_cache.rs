@@ -493,8 +493,8 @@ fn entry_facts(path: &Path) -> (u32, u64, u64) {
     (m.mode() & 0o777, m.ino(), m.nlink())
 }
 
-/// `-o` from the cache entry by a hard link (`LSC_OUTPUT_LINK`, on by
-/// default; the LightScript lead's ruling, Nov 29 2026): where no clone can be made, as
+/// `-o` from the cache entry by a hard link (`LSC_OUTPUT_LINK=on`, off by
+/// default; the maintainers' ruling, Nov 29 2026): where no clone can be made, as
 /// on ext4, `-o` is a second name of the entry, read-only (0555), so the
 /// program is written once. A clone (btrfs, xfs, APFS) is a file of its
 /// own, which the test reads as such. Then (the ruling's 4d) a build

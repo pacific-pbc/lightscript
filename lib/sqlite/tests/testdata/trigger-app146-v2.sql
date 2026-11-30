@@ -1,4 +1,4 @@
--- porter146_revision_v2: all data is fictional, in-memory/temp only.
+-- app146_revision_v2: all data is fictional, in-memory/temp only.
 -- Engine API callers must set Database.setTriggers(true) before writes.
 -- sqlite3 callers may run this whole script; failed assertions violate CHECK.
 -- No consumer migration or real application state is touched.
@@ -12,7 +12,7 @@ CREATE TABLE jobs(
           approved_price_ceiling INTEGER, window_json TEXT, change_rules_json TEXT NOT NULL,
           status_steps_json TEXT NOT NULL, state TEXT NOT NULL, substate TEXT, payment_state TEXT NOT NULL DEFAULT 'none',
           handover TEXT, assignee_person_id TEXT, assignee_kind TEXT, assigned_at TEXT, eta_at TEXT,
-          location_json TEXT, photos_json TEXT NOT NULL DEFAULT '[]', porter_observations TEXT NOT NULL DEFAULT '',
+          location_json TEXT, photos_json TEXT NOT NULL DEFAULT '[]', courier_observations TEXT NOT NULL DEFAULT '',
           minutes_scoping INTEGER NOT NULL DEFAULT 0, minutes_execution INTEGER NOT NULL DEFAULT 0,
           timer_json TEXT, gear_json TEXT, shopping_json TEXT, rating INTEGER, rating_comment TEXT,
           tip INTEGER NOT NULL DEFAULT 0, labels_json TEXT NOT NULL DEFAULT '[]', fedex_confirmation TEXT,
@@ -103,7 +103,7 @@ WHEN OLD.id IS NOT NEW.id
   OR OLD.eta_at IS NOT NEW.eta_at
   OR OLD.location_json IS NOT NEW.location_json
   OR OLD.photos_json IS NOT NEW.photos_json
-  OR OLD.porter_observations IS NOT NEW.porter_observations
+  OR OLD.courier_observations IS NOT NEW.courier_observations
   OR OLD.minutes_scoping IS NOT NEW.minutes_scoping
   OR OLD.minutes_execution IS NOT NEW.minutes_execution
   OR OLD.timer_json IS NOT NEW.timer_json
@@ -215,7 +215,7 @@ CREATE TABLE pending_actions(
   id TEXT PRIMARY KEY,
   schema_version INTEGER NOT NULL DEFAULT 1 CHECK(schema_version > 0),
   principal TEXT NOT NULL,
-  active_role TEXT NOT NULL CHECK(active_role IN ('customer', 'porter', 'ops')),
+  active_role TEXT NOT NULL CHECK(active_role IN ('customer', 'courier', 'ops')),
   customer_id TEXT,
   thread_id TEXT,
   resource_kind TEXT NOT NULL CHECK(resource_kind IN ('job', 'quote')),

@@ -17,7 +17,8 @@
 //! 4. `stdout:` another child's `p.stdin` gives it away, as `stdin:` does;
 //!    one Stream may be both `stdout:` and `stderr:`.
 //! 5. The checker: a Stream needs no `fs.write`; a `String | Stream` is
-//!    refused; `stdio.output` needs `stdio`.
+//!    refused; `stdio.output` given to a child needs `stdio` whole, not
+//!    its piece `stdio.output`, which only writes.
 //! 6. macOS arm64 builds it; it is cross-built only here.
 //! 7. Standard streams used before sharing stay nonblocking, for the
 //!    child and for this program's later reads, also at two labels.
@@ -584,7 +585,7 @@ fn the_checker_holds_stdout_and_stderr_streams() {
     let no_stdio = "fn main[proc, log]():\n  p <= proc.start(\"/bin/true\", args: [], stdout: stdio.output)\n  if p is IoError: print(p.message)\n";
     let (passed, stderr) = check("no-stdio", no_stdio);
     assert!(!passed, "{stderr}");
-    assert!(stderr.contains("needs `stdio`"), "{stderr}");
+    assert!(stderr.contains("`stdio.output` needs `stdio`; `main` does not hold it"), "{stderr}");
     let path = "fn main[proc, log]():\n  p <= proc.start(\"/bin/true\", args: [], stderr: \"err.txt\")\n  if p is IoError: print(p.message)\n";
     let (passed, stderr) = check("path", path);
     assert!(!passed, "a path still needs fs.write:\n{stderr}");

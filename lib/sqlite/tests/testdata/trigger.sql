@@ -6,7 +6,7 @@
 -- `lsc run lib/sqlite/harness/trigrec -- diff FILE` runs the engine and the
 -- shell on it side by side.
 
--- name: porter
+-- name: job revisions
 CREATE TABLE job(id INTEGER PRIMARY KEY, state TEXT)
 CREATE TABLE job_rev(job_id INTEGER PRIMARY KEY, rev INTEGER NOT NULL)
 CREATE TRIGGER job_rev_i AFTER INSERT ON job BEGIN INSERT INTO job_rev(job_id, rev) VALUES (NEW.id, 1) ON CONFLICT(job_id) DO UPDATE SET rev = rev + 1; END

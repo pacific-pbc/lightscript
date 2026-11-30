@@ -589,7 +589,8 @@ unset
    from the OS.
 2. The capabilities are `fs` (`fs.read`, `fs.write`), `log`
    (`log.stdout`, `log.stderr`), `clock`, `random`, `task`, `proc`,
-   `net`, `listen`, `args`, `env`, `stdio`, `signals`, `mem`, `gpu`,
+   `net`, `listen`, `args`, `env`, `stdio` (`stdio.output`,
+   `stdio.error`), `signals`, `mem`, `gpu`,
    `camera`, and `cpu`.
 3. A caller can pass a narrowed capability, such as
    `save[fs.under(dir)](...)`. Other narrowings are `fs.read.under(p)`,

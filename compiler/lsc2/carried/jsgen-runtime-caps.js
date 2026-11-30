@@ -484,6 +484,10 @@ let $capRandom = null;
 let $capEnv = null;
 let $capArgs = null;
 let $capStdio = null;
+// The pieces `stdio.output` and `stdio.error`, where `main` lists one
+// and not `stdio`: each grants its own stream's writes (`$grantStdio`).
+let $capStdioOutput = null;
+let $capStdioError = null;
 let $capLog = null;
 let $capMem = null;
 let $capSignals = null;
@@ -502,6 +506,8 @@ function $grantRoots(names) {
     else if (name === "env" && $capEnv === null) $capEnv = $capMake(name);
     else if (name === "args" && $capArgs === null) $capArgs = $capMake(name);
     else if (name === "stdio" && $capStdio === null) $capStdio = $capMake(name);
+    else if (name === "stdio.output" && $capStdioOutput === null) $capStdioOutput = $capMake(name);
+    else if (name === "stdio.error" && $capStdioError === null) $capStdioError = $capMake(name);
     else if (name === "mem" && $capMem === null) $capMem = $capMake(name);
     // `log.stdout` too: `log.out` and `log.outBytes` take it.
     else if ((name === "log" || name === "log.stderr" || name === "log.stdout") && $capLog === null) {
@@ -515,6 +521,15 @@ function $grantRoots(names) {
       $signalsListen();
     }
   }
+}
+
+// The grant that lets a program use standard stream `fd`: `stdio`, or
+// for fd 1 and fd 2 the piece of it that `main` lists. The checker lets
+// a piece's stream be only a write's receiver (typer_fields.lsc).
+function $grantStdio(fd) {
+  if ($capStdio !== null || fd === 0) return $grant($capStdio, "stdio");
+  if (fd === 1) return $grant($capStdioOutput, "stdio.output");
+  return $grant($capStdioError, "stdio.error");
 }
 
 // The grant of root `c`, which must be the root named `name`.
@@ -1190,9 +1205,9 @@ function $logOutSecret(text) {
   return $logOutPermitted(u8, $byteLength(u8));
 }
 
-// `writeSecret` holds `stdio`, not `log` (typer_waits.lsc).
+// `writeSecret` holds `stdio.output`, not `log` (typer_waits.lsc).
 function $logOutBytesSecret(w) {
-  $grant($capStdio, "stdio");
+  $grantStdio(1);
   const rec = $bytesRecord(w);
   const n = rec.len;
   if (n === 0) return null;
@@ -1719,7 +1734,7 @@ let $stdoutHandle = null;
 let $stderrHandle = null;
 
 function $stdioStream(fd) {
-  $grant($capStdio, "stdio");
+  $grantStdio(fd);
   if (fd === 0) {
     if ($stdinHandle === null) $stdinHandle = $handle($StreamStamp, new $StreamState(0));
     return $stdinHandle;

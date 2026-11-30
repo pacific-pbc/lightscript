@@ -2913,6 +2913,10 @@ const TYPER_FIELDS: &[&str] = &[
     "fallback_off",
     "iteration_first_bound",
     "whole_failed",
+    // `stdio_write_receiver` is set by `methodCall` for one call's check and
+    // restored when it returns (typer_receivers.lsc), so every function's
+    // check starts and ends with -1, and no key, entry or delta needs it.
+    "stdio_write_receiver",
     // The `uses_` fields are set by the cached check just before `checkEnd`,
     // or by `checkEnd` around its uses walk, and read there or once it
     // returns (check_stops.lsc, `checkUsesKept`; typer.lsc, `checkEnd`),

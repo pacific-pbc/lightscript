@@ -312,6 +312,172 @@ fn equalJitter() -> null | TestFailure:
   if retry.atLeastAfterMs(3000, null) != 3000: return TestFailure(message: "no ask is no floor")
   null
 
+fn expectStep(
+  got: retry.Wait | retry.GiveUp
+  want: retry.Wait | retry.GiveUp
+  what: str
+) -> null | TestFailure:
+  if got is retry.Wait and want is retry.Wait and got.ms == want.ms: return null
+  if got is retry.GiveUp and want is retry.GiveUp and got.reason == want.reason: return null
+  shown = if got is retry.Wait:
+    f'Wait(${got.ms})'
+  elif got is retry.GiveUp:
+    f'GiveUp(${got.reason})'
+  else:
+    "?"
+  TestFailure(message: f'${what}: got ${shown}')
+
+// A Policy's decisions: the give-up order (not retryable, then the try cap,
+// then the deadline), each jitter from the caller's draw (clamped into
+// spanMs), the Retry-After floor, and the deadline's ceiling.
+fn policy() -> null | TestFailure:
+  b = retry.Backoff(first_ms: 1_000, max_ms: 8_000)
+  plain = retry.Policy(waits: b)
+  expectStep(plain.next(1, 0, true), retry.Wait(ms: 1_000), "plain 1")!
+  expectStep(plain.next(3, 0, true), retry.Wait(ms: 4_000), "plain 3")!
+  expectStep(plain.next(99, 0, true), retry.Wait(ms: 8_000), "plain 99: no cap")!
+  expectStep(
+    plain.next(1, 0, false)
+    retry.GiveUp(reason: retry.give_up_not_retryable)
+    "not retryable"
+  )!
+  capped = retry.Policy(waits: b, tries: 3)
+  expectStep(capped.next(2, 0, true), retry.Wait(ms: 2_000), "capped 2")!
+  expectStep(capped.next(3, 0, true), retry.GiveUp(reason: retry.give_up_tries), "capped 3")!
+  expectStep(
+    capped.next(3, 0, false)
+    retry.GiveUp(reason: retry.give_up_not_retryable)
+    "not retryable first"
+  )!
+  timed = retry.Policy(
+    waits: b
+    tries: 3
+    deadline: retry.Deadline(start_ms: 100, budget_ms: 2_500)
+  )
+  expectStep(timed.next(1, 100, true), retry.Wait(ms: 1_000), "timed 1")!
+  expectStep(
+    timed.next(2, 1_100, true)
+    retry.Wait(ms: 1_500)
+    "timed 2: clamped to the 1.5 s left"
+  )!
+  expectStep(
+    timed.next(2, 2_600, true)
+    retry.GiveUp(reason: retry.give_up_deadline)
+    "timed: spent"
+  )!
+  expectStep(
+    timed.next(3, 2_600, true)
+    retry.GiveUp(reason: retry.give_up_tries)
+    "tries before deadline"
+  )!
+  expectStep(plain.nextWith(1, 0, true, 0, 5_000), retry.Wait(ms: 5_000), "Retry-After wins")!
+  expectStep(
+    plain.nextWith(3, 0, true, 0, 1_000)
+    retry.Wait(ms: 4_000)
+    "a shorter Retry-After loses"
+  )!
+  expectStep(
+    timed.nextWith(1, 100, true, 0, 9_000)
+    retry.Wait(ms: 2_500)
+    "the deadline caps a Retry-After"
+  )!
+  full = retry.Policy(waits: b, jitter: retry.FullJitter())
+  if full.spanMs(3) != 4_000: return TestFailure(message: f'full span ${full.spanMs(3)}')
+  expectStep(full.nextWith(3, 0, true, 1_234, null), retry.Wait(ms: 1_234), "full draw")!
+  expectStep(full.nextWith(3, 0, true, 99_999, null), retry.Wait(ms: 4_000), "full draw clamped")!
+  expectStep(full.nextWith(3, 0, true, -5, null), retry.Wait(ms: 0), "full draw below 0")!
+  equal = retry.Policy(waits: b, jitter: retry.EqualJitter())
+  if equal.spanMs(3) != 2_000: return TestFailure(message: f'equal span ${equal.spanMs(3)}')
+  expectStep(equal.nextWith(3, 0, true, 500, null), retry.Wait(ms: 2_500), "equal draw")!
+  if plain.spanMs(3) != 0: return TestFailure(message: "none has no span")
+  // next ignores the jitter: the whole wait, never the zero or half a
+  // missing draw would give.
+  expectStep(full.next(3, 0, true), retry.Wait(ms: 4_000), "next on full jitter")!
+  expectStep(equal.next(3, 0, true), retry.Wait(ms: 4_000), "next on equal jitter")!
+  t = retry.Policy(waits: retry.Table(first_ms: 10_000, then_ms: [30_000]), tries: 3)
+  expectStep(t.next(2, 0, true), retry.Wait(ms: 30_000), "table 2")!
+  p = retry.Policy(waits: retry.Polynomial(unit_ms: 300_000, power: 1, max_ms: 1_800_000))
+  expectStep(p.next(4, 0, true), retry.Wait(ms: 1_200_000), "linear 4")!
+  null
+
+// Two real loops, kept here as they were written by hand, against the
+// Policy that replaces them: every outcome the same.
+// A controller's S3 reads: 3 attempts, a cap of 1 s then 2 s drawn from 0
+// (full jitter), never past the call's deadline. A failed attempt is a
+// no-answer, a passing error (both retry) or another error. The hand loop,
+// in its own order: another error returns it; a no-answer past the
+// deadline times out; the third attempt returns it; else it sleeps the
+// draw, at most the time left, and a deadline already passed times out at
+// the loop's top. The loop on Policy maps GiveUp back: not retryable
+// returns the error, the deadline times out, and the try cap times out for
+// a no-answer past the deadline (the hand loop's order) and returns the
+// error otherwise.
+fn s3Outcome(step: retry.Wait | retry.GiveUp, no_answer: bool, left: int) -> str:
+  if step is retry.Wait: return f'sleep ${step.ms}'
+  if step is retry.GiveUp:
+    if step.reason == retry.give_up_deadline: return "timed out"
+    if step.reason == retry.give_up_tries and no_answer and left <= 0: return "timed out"
+  "got"
+
+fn s3ReadsShape() -> null | TestFailure:
+  pol = retry.Policy(
+    waits: retry.Backoff(first_ms: 1_000, max_ms: 2_000)
+    tries: 3
+    deadline: retry.Deadline(start_ms: 0, budget_ms: 10_000)
+    jitter: retry.FullJitter()
+  )
+  for attempt in [1, 2, 3, 4]:
+    for now_ms in [0, 4_000, 9_500, 10_000, 12_000]:
+      for drawn in [0, 700, 1_000, 2_000]:
+        for kind in ["no answer", "passing", "other"]:
+          left = 10_000.sub(now_ms, saturate)
+          no_answer = kind == "no answer"
+          retryable = no_answer or kind == "passing"
+          cap = if attempt <= 1: 1_000 else: 2_000
+          hand = (
+            if not retryable:
+              "got"
+            elif no_answer and left <= 0:
+              "timed out"
+            elif attempt >= 3:
+              "got"
+            elif left <= 0:
+              "timed out"
+            else:
+              f'sleep ${drawn.min(cap).min(left)}'
+          )
+          got = s3Outcome(pol.nextWith(attempt, now_ms, retryable, drawn, null), no_answer, left)
+          if got != hand:
+            return TestFailure(
+              message: f's3 reads ${attempt} ${now_ms} ${drawn} ${kind}: ${got}, the hand loop ${hand}'
+            )
+  null
+
+// A server's connect to an API socket: 100 ms doubling
+// to 1 s, no try cap, no jitter, each wait at most the time left to `until`.
+fn apiConnectShape() -> null | TestFailure:
+  until = 3_000
+  pol = retry.Policy(
+    waits: retry.Backoff(first_ms: 100, max_ms: 1_000)
+    deadline: retry.Deadline(start_ms: 0, budget_ms: until)
+  )
+  let wait = 100
+  let tries = 1
+  while tries <= 12:
+    for at in [0, 1_500, 2_950, 3_000]:
+      left = until.sub(at, saturate)
+      hand: (
+        retry.Wait
+        | retry.GiveUp
+      ) = if left <= 0:
+        retry.GiveUp(reason: retry.give_up_deadline)
+      else:
+        retry.Wait(ms: wait.min(left))
+      expectStep(pol.next(tries, at, true), hand, f'api connect ${tries} ${at}')!
+    now wait = wait.mul(2, saturate).min(1_000)
+    now tries = tries + 1
+  null
+
 fn main[log]() -> null | TestFailure:
   keptPosts()!
   noteRooms()!
@@ -322,5 +488,8 @@ fn main[log]() -> null | TestFailure:
   nextMs()!
   deadline()!
   equalJitter()!
+  policy()!
+  s3ReadsShape()!
+  apiConnectShape()!
   _ <= log.out("retry cases passed")
   null

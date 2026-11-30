@@ -257,7 +257,7 @@ fn out_secret_and_write_secret_take_only_their_secret() {
 
 /// Each call waits, as the write in it does, and needs the capability of
 /// that write: `log.outSecret` `log.stdout` and `stdio.output.writeSecret`
-/// `stdio`. Their errors name the calls as written, not the hidden
+/// `stdio.output`. Their errors name the calls as written, not the hidden
 /// `secret` module's functions behind them.
 #[test]
 fn out_secret_and_write_secret_wait_and_need_their_capability() {
@@ -288,8 +288,8 @@ fn out_secret_and_write_secret_wait_and_need_their_capability() {
         (
             "write-capability",
             "fn main():\n  key = Secret(\"made-up\\n\".bytes())\n  _ <= stdio.output.writeSecret(key)\n",
-            "`stdio.output.writeSecret` needs `stdio`; `main` does not hold it\n  help: list it in `main`'s declaration: `fn main[stdio]():`",
-            "fn main[stdio]():\n  key = Secret(\"made-up\\n\".bytes())\n  _ <= stdio.output.writeSecret(key)\n",
+            "`stdio.output.writeSecret` needs `stdio.output`; `main` does not hold it\n  help: list it in `main`'s declaration: `fn main[stdio.output]():`",
+            "fn main[stdio.output]():\n  key = Secret(\"made-up\\n\".bytes())\n  _ <= stdio.output.writeSecret(key)\n",
             "made-up\n",
         ),
     ];

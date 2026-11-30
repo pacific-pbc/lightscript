@@ -36,7 +36,7 @@ git blob.
 3. `speccheck-cases.json`: `cases.json` of novifinancial/ed25519-speccheck
    at commit `65519336fda78a3d016e947df6d82848aca0c9da` (12 cases). Apache
    2.0: `speccheck-LICENSE`, the repository's `LICENSE` at that commit.
-4. `foundry-sig-vectors.json`: forge mirror/foundry
+4. `foundry-sig-vectors.json`: a private foundry repository's
    `crates/foundryos-id-ot/tests/fixtures/sig-vectors.json`, git blob
    `e7f12d3cc730612c0dfa95f64f568ec592eb1eb4`, as of foundry main
    `ba2e1b4212691931561651272cc8ddda4ada1ae3` (Oct 9 2026; last changed in

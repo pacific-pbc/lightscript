@@ -13,13 +13,15 @@ wrote its 199 MB program twice, once into the build cache and once to
 1. What changed.
    1. Where the build cache keeps the program, a native `lsc build -o`
       makes `-o` from the cache's entry instead of writing the bytes
-      again, the first way that works of: a clone (`fs.clone`: APFS,
-      btrfs, xfs), which shares the entry's blocks and is a file of its
+      again, the first way that works of: a clone (`fs.clone`: btrfs,
+      xfs), which shares the entry's blocks and is a file of its
       own; with `LSC_OUTPUT_LINK=on` (off by default), a hard link
       (`fs.link`) of the entry, made read-only (mode 0555), where no clone
       can be made (ext4); a copy inside the kernel (`fs.copyFile`); and
       the write, as before. A clone or a copy is a file of its own, mode
       0755, as `-o` was.
+      An arm64 macOS program is signed under `-o`'s name after the
+      cache, so it is written as before.
    2. Where it is a hard link (`LSC_OUTPUT_LINK=on`), `-o` and the entry are one file with mode
       0555. A write to `-o` in place, as `strip out`, `patchelf` or
       `objcopy` make, fails with EACCES (non-root), rather than change
@@ -27,8 +29,9 @@ wrote its 199 MB program twice, once into the build cache and once to
       inode and mtime are the ones it recorded, so a write that gets
       through is a miss, rebuilt, unless the writer also sets the mtime
       back (as `objcopy -p` or `touch -r` can).
-   3. `LSC_OUTPUT_LINK` is off by default until the scripts in our repos
-      that copy an lsc output and then write into the copy are swept.
+   3. `LSC_OUTPUT_LINK` is off by default until the maintainers' own
+      scripts that copy an lsc output and then write into the copy are
+      swept.
       `LSC_OUTPUT_FROM_ENTRY=off` leaves all three ways out and writes
       the bytes, as before.
 
@@ -54,5 +57,5 @@ copy first.
 Not loud: what a script does with a built file after the build is
 outside any program lsc compiles, so no compile error can catch it, and
 the link that can break such a script is opt-in;
-☑️ the LightScript lead, Nov 29 2026 (the 0555 hard link behind
+☑️ the maintainers, Nov 29 2026 (the 0555 hard link behind
 `LSC_OUTPUT_LINK`).

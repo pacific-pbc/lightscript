@@ -8,16 +8,17 @@ cannot remove the work.
 
 1. `cargo build --release`
 2. `lsc run bench/efficiency/run -- 5`, from the repository root, builds
-   every `.lsc` file with `lsc build` (but read_split, testrunner_affected
-   and compare_medians, which read input only compare passes: it says it
-   skipped them),
+   every `.lsc` file with `lsc build` (but read_split, compare_medians and
+   testrunner_affected, which read input only compare passes: it says it
+   skipped them; testrunner_affected reads a private tree and is not in the
+   public copy),
    builds the `.c` baselines with `clang -O2`, and prints the median wall
    time of 5 runs of each.
 3. It also times `lsc build` on steady (the largest LightScript program),
    and `lsc ir` alone (the front end, without clang).
    1. The input is a frozen copy in `bench/efficiency/steady/`: `main.lsc`
       and `lib/*.lsc` from lightscript 8c75e23c. Steady itself moved to
-      mirror/steady on Oct 7 2026; the copy keeps the timings comparable.
+      its own repository on Oct 7 2026; the copy keeps the timings comparable.
       A breaking change that the copy hits gets its `lsc fix` migration
       and nothing else, as the 9 waits did.
 4. It prints the load average first. On a loaded machine, compare only
@@ -94,6 +95,8 @@ against their ports in `ports/c`,
       the flag that program is not measured. The nightly bench passes its
       pinned one (4fe5c691) when the measured commit's compare takes the
       flag, and otherwise notes on its line that it didn't.
+      testrunner_affected reads a private tree and is not in the public
+      copy, so there this flag measures nothing.
   10. `--recheck on|off` (default off; acts only with `--lsc2`). The
       register-allocation step gates pass `--recheck on`. The cut-over gate,
       which compares lsc2 with the Rust lsc and has most rows over 1%, leaves
@@ -202,8 +205,7 @@ against their ports in `ports/c`,
 | `find_text.lsc` | 500 generated source files of about 10 KB (5 MB), and `contains` of 12 paths and words in each, most of them in few files or none, 5 times; `contains_ms` is the median. Then `periodic_ms`: 20 searches of 1 MB of `a` for 80 bytes of `a` with one `b` in the middle. It guards `contains` skipping to the bytes that can start a match, as Rust's and Go's searches do: on Nov 14 a search that tried every offset was 18 times Rust's time in testrunner_affected's `mentioning`; and the periodic row guards its worst case staying linear. Every port prints the same `found` |
 | `error_success.lsc` | 20,000,000 calls that succeed, each passed up with `!`, through `int \| Bare` (an error with no field), `int \| Bad` (one String field) and `int.parse`; each loop prints its own ms (error traces, L3.3) |
 | `read_at.lsc` | `FileHandle.readAt` of 4 KiB pages of a cached 4 MiB file, 200,000 a round, each a page 7 on from the last, then 200,000 reads of its first 100 bytes, as lib/sqlite_disk reads a database; `page_ns` and `header_ns` are the median ns a call over 5 rounds. It guards small reads going direct on the task's thread (runtime/files.lsc, `readChunk`): through the I/O thread each one cost about 21 µs (the Rust port uses `read_at`) |
-| `sqlite_commit.lsc` | A database service's request shape on lsc/sqlite (a read, then BEGIN IMMEDIATE, an UPDATE of the row, an audit INSERT and COMMIT at synchronous=FULL, in WAL mode; lib/sqlite/tests' `--wbench porter-full` workload), 1,000 commits a round on a new database, in `heap` (that service's open of today) and `shared` (the opt-in mode on the real `-shm`); rows `<mode>_1000_commits` and `<mode>_p99_commit`, the medians over 3 rounds. compare lists it, and carries the runtime's direct-write line, where `LSC_IO_DIRECT_LOG=1` prints one, as rows `io_slow_writes` and `io_slowest_write`. |
-| `testrunner_affected.lsc` | a real program: a large program's changed-only test selection (`tools/test.lsc --changed`, its tools/testrunner at a pinned commit, copied with two changes: paths are read under the tree given, and the suites are every direct and nested one, without `planRules`' per-host filter): list the suites, parse BUILD.bazel's `lsc_test` rules, read every .lsc file under its two source folders, and select the suites 8 fixed changed files affect, 3 times; `index_ms`, `select_ms` and `total_ms` are the medians. On the pinned Nov 3 commit (`--tree-tar`) that is 501 files, 5.1 MB, 153 suites and 78 selected. The Rust port keeps the runner's data structures (lists searched with `contains`) |
+| `sqlite_commit.lsc` | A database service's request shape on lsc/sqlite (a read, then BEGIN IMMEDIATE, an UPDATE of the row, an audit INSERT and COMMIT at synchronous=FULL, in WAL mode; lib/sqlite/tests' `--wbench app-full` workload), 1,000 commits a round on a new database, in `heap` (that service's open of today) and `shared` (the opt-in mode on the real `-shm`); rows `<mode>_1000_commits` and `<mode>_p99_commit`, the medians over 3 rounds. compare lists it, and carries the runtime's direct-write line, where `LSC_IO_DIRECT_LOG=1` prints one, as rows `io_slow_writes` and `io_slowest_write`. |
 | `compare_medians.lsc` | a real JSON read: 8 of the harness's records of Nov 5 to 13 (1.4 MB, kept outside the public copy with the harness), parsed with lsc/json (serde_json's `Value` in Rust), every run of every variant walked, and the median wall time and self-timed row of each program and variant taken and formatted as a line in microseconds, all inside each of 30 timed rounds; the last round's lines are printed once, after the rounds; `parse_ms` (reading the 8 files and parsing them), `walk_ms`, `medians_ms` (sorting the keys and taking each median, making the printed lines) and `total_ms` are each phase's total over the 30 rounds. lsc/json's `Doc` decodes a string or number when `getString` or `getFloat` asks for it, in the walk, and serde_json's `Value` while it parses, so only `total_ms` (and the wall time) compares like with like |
 | `long_label.lsc` | a real scan: a large program's browser guard reading a 100 KB label ("lorem ipsum dolor sit amet " 1,850 times, "City ", the filler again; at a pinned commit): its camelCase word split and ASCII runs, every join of two to five neighbours, then the pool's distinct tokens by `unique` and by `Set` adds, 5 times; `split_ms`, `joins_ms`, `unique_ms`, `set_ms` and `total_ms` are the medians. It guards counted-key map inserts: until Nov 14 each hashed and probed two or three times, and lsc2's `unique` took 2.2 times the Rust lsc's time and its `Set` adds 1.4 times (on a CI host). That was a small part of the guard's decide() gap to the Rust lsc (+10% to +9%); `split_ms` times the per-character work behind the rest. The Rust port's sets hold borrowed `&str`s |
 | `pipeline_cpu.lsc` | a producer and a consumer that each do about 2 µs of CPU work per value, 20,000 values through a channel of 8 places, on default workers; not in compare's set (no ports): on main the pair runs in parallel (54.6 ms on default workers, 96.0 ms on one worker, a bench host, Nov 24), so a placement change that puts the pair on one worker shows as about the one-worker time |

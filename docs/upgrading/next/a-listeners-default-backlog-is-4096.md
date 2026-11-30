@@ -7,7 +7,7 @@ pr: 6233
 # A listener's queue holds 4096 connections that no accept has taken, not 128, and `backlog: n` sets one listener's
 
 From a spike on a proxy in front of a service (Nov 12 2026), at the
-LightScript lead's request.
+maintainers' request.
 
 1. What changed. `listen.unix(path)` and `listen.tcp(port)` ask the
    system for a backlog of 4096, Linux's SOMAXCONN, where they asked for
@@ -54,4 +54,4 @@ peer now gives its listener `backlog: n`.
 Not loud: ☑️ how many connections wait in a listener's queue depends on
 how many clients connect at once while the program runs, which no
 compile error can see; a program that fills a queue on purpose names its
-backlog with `backlog: n` (Nov 12, at the LightScript lead's request).
+backlog with `backlog: n` (Nov 12, at the maintainers' request).
