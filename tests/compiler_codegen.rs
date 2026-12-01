@@ -1,5 +1,5 @@
-//! lsc2's code generator below the syntax tree (`compiler/codegen`): programs written directly as ops, with no front end, in
-//! `compiler/codegen/tests`. They reach what lsc2's N5 programs do not:
+//! lsc's code generator below the syntax tree (`compiler/codegen`): programs written directly as ops, with no front end, in
+//! `compiler/codegen/tests`. They reach what lsc's N5 programs do not:
 //! arguments past the registers, saturating and checked arithmetic at the
 //! limits, unsigned division by constants (which x86_64 multiplies by),
 //! `Select`, an op that reads the value it writes, values that are not
@@ -15,7 +15,7 @@
 //! as it is (`-off`).
 //!
 //! 1. Everywhere: the package builds, writes each program's x86_64 Linux
-//!    and arm64 Linux executables, each with lsc2's register allocator and
+//!    and arm64 Linux executables, each with lsc's register allocator and
 //!    without it, and prints each target's refusal of each op that has
 //!    an op name no target has code for, and what inlining made of each of
 //!    its programs. Only the programs with thread-locals have a PT_PHDR and
@@ -571,7 +571,7 @@ const PROGRAMS: [&str; 72] = [
 const X86_ONLY: [&str; 5] = ["cycles", "nine", "split-past-kept", "split-saves", "rebuilt-frame"];
 
 /// The x86_64 executables: each program with the register allocator, as
-/// lsc2 builds by default, and without it (`<name>.off`).
+/// lsc builds by default, and without it (`<name>.off`).
 fn x86_executables() -> Vec<String> {
     PROGRAMS.iter().chain(&X86_ONLY).flat_map(|name| [name.to_string(), format!("{name}.off")]).collect()
 }
@@ -1295,7 +1295,7 @@ fn each_wasm32_module_prints_what_it_should() {
     }
     let (directory, _) = written();
     // The target refuses `huge-frame`, whose 4 GiB frame would wrap, and the
-    // two lsc2 bugs `bad-arity` and `bad-value`, and nothing else.
+    // two lsc bugs `bad-arity` and `bad-value`, and nothing else.
     let refused = std::fs::read_to_string(directory.join("wasm.txt")).unwrap();
     let lines: Vec<&str> = refused.lines().collect();
     assert_eq!(lines.len(), 3, "the wasm32 target's refusals: {refused}");
@@ -1652,7 +1652,7 @@ fn a_cold_next_region_goes_out_of_line() {
     assert_eq!(text, "cold next moves its region: true\n");
 }
 
-/// lsc2's x86_64 code alignment (compiler/codegen/target_x86_64.lsc,
+/// lsc's x86_64 code alignment (compiler/codegen/target_x86_64.lsc,
 /// `alignCode`): in compiler/codegen/tests' programs with loops
 /// (`alignText`), with the allocator and without it, each function's
 /// entry loads at a multiple of 32, or 16 past one where a site marker
@@ -1728,7 +1728,7 @@ fn x86_64_asm_balign_puts_its_line_on_64_bytes() {
     assert_eq!(text, want);
 }
 
-/// lsc2's x86_64 out-of-line return bodies (compiler/codegen/target_x86_64.lsc,
+/// lsc's x86_64 out-of-line return bodies (compiler/codegen/target_x86_64.lsc,
 /// `coldRegion`): `coldLoops`' body, which holds a loop, a clamp and a safe
 /// point, goes after its function's last inline op and before the next
 /// function's entry, with the allocator and without it; and a body of 400
@@ -2784,9 +2784,9 @@ fn arm64_functions_save_what_they_change_of_x19_to_x28() {
 }
 
 /// The `asm` forms of `asm-forms` (compiler/codegen/tests, `asmForms`):
-/// the bytes of each line, as lsc2 encodes it, in its target's
+/// the bytes of each line, as lsc encodes it, in its target's
 /// executable. Most match GNU as and LLVM's assembler. The conditional
-/// jumps are lsc2's rel32 forms, `0f 8x` and a 32-bit offset, where an
+/// jumps are lsc's rel32 forms, `0f 8x` and a 32-bit offset, where an
 /// assembler would pick rel8 for these short jumps; the run of twelve
 /// pins each condition's opcode and offset. `addq` and `cmpq` of two
 /// registers have two encodings each, so the program's output holds them

@@ -9,7 +9,7 @@
 //! I/O thread where the guard is taken (`closeQuickly`, `closeWaited`,
 //! `closeKept` and `closeLeft`).
 //!
-//! The test builds its program with an lsc2 home whose runtime/io.lsc, in
+//! The test builds its program with an lsc home whose runtime/io.lsc, in
 //! each close it makes through `lsc.io.close` (`closeHeld`), takes the
 //! guard, writes one byte to the file it closes, and holds the guard for
 //! 400 ms, as a slow close(2) would: a writing handle's close, on an I/O
@@ -34,14 +34,14 @@
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use shared_lsc2::cpu_limit;
+use shared_lsc::cpu_limit;
 
 const PROGRAM: &str = r#"// The guard holder: a writing handle's close, on an I/O thread, which the
 // test's `closeHeld` makes hold the guard 400 ms, first writing one byte
@@ -174,7 +174,7 @@ fn scratch(name: &str) -> PathBuf {
     directory
 }
 
-/// lsc2 at `bin/lsc2` in a home under `directory` (`runtime_home`,
+/// lsc at `bin/lsc` in a home under `directory` (`runtime_home`,
 /// tests/support/patched_runtime.rs) whose runtime/ is a copy of this
 /// checkout's, with `closeHeld` holding the guard (`SLOW_CLOSE`).
 fn compiler(directory: &Path) -> PathBuf {

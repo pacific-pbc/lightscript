@@ -169,7 +169,7 @@ fn records(log: &Path) -> Vec<String> {
 #[test]
 fn a_stand_aside_relays_its_standard_output_and_exits_2() {
     // A folder whose source is not UTF-8: lsc stands aside, on standard
-    // output, with status 2 (tests/compiler_lsc2_front.rs, `write_asides`).
+    // output, with status 2 (tests/compiler_lsc_front.rs, `write_asides`).
     let dir = scratch("aside", &[("a.lsc", PASSES)]);
     std::fs::create_dir_all(dir.join("bad")).unwrap();
     std::fs::write(dir.join("bad/main.lsc"), b"fn main[log]():\n  log(\"\xff\")\n").unwrap();
@@ -177,7 +177,7 @@ fn a_stand_aside_relays_its_standard_output_and_exits_2() {
         .args(["check", "--each", "a.lsc", "bad"])
         .current_dir(&dir)
         .env("LSC_DIAGNOSTICS_LOG", "off")
-        .env("LSC_COMPILER", "lsc2")
+        .env("LSC_FRONT_DOOR", "off")
         .output()
         .unwrap();
     let stdout = text(&out.stdout);
@@ -333,8 +333,8 @@ fn as_lsc(dir: &Path) -> PathBuf {
 }
 
 /// `program` in `dir` with `args`: behind the front door where `front`
-/// holds (the compiler-selection overrides unset), else as lsc2 itself
-/// (`LSC_COMPILER=lsc2`, which keeps the front door out).
+/// holds (the compiler-selection overrides unset), else as lsc itself
+/// (`LSC_FRONT_DOOR=off`, which keeps the front door out).
 fn started(program: &Path, dir: &Path, args: &[&str], front: bool) -> Command {
     let mut command = Command::new(program);
     command
@@ -344,9 +344,9 @@ fn started(program: &Path, dir: &Path, args: &[&str], front: bool) -> Command {
         .env_remove("LSC_TEST_COMPILER")
         .env_remove("LSC_RUST");
     if front {
-        command.env_remove("LSC_COMPILER");
+        command.env_remove("LSC_COMPILER").env_remove("LSC_FRONT_DOOR");
     } else {
-        command.env("LSC_COMPILER", "lsc2");
+        command.env("LSC_FRONT_DOOR", "off");
     }
     command
 }
@@ -510,7 +510,7 @@ mod children {
         /// else None. The handle comes first, then /proc's check, then a
         /// signal 0 through the handle finds its process not yet reaped; a
         /// pid isn't given out again before its process is reaped, so the
-        /// process /proc spoke of was the handle's (tests/compiler_lsc2_run.rs,
+        /// process /proc spoke of was the handle's (tests/compiler_lsc_run.rs,
         /// `child_handle`).
         fn of(pid: i32, field: usize, want: u32) -> Option<Handle> {
             let flags: std::ffi::c_long = 0;
@@ -632,7 +632,7 @@ mod children {
     /// run at once, never three; then SIGTERM to `program` stops every
     /// child and ends it by the same signal, as `lsc test` does
     /// (tests/lsc_test.rs, `a_stop_signal_reaches_the_running_tests_and_ends_lsc`),
-    /// as lsc2 itself and behind the front door (`front`).
+    /// as lsc itself and behind the front door (`front`).
     fn two_at_once_then_a_stop_signal(program: &Path, dir: &Path, front: bool) {
         for name in ["wait1.lsc", "wait2.lsc", "wait3.lsc"] {
             fifo(dir, name);

@@ -604,7 +604,7 @@ fn main[log]():
    steps, write a named `fn` and call it, `(a, b) => byTotal(a, b)`, or put
    the steps in an `if` expression's indented branches. A closure
    captures only constants: bind a copy first (`limit_now = limit`), which
-   `lsc fix` writes.
+   `lsc fix` writes where it can (the error's help says when).
 4. A block function takes code as its last parameter, which has a block
    type: `body: (int) -> int`, `body: (str, int) -> bool`, or
    `body: () -> unit`. A call writes the block after its `:`:
@@ -6136,12 +6136,13 @@ already exists
    `links` its count of names, and `changedNs` its status change time
    (st_ctim) in nanoseconds. `f.info()` on a FileHandle, and `d.info()`
    and `d.infoAt(name)` on a DirHandle, give the same from a held
-   descriptor (docs/file-handle.md, "Held identity"). A missing path is an `IoError` whose message is
-   `not found`. A read of a missing file is a `NotFoundError` too, but
-   native `fs.readTextStrict` gives it the message `file I/O failed`: to
-   say "missing", test `e is NotFoundError`, not its `message`. `modifiedMs` is in -9223372036855..9223372036854 (the
-   `int` nanoseconds' span in milliseconds), which holds
-   `clock.nowMs()`'s 0..9223372036854, so
+   descriptor (docs/file-handle.md, "Held identity"). A missing path is an
+   `IoError` whose message is `not found`. A read of a missing file is a
+   `NotFoundError` too, but native `fs.readTextStrict` gives it the
+   message `file I/O failed`: to say "missing", test
+   `e is NotFoundError`, not its `message`. `modifiedMs` is in
+   -9223372036855..9223372036854 (the `int` nanoseconds' span in
+   milliseconds), which holds `clock.nowMs()`'s 0..9223372036854, so
    `clock.nowMs() - info.modifiedMs > 10000` needs no overflow check. A
    `FileInfo` literal, such as a test's fake, gives every field but
    `modifiedMs`, which it derives from `modifiedNs`, rounded down.
@@ -7628,7 +7629,8 @@ security: permission denied
 
 ## Sandbox: `lsc run --os-sandbox` (`lsc doc sandbox`)
 
-`lsc run --os-sandbox prog.lsc -- args` starts a native program on Linux
+`lsc run --os-sandbox prog.lsc -- args` starts a native program on Linux,
+or on macOS under Seatbelt (item 6),
 under OS rules for the capabilities its `main` lists, so the program, and
 every program it starts, can do no more than those, whatever its own code
 does. The flag
@@ -8460,7 +8462,7 @@ CryptoError(message: "crypto.rsaPublicKeyFromSpki: the DER has no SubjectPublicK
     the same errors: tests/l8_crypto.rs runs RFC 7748's, RFC 8439's, the
     GCM spec's and Wycheproof's vectors on each. The native code takes no
     branch and no memory index from a scalar, a key or a plaintext, which
-    tests/compiler_lsc2_secrets.rs checks under Valgrind (ctgrind) on
+    tests/compiler_lsc_secrets.rs checks under Valgrind (ctgrind) on
     x86_64, in the code lsc makes, with a negative control for each
     entry; and each call zeroes the stack it used, which the same test's
     stack probe checks. (The checks of clang's code went with the Rust
@@ -8552,7 +8554,7 @@ CryptoError(message: "crypto.rsaPublicKeyFromSpki: the DER has no SubjectPublicK
     Montgomery form with Renes, Costello and Batina's complete formulas
     and a fixed 4-bit window. It takes no branch and no memory index from
     a private key, a nonce, their inverses or ECDH's shared point, which
-    tests/compiler_lsc2_secrets.rs checks as item 12 says (its P-256
+    tests/compiler_lsc_secrets.rs checks as item 12 says (its P-256
     controls are in `montMul` and, for ECDH alone, `p256Ecdh`); a JWK's
     `d` is decoded there too, with no
     branch on a character. A private key that an importer or
@@ -8658,7 +8660,7 @@ CryptoError(message: "crypto.rsaPublicKeyFromSpki: the DER has no SubjectPublicK
     e before it leaves the unit, so a fault gives a `CryptoError`, never a
     wrong signature. It takes no branch and no memory index from the
     key's secret parts,
-    which tests/compiler_lsc2_secrets.rs checks as item 12 says (its RSA
+    which tests/compiler_lsc_secrets.rs checks as item 12 says (its RSA
     control is in `rsaSelect`); the numbers live in a workspace in the
     call's own buffer, which the unit zeroes before it returns. A 2048-bit
     signature takes tens of milliseconds natively, a 4096-bit one some
@@ -9336,7 +9338,30 @@ for a directory that has a `package.lsc`.
       release deps.lock lists that the cache lacks comes from the first
       base that serves `<base>/sha256-<tree hex>.tar` with the lock's
       `tar` sha256 and, unpacked, its `tree` hash, and no registry is
-      read (only `lsc pkg lock` reads one). A release already in the
+      read (only `lsc pkg lock` reads one). `lsc pkg lock --check <dir>`
+      checks what it checks without the variable, from the mirror: it
+      fills the cache from the mirror as the fetch does, and reads the
+      registry's log from each base in turn at
+      `<base>/registry/<registry>/log/` (`pkg.lightscript.org` for
+      `https://pkg.lightscript.org`; a folder registry's folder name),
+      over `http://` too, then from the registry itself, checked as from
+      the registry: the
+      checkpoint signed by the log key lsc pins, or this host pinned on an
+      earlier `lsc pkg lock` (never a key a mirror offers), every entry
+      against the checkpoint's root, and the pinned witnesses'
+      cosignatures read beside that checkpoint, at `log/witness/<name>`
+      under the same source. Each locked release must be in that
+      log with the tree the lock names, and its origin is the log's; a
+      downgrade, a yanked release, the update gates and `--bzl` are judged
+      as `lsc pkg lock` judges them; and deps.lock must be the text
+      `lsc pkg lock` would write. A deps.lock entry from a registry with no
+      log fails while the variable is set, since nothing ties its tree to
+      the registry. A source whose log can't be read, fails the check or
+      lacks a locked release, as a mirror's older log may, is passed over
+      for the next; a checked log that shows a locked release blocked or
+      with another tree fails at once, since a block is final. A mirror serves
+      `log/checkpoint` uncached, since an older log that holds every
+      locked release hides a block or yank written after it. A release already in the
       cache is not fetched, nor checked: a cache folder whose files changed
       is caught when a build reads it, which names `lsc pkg fetch <dir>`
       after the folder is deleted. Set but naming no base (empty, or only
@@ -9349,8 +9374,9 @@ for a directory that has a `package.lsc`.
       release asks for) can't be fetched from the mirror until that row
       is lowered. `check`, `build`, `test` and `run` never fetch: a CI
       that uses registry rows runs `lsc pkg fetch <dir>` before them. Only
-      a deps.lsc folder's fetch reads the variable; a package.lsc
-      folder's still reads the registry (package.lock has no `tar` lines).
+      a deps.lsc folder's fetch and `lsc pkg lock --check` read the
+      variable; a package.lsc folder's still reads the registry
+      (package.lock has no `tar` lines).
 
 A `deps.lsc`, one with a registry row, then a `package.lsc`:
 
@@ -12255,6 +12281,7 @@ lsc json -r '.items[].name' a.json  # a jq program, as jq runs it (item 17)
 lsc stats --since 7d --by repo   # p50/p90/p99 of lsc's own times: docs/timings-log.md
 lsc release-for 4e011538         # in a LightScript clone: the newest release at or before it, `<tag> <commit> <sha256> <url>`
 lsc carried export --with-deps ot vendor/  # lsc/ot and what it imports, byte for byte as this lsc carries them (item 20)
+lsc fingerprint --canary c.txt --tree canary/  # codegen fingerprint for Bazel's compile key: `fingerprint <sha256>`, or `binary <sha256>` and a warning
 lsc test                         # run every test under this folder
 ```
 
@@ -13452,7 +13479,7 @@ itself stays: it is the neutral name for running under a host reservation.
 | `LSC_STRICT_RUNNER=1` (users `pr-run` and `pr-gate`, `MAC_CI_SANDBOX`) | a runner of others' code as committed: a failed build fixes nothing, as in CI, and no resident server starts |
 | `LSC_LOAD_WARNING_HINT=<text>` (a `pick-host` on PATH) | turns the busy-host warning on and is the advice it prints (Commands, item 18) |
 | the file `/etc/lsc/no-server` (`/etc/pr-exec/state`) | its presence forbids a resident build server on the host |
-| `LSC_PKG_MIRRORS=<base>,<base>` | the by-hash package mirror's base URLs, tried in order: `http://`, `https://` and `file://` only, such as `https://mirror.example/pkg-mirror`. Plain `http://` is fine, because deps.lock's `tar` and `tree` hashes pin the bytes. Only `lsc pkg fetch <dir>` reads it, and then reads no registry; `lsc check`, `build`, `test` and `run` stay offline and name `lsc pkg fetch <dir>` on a cache miss (deps.lsc, item 5.6) |
+| `LSC_PKG_MIRRORS=<base>,<base>` | the by-hash package mirror's base URLs, tried in order: `http://`, `https://` and `file://` only, such as `https://mirror.example/pkg-mirror`. Plain `http://` is fine, because deps.lock's `tar` and `tree` hashes pin the tars' bytes and the registry's log is checked against its signed checkpoint. `lsc pkg fetch <dir>` reads it, and then reads no registry; `lsc pkg lock --check <dir>` for a deps.lsc folder reads the releases and the registry's log through it, and reads the registry only where no base serves the log (deps.lsc, item 5.6); `lsc check`, `build`, `test` and `run` stay offline and name `lsc pkg fetch <dir>` on a cache miss (deps.lsc, item 5.6) |
 | `LSC_CACHE=<dir>` | the package cache: where `lsc pkg lock` and `lsc pkg fetch` put each release by its tree hash, and where `lsc check`, `build`, `test` and `run` read it. Unset, it is `$HOME/.cache/lsc/pkg`; with `HOME` unset too, a command that needs the cache fails and names `LSC_CACHE`. `XDG_CACHE_HOME` does not move it. A fetch and the build that reads it must see the same value (deps.lsc, item 3) |
 
 ### Switches
@@ -13499,13 +13526,14 @@ here.
 | `LSC_CHECK_FILE_GROUPS` | `off`, `on` | `on` | Whether a large module's check runs are cut at its files into groups, each keyed by its own nodes, so an edit to one file keeps the other groups; `off` keys each run by its whole module, the kill switch. |
 | `LSC_CODEC_TREE` | `off`, `verify`, `on` | `on` | Whether a build reuses the kept parse tree of the JSON codecs: `off` parses them every build, and `verify` parses them too and fails where the kept tree differs; `LSC_SOURCES_CACHE=off` also turns it off. |
 | `LSC_CODEC_TREE_EARLY` | `on`, `off` | `on` | Whether the codecs' kept tree is read in a task started with the build, beside other work, where the build has enough CPU workers; `off` reads it later on the build's own thread, with the same result. |
-| `LSC_COMPILER` | `lsc`, `lsc2`, `rust` | lsc, where a stand-aside is an error | Which compiler `lsc` runs: there is only one. Unset or `lsc`, a stand-aside is lsc's error (status 1), and a set `LSC_RUST` stops it with an error; `lsc2`, its old name, asks for the raw stand-aside report (its line, status 2), as lsc's own children do, and ignores `LSC_RUST`; `rust` stops with an error, since the Rust lsc is gone. |
+| `LSC_COMPILER` | `lsc`, `lsc2`, `rust` | lsc, where a stand-aside is an error | Which compiler `lsc` runs: there is only one. Unset or `lsc` runs it; `rust` stops with an error, since the Rust lsc is gone; `lsc2`, its old name, reads as `LSC_FRONT_DOOR=off` until its last callers move. |
 | `LSC_CONFINE_MACOS` | `on`, `refuse` | this host's default | Whether a confined start on macOS (`--os-sandbox`, `proc.start(confine:)`) runs the program under a Seatbelt profile built from its grants: `on` does; `refuse`, the kill switch, refuses such a start as before, or runs it unconfined under `best_effort`. |
 | `LSC_DENSE_TYPES` | `on`, `off` | `on` | Whether the reached-only cut reads node types from a list indexed by node id rather than from a map; `off` reads the map as before, the kill switch, and both reach the same nodes. |
 | `LSC_EARLY_CUTOFF` | `off`, `on`, `verify` | `on` | Whether the encode cache keys units by the encoder's own code digest rather than the whole compiler's: `off` keys by the whole compiler, and `verify` encodes every kept unit again and compares, as about one build in 50 does under `on`. |
 | `LSC_EMBEDDED_UNITS` | `off`, `verify` | `on` | Whether a build takes the runtime units the `lsc` executable carries already checked: `off` checks every unit as the build runs, and `verify` checks each one too and refuses the build where a carried unit differs. |
 | `LSC_ENCODE_CACHE` | `off`, `verify`, `on` | `on` | The encode cache: a build reuses code units it encoded before; `off` encodes every unit and keeps none, and `verify` encodes every unit and fails the build where a kept unit differs. |
 | `LSC_ENCODE_SEED` | `on`, `off` | `on` | Whether the encode cache also starts from units other programs' builds kept; `off` seeds nothing from other programs and still uses the program's own entries. |
+| `LSC_FINGERPRINT` | `on`, `off` | `on` | Whether `lsc fingerprint` builds its canary programs and prints their codegen fingerprint; `off` prints this lsc's own sha256 instead, so a key on the line holds the compiler's bytes again, the kill switch. |
 | `LSC_FIX` | `on`, `off` | on, or off in CI | Whether a failed `lsc build` or `lsc check` runs `lsc fix` on the sources in place: unset, it does, except in CI; `on` does in CI too, and `off` never does, as `--no-fix` does. |
 | `LSC_FIX_BATCH_DEAD_TEST` | `on`, `off` | `on` | Whether one round of the fix removes the lowest dead type test in each function at once; `off` removes one per round, as before. |
 | `LSC_FIX_CARRIED` | `off`, `report` | `off` | Whether `lsc fix` looks at the library modules lsc carries: unset or `off`, it edits nothing there; `report` names each such file its rules would change, writing nothing. |
@@ -13521,14 +13549,17 @@ here.
 | `LSC_FIX_VERIFY` | `on`, `off` | `on` | Whether a failed build or check whose own fix is off makes a dry run of `lsc fix` to confirm the fix it promises; `off` skips the dry run and leaves the promise as the check gave it. |
 | `LSC_FLAG_CATCH` | `off`, `on` | `on` | Whether `check`, `build`, `run` and `test` flag a `catch` placed after an `lsc/flags` getter, beyond the repo's baseline; `off` skips the check for one run, the kill switch. |
 | `LSC_FREE_OFF_PATH` | `on`, `off` | `on` | Whether the compiler frees its large dying values in a separate task, off the critical path; `off` frees each where its last reference goes, as before. |
+| `LSC_FRONT_DOOR` | `on`, `off` | `on` | Whether `lsc` runs its front door: a stand-aside is lsc's error (status 1), `LSC_COMPILER=rust` or a set `LSC_RUST` stops with an error, and `lsc build` may go to the build server; `off` does the command in this process, with no server, and gives the raw stand-aside report (its line, status 2), as lsc's own children and the compare tests ask. |
 | `LSC_FUNC_ALIGN` | `on`, `off` | `on` | Whether every x86_64 function starts on a 64-byte line; `off` starts them on 32 bytes, as before, the kill switch. |
 | `LSC_INSTANTIATE_QUIET` | `on`, `off`, `verify` | on, verify in CI and on our runners | Whether instantiation skips the function bodies the reached-only cut found quiet: `off` walks every body, and `verify`, which CI and the project's own runners take when unset, also fails where a skipped body makes an instance. |
 | `LSC_JOB_DATA` | `on`, `off`, `verify` | on, verify in CI | Whether each job of a multi-job lowering stage starts with no data items of its own: `off` starts each with the stage's items, as before, and `verify` fails where the output differs. |
-| `LSC_JS_NUMBER_INTS` | `on`, `off` | `on` | Whether `--target node` holds an int whose range fits within ±(2^53 - 1) as a JS `number` in parameters, return values and struct fields, and an `add`, `sub` or `mul` step with a mode (`saturate`, `wrap`) as a `number` when its result fits; `off` keeps them `bigint`s, as before. When `off`, JS goes back to BigInt arithmetic: slower, with the same outputs. It is the way back: anyone who traces a JS regression to this lowering sets it `off`, and says so on the regression's issue. The switch is to be removed no sooner than Mon Dec 14, 2026, and no sooner than 14 days after the first lsc release that carries lib/json's number-represented offsets, once that release's benchmark rerun has passed, unless a JS regression traced to this lowering shows up first. |
+| `LSC_JSON_HOST_PARSE` | `on`, `off` | `on` | Whether a `--target node`, `js` or `dom` build's `json.decode<T>` first tries the engine's `JSON.parse`, guarded, with lib/json's own parse and decode as the fallback for every text the guard can't prove reads the same; `off` takes lib/json's path everywhere: slower, with the same outputs. It is the way back: anyone who traces a decode on JS that differs from native, or a JS regression, to this path sets it `off` for the builds affected, and says so on the issue. A program built with the path keeps it until it is rebuilt. The switch is to be removed no sooner than Mon Dec 21, 2026, and no sooner than 14 days after the first lsc release that carries the path, once that release's benchmark rerun and 14 nights of the parity fuzz have passed, unless a difference traced to the path shows up first. |
+| `LSC_JS_NUMBER_INTS` | `on`, `off` | `on` | Whether `--target node` holds an int whose range fits within ±(2^53 - 1) as a JS `number` in parameters, return values and struct fields, and an `add`, `sub` or `mul` step with a mode (`saturate`, `wrap`) as a `number` when its result fits, and writes an `int` fallback of `?:` or `catch` in the value's own representation, converting the result once; `off` keeps them `bigint`s and coerces a `?:` or `catch` result as a whole, as before. When `off`, JS goes back to BigInt arithmetic: slower, with the same outputs. It is the way back: anyone who traces a JS regression to this lowering sets it `off`, and says so on the regression's issue. The switch is to be removed no sooner than Mon Dec 14, 2026, and no sooner than 14 days after the first lsc release that carries lib/json's number-represented offsets, once that release's benchmark rerun has passed, unless a JS regression traced to this lowering shows up first. |
 | `LSC_KEEP_FACTS_STATIC` | `off`, `on` | `on` | Whether lowering marks its type facts static before its parallel jobs start; `off` leaves them as before, the kill switch. |
 | `LSC_KEY_PRESENCE` | `on`, `off`, `verify` | on, verify in CI and on our runners | How the lowering keys read sparse per-node maps: `on` through a view of which nodes have entries; `off` reads every map; `verify`, which CI and the project's own runners take when unset, uses the view and fails where it is wrong. |
 | `LSC_LINK_CACHE` | `off`, `verify`, `on` | `on` | The link cache: a build reuses kept per-module links; `off` links every module, and `verify` links every module too and fails where a kept entry differs. |
 | `LSC_LINK_CODECS` | `off`, `verify`, `on` | `on` | Whether a build reuses the kept link of the JSON codecs: `off` links them every build and keeps none, and `verify` links them too and fails where the kept link differs. |
+| `LSC_LINK_JOIN_REUSE` | `on`, `off` | `on` | Whether the link's join puts a module's node that has no kids into the program as it is: `off` copies every node of a module whose ids move, as before, in an `lsc build` or `lsc run` link. |
 | `LSC_LINK_PATCH` | `off`, `verify`, `on` | `on` | Whether a rebuild where one module changed patches the last link rather than linking again in full: `off` always links in full, and `verify` does both and fails on a difference. |
 | `LSC_LINK_TIMES` | `off`, `on` | `off` | Whether a build prints a line on standard error for each section of the module link inside the `parse` phase, as `lsc link times: <section> <ms> ms`, then a total that matches the phase; it reads the clock only and changes no output byte. |
 | `LSC_HAND_JSON` | `off`, `on` | `on` | Whether checks flag JSON built by hand (by concatenation or templates) beyond the repo's baseline; `off` skips the check for one run, the kill switch. |

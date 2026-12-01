@@ -115,9 +115,9 @@ These serve the design goals.
 4. **Fast CI without a queue.** CI blocks merges by default, so its
    speed sets how fast we land. CI should never queue and should run
    fast; an overlong merge pause is treated as an incident.
-5. **One compiler.** lsc2, the self-hosted compiler written in
-   LightScript, replaced the earlier Rust implementation and ships as
-   `lsc`. There is one compiler, and the old one's code is deleted.
+5. **One compiler.** lsc, the self-hosted compiler written in
+   LightScript, replaced the earlier Rust implementation. There is one
+   compiler, and the old one's code is deleted.
 6. **Reproducible builds.** The same source gives the same binary.
    lsc's own release binaries are reproducible; user binaries on macOS
    still change with the `-o` name.

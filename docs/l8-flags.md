@@ -136,10 +136,9 @@ if read is flags.Exit:
 3. `.usage() -> String`: the usage line of the command chosen.
 
 The package stays pure: `Exit` is a value, and the program writes it,
-so `lsc/flags` asks for no `log` grant. Its first user will be
-a downstream project's alerts tool, with a typed struct per
-subcommand; that move lands once a release carries `read`, since tools
-build with the installed lsc.
+so `lsc/flags` asks for no `log` grant. A downstream project's alerts
+tool reads its command line with it, with a typed struct per
+subcommand.
 
 ## Reading values
 
@@ -277,10 +276,10 @@ A program that declares `.jsonOutput()` on its root command takes
 root or on subcommands, if it has any, else one `read` adds to the root;
 `read` decides from the whole program, so `.jsonOutput()` may come
 anywhere in the chain. Only `read` adds it: `parse` and `.help()` take
-the program as declared. Each
-must be a bool with no short name, since `read` finds `--json` by its
-long name before the parse; `read` refuses another as a declaration
-mistake. `read` gives one shape for it (`lib/flags/describe.lsc`):
+the program as declared. Each `--json` flag a program declares must be
+a bool with no short name, since `read` finds `--json` by its long name
+before the parse; `read` refuses another as a declaration mistake.
+`read` gives one shape for it (`lib/flags/describe.lsc`):
 
 1. `--help --json`: a `CommandDoc` as JSON on standard output, code 0:
    `name`, `path`, `summary`, `usage`, `flags` (each `name`, `short`,

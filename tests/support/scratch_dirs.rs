@@ -1,14 +1,14 @@
 //! Per-process scratch directories that go away when the process does, for
-//! `homed_scratch` (tests/support/lsc2_build.rs) and, once, `scratch`
+//! `homed_scratch` (tests/support/lsc_build.rs) and, once, `scratch`
 //! (tests/pr_files.rs, now the CI service's PR end-to-end tests, whose
 //! harness removes and sweeps its own folders the same way),
 //! and for tests/env_dirs_common/mod.rs's `fresh_in`, tests/node_fs.rs's
-//! `own_root` and `fresh_in_tmpdir`, and tests/compiler_lsc2_n9.rs's
+//! `own_root` and `fresh_in_tmpdir`, and tests/compiler_lsc_n9.rs's
 //! `prints_its_lines_from` (the guard only), and `exclusive`, whose
-//! directories are not removed at exit, for tests/compiler_lsc2_n9.rs's
+//! directories are not removed at exit, for tests/compiler_lsc_n9.rs's
 //! `scratch` and tests/scratch_dirs.rs's `test_root`. Before their cleanup was added,
 //! `homed_scratch` and the former pr_files `scratch` helper left about
-//! 1 GB under target/tmp per CI lane run, most of it the copies of lsc2
+//! 1 GB under target/tmp per CI lane run, most of it the copies of lsc
 //! that test processes keep for their whole life in a `static`, filling
 //! the shared CI hosts' disks. tests/scratch_dirs.rs tests this module.
 //!
@@ -40,15 +40,15 @@
 //! here runs for anything near a day. `env_dirs_common::fresh_in` and
 //! `node_fs::fresh_in_tmpdir` use the system temporary directory, which
 //! these helpers do not sweep; target/tmp/scratch-dirs-tests is also
-//! unswept. `compiler_lsc2_n9::scratch` sweeps matching directories in
-//! target/tmp/compiler-lsc2-n9 once per process when their own
+//! unswept. `compiler_lsc_n9::scratch` sweeps matching directories in
+//! target/tmp/compiler-lsc-n9 once per process when their own
 //! modification time is at least one day old.
 //!
 //! The sweep follows no link below `target/tmp`: a root that is itself a
 //! link is not swept, and a link inside a root is never removed or entered.
 //! The callers pick the roots. pr_files' `scratch` swept
 //! `target/tmp/pr-files` and checked no folder above it beyond that root
-//! check. `homed_scratch` (`sweep_homes`) checks `target/tmp/lsc2-homes`
+//! check. `homed_scratch` (`sweep_homes`) checks `target/tmp/lsc-homes`
 //! and each home in it, skipping one that is a link, and each home's
 //! `scratch` gets the root check. Limits: a link at or above `target/tmp`
 //! is followed, as cargo follows it; and a link put in place between a

@@ -30,6 +30,20 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// The folder a test writes its copy of a program into. It sits under a
+/// `tests` folder, as the originals do in tests/json_typed/, so the
+/// hand-json check exempts their JSON literals the same way
+/// (compiler/lsc/hand_json.lsc, `handJsonExemptPath`) wherever the target
+/// folder is: where it is inside the checkout (the default for a plain
+/// `cargo test`, with CARGO_TARGET_DIR unset) lsc finds the checkout's
+/// lsc-baselines.txt, which allows 0 sites for a path such as
+/// `target/tmp/node_json_typed/x/main.lsc`, while a target folder outside
+/// any checkout checks nothing.
+/// tests/l6_http.rs and tests/compiler_lsc_n9.rs place their copies the same way.
+fn scratch(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_json_typed").join("tests").join(name)
+}
+
 /// `tests/golden_node.rs`'s poisoned prelude, read from that file so that
 /// both tests poison exactly the same built-ins.
 fn poison_prelude() -> String {
@@ -56,7 +70,7 @@ fn same_on_node(name: &str, source: &str) -> Option<String> {
         eprintln!("skipping: `node` is not on PATH");
         return None;
     }
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_json_typed").join(name);
+    let dir = scratch(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("main.lsc"), source).unwrap();
@@ -210,7 +224,7 @@ fn a_decode_error_out_of_main_on_node() {
     let source = "import lsc/json\n\nstruct P:\n  x: uint8\n\nfn main() -> null | json.DecodeError:\n  json.decode<List<P>>(\"[{\\\"x\\\": 1}, {\\\"x\\\": 256}]\")!\n  null\n";
     if node_available() {
         same_on_node("bubbled", source);
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_json_typed").join("bubbled");
+        let dir = scratch("bubbled");
         let native = lsc(&dir, &["run", "--dev", "main.lsc"]);
         assert_eq!(native.status.code(), Some(1));
         // S1-27: `main`'s error prints its other fields too. L3.3: then its
@@ -262,8 +276,7 @@ fn fallbacks_on_node(items: u32, first: &str) -> Duration {
     let source = include_str!("json_typed/fallbacks.lsc");
     assert!(source.contains("\n  n = 100000\n"), "fallbacks.lsc no longer sets `n = 100000`");
     let source = source.replace("\n  n = 100000\n", &format!("\n  n = {items}\n"));
-    let dir =
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_json_typed").join(format!("fallbacks-{items}"));
+    let dir = scratch(&format!("fallbacks-{items}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("main.lsc"), source).unwrap();
@@ -495,4 +508,384 @@ fn a_sure_encode_on_node() {
     if let Some(out) = same_on_node("encode-sure", include_str!("json_typed/encode_sure.lsc")) {
         assert_eq!(out, include_str!("json_typed/encode_sure.out"));
     }
+}
+
+/// The numbers `JSON.parse` reads as integers that an int field may refuse,
+/// one named case each (json_typed/host_whole.lsc): `-0` into an int, which
+/// the guarded `JSON.parse` path reads itself, and `1e2` and `1.0` into an
+/// int, and an int `100` beside a float `1e2`, where it gives way to
+/// lib/json's own parse. Each decode gives what lib/json's own `Doc` decode
+/// gives, on node, plain and poisoned, as natively.
+#[test]
+fn whole_numbers_read_as_lib_json_reads_them_on_node() {
+    if let Some(out) = same_on_node("host-whole", include_str!("json_typed/host_whole.lsc")) {
+        assert_eq!(out, include_str!("json_typed/host_whole.out"));
+    }
+}
+
+/// The parity test of `json.decode<T>`'s two ways to read a text on node
+/// (lib/json/host.lsc): the engine's `JSON.parse`, guarded, with a decoder
+/// over its value (compiler/lsc/json_codec.lsc, `codecHostDecoder`; the
+/// helpers in compiler/lsc/carried/jsgen-runtime-strings.js, which the
+/// node backend, compiler/lsc/js_gen.lsc and js.lsc's `jsJsonHostLine`,
+/// puts in place), and lib/json's own parse and decode. For one fixed seed
+/// and one drawn for this run, 2,000 cases each (a few seconds), node must
+/// print what native prints, line for line, and no case may differ from
+/// lib/json's own `Doc` (json_typed/host_parity.lsc says what it draws). A
+/// failure names the seed: rerun with it, as
+/// `lsc run --target node tests/json_typed/host_parity.lsc -- <seed> 2000 each`.
+/// A copy of the node module that counts the decodes the path served
+/// (`served_counted`) must print the same and count at least
+/// `SERVED_AT_LEAST` of each seed's; the test prints each count.
+#[test]
+fn the_host_parse_reads_what_lib_json_reads_on_node() {
+    if !node_available() {
+        eprintln!("skipping: `node` is not on PATH");
+        return;
+    }
+    let dir = scratch("host-parity");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.lsc"), include_str!("json_typed/host_parity.lsc")).unwrap();
+    let script = dir.join("out.mjs");
+    let build =
+        lsc(&dir, &["build", "--target", "node", "--main", "main.lsc", "-o", script.to_str().unwrap()]);
+    assert!(build.status.success(), "node build: {}", text(&build.stderr));
+    let served = served_counted(&script);
+    let drawn = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() % 1_000_000_007)
+        .unwrap_or(1);
+    for seed in [20261130, drawn] {
+        let seed = seed.to_string();
+        let native = lsc(&dir, &["run", "main.lsc", "--", &seed, "2000"]);
+        let node =
+            Command::new("node").arg(&script).args([&seed, "2000"]).current_dir(&dir).output().unwrap();
+        let said = text(&node.stdout);
+        assert!(said.contains(" 0 differ, "), "seed {seed}: node\n{said}\n{}", text(&node.stderr));
+        assert!(
+            text(&native.stdout).contains(" 0 differ, "),
+            "seed {seed}: native\n{}",
+            text(&native.stdout)
+        );
+        assert_eq!(said, text(&native.stdout), "seed {seed}: node against native");
+        assert_eq!(node.status.code(), Some(0), "seed {seed}: node's exit status");
+        let counted =
+            Command::new("node").arg(&served).args([&seed, "2000"]).current_dir(&dir).output().unwrap();
+        assert_eq!(text(&counted.stdout), said, "seed {seed}: the counted copy's standard output");
+        let tally = text(&counted.stderr);
+        let n: usize = tally
+            .lines()
+            .find_map(|l| l.strip_prefix("host path served "))
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or_else(|| panic!("seed {seed}: no count from the counted copy: {tally}"));
+        eprintln!("seed {seed}: the host path served {n} of 2000 decodes");
+        assert!(
+            n >= SERVED_AT_LEAST,
+            "seed {seed}: the host path served {n} of 2000 decodes, under {SERVED_AT_LEAST}"
+        );
+        // Each case decodes once with the guarded path, so a count past the
+        // cases means the program decodes a case twice.
+        assert!(n <= 2000, "seed {seed}: the host path served {n}, past the 2000 decodes");
+    }
+}
+
+/// A difference the parity test finds prints its shortest failing text
+/// (json_typed/host_parity.lsc, `shrink`). With `plant`, a text lib/json parses that holds `"x":1e400`
+/// differs, so each such case, a whole `Wide` or a list of them, must
+/// shrink to `{"x":1e400}`, natively and on node alike.
+#[test]
+fn a_planted_difference_shrinks_to_its_shortest_text() {
+    if !node_available() {
+        eprintln!("skipping: `node` is not on PATH");
+        return;
+    }
+    let dir = scratch("host-parity-shrink");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.lsc"), include_str!("json_typed/host_parity.lsc")).unwrap();
+    let script = dir.join("out.mjs");
+    let build =
+        lsc(&dir, &["build", "--target", "node", "--main", "main.lsc", "-o", script.to_str().unwrap()]);
+    assert!(build.status.success(), "node build: {}", text(&build.stderr));
+    let args = ["20261130", PLANT_CASES, "plant"];
+    let native = lsc(&dir, &["run", "main.lsc", "--", args[0], args[1], args[2]]);
+    let node = Command::new("node").arg(&script).args(args).current_dir(&dir).output().unwrap();
+    let said = text(&node.stdout);
+    assert_eq!(said, text(&native.stdout), "plant: node against native");
+    assert_eq!(node.status.code(), Some(1), "plant: node's exit status\n{said}");
+    let shortest: Vec<&str> = said.lines().filter_map(|l| l.strip_prefix("  shortest: ")).collect();
+    assert!(!shortest.is_empty(), "plant: no case differed\n{said}");
+    for s in &shortest {
+        assert_eq!(*s, r#"{"x":1e400}"#, "plant: a shortest text\n{said}");
+    }
+    let longest = said.lines().filter_map(|l| l.strip_prefix("  text: ")).map(str::len).max();
+    eprintln!("plant: {} cases shrank, the longest from {longest:?} bytes", shortest.len());
+}
+
+/// The cases the plant test draws: enough that some hold `"x":1e400`.
+const PLANT_CASES: &str = "200";
+
+/// The fewest of a seed's 2,000 parity cases the guarded path must serve.
+/// Two seeds served 557 and 498 when this was written (the rest are
+/// refused, or have a form the path gives way on), so a count under 300
+/// means it stopped serving a whole kind of case.
+const SERVED_AT_LEAST: usize = 300;
+
+/// A copy of `script` that counts each decode the guarded path served (an
+/// entry's `return $v_fast;`, after `typedHost<n>` gave a value) and writes
+/// `host path served <n>` to standard error as the process exits.
+fn served_counted(script: &Path) -> PathBuf {
+    const MARKER: &str = "// --- runtime ready ---";
+    const SERVED: &str = "return $v_fast;";
+    let js = std::fs::read_to_string(script).unwrap();
+    assert!(js.contains(SERVED), "{}: no entry returns the host path's value", script.display());
+    let js = js.replace(SERVED, "return ($jsonHostServed++, $v_fast);");
+    let (before, after) = js.split_once(MARKER).expect("runtime-ready marker");
+    let count = "var $jsonHostServed = 0;\nprocess.on(\"exit\", () => process.stderr.write(`host path served \
+                 ${$jsonHostServed}\\n`));";
+    let out = script.with_extension("served.mjs");
+    std::fs::write(&out, format!("{before}{MARKER}\n{count}\n{after}")).unwrap();
+    out
+}
+
+/// A hostable `json.decode<T>` program and the variants that must not take
+/// the guarded `JSON.parse` path, each built for node: the hostable one's
+/// module calls the runtime's `$jsonHostParse` (lib/json/host.lsc's
+/// `typedHostParse`, whose body js.lsc's `jsJsonHostLine` makes that call),
+/// and none calls it when built with `LSC_JSON_HOST_PARSE=off` or
+/// `LSC_JS_NUMBER_INTS=off`, nor for a call that passes `warnings:`, a type
+/// with a `@check` or a type that holds a `Secret`
+/// (compiler/lsc/json_codec.lsc, `codecHostTypes`). Each prints what it
+/// read. A call counts as one `$jsonHostParse(` that is not the runtime's
+/// own definition (compiler/lsc/carried/jsgen-runtime-strings.js). The
+/// `finally` that ends a read's parse, `$jsonHostDone($jsonMark);`, is in
+/// the same builds and no others: the switch turns it off with the path.
+#[test]
+fn the_host_parse_is_used_where_it_may_be_and_nowhere_else_on_node() {
+    if !node_available() {
+        eprintln!("skipping: `node` is not on PATH");
+        return;
+    }
+    const PLAIN: &str = r#"import lsc/json
+
+struct P:
+  x: int
+  name: str
+  tags: List<str>
+
+fn main[log]():
+  v = json.decode<P>("{\"x\":1,\"name\":\"a\",\"tags\":[\"t\"]}")
+  if v is json.DecodeError:
+    log(v.message)
+  else:
+    log(f'${v.x} ${v.name} ${v.tags.length()}')
+"#;
+    const WARNINGS: &str = r#"import lsc/json
+
+struct P:
+  x: int
+  name: str
+
+fn main[log]():
+  mut dropped: List<json.Problem> = []
+  v = json.decode<P>("{\"x\":1,\"name\":\"a\"}", warnings: mut dropped)
+  if v is json.DecodeError:
+    log(v.message)
+  else:
+    log(f'${v.x} ${dropped.length()}')
+"#;
+    const CHECKED: &str = r#"import lsc/json
+
+fn isOne(s: str) -> bool:
+  s.length() == 1
+
+struct P:
+  x: int
+  @check(isOne, "one character")
+  name: str
+
+fn main[log]():
+  v = json.decode<P>("{\"x\":1,\"name\":\"a\"}")
+  if v is json.DecodeError:
+    log(v.message)
+  else:
+    log(f'${v.x} ${v.name}')
+"#;
+    const SECRET: &str = r#"import lsc/json
+
+struct P:
+  x: int
+  name: Secret<str>
+
+fn main[log]():
+  v = json.decode<P>("{\"x\":1,\"name\":\"a\"}")
+  if v is json.DecodeError:
+    log(v.message)
+  else:
+    log(f'${v.x} read')
+"#;
+    // Name, program, environment, whether the module calls the host parse, and its output.
+    type HostCase = (&'static str, &'static str, &'static [(&'static str, &'static str)], bool, &'static str);
+    let cases: [HostCase; 6] = [
+        ("host-used", PLAIN, &[], true, "1 a 1\n"),
+        ("host-switch-off", PLAIN, &[("LSC_JSON_HOST_PARSE", "off")], false, "1 a 1\n"),
+        ("host-number-ints-off", PLAIN, &[("LSC_JS_NUMBER_INTS", "off")], false, "1 a 1\n"),
+        ("host-warnings", WARNINGS, &[], false, "1 0\n"),
+        ("host-check", CHECKED, &[], false, "1 a\n"),
+        ("host-secret", SECRET, &[], false, "1 read\n"),
+    ];
+    for (name, source, envs, wanted, said) in cases {
+        let dir = scratch(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.lsc"), source).unwrap();
+        let script = dir.join("out.mjs");
+        let mut build = Command::new(lsc_test_compiler::path());
+        build.current_dir(&dir).env_remove("LSC_JSON_HOST_PARSE").env_remove("LSC_JS_NUMBER_INTS");
+        build.envs(envs.iter().copied());
+        build.args(["build", "--target", "node", "--main", "main.lsc", "-o", script.to_str().unwrap()]);
+        let built = build.output().unwrap();
+        assert!(built.status.success(), "{name}: node build: {}", text(&built.stderr));
+        let js = std::fs::read_to_string(&script).unwrap();
+        let calls = js.matches("$jsonHostParse(").count() - js.matches("function $jsonHostParse(").count();
+        eprintln!("{name}: {calls} call(s) of $jsonHostParse");
+        assert_eq!(calls > 0, wanted, "{name}: calls of $jsonHostParse in {}: {calls}", script.display());
+        // Each read that parses ends its parse in a `finally` (js.lsc,
+        // `jsJsonHostWrap`), and a build that never parses holds none.
+        let wraps = js.matches("$jsonHostDone($jsonMark);").count();
+        assert_eq!(wraps > 0, wanted, "{name}: `finally` ends of a read in {}: {wraps}", script.display());
+        let node = Command::new("node").arg(&script).current_dir(&dir).output().unwrap();
+        assert_eq!(text(&node.stdout), said, "{name}: node's standard output");
+        assert_eq!(node.status.code(), Some(0), "{name}: node's exit status: {}", text(&node.stderr));
+    }
+}
+
+/// Each read of the engine's parse ends its parse however it leaves
+/// (compiler/lsc/js.lsc, `jsJsonHostWrap`; `$jsonHostDone` in
+/// compiler/lsc/carried/jsgen-runtime-strings.js), from a library whose
+/// exports a host calls, plain and under the poisoned prelude. A decode
+/// whose field initializer overflows node's stack throws out of its read,
+/// and the host catches it: the tables are back at their base at once,
+/// and stay there after the next decode, as after a plain one and one
+/// whose field initializer decodes (a read inside another's). That inner
+/// read clears each slot it used as it ends (`left 0`). The two counts
+/// come from an export appended to the module, and the cleared slots from
+/// a stand-in for `$jsonHostDone` that counts the slots past the count
+/// that a read inside another's left set.
+#[test]
+fn a_throw_inside_a_host_read_leaves_no_parse_behind_on_node() {
+    if !node_available() {
+        eprintln!("skipping: `node` is not on PATH");
+        return;
+    }
+    const LIBRARY: &str = r#"import lsc/json
+
+struct P:
+  x: int
+  name: str
+
+fn deep(n: int in 0..1_000_000) -> int:
+  if n == 0: 0 else: deep(n - 1).add(1, saturate)
+
+// Its default overflows node's stack, inside the read of `Far`.
+struct Far:
+  x: int
+  far: int = deep(1_000_000)
+
+fn inner() -> int:
+  v = json.decode<P>("{\"x\":7,\"name\":\"in\"}")
+  if v is P: v.x else: -1
+
+// Its default decodes, inside the read of `Nest`.
+struct Nest:
+  x: int
+  y: int = inner()
+
+pub fn readP(text: str) -> str:
+  v = json.decode<P>(text)
+  if v is json.DecodeError: return v.message
+  f'${v.x} ${v.name}'
+
+pub fn readNest(text: str) -> str:
+  v = json.decode<Nest>(text)
+  if v is json.DecodeError: return v.message
+  f'${v.x} ${v.y}'
+
+pub fn readFar(text: str) -> str:
+  v = json.decode<Far>(text)
+  if v is json.DecodeError: return v.message
+  f'${v.x} ${v.far}'
+"#;
+    // Appended to the module: the tables' two counts, and the slots past
+    // the count that a read inside another's left set as it ended.
+    const PROBE: &str = r#"
+let $hostLeft = 0;
+const $hostDoneReal = $jsonHostDone;
+$jsonHostDone = function (mark) {
+  const before = $jsonHostCount;
+  $hostDoneReal(mark);
+  if (mark > 0) for (let i = $jsonHostCount; i < before; i++) if ($jsonHostValues[i] !== null) $hostLeft++;
+};
+export function hostTables() {
+  return $jsonHostCount + " " + $jsonHostParseCount;
+}
+export function hostLeft() {
+  return $hostLeft;
+}
+"#;
+    // Loaded first, so that what the host uses is captured before the
+    // poisoned prelude runs.
+    const PRE: &str = r#"import { writeSync } from "node:fs";
+const RE = RangeError;
+export const out = (s) => writeSync(1, s + "\n");
+export const kind = (e) => (e instanceof RE ? "RangeError" : "another error");
+"#;
+    const HOST: &str = r#"import { out, kind } from "./pre.mjs";
+import * as m from "./lib.mjs";
+out("read " + m.readP('{"x":1,"name":"a"}'));
+out("tables " + m.hostTables());
+out("nested " + m.readNest('{"x":2}'));
+out("tables " + m.hostTables());
+try {
+  out("far " + m.readFar('{"x":3}'));
+} catch (e) {
+  out("far threw " + kind(e));
+}
+out("tables " + m.hostTables());
+out("read " + m.readP('{"x":4,"name":"b"}'));
+out("tables " + m.hostTables());
+out("left " + m.hostLeft());
+"#;
+    const SAID: &str = "read 1 a\ntables 0 0\nnested 2 7\ntables 0 0\nfar threw RangeError\ntables 0 0\n\
+                        read 4 b\ntables 0 0\nleft 0\n";
+    let dir = scratch("host-throw");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("lib.lsc"), LIBRARY).unwrap();
+    let mut build = Command::new(lsc_test_compiler::path());
+    build.current_dir(&dir).env_remove("LSC_JSON_HOST_PARSE").env_remove("LSC_JS_NUMBER_INTS");
+    build.args(["build", "--target", "node", "lib.lsc", "-o", "lib.mjs"]);
+    let built = build.output().unwrap();
+    assert!(built.status.success(), "library build: {}", text(&built.stderr));
+    let js = std::fs::read_to_string(dir.join("lib.mjs")).unwrap();
+    const MARKER: &str = "// --- runtime ready ---";
+    for mode in ["plain", "poisoned"] {
+        let sub = dir.join(mode);
+        std::fs::create_dir_all(&sub).unwrap();
+        let module = if mode == "plain" {
+            format!("{js}{PROBE}")
+        } else {
+            let (before, after) = js.split_once(MARKER).expect("runtime-ready marker");
+            format!("{before}{MARKER}\n{}\n{after}{PROBE}", poison_prelude())
+        };
+        std::fs::write(sub.join("lib.mjs"), module).unwrap();
+        std::fs::write(sub.join("pre.mjs"), PRE).unwrap();
+        std::fs::write(sub.join("host.mjs"), HOST).unwrap();
+        let node = Command::new("node").arg("host.mjs").current_dir(&sub).output().unwrap();
+        assert_eq!(text(&node.stdout), SAID, "{mode}: node's standard output\n{}", text(&node.stderr));
+        assert_eq!(node.status.code(), Some(0), "{mode}: node's exit status: {}", text(&node.stderr));
+    }
+    // The way it does so: the `finally` of `jsJsonHostWrap`.
+    assert!(js.contains("$jsonHostDone($jsonMark);"), "no read ends its parse in a `finally`");
 }

@@ -26,8 +26,8 @@ mod lsc_test_compiler;
 mod sha256;
 
 #[cfg(target_os = "linux")]
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 // A child held still while `found_in_memory` reads it.
 #[cfg(target_os = "linux")]
@@ -2675,7 +2675,7 @@ fn the_checker_refuses_the_engines_and_unknown_members() {
 /// is "not a method", with help that names `crypto.aes128GcmSeal`
 /// (src/check/menus.rs).
 #[test]
-#[ignore = "lsc2 gap"]
+#[ignore = "lsc gap"]
 fn an_aes_method_on_bytes_points_at_the_namespace() {
     for method in ["aes", "aesGcm", "encrypt"] {
         let source = format!("fn main[log]():\n  b = Bytes.withCapacity(16)\n  log(b.{method}().hex())\n");
@@ -3056,7 +3056,7 @@ fn each_secret_is_held_once(compiler: &str, exe: &Path) {
 /// (tests/l8_crypto/secrets.lsc). Four X25519 results and four ECDH shared
 /// secrets are also released together just before the scan
 /// (`releasedTogether`), so a freed block the heap has not yet reused shows
-/// one its drop left whole. lsc2's programs run on x86_64 Linux.
+/// one its drop left whole. lsc's programs run on x86_64 Linux.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_released_secret_is_nowhere_in_memory() {
@@ -3064,7 +3064,7 @@ fn a_released_secret_is_nowhere_in_memory() {
     let dir = scratch("secrets");
     let mut builds = vec![("lsc", PathBuf::from(lsc_test_compiler::path()), dir.join("lsc"))];
     if cfg!(target_arch = "x86_64") {
-        builds.push(("lsc2", shared_lsc2::lsc2().to_path_buf(), dir.join("lsc2")));
+        builds.push(("lsc-bound", shared_lsc::lsc().to_path_buf(), dir.join("lsc-bound")));
     }
     for (compiler, binary, exe) in builds {
         let built = Command::new(&binary)
@@ -3104,13 +3104,13 @@ fn taken_secrets() -> [(&'static str, Vec<u8>); 3] {
 /// the buffer unique (src/codegen/moves.rs, item 3; compiler/lsc/
 /// lower_moves.lsc, item 3). lib/tls_client zeroes every key so, and a
 /// change that copied the buffer zeroed the copy and left the key whole,
-/// as lsc2's builds did until that was fixed. tests/l8_crypto/taken.lsc stops after
+/// as lsc's builds did until that was fixed. tests/l8_crypto/taken.lsc stops after
 /// three such changes, of a binding's field, a `mut` parameter's and a
 /// field of a field taken out of a `mut` parameter, and before the
 /// binding's store-back, where a copy would leave its field holding its
 /// secret and the parameters' freed buffers holding theirs: read from
 /// outside the program, none of the three is in its memory.
-/// lsc2's programs run on x86_64 Linux.
+/// lsc's programs run on x86_64 Linux.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_field_taken_out_for_a_change_is_zeroed_in_place() {
@@ -3120,7 +3120,7 @@ fn a_field_taken_out_for_a_change_is_zeroed_in_place() {
     let dir = scratch("taken");
     let mut builds = vec![("lsc", PathBuf::from(lsc_test_compiler::path()), dir.join("lsc"))];
     if cfg!(target_arch = "x86_64") {
-        builds.push(("lsc2", shared_lsc2::lsc2().to_path_buf(), dir.join("lsc2")));
+        builds.push(("lsc-bound", shared_lsc::lsc().to_path_buf(), dir.join("lsc-bound")));
     }
     let needles: Vec<Vec<u8>> = taken_secrets().into_iter().map(|(_, bytes)| bytes).collect();
     for (compiler, binary, exe) in builds {
@@ -3234,7 +3234,7 @@ fn wiped_counts(what: &str, mut command: Command) -> (usize, usize) {
 /// does. At `filled` the secret must be there, which shows the read finds
 /// it (the control); at `wiped` it must be nowhere. Built as lsc ships it
 /// (`lsc build`, no `--dev`); by lsc2 with its register allocator and its
-/// leaf inlining each on and off, as tests/compiler_lsc2_secrets.rs
+/// leaf inlining each on and off, as tests/compiler_lsc_secrets.rs
 /// builds its probes (x86_64 only); and for node, where the read is of
 /// the node process: the secret's 96 bytes are past V8's 64 for a typed
 /// array in its heap, so they sit in one backing store that no collection
@@ -3261,8 +3261,8 @@ fn a_wiped_value_that_nothing_reads_again_is_zeros_in_memory() {
     runs.push(("lsc build".into(), Command::new(&shipped)));
     if cfg!(target_arch = "x86_64") {
         for (allocator, inline) in [(true, true), (false, true), (true, false), (false, false)] {
-            let exe = dir.join(format!("lsc2-{allocator}-{inline}"));
-            let mut command = Command::new(shared_lsc2::lsc2());
+            let exe = dir.join(format!("lsc-{allocator}-{inline}"));
+            let mut command = Command::new(shared_lsc::lsc());
             command.current_dir(root());
             if !inline {
                 command.args(["--inline", "off"]);
@@ -3271,7 +3271,7 @@ fn a_wiped_value_that_nothing_reads_again_is_zeros_in_memory() {
             if !allocator {
                 command.args(["--regalloc", "off"]);
             }
-            let what = format!("lsc2 (allocator on: {allocator}, inlining on: {inline})");
+            let what = format!("lsc (allocator on: {allocator}, inlining on: {inline})");
             let built = command.arg("tests/l8_crypto/wiped.lsc").arg("-o").arg(&exe).output().unwrap();
             stdout_of(&format!("{what}'s build of tests/l8_crypto/wiped.lsc"), built);
             runs.push((what, Command::new(&exe)));

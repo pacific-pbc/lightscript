@@ -241,10 +241,12 @@ fn small_fs_calls_stay_on_the_tasks_worker() {
     } else if cfg!(target_os = "linux") {
         // A hand-off to an I/O thread and back is two waits a call: the
         // worker's while the I/O thread lists, and the I/O thread's after.
-        // Here 2,000 listings hand off, and the 12,000 infos do not; all
-        // 26,000 calls did before.
-        assert!(cost.voluntary_switches < 8_000, "{cost:?}: each fs.info on an I/O thread?");
-        assert!(cost.voluntary_switches >= 2_000, "{cost:?}: the listings on the worker?");
+        // Here neither the 12,000 infos nor the 2,000 listings of this
+        // 12-name folder hand off (fs.list and fs.listInfo of a small
+        // folder run on the worker), so about 10 switches are left; the
+        // 1,000 fs.listInfo calls alone were 2,000 more, and all 26,000
+        // calls handed off before.
+        assert!(cost.voluntary_switches < 1_000, "{cost:?}: a small listing on an I/O thread?");
         assert!(cost.cpu < Duration::from_millis(900), "{cost:?}: was 1.3 s of CPU before");
     }
 }

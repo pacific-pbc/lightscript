@@ -99,13 +99,6 @@ fn release_for_finds_the_newest_release_of_its_stream_on_the_first_parent_line()
     assert_eq!(stdout, format!("lsc-c1 {c1} sha-lsc-c1 https://x/lsc-c1\n"));
     assert!(stderr.contains(&format!("skipped lsc-c3 at {c3}")), "{stderr}");
 
-    // The lsc2 stream: c1's lsc2- release, and nothing of lsc's c3.
-    let out = release_for(&repo, &[c4, "--from", "HEAD", "--stream", "lsc2"]);
-    let (stdout, stderr) = said(&out);
-    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
-    assert_eq!(stdout, format!("lsc2-c1 {c1} sha-lsc2-c1 https://x/lsc2-c1\n"));
-    assert!(!stderr.contains("lsc-c3"), "{stderr}");
-
     // From a folder below the top: the same answer.
     let out = release_for(&repo.join("compiler/lsc"), &[c4, "--from", "HEAD"]);
     let (stdout, stderr) = said(&out);
@@ -130,7 +123,7 @@ fn release_for_finds_the_newest_release_of_its_stream_on_the_first_parent_line()
     for args in [
         vec![],
         vec![c4.as_str(), "--target", "-x"],
-        vec![c4.as_str(), "--stream", "rust"],
+        vec![c4.as_str(), "--stream", "lsc"],
         vec![c4.as_str(), c1.as_str()],
         vec!["--from"],
     ] {

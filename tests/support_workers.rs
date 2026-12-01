@@ -1,5 +1,5 @@
 //! tests/support/workers.rs, which runs a test's cases on a bounded number
-//! of threads (compiler_lsc2_fix.rs, compiler_lsc2_migrate.rs): every case
+//! of threads (compiler_lsc_fix.rs, compiler_lsc_migrate.rs): every case
 //! runs and every failing one is listed, in the cases' order, whatever
 //! panics, on no more threads than the CPUs, the open-file limit
 //! and the host scheduler's reservation (`PICK_JOBS`) allow.

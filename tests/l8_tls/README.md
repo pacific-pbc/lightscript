@@ -21,7 +21,7 @@
    every case of the two ECDSA files below and of
    `tests/ed25519/wycheproof-ed25519_test.json` (as ed25519, 0x0807, with
    each group's SubjectPublicKeyInfo), and the first RSA case of each
-   class. On node, plain and poisoned, and under lsc2, it runs the first
+   class. On node, plain and poisoned, and under lsc, it runs the first
    case of each class of each file: 168 cases.
 6. `verify_cases.lsc`: which key each scheme takes, each refusal's alert
    and reason, and the strict DER of keys and signatures.

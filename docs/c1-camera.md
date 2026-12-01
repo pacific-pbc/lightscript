@@ -572,7 +572,7 @@ a synthetic source, never a real camera's output.
    `close` and `next` with the wrong marker, each host and flag giving
    item 4's or item 5's text) went with the Rust lsc
    (docs/upgrading/next/the-rust-lsc-is-gone.md).
-4. `tests/compiler_lsc2_driver.rs`: `lsc build` and `lsc run` refuse
+4. `tests/compiler_lsc_driver.rs`: `lsc build` and `lsc run` refuse
    at the camera use's place, for each camera use, `fn main[camera]():
    pass` included: with item 4's text for this host's target, and for
    `--target arm64-macos` with item 5.1's or 5.2's text. The flag on any

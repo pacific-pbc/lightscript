@@ -28,8 +28,8 @@ mod kind_of;
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 #[cfg(target_os = "linux")]
 mod signal_thread;
 
@@ -53,7 +53,7 @@ unsafe extern "C" {
     fn tcgetattr(fd: c_int, termios: *mut c_void) -> c_int;
     fn poll(fds: *mut PollFd, count: std::ffi::c_uint, timeout: c_int) -> c_int;
     // tests/cpu_limit/mod.rs, which lsc_test_compiler.rs loads to build
-    // lsc2, declares it with its own `Rlimit`: the same two words.
+    // lsc, declares it with its own `Rlimit`: the same two words.
     #[allow(clashing_extern_declarations)]
     fn setrlimit(resource: c_int, limit: *const [u64; 2]) -> c_int;
     fn signal(signal: c_int, handler: usize) -> usize;
@@ -1227,11 +1227,11 @@ fn main[log]():
     }
 }
 
-/// The host's target, for lsc2's stage 1, whose bare form builds for
+/// The host's target, for lsc's stage 1, whose bare form builds for
 /// x86_64 Linux unless told: the tests' shared word for it
-/// (tests/support/lsc2_build.rs, `HOST_TARGET`).
+/// (tests/support/lsc_build.rs, `HOST_TARGET`).
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-use shared_lsc2::HOST_TARGET;
+use shared_lsc::HOST_TARGET;
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use patched_runtime::{Change, patched_lsc};
@@ -1258,7 +1258,7 @@ const PAUSE: Change = Change {
 fn catchSignals():\n",
 };
 
-/// `source` built for `target`, prod, by lsc2's stage 1 in a home whose
+/// `source` built for `target`, prod, by lsc's stage 1 in a home whose
 /// runtime/ has `changes` made (tests/support/patched_runtime.rs): the
 /// executable's path.
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]

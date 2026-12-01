@@ -8,8 +8,8 @@
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::os::unix::fs::MetadataExt;
 
@@ -21,7 +21,7 @@ fn each_home_gets_its_own_stage_1_on_macos_and_a_link_elsewhere() {
         .join(format!("patched-runtime-home-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    let shared = std::fs::metadata(shared_lsc2::lsc2_unbound()).unwrap();
+    let shared = std::fs::metadata(shared_lsc::lsc_unbound()).unwrap();
     let first = patched_runtime::runtime_home(&base.join("a"), |_| {});
     let second = patched_runtime::runtime_home(&base.join("b"), |_| {});
     let (a, b) = (std::fs::metadata(&first).unwrap(), std::fs::metadata(&second).unwrap());

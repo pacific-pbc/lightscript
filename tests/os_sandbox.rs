@@ -12,8 +12,8 @@
 mod lsc_test_compiler;
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use patched_runtime::{Change, patched_lsc};
 use std::os::unix::process::CommandExt;
@@ -422,10 +422,10 @@ fn the_widest_grants_that_still_narrow_fit_and_work() {
     }
 }
 
-/// The host's target, for lsc2's stage 1, whose bare form builds for
+/// The host's target, for lsc's stage 1, whose bare form builds for
 /// x86_64 Linux unless told: the tests' shared word for it
-/// (tests/support/lsc2_build.rs, `HOST_TARGET`).
-use shared_lsc2::HOST_TARGET;
+/// (tests/support/lsc_build.rs, `HOST_TARGET`).
+use shared_lsc::HOST_TARGET;
 
 /// Started with its own build path, this program starts itself confined
 /// to `log` with argument `child`, on which it only says `child ran`. The
@@ -636,7 +636,7 @@ fn lsc_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
 /// `lsc run --os-sandbox` holds the program to the capabilities its own `main` lists, and each
 /// child it starts too: the parent, with `fs.read` but no `fs.write`, starts the writer, whose
 /// write the kernel refuses. Without the flag the same child writes. The writer run with the flag
-/// has its own `fs`, and writes. lsc2 runs it itself: its build child writes `main`'s grants, and
+/// has its own `fs`, and writes. lsc runs it itself: its build child writes `main`'s grants, and
 /// the run starts the program with `proc.start`'s `confine:`.
 #[test]
 fn lsc_run_with_the_flag_holds_the_program_and_its_children_to_main() {
@@ -1510,7 +1510,7 @@ fn confined_scratch_root() -> PathBuf {
 
 /// `lsc run --os-sandbox` never builds where the environment names (`TMPDIR`)
 /// while `/var/tmp/lsc-<uid>` can be made (where it can't, see
-/// compiler_lsc2_run.rs, `a_fixed_folder_that_cannot_be_made_builds_once_in_tmpdir`), where a program confined beside the build could rewrite the
+/// compiler_lsc_run.rs, `a_fixed_folder_that_cannot_be_made_builds_once_in_tmpdir`), where a program confined beside the build could rewrite the
 /// program or its grants before it starts. Where lsc's folder cannot be used (here
 /// it is a file), the run builds in a fresh folder in `/var/tmp/lsc-<uid>`,
 /// which it removes, with the cache on and off, and the program it starts

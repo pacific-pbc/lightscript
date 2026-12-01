@@ -20,7 +20,7 @@
 //!
 //! affected selection: a change to runtime/ runs every binary named after
 //! the runtime (this one is `runtime_*`); a change to the program runs
-//! the binaries that name it, as this one does below; lsc2's arm64
+//! the binaries that name it, as this one does below; lsc's arm64
 //! codegen needs the full suite. Our CI pins the first two.
 
 #[path = "support/lsc_test_compiler.rs"]

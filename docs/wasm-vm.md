@@ -224,7 +224,7 @@ real module, W1's 70 KB hello (195 functions, 166 data segments):
    per-instruction helpers (validate.lsc, `Checker`) return plain values
    and record the first error on the cursor or checker, instead of
    returning a union of a value and an error from each byte read and each
-   pop: lsc2 builds such a union on the stack and copies it, and that was
+   pop: lsc builds such a union on the stack and copies it, and that was
    about half of decoding and most of validating. The first error, and
    where it is, are the same as before (lib/wasm/tests, `bodyRefusalCases`
    and the spec suite's messages).

@@ -135,10 +135,10 @@ setup, the heap and any user code. It checks each descriptor with
 are not close-on-exec. So no later file, socket or pipe takes a standard number,
 and `print` or `eprint` output to a closed stream is discarded. If `/dev/null`
 cannot be opened, the program writes one line to standard error, if it is
-open, and exits with status 1. A program that lsc2 builds and the tasks
+open, and exits with status 1. A program that lsc builds and the tasks
 unit's scheduler runs calls the same function, runtime/io.lsc's
 `lsc_stdio_fill`, first after `lsc.start` (compiler/lsc/heap.lsc,
-`startOps`); tests/compiler_lsc2_n9.rs's `lsc2_start_fills_closed_stdio`
+`startOps`); tests/compiler_lsc_n9.rs's `lsc2_start_fills_closed_stdio`
 runs one with descriptors 0 and 2 closed.
 
 Scalar `print` now uses the runtime's retrying descriptor writer, like string

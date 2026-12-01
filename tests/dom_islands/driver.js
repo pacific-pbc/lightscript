@@ -242,8 +242,13 @@
       press(a("sheeton"));
       await until(() => !a("sheet").hidden, "alpha's sheet");
       await sleep(50);
+      // Beta's toast opens after it: a manual popover, which Escape passes
+      // by, so it is no island's newest layer and the Escape stays alpha's.
+      b("toaston").click();
+      await until(() => b("toast").matches(":popover-open"), "beta's toast");
+      await sleep(50);
       document.activeElement.blur();
-      return "sheet_open=" + !a("sheet").hidden + " focus=" + focus();
+      return "sheet_open=" + !a("sheet").hidden + " toast_open=" + b("toast").matches(":popover-open") + " focus=" + focus();
     },
     async keyheld() {
       // Long enough for a click's record to reach beta's loop and draw.
@@ -255,7 +260,7 @@
       await sleep(50);
       // Focus went back to the sheet's opener; the next key is the page's.
       document.activeElement.blur();
-      return "sheet_open=" + !a("sheet").hidden + " focus=" + focus();
+      return "sheet_open=" + !a("sheet").hidden + " toast_open=" + b("toast").matches(":popover-open") + " focus=" + focus();
     },
     async keyfree() {
       await until(() => text("lsc-beta-count") === "beta 2", "beta's page shortcut");

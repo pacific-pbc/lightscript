@@ -23,7 +23,7 @@
 //!    `LSC_HTTPS_LIVE_LOG=path` appends each run's lines to `path`.
 //! 3. lsc/json beside lsc/https in one program (tests/l8_https_json), which
 //!    links the `crypto` unit, natively with the `lsc` under test and, on
-//!    x86_64 Linux, with lsc2.
+//!    x86_64 Linux, with lsc.
 //! 4. The proxy variables, natively only (tests/l8_https_proxy), since each
 //!    call gets them through `env.with`, which the node target does not
 //!    take yet: an https URL and `https.connect` through a CONNECT proxy
@@ -45,8 +45,8 @@
 mod lsc_test_compiler;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -275,12 +275,12 @@ fn https_fetch_and_imaps_reach_real_servers() {
 const JSON_OUTPUT: &str = "object\n8 $[1]\n";
 
 /// lsc/json beside lsc/https in one program, tests/l8_https_json: lsc/https's
-/// TLS client links the `crypto` unit, beside which lsc2 refused a
+/// TLS client links the `crypto` unit, beside which lsc refused a
 /// generator, a `?.` call and a `?.f` on a value that holds a buffer, such
 /// as lsc/json's `?.text()` (lib/json/parse.lsc, `parseBytes`), until
 /// lsc2 built it. It builds and runs natively with the `lsc` under test, lsc2's
 /// stage 2 in the stage-2 runs (`LSC_TEST_COMPILER`), and on x86_64 Linux
-/// with lsc2 too.
+/// with lsc too.
 #[test]
 fn json_beside_https_natively() {
     let lib = root().join("lib");
@@ -293,7 +293,7 @@ fn json_beside_https_natively() {
     #[allow(unused_mut)]
     let mut builds = vec![("lsc", PathBuf::from(lsc_test_compiler::path()))];
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    builds.push(("lsc2", shared_lsc2::lsc2().to_path_buf()));
+    builds.push(("lsc-bound", shared_lsc::lsc().to_path_buf()));
     for (compiler, binary) in builds {
         let exe = directory.join(compiler);
         let built = Command::new(&binary)

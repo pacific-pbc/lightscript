@@ -52,7 +52,7 @@ const BUILD_LIMIT: Duration = Duration::from_secs(120);
 const QUIET_LARGEST_BUILD: Duration = Duration::from_secs(12);
 
 /// The CPU workers each harness build runs (`LSC_CPU_WORKERS`). Without
-/// it lsc2 starts one per CPU, up to 64, and its idle workers' CPU time counts
+/// it lsc starts one per CPU, up to 64, and its idle workers' CPU time counts
 /// against `BUILD_LIMIT`, so the limit measured the host, not the build.
 /// lib/sqlite/harness/slt, cold, took 31 to 32 s of CPU alone on 64 CPUs
 /// in 3.9 to 4.3 s by the clock, and 8.8 to 11.1 s at 2 to 4 workers in

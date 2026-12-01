@@ -1591,7 +1591,7 @@ pub fn picked(tier: ui.Tier = ui.Tier.alt) -> str:
 /// A local never changes what a case default means: a call or a literal
 /// that leaves out `tier: Tier = Tier.commit` gets `Tier.commit` though a
 /// local named `Tier` is in scope there, which only the root module's
-/// types can meet. lsc2 fills a struct literal's defaults where it knows
+/// types can meet. lsc fills a struct literal's defaults where it knows
 /// no locals, so it reads the local's field there: the test leaves
 /// that line unchecked until it is fixed.
 #[test]

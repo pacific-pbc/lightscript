@@ -1,10 +1,10 @@
 //! A `while` loop that can never end once it starts is a compile error, on
 //! both targets (the release after 2026-11; docs/reference.md, "Control
 //! flow", item 6).
-//! tests/errors/loop-no-exit*.lsc hold the messages for lsc2 too
-//! (tests/compiler_lsc2_compare.rs), tests/programs/loop-exits.lsc runs the
+//! tests/errors/loop-no-exit*.lsc hold the messages for lsc too
+//! (tests/compiler_lsc_compare.rs), tests/programs/loop-exits.lsc runs the
 //! loops the rule leaves alone, and
-//! tests/compiler_lsc2_n7/probes/loop-exits-check-only.lsc checks the ones
+//! tests/compiler_lsc_n7/probes/loop-exits-check-only.lsc checks the ones
 //! that would never end.
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

@@ -204,7 +204,7 @@ fn compare_with_fixtures(name: &str) -> usize {
 ///   `ldp` of `d` registers with a signed offset, pre-index and post-index;
 ///   `mrs` and `msr` of `fpcr` and `fpsr`;
 /// - for the secret units' wipe and its probe (runtime/crypto.lsc,
-///   `wipeBelow`; tests/compiler_lsc2_secrets), on v0 to v31: `movi` of a
+///   `wipeBelow`; tests/compiler_lsc_secrets), on v0 to v31: `movi` of a
 ///   byte to all 16 lanes, `mov vN.d[1]` from a general register or `xzr`,
 ///   and `str` of a `q` register with an unsigned offset;
 /// - for SHA-256 in hardware (encode.s enables the `sha2`

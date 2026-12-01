@@ -53,12 +53,12 @@ fn ten_million_pushes_under_a_64_mib_budget() {
 
 /// `append`'s and `setBytes`'s source is released when a
 /// later argument returns or leaves a loop, and when it is a new value.
-/// tests/compiler_lsc2_n9/frees-bytes-sources.lsc copies 100,000-byte
+/// tests/compiler_lsc_n9/frees-bytes-sources.lsc copies 100,000-byte
 /// sources 2,000 times a loop, so a leak passes the 64 MiB budget.
 #[test]
 fn bytes_sources_are_released_under_a_64_mib_budget() {
     let source =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/compiler_lsc2_n9/frees-bytes-sources.lsc");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/compiler_lsc_n9/frees-bytes-sources.lsc");
     let directory =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("n3-bytes-sources-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();

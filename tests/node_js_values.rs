@@ -5,14 +5,14 @@
 //! cannot read, compare or print a `js.Value`.
 //!
 //! These forms are lsc2's: the Rust `lsc` refuses them (lsc2 is becoming the `lsc`). So the tests
-//! run `LSC_TEST_COMPILER` when it is set, and otherwise the lsc2 that tests/support/lsc2.rs builds
+//! run `LSC_TEST_COMPILER` when it is set, and otherwise the lsc that tests/support/lsc.rs builds
 //! once per run. The host runs plain and under `tests/golden_node.rs`'s poisoned prelude.
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 #[path = "support/tsc.rs"]
 mod tsc;
@@ -28,11 +28,11 @@ fn node_available() -> bool {
     found
 }
 
-/// The compiler under test: `LSC_TEST_COMPILER` when it is set, else lsc2.
+/// The compiler under test: `LSC_TEST_COMPILER` when it is set, else lsc.
 fn lsc() -> Command {
     match std::env::var_os("LSC_TEST_COMPILER") {
         Some(named) if !named.is_empty() => Command::new(lsc_test_compiler::path()),
-        _ => Command::new(shared_lsc2::lsc2()),
+        _ => Command::new(shared_lsc::lsc()),
     }
 }
 

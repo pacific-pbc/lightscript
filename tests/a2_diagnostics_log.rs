@@ -82,7 +82,7 @@ fn an_error_record_has_every_field_and_a_bounded_excerpt() {
     assert!(number(r, "time") > 1_700_000_000);
     assert_eq!(text(r, "lsc"), env!("CARGO_PKG_VERSION"));
     // The compiler that wrote it: "dev" for a build that carries no
-    // commit, else its release id (tests/compiler_lsc2_home.rs,
+    // commit, else its release id (tests/compiler_lsc_home.rs,
     // `a_carried_stage_names_its_build_in_the_diagnostics_log`).
     let build = text(r, "build");
     let released = build
@@ -774,7 +774,7 @@ fn caps_migrate_schema_and_sources_are_logged_as_themselves() {
 /// with the set's positioned error, not dropped. The
 /// project holds `.git`, so the walk for its record stops there, and is
 /// recorded first, so no migration is due and the run reaches the set's
-/// check, as tests/compiler_lsc2_migrate.rs's `recorded_project` does.
+/// check, as tests/compiler_lsc_migrate.rs's `recorded_project` does.
 #[test]
 fn a_migrate_whose_set_fails_is_logged() {
     let dir = workspace("migrate-set-fails");

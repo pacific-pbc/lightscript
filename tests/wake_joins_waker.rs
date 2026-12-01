@@ -386,6 +386,16 @@ fn main[task, log, clock]():
 /// it about 4 such runs (16 of them fill the ring in the heavy run): so a
 /// producer given back does not move again. With 22, a producer sometimes
 /// reached 8 and, its mark cleared, moved again.
+///
+/// Whether a producer moves, and so can go back, rests on the OS running
+/// each worker thread when the program expects: a producer moves only once
+/// its own worker has gone to sleep within main's 20 µs pause, and its runs
+/// are timed on the wall clock against R (2 µs). On a loaded host a worker
+/// thread that waits for a CPU, or is preempted inside a short run, keeps
+/// the producer home, as the rules say it should, and a run can end with
+/// no give-back, which never tries the mark. So the program runs again, up
+/// to `TRIES` times, until one gives a producer back: every run must show
+/// no re-move, and one must give back.
 #[test]
 fn a_given_back_task_is_not_moved_straight_back() {
     let source = format!(
@@ -432,21 +442,29 @@ fn main[task, log, clock]():
 "#
     );
     let (dir, exe) = build("back", &source);
-    // 42 ones and a 5, and 43 sent, from each of 4 producers.
-    let (moved, stderr) = moves_of(&exe, None, "360\n");
-    let back = give_backs(&stderr).unwrap_or_else(|| panic!("no `lsc: give-backs=` line: {stderr}"));
-    let moved = moved.unwrap_or_else(|| panic!("no `lsc: wake moves=` line: {stderr}"));
-    eprintln!("4 producers given back: {moved} wake moves, {back} give-backs");
-    // A move of a producer within 8 runs of its give-back is a move
-    // straight back: the runtime counts those on the `lsc: re-moves=` line,
-    // from a count of runs the no-move rule doesn't read, so a mark never
-    // set, cleared early or not tested shows there. (Inferring it from the
-    // ratio of moves to give-backs failed under CI's load: a stray move
-    // elsewhere, with one or two give-backs, read as one.)
-    let re_moves = re_moves(&stderr);
-    assert!(back > 0, "no producer went back, so the mark was never tried: {stderr}");
-    assert_eq!(re_moves, 0, "a producer moved within 8 runs of its give-back: {stderr}");
-    std::fs::remove_dir_all(&dir).unwrap();
+    const TRIES: usize = 20;
+    let mut tries = Vec::new();
+    for _ in 0..TRIES {
+        // 42 ones and a 5, and 43 sent, from each of 4 producers.
+        let (moved, stderr) = moves_of(&exe, None, "360\n");
+        let moved = moved.unwrap_or(0);
+        let back = give_backs(&stderr).unwrap_or(0);
+        // A move of a producer within 8 runs of its give-back is a move
+        // straight back: the runtime counts those on the `lsc: re-moves=`
+        // line, from a count of runs the no-move rule doesn't read, so a
+        // mark never set, cleared early or not tested shows there.
+        // (Inferring it from the ratio of moves to give-backs failed under
+        // CI's load: a stray move elsewhere, with one or two give-backs,
+        // read as one.)
+        assert_eq!(re_moves(&stderr), 0, "a producer moved within 8 runs of its give-back: {stderr}");
+        tries.push(format!("{moved} wake moves, {back} give-backs"));
+        if back > 0 {
+            eprintln!("4 producers given back, at run {}: {}", tries.len(), tries.join("; "));
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+    }
+    panic!("no producer went back in {TRIES} runs, so the mark was never tried: {}", tries.join("; "));
 }
 
 /// (e) The joint fix: no move onto a waker whose worker already

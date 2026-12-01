@@ -1,15 +1,15 @@
-//! An lsc2 whose runtime is this checkout's with changes made, for tests
+//! An lsc whose runtime is this checkout's with changes made, for tests
 //! that force a runtime path no input reaches. Moved here
 //! from the copies each test file kept. The files that use it:
 //!
 //! - `patched_lsc` and `Change`: proc_exec_fork, os_sandbox,
 //!   proc_start_stdio_streams, stdio_terminal, confined_cache_home, users_home;
-//! - `runtime_home`: compiler_lsc2_secrets, compiler_lsc2_map_hash,
+//! - `runtime_home`: compiler_lsc_secrets, compiler_lsc_map_hash,
 //!   fs_watch, secret_scan (`probed_home`, `bench_home`), secret_registry,
-//!   compiler_lsc2_signal_stacks, stack_pages, runtime_worker_close_guard,
+//!   compiler_lsc_signal_stacks, stack_pages, runtime_worker_close_guard,
 //!   runtime_read_bytes_limit, link_count, stream_peer_address_format.
 //!
-//! lsc2's stage 1 (tests/support/lsc2.rs) carries no runtime. It reads the
+//! lsc's stage 1 (tests/support/lsc.rs) carries no runtime. It reads the
 //! runtime/ of the nearest directory above its executable that has one
 //! (compiler/lsc/home.lsc and units_read.lsc, `readUnits`). So the home
 //! gets a copy of runtime/ to change, links to this checkout's lib/,
@@ -19,8 +19,8 @@
 //! (`LSC_TEST_COMPILER`, which our CI builds with its runtime carried)
 //! would read its own copy and ignore the change.
 //!
-//! A test binary that loads this module also declares `shared_lsc2`
-//! (tests/support/lsc2.rs), whose stage 1 it uses, under the same cfg or
+//! A test binary that loads this module also declares `shared_lsc`
+//! (tests/support/lsc.rs), whose stage 1 it uses, under the same cfg or
 //! a wider one: `runtime_home` names it, so the module does not compile
 //! where it is missing.
 
@@ -53,8 +53,8 @@ pub fn runtime_home(home: &Path, edit: impl FnOnce(&Path)) -> PathBuf {
         }
     }
     edit(&runtime);
-    let compiler = crate::shared_lsc2::lsc2_unbound();
-    let placed = home.join("bin/lsc2");
+    let compiler = crate::shared_lsc::lsc_unbound();
+    let placed = home.join("bin/lsc");
     // On macOS, a copy of its own, never a hard link: stage 1 finds its
     // runtime/ by its own path, and there that path (proc_pidpath,
     // runtime/darwin.lsc `systemProgramPath`) can name another link of the
@@ -68,9 +68,9 @@ pub fn runtime_home(home: &Path, edit: impl FnOnce(&Path)) -> PathBuf {
     // tests/patched_runtime_home.rs checks the copy on macOS and the link on
     // Linux).
     if cfg!(target_os = "macos") {
-        crate::shared_lsc2::place_by_copy(compiler, &placed);
+        crate::shared_lsc::place_by_copy(compiler, &placed);
     } else {
-        crate::shared_lsc2::place(compiler, &placed);
+        crate::shared_lsc::place(compiler, &placed);
     }
     placed
 }

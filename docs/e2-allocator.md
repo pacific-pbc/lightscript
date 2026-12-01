@@ -325,7 +325,7 @@ and passed at 72 MiB). Allocations above 120 bytes still take the lock.
 
 The generic free blocks were one address-ordered list. Each allocation
 walked it from its head for the first fit, and each free walked it to the
-insertion point. So both cost grew with the count of free blocks. lsc2's
+insertion point. So both cost grew with the count of free blocks. lsc's
 check of a file of 4,000 small functions (lsc2-front's input A) took
 47.5 s.
 
@@ -369,10 +369,10 @@ check of a file of 4,000 small functions (lsc2-front's input A) took
    `lsc.free_head()` instead of the `@lsc.free` global.
 
 Rejected: TLSF size-class bins (Masmano et al., 2004), this PR's first
-version (at cd1ee875). They took constant time and ran lsc2 faster
+version (at cd1ee875). They took constant time and ran lsc faster
 (items 3 and 4 below), but they place blocks by size class, not by
-address. lsc2's check of compiler/lsc/typer.lsc then needed 72 to 80
-MiB, where first fit needs 48 to 56 MiB, so lsc2's N6 and N7 tests ran
+address. lsc's check of compiler/lsc/typer.lsc then needed 72 to 80
+MiB, where first fit needs 48 to 56 MiB, so lsc's N6 and N7 tests ran
 out of their 64 MiB budget. A program near its budget would fail the
 same way.
 
@@ -398,14 +398,14 @@ otherwise.
    | TLSF bins | 71 | 107 | 71 | 107 | 107 |
    | Address tree | 124 | 96 | 106 | 121 | 153 |
 
-3. lsc2's check of input A at 4,000 functions, lsc2 built from main
+3. lsc's check of input A at 4,000 functions, lsc built from main
    0242181b by each `lsc`: the bins 1.31 s, the tree 1.60 s (load 8).
-   Main took 47.5 s (one run, Oct 12, lsc2 from main 4a6444e3).
-4. lsc2's check of compiler/lsc (the N12 self-check), the same lsc2 built
+   Main took 47.5 s (one run, Oct 12, lsc from main 4a6444e3).
+4. lsc's check of compiler/lsc (the N12 self-check), the same lsc built
    with `--memory 1_gib`, two runs each: the bins 61 and 69 s, the tree 89
    and 89 s. With main's heap it did not finish in 30 minutes (lsc2-front,
    01:07 UTC Oct 13). All print the same result.
-5. lsc2's check of compiler/lsc/typer.lsc, by budget: main and the tree
+5. lsc's check of compiler/lsc/typer.lsc, by budget: main and the tree
    run out at 48 MiB and pass at 56 MiB; the bins run out at 72 MiB and
    pass at 80 MiB.
 6. `tests/heap_cost.rs` guards the cost: the median batch among 8,000 free

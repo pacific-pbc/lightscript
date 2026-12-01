@@ -497,8 +497,8 @@ A large downstream project reads a struct from JSON by hand, with one `getString
       trellis-evals' `apps/replay`, whose
       `json.JsonError(at: 0, message: m)` literals built with RC1
       (json-compat, Nov 3 2026). RC3 added `path: ""` itself, in
-      `modules::link` and lsc2's linker, to a literal of lsc/json's
-      `JsonError` with no `path`, but only where lsc knew the package as
+      `modules::link` and lsc's linker, to a literal of lsc/json's
+      `JsonError` with no `path`, but only where the Rust lsc knew the package as
       lsc/json, so a copy given with `--dep json=<dir>` still needed it.
       The next release dropped that special case: a literal without
       `path` is the checker's missing-field error, whose help says what
@@ -517,10 +517,10 @@ A large downstream project reads a struct from JSON by hand, with one `getString
    interpolation and a `uint64.add(n, checked)` in one program declared
    `llvm.uadd.with.overflow.i64` twice, in two spellings; codegen now
    spells both the same way.
-8. lsc2. Its parser reads the typed call (node `typed-method`), and its
-   dump matches lsc's. Its linker writes the codecs as lsc does
+8. lsc. Its parser reads the typed call (node `typed-method`), and its
+   dump matches the Rust lsc's. Its linker writes the codecs as the Rust lsc does
    (compiler/lsc/json_codec.lsc, a port of src/json_codec.rs):
-   `tests/compiler_lsc2_codecs.rs` held `lsc2 ast --codecs`
+   `tests/compiler_lsc_codecs.rs` held `lsc ast --codecs`
    to `lsc ast --codecs`, byte for byte, for each program of
    `tests/json_typed/` and 20 typed calls at their edges, and runs the
    programs on node and, on x86_64 Linux, natively. `lsc expand` prints
@@ -547,8 +547,8 @@ A large downstream project reads a struct from JSON by hand, with one `getString
       `path`, through an alias and with `...e`, on both targets, and
       `lsc migrate` writing that file from one without `path`, which
       `lsc fix` leaves;
-      `tests/compiler_lsc2_n7/modules/json-error-literal` holds lsc2's
-      check and node module to lsc's for them. `bytes.lsc`: lib/json's
+      `tests/compiler_lsc_n7/modules/json-error-literal` holds lsc's
+      check and node module to the Rust lsc's for them. `bytes.lsc`: lib/json's
       `Bytes` against the base64 builtins, on both targets.
       `a_vendored_lib_json_needs_no_other_package` copies lib/json alone,
       locks a package through it and runs it on both targets.
@@ -569,9 +569,9 @@ A large downstream project reads a struct from JSON by hand, with one `getString
        warning.
     2. Tuples, and Map keys other than `String`: refused with help (3.7
        above). Tagged unions are built ("Tagged unions" below).
-    3. lsc2 writes the codecs (8 above), tagged unions and `Secret<T>`
-       included, and field defaults too, byte for byte as lsc does
-       (tests/compiler_lsc2_codecs.rs), but stands aside at a bare `Reader`
+    3. lsc writes the codecs (8 above), tagged unions and `Secret<T>`
+       included, and field defaults too, byte for byte as the Rust lsc does
+       (tests/compiler_lsc_codecs.rs), but stands aside at a bare `Reader`
        or `Writer`.
 
 ## Every problem, and unknown members ignored (Nov 5 2026)
@@ -705,7 +705,7 @@ its Takeaway 3 (every problem, with a path): `json.decode<T>(text)` gives
       repository, `lsc fix` rewrote the tests of CI, the release bot
       and the agent tools; the two bots' configurations say
       `@wire(unknown: reject)`.
-7. `@wire` (B4) is checked by lsc (src/catalog.rs, `check_wire`) and lsc2
+7. `@wire` (B4) is checked by the Rust lsc (src/catalog.rs, `check_wire`) and lsc
    (compiler/lsc/catalog.lsc, `checkWire`) with the same messages. Built:
    1. On a struct, `unknown: ignore | reject` and `case: snake | camel`.
       `case: camel` names each field's member in camelCase: each `_`
@@ -746,8 +746,8 @@ its Takeaway 3 (every problem, with a path): `json.decode<T>(text)` gives
    `invalid_json` and that an extra member decodes to the same value;
    `code_for_the_old_decode_error_is_refused_and_lsc_fix_rewrites_it` in
    `tests/json_typed.rs` holds the errors, their help and the `lsc fix`
-   rewrite; `tests/errors/wire-*.lsc` hold `@wire`'s errors for lsc and
-   lsc2.
+   rewrite; `tests/errors/wire-*.lsc` hold `@wire`'s errors for the Rust lsc and
+   lsc.
 
 ## Tagged unions (Nov 5 2026)
 
@@ -823,7 +823,7 @@ type Payment = Card | BankAccount | Cash
    member's field also has as its JSON name, and two tags that disagree
    (item 5).
 8. Checked where it is declared: a union with `@wire(tag:)` is checked by
-   lsc and lsc2 (src/catalog.rs `check_wire_union`,
+   the Rust lsc and lsc (src/catalog.rs `check_wire_union`,
    compiler/lsc/catalog.lsc `checkWireUnion`) with the same messages at
    the same member: each member is a struct, `null` or another union
    whose tag, its own or the one it takes, is the same (the call checks
@@ -866,8 +866,8 @@ type Payment = Card | BankAccount | Cash
     refusals at the call, and
     `a_union_from_another_module_has_its_members_names` a union of
     another module; `tests/errors/wire-tag-*.lsc`, `wire-on-union*.lsc`
-    and `tag-annotation.lsc` hold the declaration's errors for lsc and
-    lsc2, and `tests/programs/wire-annotations.lsc` the forms both
+    and `tag-annotation.lsc` hold the declaration's errors for the Rust lsc and
+    lsc, and `tests/programs/wire-annotations.lsc` the forms both
     accept; `tests/catalog/serve/test_serve.lsc` holds `--serve`'s refusal.
 
 ## Cases (Nov 6 2026)
@@ -1095,24 +1095,24 @@ pub fn newNoteSchema() -> str:
    dependency's calls left out, `--type`, and
    examples/web-notes/schemas/schemas.lsc, which must be what `lsc
    schema` writes for the example now.
-9. lsc2 has the command too (compiler/lsc/schema.lsc): a
-   port of src/json_codec/schema.rs over the shapes lsc2's codec writer
+9. lsc has the command too (compiler/lsc/schema.lsc): a
+   port of src/json_codec/schema.rs over the shapes lsc's codec writer
    (compiler/lsc/json_codec.lsc) interns, with `--type`, the doc
    comments' descriptions, tagged unions' `oneOf` and secrets'
    `writeOnly`, and the same output, refusals and exit
-   statuses. `tests/compiler_lsc2_schema.rs` holds it, and `lsc2
-   sources`, to lsc for every program and package directory, each other
+   statuses. `tests/compiler_lsc_schema.rs` holds it, and `lsc
+   sources`, to the Rust lsc for every program and package directory, each other
    file that passes a type to `json.decode` or `json.encode`, `-o`,
-   `--type`, and each refusal. lsc2 stands aside where its checker or
+   `--type`, and each refusal. lsc stands aside where its checker or
    codec writer does, at a spread it does not copy, and at a field
-   default whose `default` it does not write as lsc does yet, as a float
-   lsc writes in another form (`schemaDefaultAside`). It also
+   default whose `default` it does not write as the Rust lsc does yet, as a float
+   the Rust lsc writes in another form (`schemaDefaultAside`). It also
    stands aside at `--test-gpu-max-length`. `schema` loads the
    program for the native target, so a source whose name marks another
-   target, as `main.dom.lsc`, is no stand-aside but lsc's error on
+   target, as `main.dom.lsc`, is no stand-aside but the Rust lsc's error on
    standard error, `` error: `main.dom.lsc` builds for target `dom` only,
    and this build is for target `native`: build it with `--target dom` ``,
-   status 1, as lsc gave. `sources` takes `--target`
+   status 1, as the Rust lsc gave. `sources` takes `--target`
    and `--callable` and lists such a file's build.
    A stand-aside of `schema` writes its reason on standard error and
    nothing on standard output, as one of `sources` does (below).
@@ -1185,7 +1185,7 @@ designed in the secret-type design (S8).
 3. `json.encode<T>` of a `T` that holds a secret outside any struct, as
    `json.encode<Secret<String>>(s)`, is a compile error: no struct says to
    send it. Encode `s.reveal()` instead.
-4. lsc (src/catalog.rs, `check_wire`) and lsc2 (compiler/lsc/catalog.lsc,
+4. The Rust lsc (src/catalog.rs, `check_wire`) and lsc (compiler/lsc/catalog.lsc,
    `checkWire`) check `secrets:` with the same messages:
    `tests/errors/wire-secrets-word.lsc`.
 5. `lsc schema` (step 5) writes `T`'s schema for a secret, and marks a
@@ -1206,7 +1206,7 @@ written all or none, a size and depth cap, and checks beyond types) are
 labels on the struct, and `decode` and `encode` apply them. Each comes
 from a label no program used before, so a struct with none gets the same
 codec source as before, byte for byte
-(`tests/compiler_lsc2_codecs.rs`,
+(`tests/compiler_lsc_codecs.rs`,
 `a_struct_with_no_model_label_gets_the_codecs_it_had`, against
 tests/json_typed/codecs/).
 
@@ -1345,7 +1345,7 @@ tests/json_typed/codecs/).
    itself, a union member's lenient field, an encode-only holder) on
    native and node,
    tests/errors/model-nested-*.lsc (with a rule-free type that holds
-   itself, which ends in the error, not a search without end), `tests/compiler_lsc2_codecs.rs`
+   itself, which ends in the error, not a search without end), `tests/compiler_lsc_codecs.rs`
    (`expand_shows_a_lenient_decoder`) and `tests/json_schema.rs`
    (`fingerprint_holds_a_nested_lenient_label`).
 
@@ -1707,6 +1707,7 @@ tagged union those reach.
    `lsc_test_fails_on_a_lock_whose_source_is_gone`,
    `lsc_test_fails_on_a_lock_it_cannot_read`,
    `lsc_test_fails_on_a_lock_whose_source_lsc_stands_aside_at`,
+   `a_name_with_a_colon_or_a_line_break_keeps_its_own_member_line`,
    `fingerprint_write_takes_one_source`,
    `a_packages_lock_at_its_root_is_checked_from_a_test_below` and
    `a_lock_below_the_folder_named_is_found_from_a_test_beside_it`.
@@ -1722,7 +1723,7 @@ tagged union those reach.
    program has not is an error that lists the ones it has. It prints what
    a prod build derives. It replaces `lsc ast --codecs`, which now exits
    1 naming it (docs/upgrading/next/lsc-ast-codecs-is-lsc-expand.md).
-   Tests: `tests/compiler_lsc2_codecs.rs`, `expand_prints_one_model_by_target`
+   Tests: `tests/compiler_lsc_codecs.rs`, `expand_prints_one_model_by_target`
    (golden tests/json_typed/codecs/expand-span.txt) and
    `ast_codecs_names_lsc_expand`.
 4. **Errors in derived code.** Each line a model's rule derives, a
@@ -1806,7 +1807,8 @@ type parameter is refused. Generic code takes a codec value instead.
    codec bound to a name or handed on is left alone, and a chain split
    across lines after `()` keeps its warning but is left for a hand edit. Tests: `tests/json_typed.rs`,
    `a_codec_called_at_once_warns_of_the_direct_call`, and
-   `tests/lsc_tune_fix_rules.rs`, `a_codec_called_at_once_is_the_direct_call`.
+   `tests/lsc_tune_fix_rules.rs`, `a_codec_called_at_once_is_the_direct_call`
+   and `a_codec_chain_split_across_lines_is_left_with_its_warning`.
 6. Tests: `tests/programs/json-codec-generic.lsc` compares a generic
    function's reads and writes through a codec with the concrete calls,
    range checks, `fn new` checks and `@wire(unknown: reject)` included,

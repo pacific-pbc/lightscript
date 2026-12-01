@@ -115,9 +115,12 @@ owner transfer, yanks and blocks (P3b), and witnesses (P5) come later.
 
 1. Offline trust. An offline build runs the tree the lock names, with no
    check against the log. A hand-edited lock that names another tree
-   already in the cache runs it. `lsc pkg lock --check` and `lsc pkg fetch`
-   both refuse the edit, so CI catches it; P3b adds a signed trust record to
-   the cache so the build checks it too.
+   already in the cache runs it. `lsc pkg lock --check` refuses the edit,
+   with LSC_PKG_MIRRORS set too (it reads the log through the mirror), so
+   CI catches it; `lsc pkg fetch` refuses it where it reads the registry,
+   but not with LSC_PKG_MIRRORS set, where it checks the release against
+   the lock's `tar` and `tree` lines only. P3b adds a signed trust record
+   to the cache so the build checks it too.
 2. `save_seen` reads, compares and writes the newest checkpoint seen with
    no lock. Two clients at once can keep the older one, which weakens fork
    detection for that client until its next fetch.

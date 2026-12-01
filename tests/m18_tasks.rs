@@ -881,11 +881,11 @@ fn many_fallbacks(n: usize) -> Vec<(&'static str, String)> {
 // 11 MB.
 //
 // The lsc under test gets 2 GiB, lsc2's floor plus room (the
-// Rust lsc, until it went, got 1 GiB). lsc2 as tests/support/lsc2.rs builds it
+// Rust lsc, until it went, got 1 GiB). lsc2 as tests/support/lsc.rs builds it
 // (`--stack 1_gib`) reserves its 1 GiB stack arena at start, so it needs
 // about 1.1 GiB of address space before it reads a source; under 1 GiB it
 // refuses, with `lsc: cannot reserve the stack budget's address space`.
-// lsc2 as releases ship it, with growable stacks, checks under 1 GiB:
+// lsc as releases ship it, with growable stacks, checks under 1 GiB:
 // about 130 MiB with one CPU worker and 350 MiB with 32 (a CI host,
 // Nov 9), where the Rust lsc needs under 64 MiB. A blowup still fails.
 #[cfg(target_os = "linux")]

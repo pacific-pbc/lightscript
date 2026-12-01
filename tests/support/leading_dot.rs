@@ -1,6 +1,6 @@
 //! Programs whose first error is or is not a leading-dot mistake
 //! (docs/a2-diagnostics-log.md, "Codes"), for tests/a2_diagnostics_log.rs and
-//! tests/compiler_lsc2_diag_log.rs. Each is a name, a program `main.lsc`
+//! tests/compiler_lsc_diag_log.rs. Each is a name, a program `main.lsc`
 //! and the start of its first error's message.
 
 /// The receiver-block types tests/errors/receiver-none.lsc uses.

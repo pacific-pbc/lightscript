@@ -1,6 +1,6 @@
 # M27: units of measure
 
-Status, Nov 5 2026: built for integers in lsc and lsc2, on native and
+Status, Nov 5 2026: built for integers in the Rust lsc and lsc, on native and
 node. Units on floats come in a follow-up. The design is
 the units design, as it was gaveled, and the build's own choices are
 the units build design
@@ -82,13 +82,13 @@ fn main[log]():
    `check::unit_ops` holds the operators' rules and `x.to(u)`, which
    resolves to `Method::UnitScale`; codegen/units.rs and jsgen's
    `unit_scale` compute it in 256-bit and BigInt arithmetic.
-2. lsc2: the lexer and parser make a `unit-int` token and node, as lsc
+2. lsc: the lexer and parser make a `unit-int` token and node, as the Rust lsc
    does. compiler/lsc/measures.lsc keeps the units, and
-   unit_typing.lsc the rules, beside lsc's; a `TypeInfo` holds its unit's
+   unit_typing.lsc the rules, beside the Rust lsc's; a `TypeInfo` holds its unit's
    name. lower_typed.lsc lowers a conversion, and lower_strings.lsc and
    js_gen.lsc write the unit in text.
 3. tests/programs/m27-units.lsc runs on native and node, and each
-   tests/errors/units-*.lsc holds one error, in lsc and lsc2.
+   tests/errors/units-*.lsc holds one error, in the Rust lsc and lsc.
 
 ## Not built yet
 

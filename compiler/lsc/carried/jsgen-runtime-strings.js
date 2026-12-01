@@ -769,3 +769,291 @@ function $codePointText(c) {
   const v = c - 0x10000;
   return $apply($fromCharCodeFn, $String, [0xd800 | (v >> 10), 0xdc00 | (v & 0x3ff)]);
 }
+
+// lib/json's guarded `JSON.parse` path for `json.decode<T>` (lib/json/host.lsc).
+// `$jsonHostParse(text)` gives the index of the text's value in
+// `$jsonHostValues`, or -1 where the value might not be the one lib/json's
+// own parse and decode would read, and the decode then takes that path:
+// a raw lone surrogate (`isWellFormed`; an engine without it takes no host
+// path), a text `JSON.parse` refuses, a `\u` escape of a lone surrogate, a
+// repeated key in any object (the keys outside strings, each `:`, against
+// each object's own keys, which a repeat makes fewer), or nesting 512 deep.
+// The generated decoder reads the value through the helpers after it, each
+// value it reads pushed on the table, and `$jsonHostDone`, from the
+// `finally` of the generated function that asked (js.lsc,
+// `jsJsonHostWrap`), drops the parse's values, also when a decoder or a
+// field's initializer throws. A decode that starts inside another's read
+// (a field's initializer that decodes) pushes its own parse on top and
+// drops it first.
+//
+// Both tables are null-prototype objects with their own counts, not
+// arrays: a write at a new index of an array looks up `Array.prototype`'s
+// index slots, where host code may have put a setter, and an object with
+// no prototype has none to look up. Each record here is a null-prototype
+// literal too. The `$jsonHostDone` of the outermost parse starts both
+// tables afresh, so no value outlives its decode.
+const $jsonParseFn = JSON.parse;
+const $JSONObject = JSON;
+const $jsonObjectKeys = Object.keys;
+let $jsonHostValues = { __proto__: null };
+let $jsonHostCount = 0;
+// Each parse under way: its first index, and its text's lex
+// (`$jsonHostLex`), which `$jsonHostInt` reads.
+let $jsonHostParses = { __proto__: null };
+let $jsonHostParseCount = 0;
+
+function $jsonHostParse(text) {
+  if (typeof text !== "string" || $isWellFormedFn === undefined || !$isWellFormed(text)) return -1;
+  let value;
+  try {
+    value = $apply($jsonParseFn, $JSONObject, [text]);
+  } catch (e) {
+    return -1;
+  }
+  if ($jsonHostLoneEscape(text)) return -1;
+  const lex = $jsonHostLex(text);
+  const walked = { __proto__: null, keys: 0, deepest: 0 };
+  $jsonHostWalk(value, 0, walked);
+  if (walked.keys !== lex.keys || walked.deepest >= 512) return -1;
+  const root = $jsonHostPut(value);
+  $jsonHostParses[$jsonHostParseCount] = { __proto__: null, root: root, whole: lex.whole, big: lex.big };
+  $jsonHostParseCount++;
+  return root;
+}
+
+// Ends each parse that started at index `mark` or later, and drops the
+// values read out of them. `mark` is `$jsonHostCount` as a read's body
+// began (js.lsc, `jsJsonHostWrap`), whose `finally` calls this however the
+// body leaves, a throw included; it is also the index that body's
+// `$jsonHostParse` gave, where it gave one. At 0 both tables start afresh;
+// above it, a read inside another's, each slot it used is cleared, so
+// nothing it read stays referenced until a later value overwrites it.
+function $jsonHostDone(mark) {
+  while ($jsonHostParseCount > 0 && $jsonHostParses[$jsonHostParseCount - 1].root >= mark) {
+    $jsonHostParseCount--;
+    $jsonHostParses[$jsonHostParseCount] = null;
+  }
+  if (mark === 0) {
+    if ($jsonHostCount === 0) return;
+    $jsonHostValues = { __proto__: null };
+    $jsonHostCount = 0;
+    $jsonHostParses = { __proto__: null };
+    $jsonHostParseCount = 0;
+    return;
+  }
+  for (let i = mark; i < $jsonHostCount; i++) $jsonHostValues[i] = null;
+  if ($jsonHostCount > mark) $jsonHostCount = mark;
+}
+
+// Whether `text`, which `JSON.parse` took, holds a `\u` escape of a high
+// surrogate not followed by one of a low surrogate, or of a low one not
+// after a high one's.
+function $jsonHostLoneEscape(text) {
+  let i = $apply($strIndexOfFn, text, ["\\u", 0]);
+  while (i >= 0) {
+    let b = i - 1;
+    while (b >= 0 && $apply($charCodeAtFn, text, [b]) === 92) b--;
+    let next = i + 2;
+    if (((i - 1 - b) & 1) === 0) {
+      const unit = $jsonHostHex4(text, i + 2);
+      if (unit >= 0xdc00 && unit <= 0xdfff) return true;
+      if (unit >= 0xd800 && unit <= 0xdbff) {
+        if ($apply($charCodeAtFn, text, [i + 6]) !== 92 || $apply($charCodeAtFn, text, [i + 7]) !== 117) return true;
+        const low = $jsonHostHex4(text, i + 8);
+        if (low < 0xdc00 || low > 0xdfff) return true;
+        next = i + 12;
+      } else {
+        next = i + 6;
+      }
+    }
+    i = $apply($strIndexOfFn, text, ["\\u", next]);
+  }
+  return false;
+}
+
+// The four hex digits at `at` as a number, or -1.
+function $jsonHostHex4(text, at) {
+  let v = 0;
+  for (let k = at; k < at + 4; k++) {
+    const c = $apply($charCodeAtFn, text, [k]);
+    let d = -1;
+    if (c >= 48 && c <= 57) d = c - 48;
+    else if (c >= 65 && c <= 70) d = c - 55;
+    else if (c >= 97 && c <= 102) d = c - 87;
+    if (d < 0) return -1;
+    v = v * 16 + d;
+  }
+  return v;
+}
+
+// One pass over a text `JSON.parse` took, outside its strings: the keys
+// (each `:`), each whole value of a token with a fraction or exponent
+// (`2.0`, `1e2`, `-0.0`), which an int field refuses and `JSON.parse` gives
+// as an integer, and each integer token of 16 characters or more (2^53 has
+// 16 digits) by its double, null where two tokens give one double.
+function $jsonHostLex(s) {
+  const n = s.length;
+  let i = 0;
+  let keys = 0;
+  const whole = new $MapCtor();
+  const big = new $MapCtor();
+  const ended = (start, end, marked) => {
+    if (marked) {
+      const v = $Number($apply($strSliceFn, s, [start, end]));
+      if ($isInteger(v)) $apply($mapSetFn, whole, [v, true]);
+    } else if (end - start >= 16) {
+      const text = $apply($strSliceFn, s, [start, end]);
+      const v = $Number(text);
+      const had = $apply($mapGetFn, big, [v]);
+      $apply($mapSetFn, big, [v, had === undefined || had === text ? text : null]);
+    }
+  };
+  for (;;) {
+    const q = $apply($strIndexOfFn, s, ['"', i]);
+    const gap = q < 0 ? n : q;
+    let start = -1;
+    let marked = false;
+    for (let k = i; k < gap; k++) {
+      const c = $apply($charCodeAtFn, s, [k]);
+      if ((c >= 48 && c <= 57) || c === 45 || c === 43) {
+        if (start < 0) start = k;
+        continue;
+      }
+      if (start >= 0 && (c === 46 || c === 101 || c === 69)) {
+        marked = true;
+        continue;
+      }
+      if (start >= 0) {
+        ended(start, k, marked);
+        start = -1;
+        marked = false;
+      }
+      if (c === 58) keys++;
+    }
+    if (start >= 0) ended(start, gap, marked);
+    if (q < 0) break;
+    // The closing quote: the next `"` after an even run of backslashes.
+    let j = q + 1;
+    for (;;) {
+      const k = $apply($strIndexOfFn, s, ['"', j]);
+      if (k < 0) return { __proto__: null, keys: -1, whole: whole, big: big };
+      let b = k - 1;
+      while ($apply($charCodeAtFn, s, [b]) === 92) b--;
+      if (((k - 1 - b) & 1) === 0) {
+        i = k + 1;
+        break;
+      }
+      j = k + 1;
+    }
+  }
+  return { __proto__: null, keys: keys, whole: whole, big: big };
+}
+
+// Counts the keys of each object in `v` into `into.keys`, and its deepest
+// nesting into `into.deepest`.
+function $jsonHostWalk(v, depth, into) {
+  if (typeof v !== "object" || v === null) return;
+  const d = depth + 1;
+  if (d > into.deepest) into.deepest = d;
+  if (d >= 512) return;
+  if ($isArray(v)) {
+    for (let i = 0; i < v.length; i++) $jsonHostWalk(v[i], d, into);
+    return;
+  }
+  const keys = $jsonObjectKeys(v);
+  into.keys += keys.length;
+  for (let i = 0; i < keys.length; i++) $jsonHostWalk(v[keys[i]], d, into);
+}
+
+function $jsonHostPut(v) {
+  const at = $jsonHostCount;
+  $jsonHostValues[at] = v;
+  $jsonHostCount = at + 1;
+  return at;
+}
+
+function $jsonHostKind(h) {
+  if (h < 0 || h >= $jsonHostCount) return -1;
+  const v = $jsonHostValues[h];
+  if (v === null) return 0;
+  switch (typeof v) {
+    case "boolean":
+      return 1;
+    case "number":
+      return 2;
+    case "string":
+      return 3;
+    default:
+      return $isArray(v) ? 4 : 5;
+  }
+}
+
+function $jsonHostMember(h, key) {
+  const v = $jsonHostValues[h];
+  if (typeof v !== "object" || v === null || $isArray(v) || !$hasOwn(v, key)) return -1;
+  return $jsonHostPut(v[key]);
+}
+
+function $jsonHostLength(h) {
+  const v = $jsonHostValues[h];
+  return $isArray(v) ? v.length : -1;
+}
+
+function $jsonHostItem(h, i) {
+  return $jsonHostPut($jsonHostValues[h][i]);
+}
+
+// The keys of object `h`, or null where a key is all digits, as an array
+// index is, which an object lists before its other keys.
+function $jsonHostKeys(h) {
+  const v = $jsonHostValues[h];
+  if (typeof v !== "object" || v === null || $isArray(v)) return null;
+  const keys = $jsonObjectKeys(v);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k.length === 0) continue;
+    let digits = true;
+    for (let j = 0; j < k.length; j++) {
+      const c = $apply($charCodeAtFn, k, [j]);
+      if (c < 48 || c > 57) {
+        digits = false;
+        break;
+      }
+    }
+    if (digits) return null;
+  }
+  return keys;
+}
+
+function $jsonHostString(h) {
+  return $jsonHostValues[h];
+}
+
+function $jsonHostBool(h) {
+  return $jsonHostValues[h] === true;
+}
+
+function $jsonHostFloat(h) {
+  const v = $jsonHostValues[h];
+  return typeof v === "number" && $numberIsFinite(v) ? v : null;
+}
+
+// The parse value `h` is from: the latest that started at or before it.
+function $jsonHostParseOf(h) {
+  for (let i = $jsonHostParseCount - 1; i >= 0; i--) {
+    if ($jsonHostParses[i].root <= h) return $jsonHostParses[i];
+  }
+  return null;
+}
+
+function $jsonHostInt(h) {
+  const v = $jsonHostValues[h];
+  if (typeof v !== "number" || !$isInteger(v)) return null;
+  const parse = $jsonHostParseOf(h);
+  if (parse === null || $apply($mapHasFn, parse.whole, [v])) return null;
+  if (v >= -9007199254740991 && v <= 9007199254740991) return $BigInt(v + 0);
+  const text = $apply($mapGetFn, parse.big, [v]);
+  if (typeof text !== "string") return null;
+  const b = $BigInt(text);
+  return b >= -9223372036854775808n && b <= 9223372036854775807n ? b : null;
+}

@@ -7,7 +7,7 @@
 //! nor a test of a generic value, whose type is known only once the
 //! function is called.
 //! tests/errors/is-never-true*.lsc and is-not-always-true.lsc hold the
-//! messages for lsc2 too (tests/compiler_lsc2_compare.rs).
+//! messages for lsc too (tests/compiler_lsc_compare.rs).
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

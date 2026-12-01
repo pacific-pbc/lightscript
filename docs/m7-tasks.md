@@ -105,7 +105,7 @@ fn main[net, clock, task, log]() -> null | IoError:
       scope, `h.cancel()` is an error, and lsc-89a37e35's `lsc migrate`
       wrote `cancel(h)`, which calls yours as the 2026-11 release did.
       A task has no `stop`, so beside a `fn stop(h: Task<int>)`,
-      `h.stop()` calls it. lsc2 does the same
+      `h.stop()` calls it. lsc does the same
       (tests/cancellation/own_names.lsc).
 2. `r <= within(ms: n, f(x))` runs the call `f(x)` as a task for at most
    `n` milliseconds. It gives `T | TimedOut`, `T` being the call's result
@@ -403,15 +403,15 @@ fn main[net, clock, task, log]() -> null | IoError:
     `generator_end` (src/jsgen/generators.rs, `stop_catch`). A request
     that `$seqNext` passes to `$seqSlow` keeps the hold its join set, and
     the new frame starts held, so its first step always runs.
-12. lsc2's checker accepts and refuses what lsc's does: `h.cancel()`,
-    `within(ms:)` and its misuse, which its parser refuses as lsc's does
+12. lsc's checker accepts and refuses what the Rust lsc's does: `h.cancel()`,
+    `within(ms:)` and its misuse, which its parser refuses as the Rust lsc's does
     (`withinMisuse`), and `task f(x)!` in a `tasks.all:` block, with
     the help of item 6.2.1 (compiler/lsc/typer.lsc, `taskExpr`,
     `taskCancel`, `within`, `taskBranchesHelp`; compiler/lsc/uses.lsc).
-    tests/compiler_lsc2_n7's probes hold it to lsc on each error. Its
-    node target writes lsc's module for each program of
-    tests/cancellation (tests/compiler_lsc2_n13.rs), but for the three
-    whose streams it stands aside at (S2-06). Its native code is lsc's
+    tests/compiler_lsc_n7's probes hold it to the Rust lsc on each error. Its
+    node target writes the Rust lsc's module for each program of
+    tests/cancellation (tests/compiler_lsc_n13.rs), but for the three
+    whose streams it stands aside at (S2-06). Its native code is the Rust lsc's
     (compiler/lsc/lower_cancel.lsc): the check after each wait and each
     call of code that can wait, with shared stop exits; the stop before a
     task runs; `lsc.task_failed`; grouped waits with `!`
@@ -420,7 +420,7 @@ fn main[net, clock, task, log]() -> null | IoError:
     block's end (`lsc_task_join_bubbling`); `h.cancel()`, `within` and
     `task within(...)`; the closures of `map` and the list predicates;
     a generator's end and its reader's check; and `main`'s
-    `Cancelled: cancelled`. tests/compiler_lsc2_cancellation.rs runs
+    `Cancelled: cancelled`. tests/compiler_lsc_cancellation.rs runs
     tests/cancellation's programs through it, but for the three of
     S2-06 and `unrun` (item 14.2).
 13. Tests: tests/cancellation.rs (native) and tests/node_cancellation.rs
@@ -470,9 +470,9 @@ fn main[net, clock, task, log]() -> null | IoError:
     1. The `await:` block's failure is seen at its end (item 6.2): a
        block whose code never ends, as a server's accept loop, does not
        stop its tasks when one fails.
-    2. In a program lsc2 builds, a task that computes without a wait
+    2. In a program lsc builds, a task that computes without a wait
        holds `main` back until it waits, so tests/cancellation/unrun.lsc's
-       spinner starts its children before `main` asks it to stop; lsc2
+       spinner starts its children before `main` asks it to stop; lsc
        did the same before S1-13 (item 12).
 
     `proc.output`'s `group:` is not open: the maintainers ruled to keep it
@@ -884,20 +884,20 @@ select:
     a channel arm up to about 20 ms late, since a signals look can block
     for one 10 ms readiness tick (tests/select.rs, natively on Linux and
     macOS).
-11. lsc2 parses `select` and `xs.parallelMap(f, limit: n)` as lsc does
-    (tests/compiler_lsc2_n6.rs). Its checker checks a `select`,
+11. lsc parses `select` and `xs.parallelMap(f, limit: n)` as the Rust lsc does
+    (tests/compiler_lsc_n6.rs). Its checker checks a `select`,
     `clock.tickerMs`, a `Ticker`, a `Semaphore` with the permit
     rules, a channel capacity set at run time and `parallelMap` with
-    `limit:` as lsc's does (compiler/lsc/select.lsc and typer.lsc;
-    tests/compiler_lsc2_n7.rs). Its node target writes lsc's
+    `limit:` as the Rust lsc's does (compiler/lsc/select.lsc and typer.lsc;
+    tests/compiler_lsc_n7.rs). Its node target writes the Rust lsc's
     module for each tests/select program, byte for byte
-    (tests/compiler_lsc2_n13.rs). Its native code generators build a
+    (tests/compiler_lsc_n13.rs). Its native code generators build a
     channel whose capacity is set at run time, `select:` with receive,
     send, task, sleep, Ticker, acquire, Watch and signals arms and `else:`,
     a `Ticker`, a `Semaphore` with the permit marks, and
     `parallelMap` with `limit:` (compiler/lsc/lower_select.lsc and
-    lower_tasks.lsc; tests/compiler_lsc2_n9.rs runs each tests/select
-    program but blocks as lsc's builds). They
+    lower_tasks.lsc; tests/compiler_lsc_n9.rs runs each tests/select
+    program but blocks as the Rust lsc's builds). They
     stand aside at blocks' block calls.
 12. A channel's capacity may be set at run time (Channels, item 1):
     `Channel<T>(capacity: n)` takes any `int` proven in 1..1,000,000, on

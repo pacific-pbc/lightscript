@@ -37,8 +37,8 @@
 mod chrome;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 #[path = "support/tsc.rs"]
 mod tsc;
 
@@ -1028,7 +1028,7 @@ fn a_library_named_lsc_beside_an_lsc_import_fails_the_build() {
 fn a_declaration_file_linked_to_another_fails_the_build() {
     let dir = shapes_workspace("linked_dts");
     let compilers =
-        [("lsc", PathBuf::from(lsc_test_compiler::path())), ("lsc2", shared_lsc2::lsc2().to_path_buf())];
+        [("lsc", PathBuf::from(lsc_test_compiler::path())), ("lsc-bound", shared_lsc::lsc().to_path_buf())];
     for (name, compiler) in compilers {
         let out = dir.join("out");
         let _ = std::fs::remove_dir_all(&out);
@@ -1058,7 +1058,7 @@ fn a_page_output_that_cannot_be_read_back_says_so() {
     use std::os::unix::fs::PermissionsExt;
     let dir = shapes_workspace("write_only_dts");
     let compilers =
-        [("lsc", PathBuf::from(lsc_test_compiler::path())), ("lsc2", shared_lsc2::lsc2().to_path_buf())];
+        [("lsc", PathBuf::from(lsc_test_compiler::path())), ("lsc-bound", shared_lsc::lsc().to_path_buf())];
     for (name, compiler) in compilers {
         let out = dir.join("out");
         let _ = std::fs::remove_dir_all(&out);

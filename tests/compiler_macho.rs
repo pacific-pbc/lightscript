@@ -368,12 +368,12 @@ fn executable_refuses_a_misaligned_or_out_of_range_entry() {
     );
 }
 
-/// `withSymbols` (lsc2's `--no-traps`) with no symbols writes the file
+/// `withSymbols` (lsc's `--no-traps`) with no symbols writes the file
 /// `executable` wrote, byte for byte; with symbols in the text it writes
 /// one, and refuses a symbol at the text's end. A file with symbols is
 /// not one `executable` wrote, so neither `withSymbols` nor `withSegment`
-/// takes it, rather than drop its symbols. tests/compiler_lsc2_no_traps.rs
-/// reads lsc2's symbol tables back from outside.
+/// takes it, rather than drop its symbols. tests/compiler_lsc_no_traps.rs
+/// reads lsc's symbol tables back from outside.
 #[test]
 fn with_symbols_keeps_a_plain_file_and_refuses_what_it_cannot_lay_out() {
     let lines: Vec<&str> = error_cases().lines().collect();
@@ -412,13 +412,13 @@ fn importing_writes_nothing_new_without_imports_and_refuses_what_dyld_could_not_
     }
 }
 
-/// `signedAs`, which lsc2 calls to name each macOS program for its file,
+/// `signedAs`, which lsc calls to name each macOS program for its file,
 /// as ld64 names it: under the identifier a file has, it is the same file;
 /// under another and back under `lsc`, it is the file `executable`,
 /// `withSegment`, `withSymbols` or `importing` wrote, byte for byte, for
 /// a short name and for names that move the hashes (1024 bytes, the most
 /// it takes); and it refuses a name with a NUL, a longer one and a file
-/// compiler/macho did not write. tests/compiler_lsc2_driver.rs reads a
+/// compiler/macho did not write. tests/compiler_lsc_driver.rs reads a
 /// named program's signature from outside, every page hash included.
 #[test]
 fn signed_as_names_a_file_and_gives_it_back() {

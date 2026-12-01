@@ -453,6 +453,36 @@ fn the_baseline_walk_skips_target_node_modules_and_hidden_folders() {
     assert!(check.status.success(), "{}{}", text(&check.stderr), text(&check.stdout));
 }
 
+/// A program under a checkout's `target` or `node_modules` folder is build
+/// output or a copy, not the checkout's source: the walk up from it finds no
+/// root, so the checkout's baseline doesn't judge it, while the same program
+/// in the source is judged. With target/ inside the checkout, dom_membrane's
+/// and dom_layers' scene programs copied under target/tmp failed to build on
+/// "allows 0".
+#[test]
+fn a_program_under_target_or_node_modules_is_not_judged_by_the_baseline() {
+    let one = hand_program(HAND_SITE);
+    let dir = hand_workspace(
+        "hand_under_target",
+        &[
+            ("lsc-baselines.txt", ""),
+            ("main.lsc", &one),
+            ("target/tmp/copy/scenes/main.lsc", &one),
+            ("target/tmp/copy/scenes/proto/proto.lsc", HAND_LIB),
+            ("node_modules/pkg/main.lsc", &one),
+            ("node_modules/pkg/proto/proto.lsc", HAND_LIB),
+        ],
+    );
+    let errors = hand_errors(&hand_check(&dir, "main.lsc"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(HAND_PROTO), "{errors:?}");
+    for folder in ["target/tmp/copy/scenes", "node_modules/pkg"] {
+        let out = hand_check(&dir.join(folder), "main.lsc");
+        assert!(out.status.success(), "{folder}: {}", text(&out.stderr));
+        assert!(hand_errors(&out).is_empty(), "{folder}: {}", text(&out.stderr));
+    }
+}
+
 /// Which files the baseline reaches: the walk up from a file stops at
 /// a folder that holds `.git`, a folder or a worktree's `gitdir:` file, and
 /// the baseline of an outer folder is not its own; a tree with no `.git`
@@ -2564,7 +2594,7 @@ fn encode_indent_writes_json_dumps_layout() {
 }
 
 /// A route with `reply:` and `paged:` reads a bare reply and a page through
-/// its either-codec (tests/compiler_lsc2_codecs.rs reads its `decodeDoc`).
+/// its either-codec (tests/compiler_lsc_codecs.rs reads its `decodeDoc`).
 #[test]
 fn a_paged_route_reads_its_reply_either_way() {
     assert_eq!(
@@ -3399,9 +3429,9 @@ fn dom_page_and_callable_builds_run_the_hand_json_gate() {
     std::fs::write(dir.join("given-baselines.txt"), format!("{page_count}{callable_count}")).unwrap();
     let forms: [(&str, Vec<&str>); 4] = [
         ("page", vec!["build", "--target", "dom", "-o", "page.mjs", "main.dom.lsc"]),
-        ("page, lsc2's form", vec!["--target", "dom", "-o", "page2.mjs", "main.dom.lsc"]),
+        ("page, lsc's form", vec!["--target", "dom", "-o", "page2.mjs", "main.dom.lsc"]),
         ("callable", vec!["build", "--target", "dom", "--callable", "counter.dom.lsc", "-o", "obs"]),
-        ("callable, lsc2's form", vec!["--target", "dom", "--callable", "counter.dom.lsc", "-o", "obs2"]),
+        ("callable, lsc's form", vec!["--target", "dom", "--callable", "counter.dom.lsc", "-o", "obs2"]),
     ];
     for (what, args) in &forms {
         let file = if what.starts_with("page") { "main.dom.lsc" } else { "counter.dom.lsc" };
@@ -3419,7 +3449,7 @@ fn dom_page_and_callable_builds_run_the_hand_json_gate() {
         assert!(off.status.success(), "{what} off: {}{}", text(&off.stdout), text(&off.stderr));
         // The given file carries the site, as `--baselines` does for the other builds.
         let mut given = args.clone();
-        // lsc2's own form reads `--target dom` first.
+        // lsc's own form reads `--target dom` first.
         let at = if given[0] == "build" { 1 } else { 2 };
         given.splice(at..at, ["--baselines", "given-baselines.txt"]);
         let carried = hand_command(&dir, &given, "on");

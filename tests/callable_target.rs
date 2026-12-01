@@ -197,7 +197,7 @@ fn forbidden(js: &str) {
 }
 
 /// Build output depends on the source and the compiler alone: the same file in
-/// two folders gives the same bytes and the same digest, as does lsc2's own
+/// two folders gives the same bytes and the same digest, as does lsc's own
 /// command line, and `-o` names the files whatever its extension.
 #[test]
 fn the_same_source_gives_the_same_bytes_in_two_folders() {
@@ -213,15 +213,15 @@ fn the_same_source_gives_the_same_bytes_in_two_folders() {
             "{file} differs"
         );
     }
-    // lsc2's form writes the same.
-    let third = scratch("same-lsc2");
+    // lsc's form writes the same.
+    let third = scratch("same-lsc");
     write(&third, "counter.dom.lsc", &source);
     let out = lsc(&third, &["--target", "dom", "--callable", "counter.dom.lsc", "-o", "obs"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     for file in ["obs.callable.js", "obs.callable.sha256"] {
         assert!(
             std::fs::read(one.join(file)).unwrap() == std::fs::read(third.join(file)).unwrap(),
-            "{file} differs in lsc2's form"
+            "{file} differs in lsc's form"
         );
     }
     // `-o x.js` and `-o x.callable.js` name `x`, and without `-o` the file's name.

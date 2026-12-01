@@ -22,7 +22,7 @@ use std::process::{Command, Output, Stdio};
 /// CPU work on four tasks, so the runtime wants a second worker, then an
 /// X25519 public key, whose engine runs on an I/O thread
 /// (`lsc_system_call`, runtime/tasks.lsc; compiler/lsc/lower_crypto.lsc).
-/// A file read would not do: lsc2 runs `fs` calls on the task's worker,
+/// A file read would not do: lsc runs `fs` calls on the task's worker,
 /// with no I/O thread. `spun` before the key shows `main` ran its CPU
 /// work.
 const SOURCE: &str = "fn spin[clock](until: int) -> int:
@@ -45,7 +45,7 @@ fn main[task, clock, log]():
 
 /// A program that spawns no task and makes no call that needs an I/O
 /// thread: it prints its own `Threads:` line from /proc/self/status, which
-/// it reads on its worker (lsc2 runs `fs` calls there).
+/// it reads on its worker (lsc runs `fs` calls there).
 const EMPTY_SOURCE: &str = "fn main[fs, log]():
   text <= fs.readTextStrict(\"/proc/self/status\")
   if text is IoError:

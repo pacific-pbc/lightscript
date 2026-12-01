@@ -4,17 +4,17 @@
 //! the commands it runs, but no route holds a run to them with a CPU quota
 //! since Nov 13 2026 (before then its ssh wrapper did): a run may use the host's idle CPUs.
 //! There a test's threads multiply. Each worker of a test's pool starts an
-//! lsc2 compile, and each compile runs more threads of its own: lsc2's scheduler starts one CPU worker per CPU, at
+//! lsc compile, and each compile runs more threads of its own: lsc's scheduler starts one CPU worker per CPU, at
 //! most PICK_JOBS and 64 (runtime/tasks.lsc, `workerCount`; 48 on a 48-core host
 //! before an earlier change), and its lowering splits
 //! into 16 tasks (compiler/lsc/lower_jobs.lsc) and its check, cold, into
 //! one job per CPU less one, up to 16 (compiler/lsc/check_cache.lsc,
 //! `checkJobs`). On a build host on Nov 8 a suite against a 16-job reservation ran
-//! 16 lsc2 at once at 140% to 280% CPU each. So, where `PICK_JOBS` holds a
+//! 16 lsc at once at 140% to 280% CPU each. So, where `PICK_JOBS` holds a
 //! count of 1 or more:
 //!
 //! 1. A test's pool runs at most `PICK_JOBS` workers at once
-//!    (`reserved_jobs`; tests/support/workers.rs, the pools of the lsc2
+//!    (`reserved_jobs`; tests/support/workers.rs, the pools of the lsc
 //!    tests, and those of tests/golden.rs, m21_fix_programs.rs, fmt.rs,
 //!    fmt_repo.rs, help_lines.rs and sepcomp.rs: on Nov 9, four tests of
 //!    m21_fix_programs.rs at once, 16 workers each, ran some 50 lsc builds
@@ -29,12 +29,12 @@
 //!    threads are at least half the cores, else the cores over the
 //!    threads, so threads × share is about the cores. The cargo runner in .cargo/config.toml sets
 //!    the same for every test binary on Linux, this file or not
-//!    (tests/cargo_runner.rs). Every lsc2 it starts inherits them, and
+//!    (tests/cargo_runner.rs). Every lsc it starts inherits them, and
 //!    every process those start. `LSC_CHECK_JOBS` stays 1 whatever the
 //!    share: .cargo/config.toml sets it for every cargo run. On
-//!    a 48-core host one cold lsc2 build of
+//!    a 48-core host one cold lsc build of
 //!    tests/programs/crypto-engines.lsc took 9.6 s of CPU in 3.1 s with 48
-//!    workers and 3.3 s of CPU in 3.4 s with one; a cold `lsc2 check` of
+//!    workers and 3.3 s of CPU in 3.4 s with one; a cold `lsc check` of
 //!    the PR tool 17.9 s of CPU with the default jobs and workers, 12.3 s
 //!    with one check job, and 8.8 s with that and two workers, in 8 to 9 s
 //!    each. Two workers, not one, as the scheduler gives a process in the
@@ -42,7 +42,7 @@
 //!    build and run, which inherit them too, still run tasks on two
 //!    threads. A test that sets or removes either on its own command keeps
 //!    what it set (the check-jobs tests,
-//!    compiler_lsc2_check_cache.rs, compiler_lsc2_n9.rs), as does a run
+//!    compiler_lsc_check_cache.rs, compiler_lsc_n9.rs), as does a run
 //!    whose environment already sets it. Every test binary that loads this
 //!    file does this, whichever items it uses: tests/golden.rs and
 //!    m21_fix_programs.rs too, so under a reservation the programs they
@@ -50,10 +50,10 @@
 //!    number.
 //! 3. All the pools of a run, together, run at most `PICK_JOBS` cases at
 //!    once (`run_slot`). Item 1 alone holds each test to
-//!    `PICK_JOBS`, but nextest runs up to 6 lsc2 tests at once (the `lsc2`
+//!    `PICK_JOBS`, but nextest runs up to 6 lsc tests at once (the `lsc`
 //!    group in .config/nextest.toml), each with its own pool, so a run
 //!    could start 6 × `PICK_JOBS` compiles at once: uncapped, one test of
-//!    compiler_lsc2_compare at `PICK_JOBS=8` still used 9 to 11 CPUs.
+//!    compiler_lsc_compare at `PICK_JOBS=8` still used 9 to 11 CPUs.
 //!    So each pool worker holds one of the run's `PICK_JOBS` slots while
 //!    it runs a case, and waits while every slot is held. A slot is a
 //!    lock on a file (`flock`) in a folder of the run's own
@@ -77,8 +77,8 @@
 //!    our CI's CPU record does) takes a slot for every case, of all
 //!    `PICK_JOBS`, as before.
 //!
-//! The environment, not each command, because the lsc2 tests build some
-//! 340 commands of their own from `lsc2()` in 49 files, and copy lsc2 to
+//! The environment, not each command, because the lsc tests build some
+//! 340 commands of their own from `lsc()` in 49 files, and copy lsc to
 //! run it elsewhere. Without `PICK_JOBS` none of this applies, so a plain
 //! `cargo nextest run` runs as it did; our CI exports it to its steps on
 //! the hosts its lanes reserve, as the cores a lane reserves there
@@ -109,8 +109,8 @@ fn target_tmpdir() -> std::path::PathBuf {
 
 /// The variables a test process sets under a reservation, each where its
 /// run left it unset or empty (item 2 above): the CPU workers of each
-/// LightScript process it starts, lsc2 included (`cpu_workers`), and the
-/// check jobs of each lsc2 compile (1).
+/// LightScript process it starts, lsc included (`cpu_workers`), and the
+/// check jobs of each lsc compile (1).
 pub const SHARED: [&str; 2] = ["LSC_CPU_WORKERS", "LSC_CHECK_JOBS"];
 
 /// What the cargo runner in .cargo/config.toml exports where it set
@@ -179,7 +179,7 @@ pub fn shared(share: Option<usize>, current: Option<&OsStr>, name: &str) -> Opti
 }
 
 /// Whether `share_the_reservation` set `LSC_CPU_WORKERS`, so a build that
-/// runs alone may give it back (tests/support/lsc2.rs, `lsc2_stage_2`).
+/// runs alone may give it back (tests/support/lsc.rs, `lsc_stage_2`).
 static SET_CPU_WORKERS: AtomicBool = AtomicBool::new(false);
 
 /// Whether `LSC_CPU_WORKERS` is this run's share, set by this process or

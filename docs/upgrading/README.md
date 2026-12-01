@@ -91,7 +91,7 @@ lsc migrate --list --json                # the same as data: rules.json here
    compiler/lsc/migrate_table.lsc, one line per rule, merged with
    `merge=union`; a rule is never deleted from it, only retired by adding
    its id to `migrateRetired` there), and
-   tests/compiler_lsc2_migrate.rs
+   tests/compiler_lsc_migrate.rs
    keeps the two the same.
 
 The migrate design has the reasons: why the

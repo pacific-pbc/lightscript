@@ -1,6 +1,6 @@
 # M28: money
 
-Status, Nov 5 2026: built in lsc and lsc2, on native and node. Money was approved (Sep 28) as the
+Status, Nov 5 2026: built in the Rust lsc and lsc, on native and node. Money was approved (Sep 28) as the
 numbers doc
 describes it, an exact count of each currency's minor unit, with the
 syntax batch's
@@ -100,13 +100,13 @@ fn main[log]():
    the two methods in 64-bit words, with no 128-bit division on any
    target; node's `$moneyText`, `$mulRatio` and `$moneySplit` compute the
    same in BigInt.
-2. lsc2: compiler/lsc/currencies.lsc is its copy of the table. The lexer
+2. lsc: compiler/lsc/currencies.lsc is its copy of the table. The lexer
    reads money literals beside unit literals, measures.lsc adds the
    currencies as base units, and unit_typing.lsc holds the rules beside
-   lsc's. lower_typed.lsc lowers `mulRatio` and `split`, and
+   the Rust lsc's. lower_typed.lsc lowers `mulRatio` and `split`, and
    lower_strings.lsc and js_gen.lsc write money's text.
 3. tests/programs/m28-money.lsc runs on native and node, and each
-   tests/errors/money-*.lsc holds one error, in lsc and lsc2.
+   tests/errors/money-*.lsc holds one error, in the Rust lsc and lsc.
 
 ## Not built yet
 

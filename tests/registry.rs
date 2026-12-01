@@ -2209,6 +2209,32 @@ fn mirror_fetch_refuses_a_lock_with_no_tar_line() {
     assert!(!w.path("cache").join(greet_tree(&w)).exists());
 }
 
+/// With LSC_PKG_MIRRORS set, `lsc pkg lock --check` ties each locked tree
+/// to the registry's log, read through the mirror (tests/log.rs,
+/// `mirror_lock_check_reads_the_log_through_the_mirror`). A registry with
+/// no log has nothing to tie a tree to, so its entries fail, naming the
+/// check without the mirror, before any fetch; a deps.lsc that names
+/// another registry than the lock's is not current.
+#[test]
+fn mirror_lock_check_refuses_a_registry_with_no_log() {
+    let w = mirrored("mirror_lock_check_refuses_a_registry_with_no_log");
+    let url = format!("file://{}", w.path("mirror").display());
+    let check = |w: &Workspace| with_mirrors(w, &["pkg", "lock", "--check", "app"], &url, &[]);
+    let fails = |w: &Workspace, message: &str| {
+        let out = check(w);
+        assert!(!out.status.success(), "lock --check succeeded; expected `{message}`");
+        assert!(stderr(&out).contains(message), "expected `{message}` in:\n{}", stderr(&out));
+    };
+    fails(
+        &w,
+        "app/deps.lock has `pacific/greet` 0.1.0 from `../reg`, a registry with no log, so with LSC_PKG_MIRRORS set nothing ties its tree to the registry",
+    );
+    assert!(!w.path("cache").join(greet_tree(&w)).exists());
+    std::fs::write(w.path("app/deps.lsc"), DEPS_LSC.replace("../reg", "https://pkg.example.invalid"))
+        .unwrap();
+    fails(&w, "app/deps.lock is not current: run `lsc pkg lock app`");
+}
+
 /// With LSC_PKG_MIRRORS set, `lsc pkg fetch` reads no registry: the
 /// registry folder is gone, and a stand-in `curl` that logs every URL it
 /// is given sees only the mirror's. A lock that is not current then fails

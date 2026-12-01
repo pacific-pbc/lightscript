@@ -114,7 +114,7 @@ fn dom_flags_refuse_what_a_page_has_no_use_for() {
         ),
         // lsc says `--target dom` runs no clang; lsc2, which runs none for
         // any target, says `--opt-level` is gone (docs/upgrading, N43;
-        // tests/compiler_lsc2_driver.rs holds its words).
+        // tests/compiler_lsc_driver.rs holds its words).
         (&["build", "--target", "dom", "--opt-level", "0", "main.dom.lsc"], "runs no clang"),
         (&["test", "--target", "dom", "."], "not `--target dom`"),
         (&["build", "--target", "page", "main.dom.lsc"], "a page's own code builds with `--target dom`"),

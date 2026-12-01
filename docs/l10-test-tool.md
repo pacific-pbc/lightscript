@@ -57,13 +57,13 @@ describe "Counter" {
    dev build, as `lsc build --tests` and `lsc check --tests` do. Every
    other build of a folder (`lsc run`, `build` and `check` without
    `--tests`, imports,
-   the files lsc carries, and lsc2's module folders) leaves `*.test.lsc`
+   the files the Rust lsc carries, and lsc's module folders) leaves `*.test.lsc`
    out.
    A test file named on the command line, as `lsc run x.test.lsc`, is
    still read: app B's `tools/*.test.lsc` are programs with a `fn main`
    and no test block, run that way. `lsc fmt`, `lsc fix` and `lsc
    migrate` read test files too.
-2. In a test build lsc writes the program's `main`, and the folder's own
+2. In a test build the Rust lsc writes the program's `main`, and the folder's own
    `main` is set aside. Each `it` becomes a function. `main` runs every
    test in order, or only those that `--name <name>` (given once or more)
    picks, and exits 0, 1 when one failed, or 2 when it was given anything
@@ -72,9 +72,9 @@ describe "Counter" {
    gives it `fs.read`, not `fs`, so a package that declares `fs.read`
    and not `fs` can test with it. Where another test names `fs`, `main`
    holds `fs`, which covers `fs.read`. A test build takes no
-   `--grant`: lsc writes its `main`. Its run logic is
-   LightScript text that lsc parses with hidden names
-   (src/parser/test_blocks.rs, `TEST_HELPERS`), so lsc2 can write
+   `--grant`: the Rust lsc writes its `main`. Its run logic is
+   LightScript text that the Rust lsc parses with hidden names
+   (src/parser/test_blocks.rs, `TEST_HELPERS`), so lsc can write
    the same text. `lsc build --tests <dir> -o <file>` writes that dev
    program without running it (on node, a program, as `--main` writes), so a build system can build a folder's tests as one
    action and run them (Bazel's `lsc_test`), and `lsc check --tests <dir>`
@@ -185,9 +185,9 @@ bazel test //counter:counter_test --test_arg=--name '--test_arg=Counter counts u
 
 ## What is next
 
-The runner work after this lands in LightScript, in lsc2's `lsc test`,
-once the port of today's runner is on main: the lsc2 cut-over plan adds
-no new tools to the Rust lsc, which freezes when lsc2 ships as `lsc`. In the order of the design's build
+The runner work after this lands in LightScript, in lsc's `lsc test`,
+once the port of today's runner is on main: the cut-over plan adds
+no new tools to the Rust lsc, which freezes when the self-hosted lsc ships as `lsc`. In the order of the design's build
 plan:
 
 1. One process per test, from the build's `--name`; a seeded order with
@@ -196,18 +196,18 @@ plan:
 3. The migration: `test_*.lsc` programs and `tests/` folders become an
    error, `lsc fix --tests` moves them into `it` blocks, and lsc's own lib
    tests move to `.test.lsc`.
-4. lsc2 runs test builds. It already parses `describe` and `it` with
-   lsc's errors and writes the same `main` from a port of the same text
+4. lsc runs test builds. It already parses `describe` and `it` with
+   the Rust lsc's errors and writes the same `main` from a port of the same text
    (compiler/lsc/test_blocks.lsc, from the Rust lsc's `TEST_HELPERS` at
    46bff09fc4, changed since), infers each test's errors, applies the rules
    on test files, and builds a folder with its test files under
-   `--tests` (`lsc2 build --tests`, `lsc2 check --tests`, `lsc2 --tests`,
-   `lsc2 --target node --tests`), as lsc's `--tests` does: a dev build,
+   `--tests` (`lsc build --tests`, `lsc check --tests`, `lsc --tests`,
+   `lsc --target node --tests`), as the Rust lsc's `--tests` does: a dev build,
    on node a program, and an error with `--lib`. Since Nov 6 it checks
    and builds the written `main` and its helpers too (`debugText` and
-   `Equal` came with that change), so `lsc2 test` runs a folder's
+   `Equal` came with that change), so `lsc test` runs a folder's
    tests, native and node, and prints what `lsc test` prints
-   (tests/compiler_lsc2_test.rs, `test_files_build_and_run_as_lsc_runs_them`).
+   (tests/compiler_lsc_test.rs, `test_files_build_and_run_as_lsc_runs_them`).
 5. In Bazel: `--test_filter` picks tests by name, `lsc_test` takes
    `target = "node"`, and each test runs in a process of its own, as
    `lsc test` will. lsc's actions go back into the sandbox, with an lsc

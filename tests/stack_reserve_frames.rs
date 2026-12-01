@@ -30,7 +30,7 @@
 //!   runtime/tasks.lsc would catch.
 //!
 //! On x86_64 each chain also counts the 128-byte red zone below the
-//! deepest frame's stack pointer, where lsc2 keeps values no `Asm` block
+//! deepest frame's stack pointer, where lsc keeps values no `Asm` block
 //! outlives (compiler/codegen/target_x86_64.lsc, `zone`), as a ceiling.
 //!
 //! On x86_64 and arm64 Linux its figures came out above the measured ones
@@ -47,7 +47,7 @@ use std::process::{Command, Output};
 /// under the stack pointer it starts from.
 const BUDGET: u64 = 768;
 
-/// The x86_64 red zone, below a stack pointer, that lsc2's frames may use
+/// The x86_64 red zone, below a stack pointer, that lsc's frames may use
 /// with no `sub rsp` (compiler/codegen/target_x86_64.lsc's `zone`, which
 /// the compiler's own bound counts): added once to each x86_64 chain, under
 /// its deepest frame, as a ceiling.
@@ -202,7 +202,7 @@ fn functions(objdump: &str, path: &Path, x86: bool) -> HashMap<String, Function>
 /// Each function of an llvm-objdump listing, by name. The frame is what the
 /// prologue takes from the stack pointer in its first 24 instructions:
 /// x86_64's pushes and `sub rsp`, plus the return address; arm64's
-/// pre-indexed stores and `sub sp, sp`, a shifted one (`lsl #12`, as lsc2's
+/// pre-indexed stores and `sub sp, sp`, a shifted one (`lsl #12`, as lsc's
 /// `moveSp` writes for a frame of 4 KiB or more) counted shifted. A line's
 /// comment goes first, as tests/compiler_codegen.rs drops it: `#` on
 /// x86_64, `//` or `;` on arm64, where llvm-objdump writes the shifted
@@ -409,7 +409,7 @@ fn a_cycle_reached_by_two_paths_counts_its_deepest_walk() {
 }
 
 /// Fixed listing lines in llvm-objdump's own form: the shifted `sub` that
-/// lsc2's `moveSp` writes for a frame of 4 KiB or more, with the comment
+/// lsc's `moveSp` writes for a frame of 4 KiB or more, with the comment
 /// llvm-objdump puts after it, counts its whole 4 KiB; a direct call and a
 /// tail jump are callees, a call into a function's middle is not; and on
 /// x86_64 a `#` comment is dropped.

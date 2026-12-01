@@ -185,6 +185,7 @@ fn lsc_ui_renders_and_refuses_the_same_trees_on_native_and_node() {
          lift checks passed\n\
          anchor checks passed\n\
          flow checks passed\n\
+         manual checks passed\n\
          hint checks passed\n\
          layer diffs passed\n\
          layer order: several open layers, nested, side by side and shut, in tree order, with ui.check's problems\n\

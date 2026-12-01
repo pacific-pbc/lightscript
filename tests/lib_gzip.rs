@@ -327,10 +327,16 @@ fn unpackstream_refuses_on_native_and_node() {
     ];
     for (arguments, input, want) in cases {
         for (name, mut command) in program.commands(arguments, false) {
+            // The input goes in on a thread of its own, as `piped`'s does:
+            // `unpackstream` writes as it reads, so a stdin written whole
+            // before its stdout is read can fill both pipes and hang.
             let mut child =
                 command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-            child.stdin.take().unwrap().write_all(input).ok();
+            let mut stdin = child.stdin.take().unwrap();
+            let data = input.to_vec();
+            let writer = std::thread::spawn(move || stdin.write_all(&data).ok());
             let output = child.wait_with_output().unwrap();
+            writer.join().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 !output.status.success() && stderr.contains(want),

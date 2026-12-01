@@ -9,20 +9,20 @@
 //! The probe is built with a patched runtime whose accounts file
 //! (`accountsFile`) is a fixture here, mapping this process's uid to a
 //! temporary home, so nothing writes the CI account's own `~/.cache`.
-//! lsc2's own choice of folder is tested as a function, with the
+//! lsc's own choice of folder is tested as a function, with the
 //! fixture's text (compiler/lsc/account_home.test.lsc): a patched
-//! runtime reaches only programs the stage-1 compiler builds, not lsc2.
+//! runtime reaches only programs the stage-1 compiler builds, not lsc.
 //! Linux only, where the kernel has Landlock: elsewhere each test says
 //! why it ran nothing.
 #![cfg(target_os = "linux")]
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use patched_runtime::{Change, patched_lsc};
-use shared_lsc2::HOST_TARGET;
+use shared_lsc::HOST_TARGET;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

@@ -21,7 +21,7 @@
 //!   the call where another task waits (runtime/files.lsc, `readChunk`'s
 //!   `taskYield`). Measured on the worker-call path this replaced, with one
 //!   worker, two tasks playing ping-pong beside 200,000 direct reads made
-//!   1,600,005 rounds; 800,005 with lsc2's yield taken out (a mutant
+//!   1,600,005 rounds; 800,005 with lsc's yield taken out (a mutant
 //!   build); and 9 with both taken out, where only the preemption tick lets
 //!   them run (a PR build host, Nov 26).
 //!   The test asks for 20,000.
@@ -821,7 +821,7 @@ fn a_task_writing_in_a_loop_lets_other_tasks_on_its_worker_run() {
 /// bottom of every depth from 0 to 3,999 calls, in a task whose first
 /// segment is 4 KiB, each give the file's bytes, with one worker and with
 /// the default. Each depth moves the read one `deepRead` frame, 480 bytes
-/// (x86_64, lsc2, a PR build host, Nov 27), down the task's stack: about 1.9 MB
+/// (x86_64, lsc, a PR build host, Nov 27), down the task's stack: about 1.9 MB
 /// in all, through the 4 KiB first segment and the doubling ones after it
 /// (`stackSegmentFor`), about ten segment ends, so at each end some read
 /// runs in the last frame that fits above that segment's 2 KiB reserve

@@ -22,8 +22,8 @@
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use patched_runtime::{Change, patched_lsc};
 use std::path::{Path, PathBuf};
@@ -74,10 +74,10 @@ const OLD_HOLD: Change = Change {
     new: "",
 };
 
-/// The host's target, for lsc2's stage 1, whose bare form builds for
+/// The host's target, for lsc's stage 1, whose bare form builds for
 /// x86_64 Linux unless told: the tests' shared word for it
-/// (tests/support/lsc2_build.rs, `HOST_TARGET`).
-use shared_lsc2::HOST_TARGET;
+/// (tests/support/lsc_build.rs, `HOST_TARGET`).
+use shared_lsc::HOST_TARGET;
 
 /// Starts a child and waits for it.
 const PROGRAM: &str = "fn main[proc, log]():

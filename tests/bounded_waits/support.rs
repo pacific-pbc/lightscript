@@ -1,15 +1,15 @@
 //! Shared by tests/bounded_waits.rs, tests/node_bounded_waits.rs and
-//! tests/compiler_lsc2_bounded_waits.rs (S1-12): building and running the
+//! tests/compiler_lsc_bounded_waits.rs (S1-12): building and running the
 //! programs in this directory, and a peer that never answers a connect.
 //! Each test binary that holds this module names how it builds a program
 //! natively, as its own `native_build`: the Rust lsc's `lsc build --dev`
-//! (`lsc_build`), or lsc2.
+//! (`lsc_build`), or lsc.
 #![allow(dead_code)]
 
 #[path = "../support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
-/// lsc2's `--target` word for this host (tests/support/lsc2_build.rs).
+/// lsc's `--target` word for this host (tests/support/lsc_build.rs).
 #[allow(unused_imports)]
 pub use lsc_test_compiler::HOST_TARGET;
 

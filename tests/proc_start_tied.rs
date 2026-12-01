@@ -1114,7 +1114,7 @@ fn a_tied_start_whose_tie_thread_fails_names_tied_and_the_thread() {
         // The copy was just written by this multithreaded test process, so
         // a child another test thread forked meanwhile may still hold it
         // open for writing until that child execs: the exec then fails with
-        // ETXTBSY. Try again, as tests/compiler_lsc2_build_cache.rs's
+        // ETXTBSY. Try again, as tests/compiler_lsc_build_cache.rs's
         // `output_of` does, up to 100 times 20 ms; any other error is "did
         // not start".
         let mut busy = 0;

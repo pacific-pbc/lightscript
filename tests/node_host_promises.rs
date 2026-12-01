@@ -48,7 +48,7 @@ fn poison_prelude() -> String {
     source[from..from + len].to_string()
 }
 
-/// tests/compiler_lsc2_n13/libraries/host-promises-library.lsc copies this.
+/// tests/compiler_lsc_n13/libraries/host-promises-library.lsc copies this.
 const LIBRARY: &str = "
 pub interface Host:
   fn fetch[task](self, path: str) -> str | IoError

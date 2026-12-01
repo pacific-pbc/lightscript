@@ -1029,7 +1029,7 @@ fn a_build_waits_for_a_slot_of_the_pool_before_it_starts() {
 /// `LSC_TEST_BUILD_POOL` set and slots to spare, `lsc test`'s standard
 /// error is byte for byte a run's with no pool, so a test that reads a
 /// child `lsc test`'s exact standard error passes under our CI's pool
-/// (lul-peakmem, Nov 21: compiler_lsc2_front's stand-aside case). The
+/// (lul-peakmem, Nov 21: compiler_lsc_front's stand-aside case). The
 /// closing line comes only after a wait of a second or more, as
 /// `a_build_waits_for_a_slot_of_the_pool_before_it_starts` checks.
 #[test]

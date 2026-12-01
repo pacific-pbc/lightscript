@@ -19,8 +19,9 @@
 //!    alpha's closed puts back what alpha's lock found;
 //! 4. Escape in alpha's dialog closes it alone;
 //! 5. with focus on nothing (the body) and alpha's sheet open, beta's page
-//!    shortcut "n" does not fire; Escape closes alpha's sheet; then "n"
-//!    moves beta's counter;
+//!    shortcut "n" does not fire; Escape closes alpha's sheet, though beta's
+//!    toast (a manual popover, in no island's Escape order) opened after
+//!    it and stays open; then "n" moves beta's counter;
 //! 6. pages where neither island starts, each marking its script failed
 //!    and saying why on the console:
 //!    one root inside the other, both scripts naming one root, both
@@ -612,9 +613,9 @@ fn several_islands_share_one_server_page_in_chrome() {
     assert_eq!(line("two.lockend"), "alpha_open=false o4=none");
     assert_eq!(line("two.escapeprep"), "alpha_open=true focus_in_alpha=true");
     assert_eq!(line("two.escaped"), "alpha_open=false beta=beta 1");
-    assert_eq!(line("two.sheetprep"), "sheet_open=true focus=body");
+    assert_eq!(line("two.sheetprep"), "sheet_open=true toast_open=true focus=body");
     assert_eq!(line("two.keyheld"), "sheet_open=true beta=beta 1");
-    assert_eq!(line("two.sheetshut"), "sheet_open=false focus=body");
+    assert_eq!(line("two.sheetshut"), "sheet_open=false toast_open=true focus=body");
     assert_eq!(line("two.keyfree"), "beta=beta 2");
     assert_eq!(line("two.console"), "errors=0");
     assert_eq!(line("one.push"), "beta=push ok");

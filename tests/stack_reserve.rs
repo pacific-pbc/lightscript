@@ -57,7 +57,7 @@
 //! tasks-wide-slow-path.lsc checks the reserve's other user (item 6
 //! of the reserve change): a checked entry's slow path, whose frame holds its function's
 //! arguments, runs in the reserve above `stackCall`'s work. Its 53
-//! parameters (its depth and 52 more), the most lsc2 lets a function take, make the largest slow
+//! parameters (its depth and 52 more), the most lsc lets a function take, make the largest slow
 //! path a program can have, and the check stops it if that path and the
 //! call's work leave less than the floor above the data base.
 //!
@@ -102,7 +102,7 @@ fn is_stop_line(line: &str, site: Option<&str>) -> bool {
 const MODES: [&str; 2] = ["1", "2"];
 
 /// How long a run may take: QEMU runs a program some seven times slower
-/// than the host does (tests/compiler_lsc2_n9.rs, `ARM64_RUN_LIMIT`), and
+/// than the host does (tests/compiler_lsc_n9.rs, `ARM64_RUN_LIMIT`), and
 /// these take 0.02 to 1.5 s each on the host (measured Nov 26 2026 on
 /// a PR build host, all four programs at modes 1 and 2: the slowest,
 /// `tasks-reserve-helpers`, took 1.49 s at mode 1 and 1.51 s at mode 2).
@@ -266,7 +266,7 @@ fn a_segment_call_stays_in_its_reserve_on_arm64() {
 }
 
 /// The error the kernel gives for a run of `executable` here, or None where
-/// it runs, as tests/compiler_lsc2_cancellation.rs finds it. A file another
+/// it runs, as tests/compiler_lsc_cancellation.rs finds it. A file another
 /// test's fork still holds open for writing is busy (ETXTBSY) for a moment,
 /// so that one is tried again.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

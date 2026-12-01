@@ -4,14 +4,14 @@
 //! no `// allow:` line turns it off. `lsc fix` rewrites each one so that
 //! every statement parses as it did, the program prints what it printed,
 //! and no note is left; `lsc fmt` keeps the old tokens as written. lsc2
-//! prints the same notes (tests/compiler_lsc2_fix.rs holds its rewrites to
+//! prints the same notes (tests/compiler_lsc_fix.rs holds its rewrites to
 //! lsc's).
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -269,13 +269,13 @@ const COMMENTS: &str = "fn main[log]():\n  later = ( // keep: deferred\n  ) => 4
 
 /// `lsc fix` takes out no comment: an arrow
 /// whose rewrite would delete one stays as written, with its note, and
-/// the others are fixed. lsc2's fix writes the same text.
+/// the others are fixed. lsc's fix writes the same text.
 #[test]
 fn lsc_fix_keeps_a_comment_inside_the_arrow() {
     let lsc = Path::new(lsc_test_compiler::path());
     let fixed = COMMENTS.replace("plain = () => 1", "plain = => 1");
     let mut failures = Vec::new();
-    for (name, compiler) in [("lsc", lsc), ("lsc2", shared_lsc2::lsc2())] {
+    for (name, compiler) in [("lsc", lsc), ("lsc-bound", shared_lsc::lsc())] {
         let directory = project(&format!("comments-{name}"), COMMENTS);
         let check = run(compiler, &directory, &["check", "--dev"]);
         let want = [(2, 11), (4, 10), (6, 11)].map(|(line, column)| format!("{line}:{column}: {PARENS}"));
@@ -304,16 +304,16 @@ fn lsc_fix_keeps_a_comment_inside_the_arrow() {
 
 /// lsc2 prints lsc's notes, in the same places and words.
 #[test]
-fn lsc2_prints_the_same_notes() {
+fn lsc_prints_the_same_notes() {
     let lsc = Path::new(lsc_test_compiler::path());
     let mut failures = Vec::new();
     for case in CASES {
-        let directory = project(&format!("lsc2-{}", case.name), &program(case.body));
+        let directory = project(&format!("lsc-{}", case.name), &program(case.body));
         let want = run(lsc, &directory, &["check", "--dev"]);
-        let got = run(shared_lsc2::lsc2(), &directory, &["check", "--dev"]);
+        let got = run(shared_lsc::lsc(), &directory, &["check", "--dev"]);
         if notes(&got) != notes(&want) || got.status.success() != want.status.success() {
             failures.push(format!(
-                "{}: lsc printed\n{}\nlsc2 printed\n{}",
+                "{}: lsc printed\n{}\nlsc printed\n{}",
                 case.name,
                 String::from_utf8_lossy(&want.stderr),
                 String::from_utf8_lossy(&got.stderr)

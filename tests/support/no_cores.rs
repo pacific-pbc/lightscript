@@ -14,7 +14,7 @@ const RLIMIT_CORE: i32 = 4;
 /// `struct rlimit`, as tests/cpu_limit/mod.rs declares it. That module is
 /// in the same crates, and its `setrlimit` must have this one's signature:
 /// two for one C function fail clippy's `clashing_extern_declarations`
-/// (tests/compiler_lsc2_run.rs, `Rlimit`).
+/// (tests/compiler_lsc_run.rs, `Rlimit`).
 #[repr(C)]
 struct Rlimit {
     cur: u64,

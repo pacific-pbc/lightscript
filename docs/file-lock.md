@@ -184,13 +184,13 @@ The lock is advisory: every participating writer must use this same protocol.
 Local filesystems are the intended use. Remote filesystem lock behavior depends
 on the filesystem and mount configuration.
 
-`lsc` (lsc2, the self-hosted compiler, since Nov 10 2026) checks `fs.tryLock`
+`lsc` (the self-hosted compiler, since Nov 10 2026) checks `fs.tryLock`
 and `FileLock` and builds them for x86_64 and arm64 Linux and for arm64 macOS
 through runtime/file-locks.lsc (tests/programs/file-lock.lsc). Such a program
 runs on the tasks unit's scheduler, where the heap unit's release closes a
 `FileLock` at its last reference (compiler/lsc/units.lsc, `isScheduled`: an
 export of the file-locks unit schedules a program), on macOS too, with raw Mach
-threads. tests/compiler_lsc2_n9.rs
+threads. tests/compiler_lsc_n9.rs
 builds file-lock.lsc for arm64 macOS among `RUN_BY_SCHEDULER` and checks its
 scheduled start, and tests/no_c.rs, on a Mac, that it imports nothing from
 libSystem. The macOS half of runtime/file-locks.lsc calls the kernel through

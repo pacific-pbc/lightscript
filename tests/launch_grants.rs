@@ -10,8 +10,8 @@
 //! and from a binary `lsc build` made, and a `proc.only` grant that leaves
 //! `proc.sandboxWarnings` as it is. A build with grants is never the run
 //! cache's entry for one without, nor for other grants. One test reads
-//! lsc2's sources instead: it parses the grants once, and hands them down.
-//! tests/compiler_lsc2_front.rs runs grants through the front door's child.
+//! lsc's sources instead: it parses the grants once, and hands them down.
+//! tests/compiler_lsc_front.rs runs grants through the front door's child.
 #![cfg(unix)]
 
 #[path = "support/comments.rs"]
@@ -223,7 +223,7 @@ fn a_grant_that_main_cannot_take_is_an_error() {
 fn a_grant_goes_with_a_native_program_only() {
     let dir = workspace("commands", &[("files.lsc", FILES)]);
     // `lsc ir` went with the Rust lsc (docs/upgrading/next/the-rust-lsc-is-gone.md),
-    // so this file holds no case of it. lsc2's refusal for another command
+    // so this file holds no case of it. lsc's refusal for another command
     // is in compiler/lsc/launch_grants.test.lsc.
     refused(
         &dir,
@@ -244,7 +244,7 @@ fn a_grant_goes_with_a_native_program_only() {
         &["check", "--target", "aarch64-none", "--grant", "log", "files.lsc"],
         "`--target aarch64-none` works only with `build`, not `check`",
     );
-    // lsc2's own build form takes the bare target, as `arm64-none`, and with it
+    // lsc's own build form takes the bare target, as `arm64-none`, and with it
     // a grant: the typer refuses the grant on the bare program it makes
     // (launch_grants.lsc, `launchGrantsBareRefusal`), which starts at `osMain`
     // and has no `main` to narrow, so the grant is never dropped. It names the
@@ -661,9 +661,9 @@ fn a_proc_grant_leaves_the_sandbox_warnings_as_they_are() {
 /// --grant log` and `--home --` before a grant are refused, where
 /// the build would otherwise go on with the grant taken as `--home`'s file
 /// and none given to `main`. Before
-/// the one parse, a second read of lsc2's words refused these as disagreeing; now
+/// the one parse, a second read of lsc's words refused these as disagreeing; now
 /// the one parse is all there is, so `--home` refuses a flag as its value.
-/// lsc2's own build form, `lsc2 [flags] x.lsc -o out`, refuses a one-word
+/// lsc's own build form, `lsc [flags] x.lsc -o out`, refuses a one-word
 /// `--grant=<grant>`, which `--main-grants` or `-o` would take as
 /// its file.
 #[test]
@@ -686,7 +686,7 @@ fn a_flag_that_takes_a_value_never_swallows_a_grant() {
         "not the flag `--`, which ends lsc's flags; name a file called `--` as `./--`",
     );
     assert!(!dir.join("out").exists(), "a refused build wrote its program");
-    // lsc2's own build form takes a grant as two words and splits no flag's
+    // lsc's own build form takes a grant as two words and splits no flag's
     // value, so a one-word grant is refused there, before `--main-grants`
     // or `-o` can take it as its file and build without the grant.
     for words in [
@@ -708,18 +708,18 @@ fn a_flag_that_takes_a_value_never_swallows_a_grant() {
     assert!(!dir.join("--grant=log").exists(), "`-o` took the grant as its file");
 }
 
-/// lsc2 parses the grants once: `check`, `build` and `run`
+/// lsc parses the grants once: `check`, `build` and `run`
 /// each take them out of their own words (compiler/lsc/launch_grants.lsc,
 /// `takeLaunchGrants`) and hand that list down to the root program they
 /// make, so the grants a build compiles into `main` are the ones its cache
-/// keys. No other code of lsc2 parses a grant, and no root program reads
-/// the grants from lsc2's words a second time, which could give another
-/// list than the command took. It is a textual check of lsc2's sources, a
+/// keys. No other code of lsc parses a grant, and no root program reads
+/// the grants from lsc's words a second time, which could give another
+/// list than the command took. It is a textual check of lsc's sources, a
 /// tripwire for the two shapes an earlier version had, not a proof: the behaviour is
-/// held by the tests above and by tests/compiler_lsc2_front.rs and
-/// tests/compiler_lsc2_build_cache.rs.
+/// held by the tests above and by tests/compiler_lsc_front.rs and
+/// tests/compiler_lsc_build_cache.rs.
 #[test]
-fn lsc2_parses_the_grants_once() {
+fn lsc_parses_the_grants_once() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc");
     let mut parses = Vec::new();
     let mut rereads = Vec::new();
@@ -749,23 +749,23 @@ fn lsc2_parses_the_grants_once() {
     }
     assert!(
         parses.len() == 1 && parses[0].contains("launch_grants.lsc:"),
-        "lsc2 parses a grant only in `takeLaunchGrants` (launch_grants.lsc), once per command; these lines parse one:\n{}",
+        "lsc parses a grant only in `takeLaunchGrants` (launch_grants.lsc), once per command; these lines parse one:\n{}",
         parses.join("\n")
     );
     assert!(
         rereads.is_empty(),
-        "a root program gets the grants its command took, handed down, never read again from lsc2's words:\n{}",
+        "a root program gets the grants its command took, handed down, never read again from lsc's words:\n{}",
         rereads.join("\n")
     );
     // Each command that takes grants takes them in one place: `check`
-    // (check_tool.lsc), `build` (driver.lsc), lsc2's own build form
+    // (check_tool.lsc), `build` (driver.lsc), lsc's own build form
     // (main.lsc) and `run` (run.lsc), each once. A new
     // call site is a second parse of some command's words.
     takes.sort();
     assert_eq!(
         takes,
         ["check_tool.lsc", "driver.lsc", "main.lsc", "run.lsc"],
-        "`takeLaunchGrants(` is called once each by check, build, lsc2's own build form and run"
+        "`takeLaunchGrants(` is called once each by check, build, lsc's own build form and run"
     );
 }
 

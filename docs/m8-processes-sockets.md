@@ -354,8 +354,8 @@ until the timeout. Native and node behave the same.
          call where it is written:
          ``` `proc.output` with `group:`: not yet on the node target ```.
          Node's `detached:` starts a child in a new session, which is not
-         a process group of this session. lsc2, which links the module
-         since RC2, does both as lsc does (compiler/lsc/modules.lsc,
+         a process group of this session. lsc, which links the module
+         since RC2, does both as the Rust lsc does (compiler/lsc/modules.lsc,
          `hiddenSource`; compiler/lsc/js.lsc, `jsFlaggedOutput`).
    7. `unset:` reaches `proc.start` with and without `cwd:`, so a name
       that `proc.start` refuses (`"A=B"`) fails the same way in both.
@@ -435,27 +435,27 @@ until the timeout. Native and node behave the same.
    exactly a `bool` or a `List<String>`, and a list without `unset:`. Only that module's functions may use `clock` and `task`
    without their callers holding them (`check/capabilities.rs`); on node,
    the entry grants the `clock` root for it (`jsgen/entry.rs`).
-   1. lsc2, the self-hosted front end, carries src/proc_output.lsc
+   1. lsc, the self-hosted front end, carries src/proc_output.lsc
       (compiler/lsc/carried.lsc) and links it as it links
       src/ed25519.lsc (compiler/lsc/modules.lsc, `hiddenModules` and
       `procOutput`): it rewrites the call to `output` or
       `outputInherited` on one `OutputCall` literal in the order written,
       lets the module's functions use `clock` and `task`, grants node's
       `clock` root, and names `proc.output` in the module's errors, with
-      lsc's help line under each label's misuse (compiler/lsc/typer.lsc).
-      Its parser reads `proc.output` as lsc's does (the same tree, with
+      the Rust lsc's help line under each label's misuse (compiler/lsc/typer.lsc).
+      Its parser reads `proc.output` as the Rust lsc's does (the same tree, with
       every default filled, and the same error and help line for each
-      misuse). The module reads an `IoError`'s `kind`, which lsc2's
-      `IoError` has (`linksProcOutput`), so `lsc2 --check` says what `lsc
-      check` says of each probe; a native build for x86_64 Linux, plain
-      or `--scheduled`, runs as lsc's does; and `lsc2 --target node`
+      misuse). The module reads an `IoError`'s `kind`, which lsc's
+      `IoError` has (`linksProcOutput`), so `lsc --check` says what the Rust `lsc
+      check` said of each probe; a native build for x86_64 Linux, plain
+      or `--scheduled`, runs as the Rust lsc's does; and `lsc --target node`
       builds the module's `ProcessOutput(...)` and `IoError(...)`
-      literals with lsc's `$processOutputMake` and `$ioErrorMake`. A
-      node library build stands aside at `ProcessOutput(...)`, as lsc
-      refuses it there, and lsc2's arm64 macOS build still refuses the
+      literals with the Rust lsc's `$processOutputMake` and `$ioErrorMake`. A
+      node library build stands aside at `ProcessOutput(...)`, as the Rust lsc
+      refuses it there, and lsc's arm64 macOS build still refuses the
       capability `proc` (N5). The probes are
-      tests/compiler_lsc2_n7/probes/proc-output*.lsc
-      (tests/compiler_lsc2_n6.rs, and n7.rs's `lsc2_links_proc_output`).
+      tests/compiler_lsc_n7/probes/proc-output*.lsc
+      (tests/compiler_lsc_n6.rs, and n7.rs's `lsc2_links_proc_output`).
    2. The parser reads every `proc.output(` as this call, before names
       are resolved, so a local named `proc` cannot call a method named
       `output`: `proc.output(2)` on a local fails with
@@ -490,7 +490,7 @@ until the timeout. Native and node behave the same.
        partial output (tools/testrunner/core.lsc `execute` and `capture`) can move to `proc.output` only
        with a way to keep partial output (flags, or an error that carries
        the bytes).
-    2. lsc2 compiling `proc.output` on arm64 macOS (item 8.1): lsc2
+    2. lsc compiling `proc.output` on arm64 macOS (item 8.1): lsc
        links src/proc_output.lsc on x86_64 Linux and node; its arm64
        macOS build refuses the capability `proc` until N5 lowers
        `proc.start` there.

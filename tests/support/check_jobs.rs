@@ -1,6 +1,6 @@
 //! What the check-jobs tests (the corpus, part 1 and the
-//! machinery that skips it) and tests/compiler_lsc2_check_jobs_lang.rs (the
-//! language tests, parts 2 to 6) share: the environment an lsc2 check runs
+//! machinery that skips it) and tests/compiler_lsc_check_jobs_lang.rs (the
+//! language tests, parts 2 to 6) share: the environment an lsc check runs
 //! in, the comparison of its jobs' check against the serial one, and the
 //! limits and job counts both use. Both test files include it with
 //! `#[path]`; each uses part of it.
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use crate::shared_lsc2::{cpu_limit, lsc2};
+use crate::shared_lsc::{cpu_limit, lsc};
 
 /// The job counts the gate checks each program at: 1 checks the loop as
 /// without jobs; 2, 4 and 16 check its runs as jobs.
@@ -59,25 +59,25 @@ pub fn job_counts() -> &'static [&'static str] {
 /// 810 s is about 8.4 times the 96 s the costliest check takes alone, the
 /// room 540 s gave the 64 s measured on Nov 11. On a CI host under our CI's
 /// load such checks took 300 s and more, at least 4.7 times those 64 s, past
-/// compiler_lsc2_gaps' builds' about 4, so this keeps more room than the
+/// compiler_lsc_gaps' builds' about 4, so this keeps more room than the
 /// factor alone gives. The harm it prevents: a check that spins without
 /// end would hold its shard's pool slot, and the run, until nextest's own
-/// timeout. When it is hit, that lsc2 run is stopped and its test fails,
+/// timeout. When it is hit, that lsc run is stopped and its test fails,
 /// naming the program, its job count and the CPU time it took; nothing
 /// else is stopped.
 pub const CHECK_LIMIT: Duration = Duration::from_secs(810);
 
-/// The CPU workers each lsc2 run here has (`LSC_CPU_WORKERS`): 16, the most
+/// The CPU workers each lsc run here has (`LSC_CPU_WORKERS`): 16, the most
 /// jobs a check runs at (`JOBS`), so each job has a thread of its own, as
 /// in the 16-CPU scope of `QUIET_LARGEST_CHECK`'s Nov 11 measurement.
-/// Unset, lsc2 takes a worker per CPU, and its CPU time grows with them:
+/// Unset, lsc takes a worker per CPU, and its CPU time grows with them:
 /// on a PR build host (256 CPUs) the check of a large tool program took 164.5 s of CPU then,
 /// 78.9 s at 16 and 68.5 s at 2 (Nov 20 2026). CI's steps have no CPU
 /// quota, so an unset count there grows with the host.
 pub const CHECK_CPU_WORKERS: &str = "16";
 
-/// The CPU time one check or build of lsc2 itself may take.
-pub const LSC2_LIMIT: Duration = Duration::from_secs(1800);
+/// The CPU time one check or build of lsc itself may take.
+pub const LSC_LIMIT: Duration = Duration::from_secs(1800);
 
 pub fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -86,29 +86,29 @@ pub fn root() -> PathBuf {
 /// A fresh directory for one test's files.
 pub fn scratch(name: &str) -> PathBuf {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("compiler-lsc2-check-jobs")
+        .join("compiler-lsc-check-jobs")
         .join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     directory
 }
 
-/// One check of parts 1, 2 or 7: `lsc2 check <flag> <path>`, in its tree.
+/// One check of parts 1, 2 or 7: `lsc check <flag> <path>`, in its tree.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Candidate {
     pub flag: &'static str,
     pub path: String,
 }
 
-/// `lsc2_with` run in `tree`.
-pub fn lsc2_in(tree: &Path, args: &[&str], cache: &Path, way: &str, log: bool, limit: Duration) -> Output {
-    lsc2_in_mode(tree, args, cache, way, log, limit, "verify")
+/// `lsc_with` run in `tree`.
+pub fn lsc_in(tree: &Path, args: &[&str], cache: &Path, way: &str, log: bool, limit: Duration) -> Output {
+    lsc_in_mode(tree, args, cache, way, log, limit, "verify")
 }
 
-/// `lsc2_in` with the check cache's mode for a job count `way`: `verify`,
+/// `lsc_in` with the check cache's mode for a job count `way`: `verify`,
 /// as every check here takes (part 1 in the check-jobs tests
 /// takes `on` on a pull's run).
-pub fn lsc2_in_mode(
+pub fn lsc_in_mode(
     tree: &Path,
     args: &[&str],
     cache: &Path,
@@ -119,21 +119,21 @@ pub fn lsc2_in_mode(
 ) -> Output {
     let _ = std::fs::remove_dir_all(cache);
     std::fs::create_dir_all(cache.join("tmp")).unwrap();
-    let mut command = Command::new(lsc2());
+    let mut command = Command::new(lsc());
     command.current_dir(tree).stdin(Stdio::null()).env_clear().args(args);
     for (name, value) in check_env(tree, cache, way, log, mode) {
         command.env(name, value);
     }
     let output = cpu_limit::run_group(&mut command, limit)
-        .unwrap_or_else(|error| panic!("lsc2 {args:?} ({way}) {error}"));
+        .unwrap_or_else(|error| panic!("lsc {args:?} ({way}) {error}"));
     let _ = std::fs::remove_dir_all(cache);
     output
 }
 
-/// The whole environment of an lsc2 run here, which starts from an empty
+/// The whole environment of an lsc run here, which starts from an empty
 /// one: the corpus key of the check-jobs tests holds this
 /// list less `TIMINGS_VARS`, which change only where a
-/// check's timings record goes, so no other variable lsc2 reads can change
+/// check's timings record goes, so no other variable lsc reads can change
 /// a check the key doesn't see. Its paths are under the run's `cache` folder or
 /// the fixed `PATH`; `XDG_CACHE_HOME` is the empty cache a check starts
 /// with. `LSC_CPU_WORKERS` is `CHECK_CPU_WORKERS`, not the test process's,
@@ -186,7 +186,7 @@ pub fn check_env(tree: &Path, cache: &Path, way: &str, log: bool, mode: &str) ->
 /// it checks, and the sample picks about one run in 20.
 pub const TIMINGS_VARS: [&str; 2] = ["LSC_TIMINGS_LOG", "LSC_TIMINGS_LOG_MAX_BYTES"];
 
-/// The `PATH` every lsc2 run here has (`check_env`).
+/// The `PATH` every lsc run here has (`check_env`).
 pub const CHECK_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 pub fn text(bytes: &[u8]) -> String {
@@ -285,16 +285,16 @@ pub fn check_failures(
     mode: &str,
 ) -> Vec<String> {
     let args = ["check", candidate.flag, candidate.path.as_str()];
-    let first = lsc2_in_mode(tree, &args, &cache.join("16"), "16", true, limit, mode);
+    let first = lsc_in_mode(tree, &args, &cache.join("16"), "16", true, limit, mode);
     if !text(&first.stderr).lines().any(|line| line.contains(": check D ")) {
         return Vec::new();
     }
     counts.taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let off = lsc2_in(tree, &args, &cache.join("off"), "off", false, limit);
+    let off = lsc_in(tree, &args, &cache.join("off"), "off", false, limit);
     let mut checks = vec![("16", first)];
     for &jobs in job_counts().iter().filter(|&&jobs| jobs != "16") {
         let log = jobs != "1";
-        checks.push((jobs, lsc2_in_mode(tree, &args, &cache.join(jobs), jobs, log, limit, mode)));
+        checks.push((jobs, lsc_in_mode(tree, &args, &cache.join(jobs), jobs, log, limit, mode)));
     }
     let shown = format!("{} {}", candidate.flag, candidate.path);
     let mut failures = Vec::new();

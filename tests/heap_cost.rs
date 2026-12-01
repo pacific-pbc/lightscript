@@ -2,7 +2,7 @@
 //! however many free blocks the heap holds (runtime/heap.lsc's address
 //! tree, whose cost grows with the log of their count). The allocator
 //! before walked its address-ordered free list from the head on each
-//! allocation and each free, so the cost grew with the free blocks: lsc2's
+//! allocation and each free, so the cost grew with the free blocks: lsc's
 //! `--check` of 4,000 small functions, whose live ranges sit among freed
 //! maps, took 47 s, and takes 1.6 s with the tree. The timed test has a
 //! binary of its own, so no other test in it runs at the same time.

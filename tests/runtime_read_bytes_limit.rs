@@ -7,7 +7,7 @@
 //! end, and one is a file past the limit, a `TooLargeError` (`over`), whose
 //! buffer is released and whose descriptor is closed. The real limit,
 //! 2147483647 bytes, takes 2 GiB to reach by growing, so the test builds
-//! its program with an lsc2 home whose runtime/io.lsc is a copy with a
+//! its program with an lsc home whose runtime/io.lsc is a copy with a
 //! limit of `LIMIT` bytes (`patched_io`), as
 //! tests/runtime_worker_close_guard.rs builds its own. The copy also
 //! refuses any buffer of `readAll`'s past the limit, as an allocation that
@@ -38,8 +38,8 @@
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 #[path = "support/no_cores.rs"]
 mod no_cores;
@@ -53,7 +53,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use no_cores::{CORE_PATTERN, no_cores};
-use shared_lsc2::cpu_limit;
+use shared_lsc::cpu_limit;
 
 /// The largest `Bytes` in the test's copy of runtime/io.lsc. The
 /// 10,000-byte limit makes a FIFO buffer grow from 4,096 to 8,192 bytes,
@@ -159,7 +159,7 @@ fn scratch(name: &str) -> PathBuf {
     directory
 }
 
-/// lsc2 at `bin/lsc2` in a home under `directory` (`runtime_home`,
+/// lsc at `bin/lsc` in a home under `directory` (`runtime_home`,
 /// tests/support/patched_runtime.rs) whose runtime/ is a copy of this
 /// checkout's, with io.lsc patched (`patched_io`).
 fn compiler(directory: &Path) -> PathBuf {
@@ -171,7 +171,7 @@ fn compiler(directory: &Path) -> PathBuf {
 }
 
 /// The program built with `flags` into `directory/main`, scheduled, as
-/// tests/compiler_lsc2_checked_heap.rs builds its programs.
+/// tests/compiler_lsc_checked_heap.rs builds its programs.
 fn built(directory: &Path, flags: &[&str]) -> PathBuf {
     let compiler = compiler(directory);
     let source = directory.join("main.lsc");

@@ -47,7 +47,7 @@
 //!
 //! macOS: `macos_builds` cross-builds the macOS route (sysctl kern.proc)
 //! on the build hosts; the rest of this file runs on a Mac too (a macOS
-//! CI host, with `LSC_TEST_COMPILER` set to a stage-1 lsc2).
+//! CI host, with `LSC_TEST_COMPILER` set to a stage-1 lsc).
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

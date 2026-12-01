@@ -79,7 +79,7 @@ fn run(name: &str, source: &str, memory: &str) -> Output {
 /// the budget against the build machine's memory, and the test spliced a
 /// stand-in for `lsc_sys_mmap` into its LLVM IR that refused any mapping
 /// of 1 TiB or more, so a regression could not pre-fault an enormous
-/// mapping. lsc2 makes no LLVM IR; a mapping of 2^63 bytes is past any
+/// mapping. lsc makes no LLVM IR; a mapping of 2^63 bytes is past any
 /// address space, so a runtime that mapped before it validated would get
 /// ENOMEM with no page touched, and the exact stderr below still fails it.
 #[test]
@@ -95,7 +95,7 @@ fn runtime_rejects_a_budget_larger_than_physical_memory_before_mapping() {
 /// The Rust lsc's library let the test splice into the program's LLVM IR a
 /// `main` that set RLIMIT_AS after the C library's loader started, and on
 /// macOS a getrlimit stand-in (macOS refuses a small RLIMIT_AS, since dyld
-/// reserves more address space than physical RAM). An lsc2 program on
+/// reserves more address space than physical RAM). An lsc program on
 /// Linux links no C library and has no loader, so the limit is set before
 /// it starts; macOS has no such route, so the test is Linux only.
 #[cfg(target_os = "linux")]

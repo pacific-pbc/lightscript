@@ -32,7 +32,7 @@ use support::*;
 
 /// How `support::build` builds a program: with the `lsc` under test, as a
 /// dev build with the test-only `--test-clock-hook`, under which its
-/// runtime's test hooks (the clock's and the stop's) run (lsc2's own form
+/// runtime's test hooks (the clock's and the stop's) run (lsc's own form
 /// takes the flag too, also only with `--dev`, for the timed lookup's test
 /// below).
 #[allow(dead_code)]
@@ -41,10 +41,10 @@ fn native_build(source: &Path, exe: &Path) -> Output {
 }
 
 #[allow(dead_code)]
-const BUILDS_WITH_LSC2: bool = false;
+const BUILDS_WITH_LSC: bool = false;
 
 #[allow(dead_code)]
-const LSC2_STANDS_ASIDE_AT_WATCH: bool = false;
+const LSC_STANDS_ASIDE_AT_WATCH: bool = false;
 
 const CLOCK: &str = "the monotonic clock could not be read";
 
@@ -460,7 +460,7 @@ fn a_connect_whose_clock_fails_mid_wait_fails() {
 /// clock remains unreadable. It does not independently test propagation
 /// of the resolver's -11 or clockLost result: the subsequent
 /// deadlinePassed check would return the same error without that guard.
-/// Built by lsc2's own form, for this machine's architecture, with its
+/// Built by lsc's own form, for this machine's architecture, with its
 /// test-only `--test-resolver`, which points the resolver at this test's
 /// resolv.conf and silent server, and `--test-clock-hook`, each only with
 /// `--dev`.
@@ -479,8 +479,8 @@ fn a_lookup_whose_clock_fails_mid_wait_fails() {
     std::fs::write(&src, source).unwrap();
     let exe = dir.join("waits");
     let resolver = format!("{dns_port}:{}", conf.display());
-    // lsc2's own form builds for x86_64-linux unless told; the fixture runs
-    // here, so build it for this machine (tests/support/lsc2_build.rs,
+    // lsc's own form builds for x86_64-linux unless told; the fixture runs
+    // here, so build it for this machine (tests/support/lsc_build.rs,
     // `HOST_TARGET`).
     let built = lsc(&[
         "--scheduled",
@@ -494,7 +494,7 @@ fn a_lookup_whose_clock_fails_mid_wait_fails() {
         "-o",
         exe.to_str().unwrap(),
     ]);
-    assert!(built.status.success(), "lsc2 build: {}", text(&built.stderr));
+    assert!(built.status.success(), "lsc build: {}", text(&built.stderr));
     let mut cmd = Command::new(&exe);
     cmd.args(["connect", "silent.example.test", "9"]).env("LSC_TEST_CLOCK_FAIL", "300");
     let out = run(cmd, Duration::from_secs(15));
@@ -545,7 +545,7 @@ fn expect_unix_line(dir: &Path, window: &str, name: &str) {
 /// naming the flag, before anything is built. `--dev` given twice is
 /// refused too. The timed lookup's test above builds with `--dev`.
 #[test]
-fn lsc2s_own_form_takes_the_test_flags_only_with_dev() {
+fn lscs_own_form_takes_the_test_flags_only_with_dev() {
     let source =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wait_clock/waits.lsc"))
             .unwrap();

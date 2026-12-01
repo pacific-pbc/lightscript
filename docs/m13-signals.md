@@ -152,8 +152,8 @@ merge into one.
    and takes a SIGINT a process sent while a `terminal:` child lives and
    the program asked for "int" (item 4.1.1).
 4. tests/bounded_waits.rs: `signals.next()` and
-   `signals.next(timeout_ms:)` (S1-12). tests/compiler_lsc2_bounded_waits.rs,
-   on x86_64 Linux, runs the same programs built by lsc2: its start calls
+   `signals.next(timeout_ms:)` (S1-12). tests/compiler_lsc_bounded_waits.rs,
+   on x86_64 Linux, runs the same programs built by lsc: its start calls
    `lsc_signals_init` after `lsc.start` and `lsc_stdio_fill`, and before
    `lsc.init`, as the Rust lsc's `main` does (compiler/lsc/heap.lsc,
    `startOps`), and

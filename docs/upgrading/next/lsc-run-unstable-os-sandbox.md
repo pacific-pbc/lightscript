@@ -49,8 +49,10 @@ pr: 2291
       fail, a set-user-ID program it starts gains nothing, and the
       launcher's open descriptors above stderr close at `exec`.
    A refused call is an `IoError` the program sees, EACCES, EPERM or
-   EXDEV as the case may be, never a kill. On macOS lsc warns and runs
-   the program with the language's checks alone. On a
+   EXDEV as the case may be, never a kill. On macOS lsc warned and ran
+   the program with the language's checks alone; it now confines it
+   under Seatbelt by default
+   (docs/upgrading/next/macos-confined-starts-use-seatbelt-by-default.md). On a
    Linux kernel without Landlock (before 5.13) or without seccomp, lsc
    warns, and the other of the two still applies.
 2. What they see. Nothing changes without the flag. With it, a program

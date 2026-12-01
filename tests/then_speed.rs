@@ -47,7 +47,7 @@ fn text(bytes: &[u8]) -> String {
 /// By CPU time the regression reads far above 3, further than by the
 /// clock: on a 48-core host (Nov 15, load about 45 to 65 on 48 cores), with
 /// `lsc_task_spawn_then`'s parking reverted (`taskSpawnThen` passing no
-/// receiver to `spawnStart`) in an lsc2 built from this test's head, nine
+/// receiver to `spawnStart`) in an lsc built from this test's head, nine
 /// rounds read 13.2 to 23.3, while the clock's test read 4.9 and 7.8 there.
 /// The `.then` process's CPU time is the part that grows (5.7 to 6.9 s
 /// against about 0.6 s parked): each step crosses threads and wakes a

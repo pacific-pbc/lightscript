@@ -30,10 +30,12 @@
 //                                 where that is set
 //   counters                      after a GC: documents, nodes and
 //                                 listeners (`Memory.getDOMCounters`)
+//   viewport <width> <height>     the window's size in CSS pixels
+//                                 (`Emulation.setDeviceMetricsOverride`)
 //   done <hex>                    the report, then nothing more
 //
 // `globalThis.lscTestMode` is the scene ("menu", "modal", "nested", "sheet", "drag",
-// "popup", "moves", "switch", "keys", "flow", "hint"), then "-fallback"
+// "popup", "moves", "switch", "keys", "flow", "hint", "toast"), then "-fallback"
 // where the page has no Popover API,
 // "-nomove" where it has no `moveBefore`, "-mac" or "-safari" where it
 // is macOS's, as Chrome or as Safari reports the platform, "-win"
@@ -2082,6 +2084,95 @@ const lscTaken = [];
       await wait();
       check("layer: and nothing is sent for it", mine().length === 0, how());
     }
+  }
+  // A toast: a manual popover (`ui.popover(manual: true)`), fixed to
+  // the window's foot from a root far taller than the window, whose
+  // `contain: paint` would hold a `position: fixed` box anywhere else.
+  // Only the view opens and closes it, but a note, a manual popover inside
+  // the menu, closes with the menu and says so. Without the Popover API
+  // (`-fallback`) it is drawn in place, so only what closes it is checked.
+  if (scene === "toast") {
+    const fallback = variant === "fallback";
+    if (!fallback) {
+      await lscHost("viewport 390 844");
+      await wait();
+    }
+    const app = document.getElementById("app");
+    const toast = byId("toast");
+    const show = byId("showToast");
+    const hide = byId("hideToast");
+    const more = byId("more");
+    const undo = byId("undo");
+    const menuBtn = byId("tmenuBtn");
+    const menu = byId("tmenu");
+    const note = byId("note");
+    const noteBtn = byId("noteBtn");
+    const isOpen = (el) => (fallback ? !el.hasAttribute("hidden") && shown(el) : el.matches(":popover-open"));
+    // In view first: without the Popover API the toast sits at the root's
+    // foot, far below the window.
+    const tap = async (el) => {
+      el.scrollIntoView({ block: "nearest" });
+      await wait();
+      await press(el);
+    };
+    const how = () => "model " + S.names[String(state)] + " focus " + nameOf(active()) + " toast " + isOpen(toast) + " menu " + isOpen(menu) + " note " + isOpen(note);
+    if (!fallback) {
+      const rootBox = app.getBoundingClientRect();
+      check("the window is 844 px tall and the root far taller, with contain: paint", innerHeight === 844 && rootBox.height > 2 * innerHeight && getComputedStyle(app).contain.includes("paint"), JSON.stringify([innerHeight, rootBox.height, getComputedStyle(app).contain]));
+      same("it is written popover=\"manual\"", toast.getAttribute("popover"), "manual");
+    }
+    await tap(show);
+    check("the view opens it, and focus stays on the button pressed", isOpen(toast) && model("toast") === "true" && active() === show, how());
+    if (!fallback) {
+      const t = toast.getBoundingClientRect();
+      check("it sits at the window's foot, not the root's", Math.abs(t.bottom - innerHeight) <= 1 && t.bottom < app.getBoundingClientRect().bottom - innerHeight, JSON.stringify([t.top, t.bottom, innerHeight, app.getBoundingClientRect().bottom]));
+      // The faults' box along the window's top: the toast covers its foot.
+      globalThis.lscA11yBoxTop = true;
+      a11yCheck("a toast open at the window's foot");
+      globalThis.lscA11yBoxTop = false;
+      await key("Escape");
+      check("Escape leaves it open", isOpen(toast) && model("toast") === "true", how());
+    }
+    await tap(outsideBtn);
+    check("a press outside it leaves it open", isOpen(toast) && model("toast") === "true", how());
+    await tap(more);
+    check("focus can enter it", active() === more && isOpen(toast), how());
+    await tap(show);
+    check("focus leaving it for the root leaves it open", active() === show && isOpen(toast) && model("toast") === "true", how());
+    await tap(more);
+    await tap(outsideBtn);
+    check("focus leaving it for the page leaves it open", isOpen(toast) && model("toast") === "true", how());
+    if (!fallback) {
+      await tap(menuBtn);
+      check("an auto popover opens beside it, and it stays open", isOpen(menu) && model("tmenu") === "true" && isOpen(toast), how());
+      await tap(noteBtn);
+      check("a note opens inside the menu, and the menu stays open", isOpen(note) && model("note") === "true" && isOpen(menu), how());
+      await key("Escape");
+      check("Escape closes the menu and the note in it, which says so, not the toast", !isOpen(menu) && !isOpen(note) && model("tmenu") === "false" && model("note") === "false" && isOpen(toast) && model("toast") === "true", how());
+      window.scrollTo(0, 1500);
+      await wait();
+      const s2 = toast.getBoundingClientRect();
+      check("scrolled, it still sits at the window's foot", scrollY > 0 && Math.abs(s2.bottom - innerHeight) <= 1, JSON.stringify([scrollY, s2.bottom, innerHeight]));
+      window.scrollTo(0, 0);
+      await wait();
+    }
+    await tap(hide);
+    check("the view closes it, and focus stays on the button pressed", !isOpen(toast) && model("toast") === "false" && active() === hide, how());
+    await tap(show);
+    await tap(undo);
+    check("Undo in it closes it, and focus goes back to Save, its opener", !isOpen(toast) && model("toast") === "false" && active() === show, how());
+    // Closed with focus on the page (a timer's or a server's close, here the
+    // page's `x`): focus stays on the page and the page does not scroll to
+    // Save.
+    await tap(show);
+    window.scrollTo(0, 1200);
+    document.activeElement.blur();
+    await wait();
+    const y = scrollY;
+    await key("x");
+    check("closed with focus on the page, it leaves focus and the scroll where they are", !isOpen(toast) && model("toast") === "false" && active() === document.body && scrollY === y && y > 0, how() + " scroll " + y + " then " + scrollY);
+    window.scrollTo(0, 0);
+    await wait();
   }
   return lines;
 })().then(

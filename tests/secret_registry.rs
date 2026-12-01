@@ -41,8 +41,8 @@
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::ffi::{CStr, c_char, c_int};
 use std::fs::{File, OpenOptions};
@@ -54,8 +54,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use shared_lsc2::cpu_limit::CheckedOutput;
-use shared_lsc2::lsc2_unbound as lsc2;
+use shared_lsc::cpu_limit::CheckedOutput;
+use shared_lsc::lsc_unbound as lsc;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -93,15 +93,15 @@ const SWITCH_OFF: &str = "fn scrubOn() -> bool:\n  false\n";
 const NODE_SWITCH_ON: &str = "function $scrubOn() {\n  return true;\n}";
 const NODE_SWITCH_OFF: &str = "function $scrubOn() {\n  return false;\n}";
 
-/// lsc2 in a home of its own whose runtime/ is this checkout's with the
+/// lsc in a home of its own whose runtime/ is this checkout's with the
 /// probe in: secrets.lsc with probe.lsc after it, streams.lsc whose
 /// `streamWriteAll` gives its export to tests/secret_routes/streams-hook.lsc's,
 /// and print.lsc whose `logBytesWait` gives its export to print-probe.lsc's,
-/// with print-probe.lsc's Stream hook after it. lsc2 reads its
+/// with print-probe.lsc's Stream hook after it. lsc reads its
 /// units from the runtime/ of the nearest directory above its executable
 /// that has one (compiler/lsc/home.lsc); its home is `runtime_home`'s
 /// (tests/support/patched_runtime.rs).
-fn probed_lsc2() -> PathBuf {
+fn probed_lsc() -> PathBuf {
     let home = scratch("home");
     patched_runtime::runtime_home(&home, |runtime| {
         let probe =
@@ -150,7 +150,7 @@ fn probed_lsc2() -> PathBuf {
 
 fn compiler() -> &'static Path {
     static COMPILER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    COMPILER.get_or_init(probed_lsc2)
+    COMPILER.get_or_init(probed_lsc)
 }
 
 /// `source`, built with the probe for `target` (the host's when `None`):
@@ -166,7 +166,7 @@ fn probed_build(name: &str, source: &str, target: Option<&str>) -> PathBuf {
         command.args(["--target", target]);
     }
     let built = command.arg(&program).arg("-o").arg(&out).checked_output();
-    succeeded(&format!("lsc2 {name}"), &built);
+    succeeded(&format!("lsc {name}"), &built);
     out
 }
 
@@ -1272,16 +1272,16 @@ fn node_script(name: &str, source: &str, tail: &str) -> PathBuf {
     let program = dir.join("main.lsc");
     std::fs::write(&program, source).unwrap();
     let js = dir.join("main.mjs");
-    let built = Command::new(lsc2())
+    let built = Command::new(lsc())
         .current_dir(&dir)
         .args(["build", "--target", "node", "--main"])
         .arg(&program)
         .arg("-o")
         .arg(&js)
         .checked_output();
-    succeeded(&format!("lsc2 --target node {name}"), &built);
+    succeeded(&format!("lsc --target node {name}"), &built);
     let mut text = std::fs::read_to_string(&js).unwrap();
-    // The switch off, as in `probed_lsc2`.
+    // The switch off, as in `probed_lsc`.
     assert_eq!(text.matches(NODE_SWITCH_ON).count(), 1, "{name}'s module holds the switch once");
     text = text.replacen(NODE_SWITCH_ON, NODE_SWITCH_OFF, 1);
     text.push_str(NODE_DUMP);

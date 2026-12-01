@@ -11,7 +11,7 @@ pr: 36282
    named the old directory names the new one, apart from records of the
    past (pull request and decision records, dated upgrade guides)
    and the few places that read or test the old name on purpose until
-   the other repos drop it.
+   their readers drop it.
    The installed program is `lsc`, as before; nothing on a host changes.
 2. Who it reaches. Only something that names the path inside a
    LightScript checkout: a script, a test fixture, a build rule, a

@@ -153,5 +153,5 @@ Pairs are `List<(String, String)>`: order and repeated names are kept.
 4. `tests/programs/node-int-repr-coalesce-null.lsc`: `portOrDefault`
    (`self.port ?: defaultPort(self.scheme)`) found a node-target bug. A
    `?:` whose fallback may be `null` converted the combined value with
-   `$BigInt`, which throws on `null`. jsgen and lsc2's node target now
+   `$BigInt`, which throws on `null`. jsgen and lsc's node target now
    convert it with `$bigOrNull` or `$numberOrNull`, which keep `null`.

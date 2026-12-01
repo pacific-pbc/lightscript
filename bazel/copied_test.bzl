@@ -14,7 +14,7 @@ Two things a cached result must not hang on, which the script settles
 before the binary starts (`_prelude`). The prelude sets the wrapper's
 compiler search path and checks the configured host-tool names and paths.
 
-1. The compiler. The wrapper puts the declared lsc2 first on PATH; nested
+1. The compiler. The wrapper puts the declared lsc first on PATH; nested
    LightScript calls must explicitly inherit PATH or receive the declared
    compiler's absolute path (LightScript's proc.output starts a child with
    an empty environment unless told to inherit, and a shell with no PATH
@@ -62,7 +62,7 @@ def _prelude(lsc_path, tools):
         # The tests' scratch root: a moved binary is built with a
         # placeholder CARGO_TARGET_TMPDIR (rust_tests.bzl, MOVED_ENV) that
         # names no machine's path, and its tests that make scratch folders
-        # read LSC_TEST_TARGET_TMPDIR first (tests/compiler_lsc2_home.rs's
+        # read LSC_TEST_TARGET_TMPDIR first (tests/compiler_lsc_home.rs's
         # `scratch` and the like). It is the test's own, under
         # $TEST_TMPDIR, and goes with it.
         "export LSC_TEST_TARGET_TMPDIR=\"$TEST_TMPDIR/target-tmp\"",
@@ -269,7 +269,7 @@ _COPIED_ATTRS = {
         mandatory = True,
     ),
     "lsc": attr.label(
-        doc = "The declared lsc2 placed first on the wrapper's PATH.",
+        doc = "The declared lsc placed first on the wrapper's PATH.",
         allow_single_file = True,
         cfg = "target",
         mandatory = True,

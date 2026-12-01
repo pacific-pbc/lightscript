@@ -4,9 +4,9 @@
 > 14f0e75ac9. Its `src/...rs` paths, `build.rs` and `runtime_units::`
 > names are the Rust lsc's files as they were at 46bff09fc4, the last commit
 > before that deletion, readable with `git show 46bff09fc4:<path>`. The
-> decisions about runtime/ still hold; lsc2 now reads, checks and links the
+> decisions about runtime/ still hold; lsc now reads, checks and links the
 > units itself: compiler/lsc/units_read.lsc, unit_typing.lsc and
-> runtime_check.lsc (`lsc2 --check-unit`), units.lsc and embedded_units.lsc.
+> runtime_check.lsc (`lsc --check-unit`), units.lsc and embedded_units.lsc.
 
 It was ruled on Oct 11 2026: LightScript uses no C anywhere and no Rust escape.
 The runtime is written once, in LightScript. Today's Rust `lsc` compiles each
@@ -95,7 +95,7 @@ the runtime.
       lower to calls of `lsc.alloc` and the rest; and `rt.extend(buffer,
       capacity) -> Addr`, which moves a buffer of 1 MiB or more on whole
       pages, held by its caller alone, to a larger mapping with no copy of
-      its pages, or gives null where it cannot (lsc2's heap, `extendOps`);
+      its pages, or gives null where it cannot (lsc's heap, `extendOps`);
    2. `rt.copy(to, from, bytes)`: `llvm.memcpy`;
    3. `rt.null() -> Addr`, and `rt.function(f) -> Addr`, the address of a
       function of the same unit (a drop callback);
@@ -320,12 +320,12 @@ fn systemCall3(number: int, a: int, b: int, c: int) -> (int, int, int):
    they are trusted, as `Addr` loads and stores are. It checks the
    architecture, the register names, that no register holds two results or
    two values, that no result is clobbered, and the types.
-   1. lsc2, which assembles the lines itself, also refuses a block that
+   1. lsc, which assembles the lines itself, also refuses a block that
       writes a vector register that no `clobber` line names, and says
       which to add. A call or a jump through a register counts as writing
       every vector register, but for a call that the next line traps
       after (`ud2`, `udf`, `brk`), which never comes back into the block.
-      With its register allocator on, lsc2 also refuses a block that
+      With its register allocator on, lsc also refuses a block that
       writes a register a call keeps (rbx and r12 to r15, or x19 to x28)
       that no `clobber`, `use` or result names.
 6. **Tests:** `src/runtime_units.rs`.
@@ -502,7 +502,7 @@ its generated `runtime-tasks-macos.ll`, `runtime-tasks-linux.ll` and
    `lsc.tasks.stack_contains` and `lsc.tasks.stack_fits`. Since Nov 5 the
    runtime's own code calls `lsc.tasks.stack_contains` by that name (the
    unit's `lsc.free_batch`, which splits a drained batch by arena, and
-   lsc2's release of a task's handle), and `runtime.rs` defines only
+   lsc's release of a task's handle), and `runtime.rs` defines only
    `lsc_stack_fits` over the unit's (`STACK_CHECKS`).
    1. `runtime.rs`'s `lsc_stack_fits` reads this thread's worker word from
       `lsc.tasks.current_worker` itself, and passes it to
@@ -519,7 +519,7 @@ its generated `runtime-tasks-macos.ll`, `runtime-tasks-linux.ll` and
       call by design (section 8), and an `asm` block's result is a named
       register, so the TPIDRRO_EL0 or TPIDR_EL1 read would first move the
       checked entry's first argument out of x0. A unit form for a read in
-      place, which lsc2's checked entries already make
+      place, which lsc's checked entries already make
       (compiler/lsc/stacks.lsc), would let the unit define it.
 6. The C library calls that stay are in the next section. The arena's
    `mmap` and `getrlimit` are `lsc_sys_mmap` and `lsc_sys_getrlimit` now.
@@ -826,8 +826,8 @@ declares a C function that no runtime unit defines, such as libm's
    `main` with the three where `main` takes them, and with none where the
    program reads no startup value, so `main` keeps the form that
    instrumentation renames (tests/m7_ir.rs).
-4. The thread-local block is standard ELF TLS, so one runtime serves lsc
-   and lsc2:
+4. The thread-local block is standard ELF TLS, so one runtime serves the Rust lsc
+   and lsc:
    1. the template is the PT_TLS program header, found through AT_PHDR
       and AT_PHNUM, with PT_PHDR's load bias;
    2. x86_64 (variant II): the data ends at the thread pointer, padded as
@@ -953,8 +953,8 @@ switch `src/runtime-context-none-aarch64.S`. The three files are deleted,
 with the generator's `task` unit and its regeneration test.
 
 1. `none-arm64` is a fifth `@target` (section 5, item 4), in the Rust lsc
-   (`runtime_units::TARGETS`) and in lsc2 (`runtime_check.lsc`'s
-   `unitTargets`, and `lsc2 --check-unit --target arm64-none`).
+   (`runtime_units::TARGETS`) and in lsc (`runtime_check.lsc`'s
+   `unitTargets`, and `lsc --check-unit --target arm64-none`).
    1. A function that differs on bare metal has a `@target("none-arm64")`
       version, and its hosted version names the four hosts. The other
       functions are in every build.
@@ -1400,9 +1400,9 @@ runtime/darwin.lsc converts. What is still Linux's is logic, not a value:
 epoll, close_range and /proc/self/fd, /proc/self/exe and /etc/passwd
 (`the_units_take_macos_values`).
 
-**lsc2 needs every runtime-only form too.** Once lsc2 compiles the
+**lsc needs every runtime-only form too.** Once lsc compiles the
 runtime's units itself, it has to check and lower each of them as `lsc`
-does: N10's runtime is these units, and from N12 on, lsc2 builds itself.
+does: N10's runtime is these units, and from N12 on, lsc builds itself.
 The forms are section 2's primitives with 2.6.1 (`rt.scratch`), section
 5's `asm` and `@target`, and this section's items 1 to 11 with 5.1
 (`rt.copyBlock`) and 10.1 (tuple results).

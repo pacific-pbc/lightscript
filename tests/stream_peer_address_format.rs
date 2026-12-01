@@ -5,8 +5,8 @@
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;

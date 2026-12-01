@@ -26,7 +26,7 @@ docs/l8-tls.md, "P-256 ECDSA (the `crypto` namespace)").
    lsc2 builds a node program that calls them as lsc does. Natively it
    refuses one, as it refuses a call of `crypto.x25519`: its native
    typed path has no code for the `crypto` engines (docs/l8-tls.md,
-   "P-256 ECDSA (the `crypto` namespace)", "lsc2", item 2).
+   "P-256 ECDSA (the `crypto` namespace)", "lsc", item 2).
 3. Who it hits. No one: the names are new, and a program's own names
    keep their meaning.
 4. What to do. Nothing.

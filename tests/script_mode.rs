@@ -268,7 +268,7 @@ fn a_corrupt_or_partial_entry_rebuilds() {
     // The cache compares the program's size, inode and modification time
     // as one line (compiler/lsc/cache.lsc, `programIdentity`), so the cut
     // is a miss, here with a new inode as well as a new size and time. The
-    // same-inode cut is tests/compiler_lsc2_build_cache.rs's
+    // same-inode cut is tests/compiler_lsc_build_cache.rs's
     // (`a_damaged_entry_is_a_miss`).
     let half = std::fs::read(program).unwrap()[..(length / 2) as usize].to_vec();
     let cut = program.with_extension("cut");
@@ -289,8 +289,8 @@ fn a_corrupt_or_partial_entry_rebuilds() {
     // A `.meta` file cut short: the cache's own version line alone, read
     // from the file the run just wrote, so the missing identity line is the
     // only thing wrong with it. (A hand-written version line went stale
-    // once: `lsc-run-cache 1` where lsc2 wrote `lsc2-run-cache 1`, and the
-    // step then missed on the version too. lsc2 writes `lsc2-run-cache 2`
+    // once: `lsc-run-cache 1` where lsc wrote `lsc2-run-cache 1`, and the
+    // step then missed on the version too. lsc writes `lsc2-run-cache 2`
     // now.)
     let kept = std::fs::read_to_string(&meta).unwrap();
     let mut lines = kept.lines();
@@ -719,7 +719,7 @@ fn args_script_is_the_real_path_of_the_running_script() {
     let expect = |script: &Path| format!("{}\nhidden\nlisted: false\nchild: []\n", script.display());
     // The cache log's lines: all of standard error. (The Rust lsc's link
     // could split an IR of this script's size and log `lsc: split link: `
-    // lines, which this left out; lsc2 writes none.)
+    // lines, which this left out; lsc writes none.)
     let cache_said = |output: &std::process::Output| -> String { text(&output.stderr) };
 
     // Run directly, by the kernel's `#!`, through the symlinked folder.

@@ -5,12 +5,12 @@ log of its parts, and each part's "checks" describe the checks of their
 day. The Rust lsc went on Nov 10, and with it every check of
 clang's code: tests/l8_tls.rs's select and swap checks,
 tests/l8_crypto.rs's `cmov`/`csel` reads of the unit, and its ctgrind
-and stack harnesses (tests/l8_crypto/ctgrind.rs and stack.rs). lsc2
-builds the `crypto` unit now, and tests/compiler_lsc2_secrets.rs checks
+and stack harnesses (tests/l8_crypto/ctgrind.rs and stack.rs). lsc
+builds the `crypto` unit now, and tests/compiler_lsc_secrets.rs checks
 that build: ctgrind of every entry on x86_64 with a negative control in
 code only that entry calls, a stack probe of each step and entry, and
 `hiddenMask`'s volatile store and load (part 3a, "Constant time and
-secrets", item 6). It does not read lsc2's code for a select or a branch
+secrets", item 6). It does not read lsc's code for a select or a branch
 statically, and no timing test has measured it (risk 1).
 
 Status, Nov 5 2026: parts 1 to 7 are built and integrated on branch
@@ -80,7 +80,7 @@ Takeaways.
    in the assembly by `tests/l8_tls.rs`. From part 3, option B:
    AES-GCM, ChaCha20-Poly1305 and X25519 move into runtime units behind
    a builtin namespace, as Ed25519 did (decided Oct 13 2026).
-   lsc2 turns a select into a branch on x86_64, and no lsc2 check exists
+   lsc turns a select into a branch on x86_64, and no lsc check exists
    for package code: this is the main risk until part 3.
 7. node runs the same code and gives the same bytes, with no constant-time
    claim. X25519 runs about 25 times slower there.
@@ -137,7 +137,7 @@ changed under the client:
    `node:crypto`. `hash.sha384` built its SHA-512
    state by hand, which the node engine cannot read, so SHA-384 and
    HMAC-SHA-384 now go to `node:crypto` too (algorithm 2 in
-   src/jsgen/hashes.rs, src/jsgen-runtime-hash.js and lsc2's
+   src/jsgen/hashes.rs, src/jsgen-runtime-hash.js and lsc's
    `jsHashLine`), with known answers checked at load.
 5. forge/main at 5da5a9f2, 514 commits on, merged at 33b17f35. Main's
    08aa75cc moved the built-in SHA-256's message schedule into
@@ -533,23 +533,23 @@ Each part's review left issues; the integration fixed or recorded each.
 3. Part 8's `openssl s_server` interop ("Tests", item 3) was not built
    in the integration; lsc/tls-interop built it since ("Interop (part
    8)"). Fuzzing the handshake stays part 8's.
-4. lsc2 builds the RSA and verify vectors programs (tests/l8_tls.rs) on
-   a copy of lib/tls without x25519.lsc. Part 3a's lsc2 gap ("lsc2", item
+4. lsc builds the RSA and verify vectors programs (tests/l8_tls.rs) on
+   a copy of lib/tls without x25519.lsc. Part 3a's lsc gap ("lsc", item
    2) reaches lib/tls once the merge brings x25519.lsc's
-   `crypto.engineX25519` into it, and lsc2 lowers every function of a
+   `crypto.engineX25519` into it, and lsc lowers every function of a
    package, used or not. Nothing else in lib/tls calls x25519.lsc. The
-   copy went away with lower_crypto.lsc (Nov 6 2026): lsc2 builds them
+   copy went away with lower_crypto.lsc (Nov 6 2026): lsc builds them
    on lib/tls itself.
-5. In a node library build lsc refuses lib/tls_client's exports (on
+5. In a node library build the Rust lsc refuses lib/tls_client's exports (on
    lsc/tls-handshake, `connect` takes `random`; now, first, `config`
    takes another module's `tls.Roots`). Until the merge with main,
-   lsc2's checker stood aside at TlsStream's `tryReceive` (S1-12) before
-   it got that far, so tests/compiler_lsc2_n13_tools.rs listed the
+   lsc's checker stood aside at TlsStream's `tryReceive` (S1-12) before
+   it got that far, so tests/compiler_lsc_n13_tools.rs listed the
    package in a `STANDS_ASIDE_AS_A_LIBRARY` of its own. A later change on main gave
-   lsc2 S1-12's bounded waits, lsc2 now refuses the exports with lsc's
+   lsc S1-12's bounded waits, lsc now refuses the exports with the Rust lsc's
    line, and lib/tls_client left the list. Part 9 listed lib/https
-   there while lsc2 stood aside at `within(ms:)`; main's lsc2 checks
-   `within` now (S1-13), so lsc2 matches lsc on lib/https, lib/https/tests
+   there while lsc stood aside at `within(ms:)`; main's lsc checks
+   `within` now (S1-13), so lsc matches the Rust lsc on lib/https, lib/https/tests
    and part 9's help programs, and no list names them (main at
    dc59cb3a).
 6. tests/l8_tls.rs's key schedule budget for sha256's `shaUint64` on
@@ -1058,11 +1058,11 @@ review) replaces items 4 to 8 above:
    skipped (lib/jsonpath/tests is native only); the full `cargo nextest
    run --workspace --no-fail-fast --retries 0`, with `LSC_SKIP_QEMU=1`
    as the build host's runs set it (it has no `qemu-system-aarch64`), 3,151 of
-   3,153 passed and 14 skipped. The two failures were lsc2's lists: the
-   two help programs that import lsc/https, which lsc2 stands aside at
-   (`within(ms:)`), belong in tests/compiler_lsc2_n7/unmatched, not
-   tests/compiler_lsc2/unmatched; with that fixed, compiler_lsc2_n7 and
-   compiler_lsc2_compare pass at the head. lib/https/tests prints
+   3,153 passed and 14 skipped. The two failures were lsc's lists: the
+   two help programs that import lsc/https, which lsc stands aside at
+   (`within(ms:)`), belong in tests/compiler_lsc_n7/unmatched, not
+   tests/compiler_lsc/unmatched; with that fixed, compiler_lsc_n7 and
+   compiler_lsc_compare pass at the head. lib/https/tests prints
    `https cases passed: fetch 30, http over a Conn 9` natively, on node
    and poisoned. Every existing test of lsc/http,
    lsc/websocket and lsc/tls_client passes unchanged (l6_http,
@@ -1084,28 +1084,28 @@ review) replaces items 4 to 8 above:
    warnings` clean; compiler/lsc/carried.lsc current; 75 locks current;
    `lsc test lib` 26 of 26 natively, and 25 and 1 skipped on node; and
    the binaries l6_http, every l8_* (l8_tls_interop and l8_https among
-   them), web, catalog_web, compiler_lsc2_n7, compiler_lsc2_driver,
-   compiler_lsc2_n13_tools, compiler_lsc2_compare, script_mode,
+   them), web, catalog_web, compiler_lsc_n7, compiler_lsc_driver,
+   compiler_lsc_n13_tools, compiler_lsc_compare, script_mode,
    help_lines, reference_doc, lsc_doc and upgrade_guide: at 2dbb7e00,
-   209 run, 204 passed, 8 skipped and 5 failed, since lsc2's lists still
-   named lib/https, which lsc2 matches now that it checks `within`, and
+   209 run, 204 passed, 8 skipped and 5 failed, since lsc's lists still
+   named lib/https, which lsc matches now that it checks `within`, and
    l8_tls_interop's program (part 8) wrote without a timeout; at
    3557c76e, with both fixed, the four binaries that held the failures
-   (compiler_lsc2_n7, compiler_lsc2_n13_tools, compiler_lsc2_compare and
+   (compiler_lsc_n7, compiler_lsc_n13_tools, compiler_lsc_compare and
    l8_tls_interop) passed all 44 of their tests. Merged with main again
-   at 62c48815, which holds the hardening, with lsc2 printing
-   part 9's two help lines as lsc does (f3f0cd6a, CI host A): build, fmt
+   at 62c48815, which holds the hardening, with lsc printing
+   part 9's two help lines as the Rust lsc does (f3f0cd6a, CI host A): build, fmt
    and clippy `-D warnings` clean, carried.lsc and 76 locks current,
    `lsc run tools/upgrade-guide.lsc -- check` clean, the same binaries
    plus test_compiler_switch 217 of 217 passed and 8 skipped, and
    `lsc test lib` 26 of 26 natively and 25 and 1 skipped on node. Every
-   compiler_lsc2_* binary at 549ac632: 304 of 306; the two failures,
-   compiler_lsc2_n6's `the_walk_finds_what_git_lists` (main's
-   tests/compiler_lsc2_test/fixtures/tree, 0902a6dd) and
-   compiler_lsc2_runtime's `runtime_unit_errors_match_the_rust_lsc`
-   (lsc2's help lines under runtime units' type errors), are in code
+   compiler_lsc_* binary at 549ac632: 304 of 306; the two failures,
+   compiler_lsc_n6's `the_walk_finds_what_git_lists` (main's
+   tests/compiler_lsc_test/fixtures/tree, 0902a6dd) and
+   compiler_lsc_runtime's `runtime_unit_errors_match_the_rust_lsc`
+   (lsc's help lines under runtime units' type errors), are in code
    part 9 does not touch: the walk skips main's fixtures, and part 9
-   adds lsc2 help only for a Stream's methods and foreign functions.
+   adds lsc help only for a Stream's methods and foreign functions.
 7. Consumers (read only; scratch copies on build host D): one downstream
    project at 314ceb8 is the one consumer that imports lsc/http (24 files);
    four others import none of lsc/http, lsc/tls_client and
@@ -1294,8 +1294,8 @@ signed bytes.
    whole-byte SHA-384 tests (TEST4, 6, 8 and 10 of section 8.5), the
    lengths around each block's end, and split input;
    crypto-hmac-hkdf.lsc checks RFC 4231's HMAC-SHA-384 cases. Both run
-   native and on node. lsc2 knows the new names, and builds and runs
-   both programs as lsc does (tests/compiler_lsc2_n9.rs, on x86_64
+   native and on node. lsc knows the new names, and builds and runs
+   both programs as the Rust lsc does (tests/compiler_lsc_n9.rs, on x86_64
    Linux).
 2. The bignum, decided by C6: a package in LightScript, `lsc/bigint`
    (lib/bigint), not a builtin.
@@ -1325,10 +1325,10 @@ signed bytes.
       there), which is where its time goes. If a node user finds it too
       slow, a builtin can replace the package's insides with no change to
       its API (open question 9).
-   6. lsc2 has no labeled `text` yet (`x.text(radix: 16, width: 8, fill:
-      "0")`), so lib/bigint writes its digits itself. lsc2 builds the
+   6. lsc has no labeled `text` yet (`x.text(radix: 16, width: 8, fill:
+      "0")`), so lib/bigint writes its digits itself. lsc builds the
       cases program and the RSA vectors program, and on x86_64 Linux they
-      print what lsc's builds print (`lsc2_builds_the_cases_program`,
+      print what the Rust lsc's builds print (`lsc2_builds_the_cases_program`,
       `lsc2_builds_the_rsa_vectors_program`).
    7. For a misnamed call, lsc's help names the package: the unknown type
       or function `BigInt` or `BigInteger`, and `x.modPow(e, m)` on an
@@ -1529,10 +1529,10 @@ part 6a, every input is public: a key, a signature and the signed bytes.
       invalid one fails with 42. Native runs all 988, with Wycheproof's
       Ed25519 file through `verify` as 0x0807 (210 cases since the
       audits of Nov 5; 151 before) and the first RSA case of each class.
-   2. node, plain and poisoned, and lsc2 run the first case of each
+   2. node, plain and poisoned, and lsc run the first case of each
       class of each file, 171 cases (168 before the Ed25519 file's
       three new classes) (`verify_vectors_on_native_and_node`,
-      `lsc2_builds_the_verify_vectors_program`). lsc2's build runs on
+      `lsc2_builds_the_verify_vectors_program`). lsc's build runs on
       x86_64 Linux only.
    3. RFC 8448 section 6's CertificateVerify (ecdsa_secp256r1_sha256)
       over the transcript of the trace's messages, its transcript hash,
@@ -1656,7 +1656,7 @@ branch ("Review round 2" below):
 7. lib/tls/harness/x509/: the test programs and the test's `verify`
    (stub.lsc). build.lsc builds certificates for both programs: main.lsc,
    the checks, and bounds.lsc, the worst chains within the bounds.
-   build.rs and lsc2's carried table leave `harness/` out, as they leave
+   build.rs and lsc's carried table leave `harness/` out, as they leave
    out `tests/`.
 
 ### The interface
@@ -2061,19 +2061,19 @@ load.
    `lsc doc` topic and no menus.rs row. They come with `tls.connect`
    and `tls.parseRoots` (parts 4 and 7).
 2. Native and node behave the same, as the test checks.
-3. lsc2 matches lsc on each new file, with lsc2 built from this branch
+3. lsc matches the Rust lsc on each new file, with lsc built from this branch
    on Nov 4 2026, so no file joins the unmatched lists:
-   1. `lsc2 --check` matches `lsc check --dev` (N7);
-   2. `lsc2 --ast` matches `lsc ast` (N6);
+   1. `lsc --check` matches the Rust `lsc check --dev` (N7);
+   2. `lsc --ast` matches the Rust `lsc ast` (N6);
    3. both pass the two programs the test assembles.
 
    compiler/lsc/carried.lsc lists the six new lib/tls files.
-4. Review round 2 checked this again, with lsc2 built from commit
+4. Review round 2 checked this again, with lsc built from commit
    6ee47903:
-   1. `lsc2 --ast` matches `lsc ast` on chain.lsc, der.lsc, x509.lsc,
+   1. `lsc --ast` matches the Rust `lsc ast` on chain.lsc, der.lsc, x509.lsc,
       names.lsc, tlserror.lsc and signature.lsc, and on the harness's
       main.lsc, build.lsc, bounds.lsc and stub.lsc;
-   2. `lsc2 --check` gives `lsc check --dev`'s error lines on the four
+   2. `lsc --check` gives the Rust `lsc check --dev`'s error lines on the four
       changed lib/tls files;
    3. both pass the three programs tests/l8_tls_x509.rs assembles, run
       from the repository root: the checks, the bounds and the
@@ -2665,10 +2665,10 @@ Results on build host A (Linux x86_64, node v22.23.3, OpenSSL 3.0.13), Nov 5
    string-pem.lsc).
 4. Native and node give the same output in every test above, and in
    the reference's two examples.
-5. lsc2, built from this branch on Nov 5 2026, matches lsc, so no file
-   joins tests/compiler_lsc2_n7/unmatched:
-   1. `lsc2 --check` gives `lsc check --dev`'s error lines, and
-      `lsc2 --ast` prints what `lsc ast` prints, on each new or changed
+5. lsc, built from this branch on Nov 5 2026, matches the Rust lsc, so no file
+   joins tests/compiler_lsc_n7/unmatched:
+   1. `lsc --check` gives the Rust `lsc check --dev`'s error lines, and
+      `lsc --ast` prints what the Rust `lsc ast` prints, on each new or changed
       `.lsc` file: lib/tls/roots.lsc, lib/tls/harness/roots/main.lsc,
       lib/tls/tests/main.lsc, lib/tls_roots/roots.lsc,
       lib/tls_roots/harness/main.lsc, the four tests/help files,
@@ -2680,32 +2680,32 @@ Results on build host A (Linux x86_64, node v22.23.3, OpenSSL 3.0.13), Nov 5
    compiler/lsc/carried.lsc carries lib/tls/roots.lsc and
    lib/tls_roots/roots.lsc.
 
-   Round 2, lsc2 built again from the branch (Nov 5 2026): the same
+   Round 2, lsc built again from the branch (Nov 5 2026): the same
    holds for lib/tls/roots.lsc, the new lib/tls/distrust.lsc,
    lib/tls/harness/roots/main.lsc, lib/tls_roots/roots.lsc and
-   carried.lsc. `lsc2 check --dev` passes the assembled roots harness,
-   the tls_roots harness and lib/tls/tests; lsc2's node build of each
-   gives lsc's native output in every mode (`cases`, `bounds`, `lines`
+   carried.lsc. `lsc check --dev` passes the assembled roots harness,
+   the tls_roots harness and lib/tls/tests; lsc's node build of each
+   gives the Rust lsc's native output in every mode (`cases`, `bounds`, `lines`
    of all 14 kinds, `handmade`, `file` of the distrusted roots,
-   `system`), and of the reference's example. A recorded gap: lsc2's
+   `system`), and of the reference's example. A recorded gap: lsc's
    native build of the roots harness stops with "lsc2 found no label for
-   a call of `open`", as lsc2's native code has no `fs.open`, which the
+   a call of `open`", as lsc's native code has no `fs.open`, which the
    harness's `file` mode and lsc/tls_roots call. carried.lsc now carries
    lib/tls/distrust.lsc too.
 
-   Round 3, lsc2 built again from the branch (Nov 5 2026): `lsc2
-   --check` gives `lsc check --dev`'s error line, and `lsc2 --ast`
-   prints what `lsc ast` prints, on lib/tls/roots.lsc, distrust.lsc,
+   Round 3, lsc built again from the branch (Nov 5 2026): `lsc
+   --check` gives the Rust `lsc check --dev`'s error line, and `lsc --ast`
+   prints what the Rust `lsc ast` prints, on lib/tls/roots.lsc, distrust.lsc,
    harness/roots/main.lsc and tests/main.lsc, lib/tls_roots/roots.lsc
    and harness/main.lsc, and carried.lsc, written again for the three
-   changed files. `lsc2 check --dev` passes the assembled roots harness,
+   changed files. `lsc check --dev` passes the assembled roots harness,
    the tls_roots harness, lib/tls/tests and the reference's two
-   examples, as lsc does. lsc2's node build gives lsc's native output in
+   examples, as the Rust lsc does. lsc's node build gives the Rust lsc's native output in
    each mode of the roots harness (`cases`, `bounds`, `lines` of all 14
    kinds, `system`, `file` of one PEM and of two, `handmade`), of the
    tls_roots harness under two settings of SSL_CERT_FILE and
    SSL_CERT_DIR, of lib/tls/tests ("roots cases passed") and of the
-   reference's example. The gap of round 2 stands: lsc2's native build
+   reference's example. The gap of round 2 stands: lsc's native build
    still has no `fs.open`.
 6. docs/script-mode.md lists `tls_roots` among the packages lsc
    carries.
@@ -2806,9 +2806,9 @@ The rules for secret code, under each option:
 3. no list or `Bytes` index from a secret;
 4. a shift count that is a constant or public.
 
-Rules 1 and 4 come from lsc2.
+Rules 1 and 4 come from lsc.
 
-1. lsc2 lowers its `Select` to a test and a conditional jump on x86_64
+1. lsc lowers its `Select` to a test and a conditional jump on x86_64
    (compiler/codegen/target_x86_64.lsc:521-529). On arm64 it is a `csel`
    (compiler/codegen/target_arm64.lsc:779-785).
 2. compiler/lsc/lower_typed.lsc emits a `Select` for:
@@ -2819,7 +2819,7 @@ Rules 1 and 4 come from lsc2.
    5. the divisor of an unsigned checked multiply (1285).
 3. compiler/lsc/lower.lsc:478 and :481 emit two more, for a saturating
    int multiply.
-4. So under lsc2 on x86_64, each shift branches on its count. X25519's
+4. So under lsc on x86_64, each shift branches on its count. X25519's
    counts are public: the ladder's bit position. A secret count would
    branch.
 
@@ -2892,7 +2892,7 @@ Rules 1 and 4 come from lsc2.
       from LLVM, as `hiddenMask` does in runtime/ed25519.lsc:179-208.
       The test catches a change only for the clang it runs.
    2. It checks the Rust lsc only. The Rust lsc freezes after N12,
-      and lsc2 has no such check.
+      and lsc has no such check.
    3. A package cannot wipe a secret from memory
       (the header comment of lib/tls/x25519.lsc).
    4. ctgrind. tests/ed25519/ctgrind.rs marks the secret undefined with
@@ -2938,7 +2938,7 @@ Rules 1 and 4 come from lsc2.
    1. names the builtin namespace in this doc;
    2. moves X25519 into a runtime unit with the AEADs;
    3. puts the ctgrind run on build host E in its PR body;
-   4. checks whether lsc2 exports the unit's symbols, which item 5
+   4. checks whether lsc exports the unit's symbols, which item 5
       needs.
 2. The clang check runs with each `cargo test`, on any host with clang.
    build host A has clang (/usr/local/bin/clang) and objdump.
@@ -2946,8 +2946,8 @@ Rules 1 and 4 come from lsc2.
    Valgrind 3.22.0 and clang 18.1.3, and it ran the Ed25519 ctgrind on
    Oct 12 2026 with 0 errors (docs/bindings.md:160-188).
 4. arm64 Linux is not run. arm64 macOS needs dudect, which is not built.
-5. An lsc2 check could disassemble lsc2's output with objdump and read
-   the secret functions. Whether lsc2 emits function symbols is
+5. An lsc check could disassemble lsc's output with objdump and read
+   the secret functions. Whether lsc emits function symbols is
    unverified.
 
 ## The `crypto` namespace (part 3a)
@@ -3018,7 +3018,7 @@ The namespace is `crypto`. The reasons:
 ### How it is built
 
 Part 3a built this with the Rust lsc, whose src/ files went with it;
-the paths below are lsc2's, as of Nov 14 2026.
+the paths below are lsc's, as of Nov 14 2026.
 
 1. compiler/lsc/carried/crypto.lsc is the hidden module, linked into a
    program that names `crypto`, as `hash` is
@@ -3037,7 +3037,7 @@ the paths below are lsc2's, as of Nov 14 2026.
    `lsc_crypto_cbc`, `lsc_crypto_p256` and `lsc_crypto_rsa`),
    runtime/crypto-x25519.lsc, runtime/crypto-chacha20.lsc,
    runtime/crypto-aes.lsc, runtime/crypto-p256.lsc and
-   runtime/crypto-rsa.lsc, joined (compiler/lsc/units.lsc). lsc2 links
+   runtime/crypto-rsa.lsc, joined (compiler/lsc/units.lsc). lsc links
    it beside a program that calls an engine, and
    compiler/lsc/lower_crypto.lsc builds a packet for each call and runs
    the entry through `lsc_system_call`, as lower_ed25519.lsc does.
@@ -3104,17 +3104,17 @@ the paths below are lsc2's, as of Nov 14 2026.
 5. After the stack, `wipeBelow` zeroes each register a call may change:
    the general ones, xmm0 to xmm15 on x86_64, and on arm64 v0 to v7, v16
    to v31 and the upper halves of v8 to v15, whose lower halves a call
-   keeps. lsc2, which builds the unit, reserves x18 on Linux arm64 here
+   keeps. lsc, which builds the unit, reserves x18 on Linux arm64 here
    as everywhere, so a call gives the rest back as its caller had them
-   (tests/compiler_lsc2_secrets.rs checks lsc2's build for x86_64, and for
+   (tests/compiler_lsc_secrets.rs checks lsc's build for x86_64, and for
    arm64 where the host can run it; part 3a's clang build, which reserved
    x18 the same way, went with the Rust lsc). Not wiped: the caller's
    key, scalar and plaintext `Bytes`, which may be shared; a copy a
    program makes of a secret.
 6. The checks as part 3a built them, of the Rust lsc's clang build, in
    tests/l8_crypto.rs. They went with the Rust lsc's sources. As
-   of Nov 14 2026, tests/compiler_lsc2_secrets.rs checks the unit as
-   lsc2 builds it: a stack probe of each step and entry, for x86_64, and
+   of Nov 14 2026, tests/compiler_lsc_secrets.rs checks the unit as
+   lsc builds it: a stack probe of each step and entry, for x86_64, and
    for arm64 where the host can run it, after which no secret word is
    left on the stack or in a register; ctgrind of every entry on x86_64,
    with a negative control in code that only one entry calls, for each
@@ -3141,10 +3141,10 @@ the paths below are lsc2's, as of Nov 14 2026.
       plaintext marked undefined under Valgrind's memcheck. A control
       run, a branch on a byte marked so, must be reported first, so a
       client request that Valgrind ignored fails the test.
-7. When part 3a was built, lsc2 built no program that called the
+7. When part 3a was built, lsc built no program that called the
    engines natively, so the claim covered builds by the Rust lsc, as
-   risk 1 says. lsc2 builds them now (compiler/lsc/lower_crypto.lsc),
-   and the claim is held by item 6's checks of lsc2's build.
+   risk 1 says. lsc builds them now (compiler/lsc/lower_crypto.lsc),
+   and the claim is held by item 6's checks of lsc's build.
 
 The ctgrind run, Nov 4 2026, on build host E (x86_64 Ubuntu, Valgrind 3.22.0,
 Ubuntu clang 18.1.3), `cargo test --locked --test l8_crypto -- --ignored
@@ -3192,39 +3192,39 @@ The control, the same binary with the argument `control`:
    gone, replaced by the unit's checks above. The key schedule's select
    check leaves x25519.lsc out of its freestanding link, which refuses
    `crypto`.
-3. "The choice", item 1.4, asked whether lsc2 exports the unit's
-   symbols. lsc2 links the unit since Nov 6 2026 ("lsc2", below), but
+3. "The choice", item 1.4, asked whether lsc exports the unit's
+   symbols. lsc links the unit since Nov 6 2026 ("lsc", below), but
    compiles it into the program with no exported symbols, so ctgrind
    ran on the Rust lsc's build only. Since then
-   tests/compiler_lsc2_secrets.rs builds a copy of the unit in which a
+   tests/compiler_lsc_secrets.rs builds a copy of the unit in which a
    wrapper of the test's own takes each export and calls the real entry
-   between its marks, and runs ctgrind on lsc2's build (Nov 14 2026; the
+   between its marks, and runs ctgrind on lsc's build (Nov 14 2026; the
    note at the top of this file).
 4. Risk 11 (secrets stay in memory) ends for X25519 and
    ChaCha20-Poly1305. HKDF's keys are still package code.
 
-### lsc2
+### lsc
 
-lsc2 has the namespace, its checks and its engines:
+lsc has the namespace, its checks and its engines:
 
 1. Like lsc: the namespace and its members (compiler/lsc/modules.lsc),
    the engines' types (typer.lsc, `cryptoEngine`), the node target's
    module, byte for byte (js_gen.lsc and main.lsc, after `add_crypto`),
    and the `lsc doc crypto` topic.
-2. The native engines (Nov 6 2026, until then lsc2
+2. The native engines (Nov 6 2026, until then lsc
    refused them with "lsc2 has no code for `crypto.engineX25519` yet"):
    compiler/lsc/lower_crypto.lsc builds each engine's packet as
    src/codegen/crypto_host.rs does and runs the unit's entry through
-   `lsc_system_call`, and the unit's six files are an lsc2 unit
-   (units.lsc). The results and the nulls are lsc's:
+   `lsc_system_call`, and the unit's six files are an lsc unit
+   (units.lsc). The results and the nulls are the Rust lsc's:
    tests/programs/crypto-engines.lsc prints the same bytes built by
-   either, and tests/l8_tls.rs's lsc2 builds use lib/tls itself. With
-   `LSC_TEST_COMPILER` a stage-2 lsc2, 64 of the 65 l8_tls* and
+   either, and tests/l8_tls.rs's lsc builds use lib/tls itself. With
+   `LSC_TEST_COMPILER` a stage-2 lsc, 64 of the 65 l8_tls* and
    l8_crypto tests pass (Nov 6, build host B). The one left,
    tests/l8_tls_handshake.rs's `the_client_wipes_its_secrets_from_memory`,
-   stops at another gap: lsc2 stands aside at `stdio.prompt` in a program
+   stops at another gap: lsc stands aside at `stdio.prompt` in a program
    that starts a task.
-3. The secret drop: lsc2's stopgap heap runs no drop callback (heap.lsc,
+3. The secret drop: lsc's stopgap heap runs no drop callback (heap.lsc,
    `releaseOps`), so a secret's buffer has a drops function instead, the
    made function "crypto.secret", which every release runs before it
    frees the buffer. It zeroes the buffer's whole capacity, not only its
@@ -3233,19 +3233,19 @@ lsc2 has the namespace, its checks and its engines:
    `textLossy()`, `varint` or a fixed-width read, and both operands of
    `equalSecret`, are released after the call when they are new, and
    `textLossy()`'s String owns its reference (lower_frees.lsc,
-   `readsKid`; lower_bytes.lsc, `makesBytes`): lsc2 kept these, so a
+   `readsKid`; lower_bytes.lsc, `makesBytes`): lsc kept these, so a
    secret released there was never zeroed. tests/l8_crypto.rs reads a
    running program's memory from outside and finds no released secret,
-   in lsc's build and in lsc2's. Since Nov 6, lsc2 also
+   in the Rust lsc's build and in lsc's. Since Nov 6, lsc also
    releases a generator's bindings, as its sequence ends or its state's
    last reference goes (lower_generators.lsc, `lowerGeneratorDrops`), and
    a new receiver or base of a `?.` call or a `?.f`, and a `?.` call's
    new result owns its references (lower_typed.lsc, `lowerOptionalCall`).
    It no longer refuses either beside the unit, and tests/l8_crypto.rs
    checks both.
-4. Constant time: lsc2 compiles the unit with its own code generator,
+4. Constant time: lsc compiles the unit with its own code generator,
    not clang. When this part was built, no check covered that code
-   (risk 1); tests/compiler_lsc2_secrets.rs's ctgrind and stack
+   (risk 1); tests/compiler_lsc_secrets.rs's ctgrind and stack
    probe now do (Nov 14 2026; risk 1's status).
 
 ## AES-128-GCM (part 3b)
@@ -3491,20 +3491,20 @@ What they show:
 3. ctgrind runs on x86_64 only (build host E), as for part 3a; arm64 Linux is
    not run.
 
-### lsc2
+### lsc
 
 1. The namespace's member list (modules.lsc, `libraryMembers`) names
    the two functions, and carried.lsc pins the new src/crypto.lsc and
-   src/jsgen-runtime-crypto.js, so lsc2's node module of a program that
-   seals with AES-128-GCM is lsc's, byte for byte. Checked on the Mac
-   with lsc2 built from this branch (`lsc build compiler/lsc`): the
+   src/jsgen-runtime-crypto.js, so lsc's node module of a program that
+   seals with AES-128-GCM is the Rust lsc's, byte for byte. Checked on the Mac
+   with lsc built from this branch (`lsc build compiler/lsc`): the
    node modules of tests/l8_crypto/vectors.lsc (504,221 bytes) and of the
-   speed probe (503,790 bytes) are lsc's, byte for byte, and a call of
-   `crypto.aes128GcmSeal` with one argument fails with lsc's first error
-   line. The node parity tests (tests/compiler_lsc2_n13.rs) have no
+   speed probe (503,790 bytes) are the Rust lsc's, byte for byte, and a call of
+   `crypto.aes128GcmSeal` with one argument fails with the Rust lsc's first error
+   line. The node parity tests (tests/compiler_lsc_n13.rs) have no
    program that names `crypto`; that check was by hand.
-2. Part 3a's gap held for AES too until lsc2 built the engines (part
-   3a, "lsc2", item 2).
+2. Part 3a's gap held for AES too until lsc built the engines (part
+   3a, "lsc", item 2).
 
 ## P-256 ECDSA (the `crypto` namespace)
 
@@ -3617,16 +3617,16 @@ items 17 to 21, has the rules.
 3. ctgrind runs on x86_64 only (build host E), as for parts 3a and 3b.
 4. lib/tls/ecdsa.lsc keeps its own P-256 verify (decision P7).
 
-### lsc2
+### lsc
 
 1. The member list (modules.lsc), the engines' types (typer.lsc,
    `engineP256` and `engineP256Verify`), the node names (js.lsc and
    js_gen.lsc), and carried.lsc's pins of src/crypto.lsc and the node
-   runtime's crypto files are lsc's, so lsc2's node module of a program
-   that signs is lsc's: checked on build host C with lsc2 built from this
+   runtime's crypto files are the Rust lsc's, so lsc's node module of a program
+   that signs is the Rust lsc's: checked on build host C with lsc built from this
    branch, the node module of tests/l8_crypto/vectors.lsc (594,445 bytes)
-   is lsc's, byte for byte.
-2. Part 3a's gap held until lsc2 built the engines (part 3a, "lsc2",
+   is the Rust lsc's, byte for byte.
+2. Part 3a's gap held until lsc built the engines (part 3a, "lsc",
    item 2).
 
 ## RS256 RSA signatures (the `crypto` namespace)
@@ -3704,7 +3704,7 @@ only. docs/reference.md, "Crypto", items 25 and 26, has the rules.
    positive, minimal one (`rsaFieldWellFormed`). The end-to-end vectors
    do not isolate the n = p q and q qInv = 1 mod p checks from the final
    check with e; a fault put in the signature isolates that one
-   (tests/compiler_lsc2_secrets.rs). Each CRT field must fit in half the
+   (tests/compiler_lsc_secrets.rs). Each CRT field must fit in half the
    modulus's byte length.
 6. compiler/lsc/carried/crypto.lsc reads the DER (PKCS #8, PKCS #1 and
    SPKI, with lengths of up to two bytes) and PEM, checks n and e, and
@@ -3726,7 +3726,7 @@ only. docs/reference.md, "Crypto", items 25 and 26, has the rules.
 
 ### Constant time and secrets
 
-1. tests/compiler_lsc2_secrets.rs's ctgrind run marks d, p, q, dp, dq
+1. tests/compiler_lsc_secrets.rs's ctgrind run marks d, p, q, dp, dq
    and qInv undefined for op 1, a PEM's base64 for op 3 and the copied
    key for op 4, on RFC 7515 A.2's key, and its control puts a branch in
    `rsaSelect`, which only RSA runs.
@@ -3752,7 +3752,7 @@ each secret INTEGER in an encoding that is not DER's). No timing test
 has measured the code yet, as for the rest of the unit.
 
 The protections each have a test that fails without them:
-tests/compiler_lsc2_secrets.rs's `an_rsa_signature_with_a_fault_is_refused`
+tests/compiler_lsc_secrets.rs's `an_rsa_signature_with_a_fault_is_refused`
 flips a bit of each signature before the check with e, and the key is
 refused; tests/l8_crypto.rs's
 `a_node_rsa_signature_that_does_not_check_out_is_refused` does the same to
@@ -4236,21 +4236,21 @@ The reviewers' findings on b31e0123, and what changed:
 4. docs/script-mode.md lists `tls_client` among the packages lsc
    carries (tests/script_mode.rs).
 
-### lsc2
+### lsc
 
 1. compiler/lsc/carried.lsc pins the lib/tls_client files, and
    compiler/lsc/doc_topics.lsc names the `tls` topic as src/doc.rs does.
-2. lsc2 parses and checks each new file alone as lsc does (the N6 and
-   N7 checks, run by hand on the Mac with lsc2 built from this branch):
-   no file joins tests/compiler_lsc2_n7/unmatched.
-3. The gap: lsc2 stands aside at any program that links
+2. lsc parses and checks each new file alone as the Rust lsc does (the N6 and
+   N7 checks, run by hand on the Mac with lsc built from this branch):
+   no file joins tests/compiler_lsc_n7/unmatched.
+3. The gap: lsc stands aside at any program that links
    lsc/tls_client, at `ch.tryReceive` and at a timed `s.read`
-   (stream.lsc), which are S1-12's bounded waits that lsc2 does not hold
+   (stream.lsc), which are S1-12's bounded waits that lsc does not hold
    yet; the harness program stands aside at its timed `accept` too. So neither test
-   program has an lsc2 build to compare. A later change on main has given
-   lsc2 those waits ("Integration", deviation 5); the programs' lsc2
-   builds are not rechecked yet. Part 3a's gap held as well until lsc2
-   built the `crypto` engines (part 3a, "lsc2", item 2).
+   program has an lsc build to compare. A later change on main has given
+   lsc those waits ("Integration", deviation 5); the programs' lsc
+   builds are not rechecked yet. Part 3a's gap held as well until lsc
+   built the `crypto` engines (part 3a, "lsc", item 2).
 
 ## Random bytes
 
@@ -4319,7 +4319,7 @@ fn randomBytes[random](n: int in 0..1024) -> Bytes:
       `shiftRight` to `(x === 0 ? x : x >>> n)`, a select on the shifted
       value, in every round of `compress256`; now it is `(x >>> n)`.
       `the_node_key_schedule_has_no_select` in tests/l8_tls.rs holds the
-      functions of `KEY_SCHEDULE_FUNCTIONS`, as lsc and lsc2 build them
+      functions of `KEY_SCHEDULE_FUNCTIONS`, as the Rust lsc and lsc build them
       for node, to no conditional operator, no call of a runtime helper
       that picks by an integer's value (the clamps, the range tests,
       `$least`, `$greatest`, `$magnitude`), and no branch beyond the
@@ -4554,8 +4554,8 @@ fuzzer's processes under `nice`.
 
 The campaigns ran the fuzzer as committed but for three changes made
 after them: the model's fix above, the PEM run built by doubling, and
-the type `Rng` named `FzRng` (lsc2's checker stood aside at a file that
-used `Rng`, the name of lsc's hidden `random` module's type). None
+the type `Rng` named `FzRng` (lsc's checker stood aside at a file that
+used `Rng`, the name of the Rust lsc's hidden `random` module's type). None
 changes an input: they draw the same numbers.
 
 The findings: no crash and no hang of lib/tls or lib/tls_client; one
@@ -4669,20 +4669,20 @@ on real inputs (a chain's verification up to 37 s of CPU alone).
 Each item ends with the default that holds until someone decides
 otherwise.
 
-1. lsc2 and constant time. lsc2's x86_64 `Select` is a branch, and no
-   lsc2 check exists. Default: the constant-time claim covers only
-   builds by the Rust lsc. lsc2 builds `lsc/tls` and the `crypto` unit
-   since Nov 6 2026 (part 3a, "lsc2"), so the check is due before lsc2
+1. lsc and constant time. lsc's x86_64 `Select` is a branch, and no
+   lsc check exists. Default: the constant-time claim covers only
+   builds by the Rust lsc. lsc builds `lsc/tls` and the `crypto` unit
+   since Nov 6 2026 (part 3a, "lsc"), so the check is due before lsc
    ships as `lsc`. The unit's code takes no select from a secret as
    written, and the lowerings it reaches (wrapped and bitwise integer
-   ops, shifts by constants, compares, 128-bit products) give lsc2 no
-   select; that was read from lsc2's code, not measured. Status, Nov 14
-   2026: lsc2 ships as `lsc` and the Rust lsc is gone, so no
+   ops, shifts by constants, compares, 128-bit products) give lsc no
+   select; that was read from lsc's code, not measured. Status, Nov 14
+   2026: the self-hosted lsc ships as `lsc` and the Rust lsc is gone, so no
    build has clang's checks. The claim is now held by
-   tests/compiler_lsc2_secrets.rs on lsc2's build: ctgrind of every
+   tests/compiler_lsc_secrets.rs on lsc's build: ctgrind of every
    entry on x86_64, with a negative control in code only that entry
    calls, and the stack probe (part 3a, "Constant time and secrets",
-   item 6). Still open: a static read of lsc2's code for a select or a
+   item 6). Still open: a static read of lsc's code for a select or a
    branch, ctgrind on arm64 (no arm64 host has Valgrind), and any timing
    measurement.
 2. secp256r1 key exchange, a MUST in RFC 8446 section 9.1. Not in part 1;
@@ -4824,7 +4824,7 @@ otherwise.
        `takeFinished` the exporter master secret, which nothing uses, and
        the application traffic secrets on its error returns. Left:
        lib/sha256's HMAC leaves its inner and outer blocks in buffers
-       freed unzeroed, and lib/sha256 can't call `Bytes.wipe` while lsc2,
+       freed unzeroed, and lib/sha256 can't call `Bytes.wipe` while lsc,
        which the pinned seed builds, depends on it.
     2. The X25519 key pair comes from `random.bytes(32)`, an ordinary
        `Bytes`, and `crypto.x25519PublicKey`, and the P-256 pair from
@@ -4837,21 +4837,21 @@ otherwise.
        that task's send back finds the channel closed.
     5. node makes no claim: its memory is the JavaScript engine's and
        `node:crypto`'s.
-    6. The wipes rest on an optimisation of lsc's (the hardening's review,
-       follow-up 2). A wipe zeroes the buffer itself only because lsc
+    6. The wipes rest on an optimisation of the Rust lsc's (the hardening's review,
+       follow-up 2). A wipe zeroes the buffer itself only because the Rust lsc
        moves a field out of its struct when the field is written back
        later (`mut key = p.key` ... `now p.key = key`; src/codegen/moves.rs,
        item 3), so the local is the buffer's only holder; otherwise the
-       change copies the buffer and zeroes the copy. Earlier lsc2 had
+       change copies the buffer and zeroes the copy. Earlier lsc had
        the other two moves (compiler/lsc/lower_moves.lsc) but not this
-       one, so a client that lsc2 built zeroed copies and left keys in
-       freed memory, which the memory test found under stage-2 lsc2 once
-       lsc2 could build its program. lsc2 now moves the field as lsc does
+       one, so a client that lsc built zeroed copies and left keys in
+       freed memory, which the memory test found under stage-2 lsc once
+       lsc could build its program. lsc now moves the field as the Rust lsc does
        (lower_moves.lsc, item 3), a `mut` parameter's too, and
        tests/l8_crypto.rs `a_field_taken_out_for_a_change_is_zeroed_in_place`
        reads a program's memory for it with each compiler. An
        edit that names the field again between the take and the
-       store-back does the same under lsc, silently, and the memory test
+       store-back does the same under the Rust lsc, silently, and the memory test
        covers only the handshake's end, `close` and the IoError above.
        Its program now holds its offers through its stops and
        checks that their keys read as zeros, so a `connectWiping` that
@@ -4862,7 +4862,7 @@ otherwise.
        that named the field between the take and the store-back, the
        test failed, but at the third stop's freed block, not by the
        offer's check. And since `connectWiping` takes its offer as a
-       `mut` parameter, lsc2's field moves must cover a `mut`
+       `mut` parameter, lsc's field moves must cover a `mut`
        parameter's field too. Earlier the program dropped its first
        offer unzeroed, and the test relied on that freed buffer being
        used again before the read; on a loaded host it was not, in 75 of
@@ -4974,13 +4974,13 @@ otherwise.
     growing `append`, leaves secret bytes unzeroed. A program cannot read
     freed memory, so it was read from the code, not shown. Default:
     documented (reference.md, "Crypto", item 12); the fix is to zero the
-    whole capacity, read from the header. lsc2's drops function zeroes
-    the whole capacity (part 3a, "lsc2", item 3). A `push` that grows the
+    whole capacity, read from the header. lsc's drops function zeroes
+    the whole capacity (part 3a, "lsc", item 3). A `push` that grows the
     buffer keeps it on both buffers (heap.lsc, `growOps`): the old one is
     zeroed as it is freed and the new one when its last reference goes. A
     growing `append` or fixed-width push goes through the bytes unit's
     `uniqueWith` (runtime/sequences.lsc), whose new buffer has no drops,
-    so it leaves one copy, as lsc's does.
+    so it leaves one copy, as the Rust lsc's does.
 21. The constant-time checks' reach (part 3a's review). The select check
     of the whole unit has no negative control of its own, and it reads a
     standalone `clang -O2` compile of the unit; a Linux program of 8 MiB

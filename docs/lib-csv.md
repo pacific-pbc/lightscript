@@ -73,9 +73,9 @@ copies runs of plain bytes as slices, so it touches each byte once.
    wait, so a function that uses them waits; with no capability of their
    own they need no `<=` in a library.
 2. They read the Stream, not a `Reader` (S1-16): when lib/csv was
-   written, lsc2, the self-hosted front end, stood aside at the type
-   `Reader`, and a library that every lsc2 build carries must not make it
-   stand aside. lsc2 links the hidden `stream` module now. A
+   written, lsc, the self-hosted front end, stood aside at the type
+   `Reader`, and a library that every lsc build carries must not make it
+   stand aside. lsc links the hidden `stream` module now. A
    Stream with a Reader's bytes already buffered has no CSV
    reader yet; read the rest with `r.readAll` and `parse` it.
 3. `parser(options)` is the same engine for text that is no Stream, such
@@ -160,15 +160,15 @@ A failed check names the `lsc/csv` call to write, and `lsc doc csv`:
    or `has_headers`: the help lists its fields and names the one to write
    (src/check/menus.rs, `csv_options_help`).
 
-lsc2 names the same `lsc doc` topic for each (compiler/lsc/doc_topics.lsc);
-its help lines are lsc's alone, as for every other package.
+lsc names the same `lsc doc` topic for each (compiler/lsc/doc_topics.lsc);
+its help lines are the Rust lsc's alone, as for every other package.
 
 ## Decisions
 
 1. Rows are `List<String>`, and a header row gives `Map<String, String>`.
    Typed rows, read into a struct as `json.decode<T>` reads JSON, need
    the compiler to generate a decoder per type (src/json_codec.rs, and its
-   lsc2 twin), which is not cheap; a field is read with `int.parse` and
+   lsc twin), which is not cheap; a field is read with `int.parse` and
    the like, which give their own `ParseError`.
 2. Strict, not lenient: a reader that guesses keeps bad data silently,
    and every refusal says what to write instead. `flexible` is the one
@@ -221,5 +221,5 @@ when the loop kept each row; the Parser under it is as fast as `parse`.
 3. `tests/help/csv-*.lsc`: the help that a CSV name from another language
    gets (`parseCSV(text)`, `csv.reader`, `rows.toCsv()`, `s.parseCsv()`,
    `o.separator` on `csv.Options`), each with a fixed twin that runs.
-4. `tests/compiler_lsc2_n13_tools.rs` checks that lsc2 gives lsc's
+4. `tests/compiler_lsc_n13_tools.rs` checks that lsc gives the Rust lsc's
    answers for `lib/csv` and its test package.

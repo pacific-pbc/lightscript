@@ -75,12 +75,6 @@ manifests.
       line is the same. A target the manifest lists as unavailable, or
       does not list, is refused as an install refuses this machine's.
       `--target` goes with `--check` only.
-   8. With `--check`, `--version` also takes the tag of a release
-      under the compiler's old name, `lsc2-<8 hex>` (its manifest is
-      named for that tag). The last line is then `lsc update installs lsc
-      releases only, not <tag>`: nothing installs such a release, so
-      `--version lsc2-<8 hex>` without `--check` is refused. A commit's
-      hex always names an lsc release.
 2. `lsc update --dry-run [--version <commit>] [--allow-older]` runs every
    check, the download and the smoke test, in a private temporary folder.
    It removes that folder after, and never writes under the install root.
@@ -200,7 +194,7 @@ command writes one per release, and the release bot records it on main:
       (computed by the release tooling), by
       which `lsc-for` finds the release whose lsc a tree with that key
       builds. lsc leaves it alone. The release bot leaves it out when it
-      can't compute it, or while its `lsc2-key.off` is there.
+      can't compute it, or while its `lsc-key.off` is there.
    10. `semver`, optional, before `tag`: the release's
       `<major>.<minor>.<patch>`, each part plain digits, which the release
       bot counts and tags `v<major>.<minor>.<patch>` at `commit`. lsc leaves it alone; the commit and sha256s still
@@ -338,7 +332,7 @@ The bot makes the manifest with the release tool:
       value that `lsc update` would refuse.
    5. `provenance` has `source`, `source_archive`, `test_record` and
       `builder`.
-   6. `--lsc2-key <64 hex>` writes the `lsc2_key` line after `tree`
+   6. `--lsc-key <64 hex>` writes the `lsc2_key` line after `tree`
       ("The release-discovery manifest", item 1.9); a key that is not 64
       lowercase hex is refused before anything is written.
    7. `--semver <x.y.z>` writes the `semver` line before `tag` (item 1.10);
@@ -401,8 +395,7 @@ are signed.
    these commands in a later step):
    1. `lsc update --check --version <tag> --target <target>` checks, at
       forge main, the signature and the hash lines (Takeaways, item 1)
-      of `<target>`'s asset, for an lsc tag or a tag under the compiler's old name
-      (`lsc2-<8 hex>`).
+      of `<target>`'s asset, for an lsc tag (`lsc-<8 hex>`).
    2. `lsc update --verify-manifest <manifest> <sig>` checks a manifest
       and its `.sig` fetched elsewhere (lsc-fleet's `--via` copies from a build host, say, or its pointer) against this lsc's keys, by the rules
       of item 2 in words for files. It reads nothing from the forge and
@@ -419,13 +412,13 @@ are signed.
       On success it prints, on standard output:
 
       ```
-      release: lsc2-f7d6f31a
+      release: lsc-f7d6f31a
       commit: f7d6f31ac6886a1eb5c7954372c59a6f12dfba85
       version: f7d6f31ac6886a1eb5c7954372c59a6f12dfba85
       sequence: 42
       keys: SHA256:szgTUBOxTO74YP7UUJXMr71Joi6/IWCNr4P1DHIQWwI
-      signature: lsc2-f7d6f31a.json.sig verifies with the release key <name>
-      target aarch64-apple-darwin: available, lsc2-aarch64-apple-darwin, 57544544 bytes, sha256 9932819261365181cd50af29caca76002dcfefa0cacdc47865664eedee8a6307
+      signature: lsc-f7d6f31a.json.sig verifies with the release key <name>
+      target aarch64-apple-darwin: available, lsc-aarch64-apple-darwin, 57544544 bytes, sha256 9932819261365181cd50af29caca76002dcfefa0cacdc47865664eedee8a6307
       target riscv64gc-unknown-linux-gnu: unavailable: no build host
       ```
 
@@ -1198,7 +1191,7 @@ and `ok` for `run`. The acceptance tests map to these:
     removes the variable: lsc's own keys refuse an unsigned release and
     another key's signature, and a throwaway key under the release key's
     name, beside the recovery key's line, installs. In
-    `tests/compiler_lsc2_update.rs`,
+    `tests/compiler_lsc_update.rs`,
     `the_release_keys_are_the_kms_release_and_recovery_keys` holds
     `compiler/lsc/release-keys` and lsc's built-in copy to the three keys and their
     fingerprints, which `ssh-keygen -l` prints.

@@ -90,14 +90,14 @@
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use shared_lsc2::cpu_limit::CheckedOutput;
-use shared_lsc2::lsc2_unbound as lsc2;
+use shared_lsc::cpu_limit::CheckedOutput;
+use shared_lsc::lsc_unbound;
 
 /// The folder for this binary's scratch files: `LSC_TEST_TARGET_TMPDIR`
 /// when the run sets it (Bazel's copied_test, for a moved binary, whose
@@ -179,12 +179,12 @@ const WITNESS: &str = "\nfn witness(fd: int32, writer: Addr, mark: uint8):\n  if
 const OUT_WRITE: &str = "fn outWrite(data: Addr, length: int):\n";
 const HELD_WRITE: &str = "fn writeHeld(fd: int32, data: Addr, length: int):\n";
 
-/// lsc2 in a home of its own (`runtime_home`, tests/support/patched_runtime.rs)
+/// lsc in a home of its own (`runtime_home`, tests/support/patched_runtime.rs)
 /// whose runtime/ is this checkout's with the probe in, the switch
 /// (runtime/scrub.lsc) `on` or not, `snapshotEnter` calling `probePause`
 /// after its first load (tests/secret_registry.rs does the same for unit
 /// 2's probe), the refused build injected, and `mutant` applied first.
-fn probed_lsc2(name: &str, on: bool, mutant: Mutant) -> PathBuf {
+fn probed_lsc(name: &str, on: bool, mutant: Mutant) -> PathBuf {
     probed_home(name, on, mutant, Hook::Probe)
 }
 
@@ -254,9 +254,9 @@ fn compiler(on: bool) -> &'static Path {
     static ON: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     static OFF: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     if on {
-        ON.get_or_init(|| probed_lsc2("home-on", true, &[]))
+        ON.get_or_init(|| probed_lsc("home-on", true, &[]))
     } else {
-        OFF.get_or_init(|| probed_lsc2("home-off", false, &[]))
+        OFF.get_or_init(|| probed_lsc("home-off", false, &[]))
     }
 }
 
@@ -277,7 +277,7 @@ fn built(name: &str, source: &str, on: bool) -> PathBuf {
 }
 
 /// `compiler --dev program -o out`, run in `dir`: a dev build, since the
-/// test programs print, and lsc2's own form without `--dev` is a prod
+/// test programs print, and lsc's own form without `--dev` is a prod
 /// build, which refuses `print`. A dev build has the same
 /// runtime units, the scrub's included, as a prod build.
 fn dev_build(compiler: &Path, dir: &Path, program: &Path, out: &Path) -> Output {
@@ -291,7 +291,7 @@ fn built_with(compiler: &Path, name: &str, source: &str) -> PathBuf {
     std::fs::write(&program, source).unwrap();
     let out = dir.join("main");
     let made = dev_build(compiler, &dir, &program, &out);
-    succeeded(&format!("lsc2 {name}"), &made);
+    succeeded(&format!("lsc {name}"), &made);
     out
 }
 
@@ -302,7 +302,7 @@ fn run_with(compiler: &Path, name: &str, source: &str) -> (Vec<u8>, String) {
     std::fs::write(&program, source).unwrap();
     let out = dir.join("main");
     let built = dev_build(compiler, &dir, &program, &out);
-    succeeded(&format!("lsc2 {name}"), &built);
+    succeeded(&format!("lsc {name}"), &built);
     let ran = Command::new(&out).current_dir(out.parent().unwrap()).stdin(Stdio::null()).checked_output();
     succeeded(&format!("{name}'s run"), &ran);
     (ran.stdout, String::from_utf8(ran.stderr).unwrap())
@@ -323,7 +323,7 @@ fn run_lenient(compiler: &Path, name: &str, source: &str) -> (bool, String) {
     std::fs::write(&program, source).unwrap();
     let out = dir.join("main");
     let built = dev_build(compiler, &dir, &program, &out);
-    succeeded(&format!("lsc2 {name}"), &built);
+    succeeded(&format!("lsc {name}"), &built);
     let ran = Command::new(&out).current_dir(out.parent().unwrap()).stdin(Stdio::null()).checked_output();
     (ran.status.success(), String::from_utf8_lossy(&ran.stderr).into_owned())
 }
@@ -1244,7 +1244,7 @@ fn each_pem_v21_mutant_is_caught() {
             )],
         ),
     ] {
-        let compiler = probed_lsc2(&format!("home-{name}"), true, mutant);
+        let compiler = probed_lsc(&format!("home-{name}"), true, mutant);
         assert!(!texts_agree(&compiler, &format!("r-{name}"), &texts), "mutant {name} survived");
         println!("mutant {name}: caught");
     }
@@ -1599,7 +1599,7 @@ fn each_json_port_mutant_is_caught() {
             &[("scrub.lsc", "        if q > 0 and opensField(data, length, j, q, to): return true\n", "")],
         ),
     ] {
-        let compiler = probed_lsc2(&format!("home-{name}"), true, mutant);
+        let compiler = probed_lsc(&format!("home-{name}"), true, mutant);
         assert!(!json_port_agrees(&compiler, &format!("r-{name}")), "mutant {name} survived");
         println!("mutant {name}: caught");
     }
@@ -2051,7 +2051,7 @@ fn each_union_pass_mutant_is_caught() {
         return;
     }
     for (name, mutant) in mutants {
-        let home = probed_lsc2(&format!("home-mutant-{name}"), true, mutant);
+        let home = probed_lsc(&format!("home-mutant-{name}"), true, mutant);
         let got = scrubbed_with(&home, &format!("touching-{name}"), &[made_up_key()], &texts);
         let got_more = scrubbed_with(&home, &format!("counter-{name}"), &registered, &more);
         assert!(got != want || got_more != more_want, "mutant {name} survived");
@@ -2162,7 +2162,7 @@ fn the_written_text_holds_no_match_the_pattern_pass_finds() {
     if !mutants_wanted() {
         return;
     }
-    let home = probed_lsc2(
+    let home = probed_lsc(
         "home-mutant-settle-off",
         true,
         &[(
@@ -2373,7 +2373,7 @@ fn a_clean_text_takes_no_settle_round() {
     let clean = "a plain line, nothing registered and no pattern in it".to_string();
     let lines = vec![format!("SCRUB:{clean}"), format!("SCRUB:a {} b", made_up_token())];
     let written = |name: &str, mutant: Mutant| -> Vec<String> {
-        let home = probed_lsc2(&format!("home-{name}"), true, mutant);
+        let home = probed_lsc(&format!("home-{name}"), true, mutant);
         let (_, stderr) = run_with(&home, name, &commands(&lines));
         stderr.lines().filter_map(|l| l.strip_prefix("probe scrubbed ")).map(str::to_string).collect()
     };
@@ -2947,8 +2947,8 @@ fn a_settle_past_its_limit_refuses() {
         let (_, stderr) = run_lenient(home, name, &commands(&lines));
         stderr.lines().any(|l| l == "probe scrubbed -1")
     };
-    assert!(refused(&probed_lsc2("home-settle-limit", true, &[LIMIT_ONE]), "settle-limit"));
-    let home = probed_lsc2("home-mutant-settle-limit-gives", true, &[LIMIT_ONE, WHOLE_GIVES]);
+    assert!(refused(&probed_lsc("home-settle-limit", true, &[LIMIT_ONE]), "settle-limit"));
+    let home = probed_lsc("home-mutant-settle-limit-gives", true, &[LIMIT_ONE, WHOLE_GIVES]);
     assert!(!refused(&home, "settle-limit-gives"), "mutant settle-limit-gives survived");
     println!("mutant settle-limit-gives: caught");
     let (_, source, _) = settle_stream_cases().into_iter().find(|(n, _, _)| *n == "release-mirror").unwrap();
@@ -3283,7 +3283,7 @@ fn each_join_and_refusal_mutant_is_caught() {
         return;
     }
     for (name, mutant) in mutants {
-        let home = probed_lsc2(&format!("home-mutant-{name}"), true, mutant);
+        let home = probed_lsc(&format!("home-mutant-{name}"), true, mutant);
         let got = join_and_refusal(&home, &format!("join-refusal-{name}"));
         assert_ne!(got, join_and_refusal_expected(), "mutant {name} survived");
         println!("mutant {name}: caught, {got:?}");
@@ -3443,7 +3443,7 @@ fn each_refused_build_mutant_is_caught() {
         ("no-wipe", MUTANT_NO_WIPE),
         ("no-release", MUTANT_NO_RELEASE),
     ] {
-        let home = probed_lsc2(&format!("home-mutant-{name}"), true, mutant);
+        let home = probed_lsc(&format!("home-mutant-{name}"), true, mutant);
         let Some((before, after)) = refused_build(&home, &format!("failbuild-{name}")) else {
             println!("mutant {name}: caught, the program stopped");
             continue;
@@ -3646,7 +3646,7 @@ fn each_small_room_and_grouping_mutant_is_caught() {
         return;
     }
     for (name, mutant) in mutants {
-        let home = probed_lsc2(&format!("home-mutant-{name}"), true, mutant);
+        let home = probed_lsc(&format!("home-mutant-{name}"), true, mutant);
         let got = small_room(&home, &format!("small-room-{name}"));
         assert_ne!(got, small_room_expected(), "mutant {name} survived");
         println!("mutant {name}: caught, {got:?}");
@@ -3692,8 +3692,10 @@ const RAW_WRITE_CALLS: &[&str] =
 /// Each function in runtime/ that calls one of `RAW_WRITE_CALLS` through
 /// its unit's `@extern`, by name, with why its raw write is covered. Raw
 /// writers are scrub writers, `lineTry`'s fast path (which, while the
-/// scrub is on, writes nothing raw: it hands the line to `scrubTry`,
-/// which writes only through the scrub), named constant
+/// scrub is on, writes raw only a line to standard output that the scrub,
+/// asked under its print mutex, says it would write unchanged, as its
+/// write-through does: `lsc.scrub_passes`; any other line it hands to
+/// `scrubTry`, which writes only through the scrub), named constant
 /// runtime messages before fatal stops, or writes to descriptors opened by
 /// the program or runtime, and `sleepWarnMain`'s nonfatal clock warning
 /// with the switch off; `PENDING_ROUTES` is empty since that warning was routed
@@ -3714,7 +3716,7 @@ const RAW_WRITERS: &[(&str, &str, &str)] = &[
     (
         "print.lsc",
         "lineTry",
-        "the fast path, which while the scrub is on writes nothing raw: it hands the line to `scrubTry`, which writes only through the scrub",
+        "the fast path, which while the scrub is on writes raw only a standard output line the scrub says it would write unchanged (`lsc.scrub_passes`, under the print mutex: nothing registered, held, owed or failed); any other line goes to `scrubTry`, which writes only through the scrub",
     ),
     (
         "stdio-status.lsc",
@@ -3987,11 +3989,11 @@ fn no_fatal_message_interpolates_a_program_string() {
             "dead FATAL_WRITERS row: {file}:{function}"
         );
     }
-    // lsc2's own unit's trace lines (compiler/lsc/lower_traces.lsc,
-    // `lsc2.main_trace`) call its `lsc.write_fd`: a location compiled into
+    // lsc's own unit's trace lines (compiler/lsc/lower_traces.lsc,
+    // `lsc.own.main_trace`) call its `lsc.write_fd`: a location compiled into
     // the program, escaped, and constant text, as `writeSpent`'s.
     let traces = std::fs::read_to_string(root().join("compiler/lsc/lower_traces.lsc")).unwrap();
-    assert!(traces.contains("\"@export(\\\"lsc2.main_trace\\\")\""));
+    assert!(traces.contains("\"@export(\\\"lsc.own.main_trace\\\")\""));
 }
 
 #[test]
@@ -4131,12 +4133,12 @@ fn every_raw_write_in_the_runtime_is_a_scrub_writer_or_named() {
         "mutant stream-route-blocking-unlock survived"
     );
     // runtime/io.lsc's `mainErrorCall` writes through the held route; every
-    // hosted lsc2 program's `main` report reaches it through
+    // hosted lsc program's `main` report reaches it through
     // `lsc_main_error` (compiler/lsc/heap.lsc, `mainErrorOps`). Read here
     // as well as run.
     let io = std::fs::read_to_string(root().join("runtime/io.lsc")).unwrap();
     assert!(io.contains("@extern(\"lsc.write_fd_held\")\nfn writeFd("));
-    // lsc2's own unit, the routes of a program that is not scheduled,
+    // lsc's own unit, the routes of a program that is not scheduled,
     // which every `--target wasm32` build is (no native build is since
     // that change): read from its source, its functions'
     // calls of the raw write and of its writer are as the print unit's.
@@ -4193,7 +4195,7 @@ fn every_scrub_writer_refuses_a_negative_length() {
     };
     let refused = "\n  if length < 0:\n    writeFailed(fd, -22)\n    return -22\n";
     let head = "fn writeCode(fd: int32, data: Addr, length: int) -> int:";
-    for (what, text) in [("runtime/print.lsc", &print), ("lsc2's own unit", &own)] {
+    for (what, text) in [("runtime/print.lsc", &print), ("lsc's own unit", &own)] {
         let code = body(text, head);
         let guard =
             code.find(refused).unwrap_or_else(|| panic!("{what}: writeCode refuses no negative length"));
@@ -4210,7 +4212,7 @@ fn every_scrub_writer_refuses_a_negative_length() {
     assert_eq!(calls - defined, 1, "cleanups.lsc: boundedWrite has a caller other than boundedPiece");
 }
 
-/// lsc2's own unit's source (compiler/lsc/lower_io.lsc, `ownUnitSource`),
+/// lsc's own unit's source (compiler/lsc/lower_io.lsc, `ownUnitSource`),
 /// its quoted lines unquoted.
 fn own_unit_text() -> String {
     let source = std::fs::read_to_string(root().join("compiler/lsc/lower_io.lsc")).unwrap();
@@ -4273,7 +4275,7 @@ fn the_switch_waits_for_every_route() {
 /// file and the call that puts it in:
 /// the held lines' releases during the run, and the scrub's reader count,
 /// without which a prompt before a read of standard input never shows;
-/// and `main`'s error report in an lsc2 program, which compiler/lsc/
+/// and `main`'s error report in an lsc program, which compiler/lsc/
 /// heap.lsc's `mainErrorOps` wrote with raw system calls until unit 3c.
 /// Unit 3c put each in (`WIRED_POINTS`).
 const PENDING_POINTS: &[(&str, &str, &str)] = &[];
@@ -4403,6 +4405,107 @@ fn standard_output_refuses_a_registered_value_and_runs_no_patterns() {
     assert_eq!(String::from_utf8(stdout).unwrap(), format!("before\ntoken {token}\nafter\n"));
 }
 
+/// A program for print's fast path (runtime/print.lsc, `lineTry`), which
+/// with the switch on writes raw only a standard output line the scrub
+/// says it would write unchanged (`lsc.scrub_passes`). With `key`
+/// registered, every line the scrub changes: a short `log` line that
+/// holds the value, the value split across an `outBytes` partial line and
+/// the `log` line that ends it, and a line over the fast path's limit
+/// (1,024 bytes on Linux) that holds it, each refused on standard output;
+/// a token shape on standard output, which runs no patterns, unchanged;
+/// and a short standard error line with the value and the token,
+/// redacted. Without `key` (`registered` false), the same lines.
+fn fast_path_program(key: &str, token: &str, registered: bool) -> String {
+    let (first, second) = key.split_at(11);
+    let mut source = String::from("fn main[log]():\n");
+    if registered {
+        source.push_str(&register_line(key));
+    }
+    for line in [
+        "  log(\"short before\")\n".to_string(),
+        format!("  log({})\n", literal(&format!("short {key} leak"))),
+        format!("  _ <= log.outBytes({}.bytes())\n", literal(&format!("split {first}"))),
+        format!("  log({})\n", literal(&format!("{second} end"))),
+        format!("  log(\"x\".repeat(1500) + {})\n", literal(&format!(" long {key}"))),
+        format!("  log({})\n", literal(&format!("token {token} after"))),
+        "  log(\"short after\")\n".to_string(),
+        format!("  log.error({})\n", literal(&format!("err {key} and {token}"))),
+    ] {
+        source.push_str(&line);
+    }
+    source
+}
+
+/// Whether a run of `fast_path_program` with the value registered kept
+/// every redaction: no 8-byte window of `key` on either stream, the
+/// lines without it on standard output as written, and standard error's
+/// line redacted.
+fn fast_path_redacted(stdout: &[u8], stderr: &[u8], key: &str, token: &str) -> bool {
+    let out = String::from_utf8_lossy(stdout);
+    no_window(stdout, key)
+        && no_window(stderr, key)
+        && out.starts_with("short before\n")
+        && out.contains(&format!("\ntoken {token} after\nshort after\n"))
+        && String::from_utf8_lossy(stderr).contains("err (secret) and (secret: github-token)")
+}
+
+/// Mutant pass-ignores-registry: the fast path's question
+/// (`lsc.scrub_passes`) says yes with a value registered, so `lineTry`
+/// writes a line that holds it raw.
+const MUTANT_PASS_IGNORES_REGISTRY: Mutant =
+    &[("scrub.lsc", "  if not outPasses(): return 0\n  1\n", "  1\n")];
+
+/// Mutant stderr-fast: standard error's short lines take the fast path
+/// too, without the question, so their patterns never run.
+const MUTANT_STDERR_FAST: Mutant = &[
+    ("print.lsc", "  if scrubbing and fd != 1: return scrubTry(fd, data, length)\n", ""),
+    (
+        "print.lsc",
+        "    if scrubbing and scrubPasses(fd) != 1:\n",
+        "    if scrubbing and fd == 1 and scrubPasses(fd) != 1:\n",
+    ),
+];
+
+/// Every line the scrub changes still goes through it, on the fast path's
+/// descriptor and beside it: with a value registered, `fast_path_program`
+/// keeps every redaction, and with none, standard output is every line
+/// unchanged, as the scrub passes it. Mutants pass-ignores-registry and
+/// stderr-fast each leak the value.
+#[test]
+fn print_fast_path_skips_no_redaction() {
+    let (key, token) = (made_up_key(), made_up_token());
+    let (_, stdout, stderr) = routed("fast-path", &fast_path_program(&key, &token, true), true, false);
+    assert!(
+        fast_path_redacted(&stdout, &stderr, &key, &token),
+        "--- stdout\n{}--- stderr\n{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
+    let (status, stdout, _) = routed("fast-path-none", &fast_path_program(&key, &token, false), true, false);
+    let (first, second) = key.split_at(11);
+    assert_eq!(status, Some(0));
+    assert_eq!(
+        String::from_utf8(stdout).unwrap(),
+        format!(
+            "short before\nshort {key} leak\nsplit {first}{second} end\n{} long {key}\ntoken {token} after\nshort after\n",
+            "x".repeat(1500)
+        )
+    );
+    if !mutants_wanted() {
+        return;
+    }
+    let source = fast_path_program(&key, &token, true);
+    for (name, mutant) in
+        [("pass-ignores-registry", MUTANT_PASS_IGNORES_REGISTRY), ("stderr-fast", MUTANT_STDERR_FAST)]
+    {
+        let compiler = mutant_compiler(name, mutant, Hook::Routes);
+        let out = built_with(&compiler, &format!("fast-path-{name}"), &source);
+        let (_, stdout, stderr) = ran_with(&out, Stdio::piped());
+        assert!(!fast_path_redacted(&stdout, &stderr, &key, &token), "mutant {name} survived");
+        println!("mutant {name}: caught");
+    }
+}
+
 #[test]
 fn a_secret_across_the_8_kib_cut_is_redacted_whole() {
     let key = made_up_key();
@@ -4456,7 +4559,7 @@ fn when_a_held_line_goes_out_does_not_depend_on_what_it_holds() {
     assert_eq!(orders, [true, true, true], "the release depended on the bytes");
 }
 
-/// `main`'s error report in an lsc2 program, written by
+/// `main`'s error report in an lsc program, written by
 /// compiler/lsc/heap.lsc's `mainErrorOps` under stderr's print mutex
 /// through `lsc.write_fd_held`: its message and its other fields' lines
 /// are scrubbed with the switch on, and with it off the report is the
@@ -6146,8 +6249,8 @@ fn a_refused_buffer_allocation_writes_nothing_and_the_program_goes_on() {
 // refusal for the exit status before it drops the code, so a refused line
 // never ends in status 0. Each case with its mutant, the record removed.
 
-/// `print(key)` of a registered value: lsc2's own `routedWriteLine`
-/// (`lsc2.write_line`) drops the line's code.
+/// `print(key)` of a registered value: lsc's own `routedWriteLine`
+/// (`lsc.own.write_line`) drops the line's code.
 fn print_refusal_case(key: &str) -> String {
     let mut source = String::from("fn main[log]():\n");
     source.push_str(&register_line(key));
@@ -6164,7 +6267,7 @@ fn out_refusal_case(key: &str) -> String {
 /// refused (`BUFFERS_REFUSED`).
 const HELD_ALLOCATION_SOURCE: &str = "fn main[log]():\n  _ <= log.errBytes(\"HLD:hello\\n\".bytes())\n";
 
-/// lsc2's own unit is compiled into lsc2, not read from the test home's
+/// lsc's own unit is compiled into lsc, not read from the test home's
 /// runtime/, so its mutant is the record's own: the failed-write record
 /// (runtime/stdio-status.lsc, `lsc.stdio_failed`) skips a refusal.
 const REFUSAL_UNRECORDED: Mutant = &[(
@@ -6179,7 +6282,7 @@ const REFUSAL_UNRECORDED: Mutant = &[(
 const REFUSED_OUT_NOTE: &str =
     "a write to standard output failed: IoError: a secret reached standard output: refused\n";
 
-/// `scrubbed`'s record in print.lsc and in lsc2's own unit: an unscanned
+/// `scrubbed`'s record in print.lsc and in lsc's own unit: an unscanned
 /// line kept as `fd` + 4 (the type-free note), standard output's refusal
 /// as a failed write.
 const PRINT_RECORD: &str = "  if code == scrubUnscanned():\n    noteEnded(own, code)\n  elif own == 1 and code == scrubRefused():\n    writeFailed(1, code)\n  code\n";
@@ -6210,7 +6313,7 @@ fn a_refused_write_with_no_code_to_return_makes_the_status_1() {
     let (status, _, stderr) =
         ran_with(&built_with(&compiler, "void-held", HELD_ALLOCATION_SOURCE), Stdio::piped());
     assert!(held(status, &stderr), "HLD: {status:?} {}", String::from_utf8_lossy(&stderr));
-    // lsc2's own unit, read: each void wrapper drops a code that
+    // lsc's own unit, read: each void wrapper drops a code that
     // `scrubbed` has recorded (routedLine's, on the I/O thread, through
     // print.lsc's `lineWait`).
     let own = own_unit_text();
@@ -6220,7 +6323,7 @@ fn a_refused_write_with_no_code_to_return_makes_the_status_1() {
         "fn routedWriteLine(fd: int32, data: Addr, length: int):\n  routedLine(fd, data, length)\n",
         OWN_RECORD,
     ] {
-        assert!(own.contains(wrapper), "lsc2's own unit lacks {wrapper:?}");
+        assert!(own.contains(wrapper), "lsc's own unit lacks {wrapper:?}");
     }
     // These wrappers are checked here from source; `writeLineWait` is also
     // exercised through the routes hook's `LNW:` command.
@@ -7618,8 +7721,8 @@ fn a_main_error_report_with_no_route_is_a_build_error() {
 /// An arm64 macOS program, scheduled like every Mac program since the move,
 /// with the switch on, links what the scrub's routes call: main's report
 /// goes through `runtime/io.lsc`'s `lsc_main_error`, and its `log.err` and
-/// `log.errBytes` through lsc2's own unit's `lsc2.log_line` and
-/// `lsc2.log_bytes`, which run runtime/print.lsc's functions
+/// `log.errBytes` through lsc2's own unit's `lsc.own.log_line` and
+/// `lsc.own.log_bytes`, which run runtime/print.lsc's functions
 /// (compiler/lsc/lower_io.lsc, `ownUnitSource`). Cross-built
 /// here; no test host runs macOS.
 #[test]
@@ -7659,11 +7762,7 @@ fn each_stream_route_mutant_is_caught() {
     let stdout_source = stdout_stream_source(&key, true);
     check(
         "stdout-stream-raw",
-        &[(
-            "scrub.lsc",
-            "  if slot == 0 and hook().isNull() and heldLength(0).load(int) == 0 and idle: return 2\n",
-            "  if slot == 0: return 2\n",
-        )],
+        &[("scrub.lsc", "  if slot == 0 and outPasses() and idle: return 2\n", "  if slot == 0: return 2\n")],
         &stdout_source,
         Stdio::piped(),
         &|status, out, err| stdout_stream_holds(status, out, err, &key),
@@ -11330,7 +11429,7 @@ fn a_refused_standard_output_scan_names_a_line_that_could_not_be_scanned() {
 
 /// A
 /// refusal was recorded after the print mutex is released (print.lsc's
-/// `writeLineWait`; lsc2's own `routedWriteLine`; the exit's
+/// `writeLineWait`; lsc's own `routedWriteLine`; the exit's
 /// releases), so another task's refusal can come between. Now
 /// `scrubbed` records it under the mutex, from the write's own code, and
 /// the test keeps the window: the test home's `writeLineWait` calls the
@@ -11521,12 +11620,12 @@ fn with_the_switch_off_an_exit_starts_no_io_thread() {
     println!("mutant exit-on-io-thread: caught");
 }
 
-/// Mutant no-in-place-try: with the switch on, every line takes the I/O
-/// thread again (runtime/print.lsc, `lineTry`).
+/// Mutant no-in-place-try: with the switch on, every standard error line
+/// takes the I/O thread again (runtime/print.lsc, `lineTry`).
 const NO_IN_PLACE_TRY: (&str, &str, &str) = (
     "print.lsc",
-    "  if scrubOnFlag() == 1:\n    return scrubTry(fd, data, length)\n",
-    "  if scrubOnFlag() == 1:\n    return untried()\n",
+    "  if scrubbing and fd != 1: return scrubTry(fd, data, length)\n",
+    "  if scrubbing and fd != 1: return untried()\n",
 );
 
 /// Mutant exit-always-hops: the exit status's work goes to an I/O thread
@@ -11562,6 +11661,43 @@ fn with_the_switch_on_a_program_that_only_prints_starts_no_io_thread() {
         );
         println!("mutant {name}: caught");
     }
+}
+
+/// `scrubTryWork` gives up on every line (runtime/print.lsc), so a line
+/// that takes `scrubTry` goes on to the I/O thread's `lineWait`.
+const SCRUB_TRY_GIVES_UP: (&str, &str, &str) =
+    ("print.lsc", "  if mutexTryLock(mutex) != 1: return\n", "  return\n");
+
+/// Mutant stdout-takes-try: `lineTry` sends a standard output line to
+/// `scrubTry` whatever `lsc.scrub_passes` says, as before the fast path
+/// wrote it in place.
+const STDOUT_TAKES_TRY: (&str, &str, &str) =
+    ("print.lsc", "    if scrubbing and scrubPasses(fd) != 1:\n", "    if scrubbing:\n");
+
+/// With the switch on and nothing registered, a standard output line is
+/// written in place by `lineTry` itself, never through `scrubTry`: in a
+/// home where no I/O thread can start and `scrubTryWork` gives up on every
+/// line, a program that prints only to standard output exits 0 with its
+/// lines; mutant stdout-takes-try sends them through `scrubTry` to the
+/// I/O thread, and the program stops.
+#[test]
+fn with_the_switch_on_a_standard_output_line_skips_the_scrubbed_try() {
+    let source = "fn main[log]():\n  log(\"one\")\n  log(\"two\")\n";
+    let refused: Mutant = &[IO_THREADS_REFUSED, SCRUB_TRY_GIVES_UP];
+    let compiler = probed_home("home-stdout-in-place", true, refused, Hook::Routes);
+    let (status, stdout, stderr) = ran_on_one_worker(&compiler, "stdout-in-place", source);
+    assert_eq!((status, stdout.as_str(), stderr.as_str()), (Some(0), "one\ntwo\n", ""));
+    if !mutants_wanted() {
+        return;
+    }
+    let all: Mutant = &[IO_THREADS_REFUSED, SCRUB_TRY_GIVES_UP, STDOUT_TAKES_TRY];
+    let home = probed_home("home-stdout-in-place-mutant", true, all, Hook::Routes);
+    let (status, _, stderr) = ran_on_one_worker(&home, "stdout-in-place-mutant", source);
+    assert!(
+        status != Some(0) && stderr.contains("lsc: cannot start a thread: "),
+        "mutant stdout-takes-try survived: {status:?} {stderr}"
+    );
+    println!("mutant stdout-takes-try: caught");
 }
 
 /// Mutant scan-from-context: standard output's registered scan starts at
@@ -12111,7 +12247,7 @@ fn every_node_write_to_1_or_2_goes_through_the_scrub() {
     assert!(js_gen.contains("now self.emit(f'const ${t} = $scrubLive ? yield ${tagged} : null;')"));
 }
 
-// The node build of `source`: `--target node --main` by this tree's lsc2,
+// The node build of `source`: `--target node --main` by this tree's lsc,
 // then the module patched for the test, as native's tests patch their copy
 // of runtime/: the switch on (`on`), and `log.errBytes` of `REG:` + a
 // value registering it as `stdio.readSecret`'s line does (the routes
@@ -12165,19 +12301,19 @@ fn node_module(name: &str, source: &str, on: bool, mutant: &[(&str, &str)]) -> P
     let program = dir.join("main.lsc");
     std::fs::write(&program, source).unwrap();
     let out = dir.join("main.mjs");
-    let built = Command::new(lsc2())
+    let built = Command::new(lsc_unbound())
         .current_dir(&dir)
         .args(["--target", "node", "--main"])
         .arg(&program)
         .arg("-o")
         .arg(&out)
         .checked_output();
-    succeeded(&format!("lsc2 --target node {name}"), &built);
+    succeeded(&format!("lsc --target node {name}"), &built);
     // lsc stands aside, and writes nothing, where a carried file's hash is
     // not the one carried.lsc holds.
     assert!(
         out.is_file(),
-        "lsc2 --target node {name} wrote no module: {}",
+        "lsc --target node {name} wrote no module: {}",
         String::from_utf8_lossy(&built.stderr)
     );
     let mut js = std::fs::read_to_string(&out).unwrap();
@@ -12565,7 +12701,7 @@ fn the_corpus_exits_zero_without_losing_oracle_visible_lines() {
         literal(&whole)
     );
     let (status, oracle, error) =
-        ran_with(&built_with(lsc2(), "canary-corpus-lib-oracle", &oracle_source), Stdio::piped());
+        ran_with(&built_with(lsc_unbound(), "canary-corpus-lib-oracle", &oracle_source), Stdio::piped());
     assert_eq!(status, Some(0), "oracle: {}", String::from_utf8_lossy(&error));
     let expected: Vec<usize> = (0..texts.len())
         .filter(|i| {
@@ -13147,7 +13283,7 @@ fn the_shipped_build_scrubs_standard_error() {
         literal(&format!("token {token} here")),
         literal(&format!("out {token}"))
     );
-    let native = built_with(lsc2(), "canary-shipped", &source);
+    let native = built_with(lsc_unbound(), "canary-shipped", &source);
     let (status, stdout, stderr) = ran_with(&native, Stdio::piped());
     let (stdout, stderr) = (String::from_utf8(stdout).unwrap(), String::from_utf8(stderr).unwrap());
     assert_eq!(
@@ -13158,14 +13294,14 @@ fn the_shipped_build_scrubs_standard_error() {
     let program = dir.join("main.lsc");
     std::fs::write(&program, &source).unwrap();
     let module = dir.join("main.mjs");
-    let made = Command::new(lsc2())
+    let made = Command::new(lsc_unbound())
         .current_dir(&dir)
         .args(["--target", "node", "--main"])
         .arg(&program)
         .arg("-o")
         .arg(&module)
         .checked_output();
-    succeeded("lsc2 --target node canary-shipped", &made);
+    succeeded("lsc --target node canary-shipped", &made);
     let ran = node_command(&module).stdin(Stdio::null()).checked_output();
     let (stdout, stderr) = (String::from_utf8(ran.stdout).unwrap(), String::from_utf8(ran.stderr).unwrap());
     assert_eq!(
@@ -13315,15 +13451,15 @@ fn library_run_raw(
     let source = dir.join("lib.lsc");
     std::fs::write(&source, SCRUB_LIBRARY).unwrap();
     let out = dir.join("lib.mjs");
-    let built = Command::new(lsc2())
+    let built = Command::new(lsc_unbound())
         .current_dir(&dir)
         .args(["--target", "node"])
         .arg(&source)
         .arg("-o")
         .arg(&out)
         .checked_output();
-    succeeded(&format!("lsc2 --target node {name}"), &built);
-    assert!(out.is_file(), "lsc2 wrote no library: {}", String::from_utf8_lossy(&built.stderr));
+    succeeded(&format!("lsc --target node {name}"), &built);
+    assert!(out.is_file(), "lsc wrote no library: {}", String::from_utf8_lossy(&built.stderr));
     let mut js = std::fs::read_to_string(&out).unwrap();
     for (from, to) in mutant {
         assert_eq!(js.matches(from).count(), 1, "{name}'s library holds {from:?} once");
@@ -14268,14 +14404,14 @@ fn next_start_miss_shortcut_mutants_are_caught() {
             ],
         ),
     ] {
-        let mutant = probed_lsc2(name, true, mutant);
+        let mutant = probed_lsc(name, true, mutant);
         assert!(!texts_agree(&mutant, name, &texts), "mutant {name} survived");
         println!("mutant {name}: caught");
     }
     // This shortcut exists only in x86 assembly; ARM advances one byte.
     if cfg!(target_arch = "x86_64") {
         let name = "next-start-skips-percent-escape";
-        let mutant = probed_lsc2(
+        let mutant = probed_lsc(
             name,
             true,
             &[
@@ -22614,13 +22750,13 @@ fn built_with_flags(compiler: &Path, name: &str, source: &str, flags: &[&str]) -
         .arg("-o")
         .arg(&out)
         .checked_output();
-    succeeded(&format!("lsc2 {name}"), &made);
+    succeeded(&format!("lsc {name}"), &made);
     out
 }
 
 /// The hook of the stop-in-own-group test: the terminal hook (`secretStop`) moves the
 /// program into a process group of its own as it starts, so the fatal
-/// stop's restore and its line, which comes after the hook (lsc2's
+/// stop's restore and its line, which comes after the hook (lsc's
 /// `alloc` stop, compiler/lsc/heap.lsc, as runtime/heap.lsc's
 /// `heapStop`), are a background group's.
 fn fatal_moved_to_background() -> Vec<(&'static str, &'static str, &'static str)> {
@@ -24481,7 +24617,7 @@ fn node_stdout_release_avoids_rescanning_accounted_context() {
 /// Each built program in this file runs in its build's own folder, never
 /// the repository's: some write relative files and folders (a cleanup case
 /// leaves `d-<key>/sub` by design), and a run in the repository's folder
-/// put them beside the sources, where compiler_lsc2_check_jobs's
+/// put them beside the sources, where compiler_lsc_check_jobs's
 /// `kept_apart_errors_match_the_serial_loop_with_jobs`, which lists that
 /// folder before and after, saw them (three CI runs, Nov 27). So every
 /// `Command::new(` statement here, read to its `;` or to the end of its

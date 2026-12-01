@@ -22,7 +22,7 @@ runtime mutant only takes effect in an lsc built after the edit:
 So edit the runtime first. Then build stage 2 with a cargo test that runs
 the `lsc` under test (tests/support/lsc_test_compiler.rs), such as `cargo
 test --test share_plan`; a suite that runs only `lsc2()`
-(tests/support/lsc2.rs) builds no stage 2. Then run the newest one built
+(tests/support/lsc.rs) builds no stage 2. Then run the newest one built
 after your edit:
 
 ```sh

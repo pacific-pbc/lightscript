@@ -10,7 +10,7 @@ Task cancellation and joins continue through that same release path.
 
 A worker keeps the segments that its tasks' segment calls return from, up
 to 4 and, with OS-backed stacks, 4 MiB in all (`dynamicSpareBytes`; a
-measurement found lsc2 unmapping one 256 KiB segment 1.39 million times while it built
+measurement found lsc unmapping one 256 KiB segment 1.39 million times while it built
 a downstream app), as its spares (`keepSpare`, runtime/tasks.lsc): a
 segment call on that worker takes the smallest that fits instead of mapping
 a new one, and the spares outlive the tasks' suspends. Without them, a deep
@@ -92,7 +92,7 @@ an OS failure; reservation is not a promise of physical memory.
 `--stack SIZE` keeps the previous finite arena and its budget accounting. Zero
 is an internal compiler sentinel for the hosted default, not a newly accepted
 CLI size. Direct runtime component tests that omit stack initialization retain
-the heap backend. The heap budget is independent. The scheduled lsc2 entrypoint uses the same
+the heap backend. The heap budget is independent. The scheduled lsc entrypoint uses the same
 zero sentinel; its former 64 MiB allowance for larger generated frames is no
 longer a separate cap.
 

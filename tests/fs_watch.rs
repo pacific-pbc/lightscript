@@ -24,9 +24,9 @@ mod readable;
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-#[path = "support/lsc2.rs"]
+#[path = "support/lsc.rs"]
 #[allow(clippy::duplicate_mod)]
-mod shared_lsc2;
+mod shared_lsc;
 #[path = "support/traced.rs"]
 mod traced;
 
@@ -1665,7 +1665,7 @@ fn a_task_stopped_in_next_drops_no_event() {
 }
 
 /// `a_task_stopped_in_next_drops_no_event` with the task's wait through
-/// `?.`: `e <= w?.next()` of a `Watch | null`, which lsc2 lowers as the
+/// `?.`: `e <= w?.next()` of a `Watch | null`, which lsc lowers as the
 /// method call `w.next()` under the `?.` node's id
 /// (compiler/lsc/lower_typed.lsc, `lowerOptionalCall`). The check after
 /// its wait keeps an event it gave, as the method call's does, and gives
@@ -2716,9 +2716,9 @@ fn fd_names(pid: u32) -> Vec<String> {
 
 /// runtime/watch.lsc's `releaseWatch`, which runs only when a
 /// watch start fails after its payload is made, so no ordinary test
-/// reaches it: lsc2 built against a copy of the runtime whose watch.lsc
+/// reaches it: lsc built against a copy of the runtime whose watch.lsc
 /// carries tests/fs_watch_failures/probe.lsc, as
-/// tests/compiler_lsc2_map_hash.rs's `probed_lsc2` builds one, fails each
+/// tests/compiler_lsc_map_hash.rs's `probed_lsc` builds one, fails each
 /// step of a start in turn, an allocation or, on macOS, kqueue's
 /// `register`, for a directory and then for a regular file
 /// (tests/fs_watch_failures/program.lsc). Every failed start
@@ -2736,8 +2736,8 @@ mod failed_starts {
     use std::process::{Command, Output, Stdio};
 
     /// The target this machine builds and runs is the shared word for it
-    /// (tests/support/lsc2_build.rs, `HOST_TARGET`).
-    use super::shared_lsc2::HOST_TARGET;
+    /// (tests/support/lsc_build.rs, `HOST_TARGET`).
+    use super::shared_lsc::HOST_TARGET;
 
     const PROGRAM: &str = "tests/fs_watch_failures/program.lsc";
     const PROBE: &str = "tests/fs_watch_failures/probe.lsc";
@@ -2745,7 +2745,7 @@ mod failed_starts {
     /// `releaseWatch`'s head, and the two statements whose loss the test must
     /// see: the shut that closes the descriptor and releases what the payload
     /// holds, and the store that clears the payload's drop callback, without
-    /// which lsc2's heap keeps the payload (compiler/lsc/heap.lsc,
+    /// which lsc's heap keeps the payload (compiler/lsc/heap.lsc,
     /// `releaseOps`), which the checked heap counts live since an earlier change.
     const RELEASE_WATCH: &str = "fn releaseWatch(buffer: Addr):\n";
     const RELEASE_WATCH_SHUT: &str = "fn releaseWatch(buffer: Addr):\n  shut(rt.data(buffer))\n";
@@ -2756,7 +2756,7 @@ mod failed_starts {
 
     /// The blocks the program keeps by design once a start fails: the
     /// descriptor and table of `IoError`'s family member, made at its first
-    /// box (tests/compiler_lsc2_checked_heap.rs, `KEPT_BLOCKS`' first kind).
+    /// box (tests/compiler_lsc_checked_heap.rs, `KEPT_BLOCKS`' first kind).
     /// The same 2 whether one start fails, at any step, or all do
     /// (a probe on a PR build host, Nov 15); with no probe,
     /// where no start fails, the program counts 0.
@@ -2808,10 +2808,10 @@ mod failed_starts {
         format!("{probed}\n{probe}")
     }
 
-    /// lsc2 in a home of its own (`runtime_home`, tests/support/patched_runtime.rs)
+    /// lsc in a home of its own (`runtime_home`, tests/support/patched_runtime.rs)
     /// whose runtime/ is a copy of this checkout's with `probed_watch`'s
     /// watch.lsc.
-    fn probed_lsc2(mutation: Mutation) -> PathBuf {
+    fn probed_lsc(mutation: Mutation) -> PathBuf {
         let home = scratch(&format!("home-{mutation:?}")).join("home");
         crate::patched_runtime::runtime_home(&home, |runtime| {
             let watch = runtime.join("watch.lsc");
@@ -2842,7 +2842,7 @@ mod failed_starts {
         stderr.lines().last()?.strip_prefix("heap: ")?.strip_suffix(" blocks live")?.parse().ok()
     }
 
-    /// What a checked build of `PROGRAM` by `mutation`'s probed lsc2 says.
+    /// What a checked build of `PROGRAM` by `mutation`'s probed lsc says.
     struct Probed {
         lines: Vec<String>,
         released: usize,
@@ -2851,7 +2851,7 @@ mod failed_starts {
     }
 
     fn probed_run(mutation: Mutation) -> Probed {
-        let compiler = probed_lsc2(mutation);
+        let compiler = probed_lsc(mutation);
         let directory = scratch(&format!("run-{mutation:?}"));
         let program = directory.join("checked");
         let built = Command::new(&compiler)
@@ -2865,7 +2865,7 @@ mod failed_starts {
             .unwrap();
         assert!(
             built.status.success(),
-            "{mutation:?}: lsc2 --checked-heap {PROGRAM}: {:?}\n{}",
+            "{mutation:?}: lsc --checked-heap {PROGRAM}: {:?}\n{}",
             built.status,
             String::from_utf8_lossy(&built.stderr)
         );
@@ -2965,7 +2965,7 @@ mod vanished_names {
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
-    use super::shared_lsc2::HOST_TARGET;
+    use super::shared_lsc::HOST_TARGET;
     use super::{Running, WATCHER};
 
     const LISTED_TYPE: &str = "        let kind = record.offset(18).load(uint8)\n";
@@ -3039,7 +3039,7 @@ fn probeVanish(fd: int32, name: Addr) -> bool:
         super::fresh(&PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fs-watch-vanished"), name)
     }
 
-    /// `WATCHER` built by an lsc2 whose watch.lsc has `probe`'s changes.
+    /// `WATCHER` built by an lsc whose watch.lsc has `probe`'s changes.
     fn probed_watcher(probe_kind: Probe) -> PathBuf {
         let directory = scratch(&format!("build-{probe_kind:?}"));
         let stale = matches!(probe_kind, Probe::Stale | Probe::StaleNoRelist | Probe::StaleNoBound);
@@ -3080,7 +3080,7 @@ fn probeVanish(fd: int32, name: Addr) -> bool:
             .unwrap();
         assert!(
             built.status.success(),
-            "lsc2 {}: {}",
+            "lsc {}: {}",
             source.display(),
             String::from_utf8_lossy(&built.stderr)
         );

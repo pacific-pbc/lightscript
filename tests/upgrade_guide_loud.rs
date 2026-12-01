@@ -11,7 +11,7 @@
 //! program whose `// error:` line is the error the old code now gets, or
 //! a `tests/<name>.rs` file and, after it, the test in it that holds the
 //! error. tests/errors and tests/help check that each of those programs
-//! fails with that error, and tests/compiler_lsc2_compare.rs that lsc2
+//! fails with that error, and tests/compiler_lsc_compare.rs that lsc
 //! agrees. It reads the guide's sections and lists as tools/upgrade-guide.lsc,
 //! the release, reads them, so the items it checks are the ones the
 //! release keeps: those under that heading in each `## Next release...`

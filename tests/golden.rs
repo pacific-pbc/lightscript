@@ -4,7 +4,7 @@
 //! `// error:` comments, in order, each holding that comment's message.
 //! The poisoned run of tests/programs built them with the Rust lsc's
 //! library and went with its sources when it was deleted;
-//! tests/compiler_lsc2_checked_runs.rs builds them with lsc2's
+//! tests/compiler_lsc_checked_runs.rs builds them with lsc's
 //! `--checked-heap`, which poisons each freed block the same way.
 
 mod cpu_limit;

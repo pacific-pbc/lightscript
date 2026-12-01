@@ -2,8 +2,8 @@
 //! line that starts `crashed by a fault signal:`, which our CI reads: a
 //! crash is never a flake, so the run fails whatever the test's rerun
 //! says (CI's results reader,
-//! `crashedTests`). tests/cpu_limit's `run` and `timed`, and
-//! `checked_output`, check every child they run. SIGKILL, SIGTERM, SIGINT,
+//! `crashedTests`). tests/cpu_limit's `run`, `timed` and `backstopped`,
+//! and `checked_output`, check every child they run. SIGKILL, SIGTERM, SIGINT,
 //! SIGHUP and SIGXCPU are no crash: budgets, time limits and
 //! tests/cleanups.rs send them on purpose. A guard keeps the test files
 //! that run lsc, lsc2 and the programs they build from running a child
@@ -55,6 +55,27 @@ fn checked_status_fails_a_test_whose_child_died_by_sigsegv() {
 #[should_panic(expected = "crashed by a fault signal: sh died by SIGILL")]
 fn timed_fails_a_test_whose_child_died_by_sigill() {
     let _ = cpu_limit::timed(&mut killed_by("ILL"));
+}
+
+#[test]
+#[should_panic(expected = "crashed by a fault signal: sh died by SIGFPE")]
+fn backstopped_fails_a_test_whose_child_died_by_sigfpe() {
+    let _ = cpu_limit::backstopped(&mut killed_by("FPE"), Duration::from_secs(10));
+}
+
+/// `backstopped` reads its child's pipes while the child runs: a child
+/// that writes 1 MiB to each, far past the 64 KiB a quiet box's pipe
+/// holds, ends by itself and every byte comes back. Read only after the
+/// child ended, as tests/web.rs's `invoke` did before Nov 30, 2026, the
+/// child would block on its first full pipe until the backstop killed it.
+#[test]
+fn backstopped_reads_more_than_a_pipe_holds() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2"]);
+    let output = cpu_limit::backstopped(&mut command, Duration::from_secs(60));
+    assert!(output.status.success(), "{:?}", output.status);
+    assert_eq!(output.stdout.len(), 1 << 20);
+    assert_eq!(output.stderr.len(), 1 << 20);
 }
 
 /// A child over its CPU limit is reported with its user and system time
@@ -141,54 +162,54 @@ fn other_signals_are_no_crash() {
 /// piece of the first line of the run's statement, and why. Each must
 /// name exactly one run, so the list cannot go stale or cover a new run.
 const BARE_RUNS_ALLOWED: [(&str, &str, &str); 15] = [
-    ("tests/compiler_lsc2_code_shapes.rs", "-print-prog-name=llvm-objdump", "clang names its llvm-objdump"),
+    ("tests/compiler_lsc_code_shapes.rs", "-print-prog-name=llvm-objdump", "clang names its llvm-objdump"),
     (
-        "tests/compiler_lsc2_code_shapes.rs",
+        "tests/compiler_lsc_code_shapes.rs",
         "let dump = objdump.output().unwrap();",
-        "llvm-objdump lists lsc2's code (`mnemonics`)",
+        "llvm-objdump lists lsc's code (`mnemonics`)",
     ),
-    ("tests/compiler_lsc2_home.rs", r#"Command::new("codesign")"#, "Apple's codesign checks a signature"),
+    ("tests/compiler_lsc_home.rs", r#"Command::new("codesign")"#, "Apple's codesign checks a signature"),
     (
-        "tests/compiler_lsc2_lock_wait.rs",
+        "tests/compiler_lsc_lock_wait.rs",
         r#"let out = gdb.output().expect("gdb runs");"#,
-        "gdb reads lsc_lock's kill-switch word in lsc2's program at main",
+        "gdb reads lsc_lock's kill-switch word in lsc's program at main",
     ),
     (
-        "tests/compiler_lsc2_lock_wait.rs",
+        "tests/compiler_lsc_lock_wait.rs",
         r#"Command::new("objdump")"#,
-        "GNU objdump disassembles lsc_lock's fast path in lsc2's code",
+        "GNU objdump disassembles lsc_lock's fast path in lsc's code",
     ),
-    ("tests/compiler_lsc2_n5.rs", r#"Command::new("objdump")"#, "GNU objdump lists lsc2's code"),
-    ("tests/compiler_lsc2_no_traps.rs", "-print-prog-name=llvm-objdump", "clang names its llvm-objdump"),
-    ("tests/compiler_lsc2_run.rs", r#"Command::new("pgrep")"#, "pgrep lists the children a program left"),
-    ("tests/compiler_lsc2_secrets.rs", "-print-prog-name=llvm-objdump", "clang names its llvm-objdump"),
+    ("tests/compiler_lsc_n5.rs", r#"Command::new("objdump")"#, "GNU objdump lists lsc's code"),
+    ("tests/compiler_lsc_no_traps.rs", "-print-prog-name=llvm-objdump", "clang names its llvm-objdump"),
+    ("tests/compiler_lsc_run.rs", r#"Command::new("pgrep")"#, "pgrep lists the children a program left"),
+    ("tests/compiler_lsc_secrets.rs", "-print-prog-name=llvm-objdump", "clang names its llvm-objdump"),
     (
-        "tests/compiler_lsc2_secrets.rs",
+        "tests/compiler_lsc_secrets.rs",
         "let output = command.arg(program).output().unwrap();",
-        "llvm-objdump lists lsc2's code (`function_at`)",
+        "llvm-objdump lists lsc's code (`function_at`)",
     ),
     (
-        "tests/compiler_lsc2_strip.rs",
+        "tests/compiler_lsc_strip.rs",
         "succeeded(tool, &command.output().unwrap());",
-        "strip, objcopy and llvm-objcopy strip lsc2's program",
+        "strip, objcopy and llvm-objcopy strip lsc's program",
     ),
     (
-        "tests/compiler_lsc2_unwind.rs",
+        "tests/compiler_lsc_unwind.rs",
         r#"Command::new("gdb")"#,
-        "gdb unwinds lsc2's program through its .eh_frame",
+        "gdb unwinds lsc's program through its .eh_frame",
     ),
     (
-        "tests/compiler_lsc2_unwind.rs",
+        "tests/compiler_lsc_unwind.rs",
         r#"Command::new("objdump")"#,
-        "GNU objdump finds the stop addresses in lsc2's code",
+        "GNU objdump finds the stop addresses in lsc's code",
     ),
     (
-        "tests/compiler_lsc2_unwind.rs",
+        "tests/compiler_lsc_unwind.rs",
         r#"Command::new("readelf")"#,
         "readelf lists the program's symbols and unwind sections",
     ),
     (
-        "tests/compiler_lsc2_update.rs",
+        "tests/compiler_lsc_update.rs",
         r#"Command::new("/usr/bin/ssh-keygen")"#,
         "OpenSSH's ssh-keygen prints a release key's fingerprint",
     ),
@@ -236,19 +257,19 @@ fn bare_runs(text: &str) -> Vec<(usize, String)> {
 #[test]
 fn bare_runs_finds_both_forms_and_nothing_else() {
     let text = "\
-let a = Command::new(lsc2()).arg(x).output().unwrap();
-let b = Command::new(lsc2())
+let a = Command::new(lsc()).arg(x).output().unwrap();
+let b = Command::new(lsc())
     .arg(x)
     .output()
     .unwrap();
-let c = Command::new(lsc2()).arg(x).output().expect(\"lsc2\");
-let d = Command::new(lsc2()).arg(x).checked_output();
-let e = Command::new(lsc2()).arg(x).status().expect(\"lsc2\");
-let f = Command::new(lsc2())
+let c = Command::new(lsc()).arg(x).output().expect(\"lsc\");
+let d = Command::new(lsc()).arg(x).checked_output();
+let e = Command::new(lsc()).arg(x).status().expect(\"lsc\");
+let f = Command::new(lsc())
     .arg(x)
     .status()
     .unwrap();
-let g = Command::new(lsc2()).arg(x).checked_status();
+let g = Command::new(lsc()).arg(x).checked_status();
 let h = Command::new(tool).arg(\"--version\").status().map(|s| s.success()).unwrap_or(false);
 // a bare `.output().unwrap()` in a comment
 match command.output() {
@@ -259,11 +280,11 @@ match command.output() {
     assert_eq!(
         found,
         [
-            (1, "let a = Command::new(lsc2()).arg(x).output().unwrap();".to_string()),
-            (4, "let b = Command::new(lsc2())".to_string()),
-            (6, "let c = Command::new(lsc2()).arg(x).output().expect(\"lsc2\");".to_string()),
-            (8, "let e = Command::new(lsc2()).arg(x).status().expect(\"lsc2\");".to_string()),
-            (11, "let f = Command::new(lsc2())".to_string()),
+            (1, "let a = Command::new(lsc()).arg(x).output().unwrap();".to_string()),
+            (4, "let b = Command::new(lsc())".to_string()),
+            (6, "let c = Command::new(lsc()).arg(x).output().expect(\"lsc\");".to_string()),
+            (8, "let e = Command::new(lsc()).arg(x).status().expect(\"lsc\");".to_string()),
+            (11, "let f = Command::new(lsc())".to_string()),
         ]
     );
 }
@@ -276,7 +297,7 @@ match command.output() {
 fn a_bare_status_run_is_found_where_checked_status_was() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let mut mutated = 0;
-    for name in ["compiler_lsc2_lock_wait.rs", "compiler_lsc2_unwind.rs", "compiler_lsc2_n7.rs"] {
+    for name in ["compiler_lsc_lock_wait.rs", "compiler_lsc_unwind.rs", "compiler_lsc_n7.rs"] {
         let text = std::fs::read_to_string(tests.join(name)).unwrap();
         let checked = text.matches(".checked_status()").count();
         assert!(checked > 0, "{name} runs no `checked_status`; pick another file");
@@ -293,7 +314,7 @@ fn a_bare_status_run_is_found_where_checked_status_was() {
 /// child through `checked_output` or a `cpu_limit` run, never a bare
 /// `.output().unwrap()`, which lets a crash by a fault signal pass as an
 /// ordinary failure that a rerun clears. It
-/// reads tests/golden*.rs and tests/compiler_lsc2_*.rs; the tools that
+/// reads tests/golden*.rs and tests/compiler_lsc_*.rs; the tools that
 /// are not ours are listed in `BARE_RUNS_ALLOWED`. A `.output()` whose
 /// `Result` the test handles, as a retry while a new program is busy
 /// (ETXTBSY) does, is not bare, and checks its output with `check_fault`.
@@ -304,7 +325,7 @@ fn no_bare_output_runs_in_the_lsc_test_files() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.ends_with(".rs"))
-        .filter(|name| name.starts_with("golden") || name.starts_with("compiler_lsc2_"))
+        .filter(|name| name.starts_with("golden") || name.starts_with("compiler_lsc_"))
         .collect();
     files.sort();
     assert!(files.len() >= 40, "too few test files read: {files:?}");

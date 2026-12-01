@@ -38,7 +38,7 @@ reaches takes what is left divided among those not reached yet, rounded up),
 and the walk starts one worker further on each time (`preemptTick`), so a
 ready task reaches an idle worker within about a tick while its worker's share
 of the idle workers outnumbers the tasks ahead of it, and otherwise as fast as
-idle workers take them. lsc2 reads
+idle workers take them. lsc reads
 each thread-local's address at its use, so a saved stack holds none.
 `LSC_SHARE_STARTED=0` turns it off. Bare metal keeps its own rules.
 

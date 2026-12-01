@@ -2,7 +2,7 @@
 //! reserved for its run (`PICK_JOBS`): under a reservation the test
 //! process gives each LightScript process it starts its share of the
 //! pick's cores as CPU workers (`LSC_CPU_WORKERS`, at least 2) and each
-//! lsc2 compile one check job (`LSC_CHECK_JOBS=1`), unless its run set
+//! lsc compile one check job (`LSC_CHECK_JOBS=1`), unless its run set
 //! them, and all the pools of a run share `PICK_JOBS` slots (`run_slot`),
 //! less the tests running where the cargo runner registered them
 //! (`take_share`). Without `PICK_JOBS` nothing changes. The bound on a

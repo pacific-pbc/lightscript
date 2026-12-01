@@ -74,18 +74,19 @@ against their ports in `ports/c`,
       drop under the limit. The record counts the runs above it.
    6. `--lsc`, `--clang`, `--cargo`, `--go`: the tools; `--lsc-commit`
       and `--label` go into the record.
-   7. `--lsc2 <lsc2>`: also build every program with this lsc2 binary
-      (`<lsc2> <file.lsc> -o <out>`, from the repository root, where it
-      reads `runtime/`), as the `lsc2` column. The report adds
-      `lsc2 ÷ lsc` to each table and the cut-over gate: the median of
-      lsc2 ÷ lsc wall time over the 16 programs pinned in report.lsc's
-      `gatePrograms` (those where lsc took at least 40 ms in the
-      baseline), slowest first. A program counts only when all its lsc
-      and lsc2 runs were good; the report names any other, with why, and
-      lists the programs outside the gate after the table. The measure
-      phase takes the column from the build's `<work>/bin/tools.txt`, so
-      it needs no `--lsc2`. `--lsc-commit` names the commit of both
-      compilers. See docs/runtime-speed.md, "lsc2 against lsc -O2".
+   7. `--lsc2 <compiler>`: also build every program with this second
+      compiler (`<compiler> <file.lsc> -o <out>`, from the repository root,
+      where it reads `runtime/`), as the `lsc2` column, the harness's name
+      for it. The report adds `lsc2 ÷ lsc` to each table and the cut-over
+      gate: the median of that wall-time ratio over the 16 programs pinned
+      in report.lsc's `gatePrograms` (those where the Rust lsc took at least
+      40 ms in the baseline), slowest first. A program counts only when all
+      its runs with both compilers were good; the report names any other,
+      with why, and lists the programs outside the gate after the table.
+      The measure phase takes the column from the build's
+      `<work>/bin/tools.txt`, so it needs no `--lsc2`. `--lsc-commit` names
+      the commit of both compilers. See docs/runtime-speed.md, "lsc against
+      the Rust lsc -O2".
    8. `--out <file.json>`: the record (default
       `<work>/results/<host>-<time>.json`).
    9. `--tree-tar <file.tar>`: a `git archive` tar of a large program,
@@ -101,11 +102,11 @@ against their ports in `ports/c`,
       copy, so there this flag measures nothing.
   10. `--recheck on|off` (default off; acts only with `--lsc2`). The
       register-allocation step gates pass `--recheck on`. The cut-over gate,
-      which compares lsc2 with the Rust lsc and has most rows over 1%, leaves
-      it off. With it on, a program whose lsc2 ÷ lsc wall median is over 1.01
-      is rerun alone, lsc and lsc2 in 11 interleaved rounds. It loses only
-      when all 11 rounds count, that rerun's median ratio is over 1.01, and
-      lsc2 is slower in at least 8 of the 11. A row that loses is built again
+      which compares lsc with the Rust lsc and has most rows over 1%, leaves
+      it off. With it on, a program whose `lsc2 ÷ lsc` wall median is over
+      1.01 is rerun alone, both compilers' builds in 11 interleaved rounds.
+      It loses only when all 11 rounds count, that rerun's median ratio is
+      over 1.01, and the `--lsc2` build is slower in at least 8 of the 11. A row that loses is built again
       at three shifted code placements (pads of 3, 5 and 8 statements) and
       rerun at each. It is a loss when it loses at 3 or more of the 4
       placements (the one as built and the three pads); otherwise it is
@@ -125,16 +126,16 @@ against their ports in `ports/c`,
         `unsettled`.
   11. `--base-tree <dir>` (default: this tree). The lsc column builds from
       that checkout: its source, its working folder, and its padded copies
-      under `--recheck on`. The lsc2 column and the ports still build from
+      under `--recheck on`. The `lsc2` column and the ports still build from
       this tree. With `--lsc` set to the compiler built from that checkout,
       the base side gets its runtime and the head side this tree's, so a
       change that touches the runtime goes through `--lsc2 --recheck on`.
       The harness itself is then built with `--lsc2`, this
       tree's compiler. For
-      example, to compare a runtime change against main, with lsc2 built in
+      example, to compare a runtime change against main, with lsc built in
       each tree (`lsc build compiler/lsc -o <out>`, run from that tree), run
-      the harness with `--lsc <main's lsc2> --lsc2
-      <head's lsc2> --base-tree <main checkout> --recheck on --only spawn`
+      the harness with `--lsc <main's lsc> --lsc2
+      <head's lsc> --base-tree <main checkout> --recheck on --only spawn`
       (the whole command is `lsc run <harness folder> --` followed by these flags, with `<harness folder>` as in item 1).
       Without the flag, both columns read this tree's `runtime/`, and a
       runtime change shows on neither side, or on both. The build phase
@@ -148,7 +149,7 @@ against their ports in `ports/c`,
    `_ns=` when its name is the line's first word with no space before
    it (`page_ns=1265`), taken out (a self-timed program's times;
    `tokens=` and compare_medians' `  <program>/<variant> n=<N>
-   median_us=<V>`, whose V is its output, are no times). So must the lsc2 build. A row printed in us or ns keeps its
+   median_us=<V>`, whose V is its output, are no times). So must the `--lsc2` build. A row printed in us or ns keeps its
    unit: the report shows it there, and the record gives its `ms` (to 9
    decimals) with its `unit` and its `value` in that unit.
 4. Records of past runs stay with the harness, outside the public copy,
@@ -176,7 +177,7 @@ against their ports in `ports/c`,
 | `bytes_codec.lsc` | `u32Le` over a 1 MiB `Bytes`, then `pushU32Le` into a fresh one, 20 rounds: the fixed-width codecs that gained an offset add (`lower_bytes.lsc`, `bytesReadNumber`); not in compare's set (no ports) |
 | `field_append.lsc` | 1,000,000 calls of a method that appends a chain of three pieces to a field, the shape of `JsonWriter.key` (`lib/json/writer.lsc`): `now self.output = self.output + ",\"" + key + "\":"`, a 6-byte key, 10 bytes a call; in compare's set with a Rust port only, which makes three `push_str` calls in a method that is never inlined |
 | `chain_text_field.lsc` | 1,000,000 calls of a method that appends a chain with a built-in `.text()` piece to a field, a derived JSON encoder's int member: `now self.out = self.out + ",\"" + key + "\":" + n.text()`; the chain takes `n.text()` in place; in compare's set with no port |
-| `chain_text_binding.lsc` | 1,000,000 appends to a binding of a chain whose built-in text pieces read the binding: `now s = s + "," + i.text() + ":" + s.length().text()`; lsc2's chain takes them in place; in compare's set with no port |
+| `chain_text_binding.lsc` | 1,000,000 appends to a binding of a chain whose built-in text pieces read the binding: `now s = s + "," + i.text() + ":" + s.length().text()`; lsc's chain takes them in place; in compare's set with no port |
 | `push.lsc` | 1,000,000 list pushes and a sum |
 | `push_strings.lsc` | 20,000,000 pushes of `"a"` onto `List<String>`s, timed; not in compare's set: it checks that a push of an element that holds a buffer stays in line |
 | `arith.lsc` | 100,000,000 saturating adds |
@@ -190,7 +191,7 @@ against their ports in `ports/c`,
 | `segment_cross.lsc` | 1,000,000 calls that each cross one stack-segment boundary (depth 1,000; at 300 nothing crosses, so builds that match at 300 and differ at 1,000 differ in a crossing's cost; each call at 1,000 also makes 700 more calls): a spare segment's take and give-back; not in compare's set |
 | `alloc_serial.lsc`, `alloc_parallel.lsc` | the same 1,600,000 small allocations on one task, then on 8 tasks |
 | `alloc_handoff.lsc` | 8 consumers each drop 20,000 short strings that a producer task made, which fills their threads' heap caches, then make 200,000 small allocations each |
-| `alloc_fresh_serial.lsc`, `alloc_fresh_parallel.lsc` | 1,600,000 small strings kept until summed, so each is a fresh block, on one task, then on 8 tasks; it guards lsc2's per-thread heap chunks |
+| `alloc_fresh_serial.lsc`, `alloc_fresh_parallel.lsc` | 1,600,000 small strings kept until summed, so each is a fresh block, on one task, then on 8 tasks; it guards lsc's per-thread heap chunks |
 | `literal_serial.lsc`, `literal_parallel.lsc` | 8,000,000 evaluations of two string literals on one task, then on 8 tasks, which share each literal's buffer (small-string literals need no writes) |
 | `value_copy.lsc` | 10,000,000 copies and calls of a union that holds 0, 1, 4 or 16 buffers: the cost of copying a value |
 | `field_read.lsc` | 10,000,000 reads of an `int` field of a struct that also holds 0, 4 or 16 strings |
@@ -209,7 +210,7 @@ against their ports in `ports/c`,
 | `read_at.lsc` | `FileHandle.readAt` of 4 KiB pages of a cached 4 MiB file, 200,000 a round, each a page 7 on from the last, then 200,000 reads of its first 100 bytes, as lib/sqlite_disk reads a database; `page_ns` and `header_ns` are the median ns a call over 5 rounds. It guards small reads going direct on the task's thread (runtime/files.lsc, `readChunk`): through the I/O thread each one cost about 21 µs (the Rust port uses `read_at`) |
 | `sqlite_commit.lsc` | A database service's request shape on lsc/sqlite (a read, then BEGIN IMMEDIATE, an UPDATE of the row, an audit INSERT and COMMIT at synchronous=FULL, in WAL mode; lib/sqlite/tests' `--wbench app-full` workload), 1,000 commits a round on a new database, in `heap` (that service's open of today) and `shared` (the opt-in mode on the real `-shm`); rows `<mode>_1000_commits` and `<mode>_p99_commit`, the medians over 3 rounds. compare lists it, and carries the runtime's direct-write line, where `LSC_IO_DIRECT_LOG=1` prints one, as rows `io_slow_writes` and `io_slowest_write`. |
 | `compare_medians.lsc` | a real JSON read: 8 of the harness's records of Nov 5 to 13 (1.4 MB, kept outside the public copy with the harness), parsed with lsc/json (serde_json's `Value` in Rust), every run of every variant walked, and the median wall time and self-timed row of each program and variant taken and formatted as a line in microseconds, all inside each of 30 timed rounds; the last round's lines are printed once, after the rounds; `parse_ms` (reading the 8 files and parsing them), `walk_ms`, `medians_ms` (sorting the keys and taking each median, making the printed lines) and `total_ms` are each phase's total over the 30 rounds. lsc/json's `Doc` decodes a string or number when `getString` or `getFloat` asks for it, in the walk, and serde_json's `Value` while it parses, so only `total_ms` (and the wall time) compares like with like |
-| `long_label.lsc` | a real scan: a large program's browser guard reading a 100 KB label ("lorem ipsum dolor sit amet " 1,850 times, "City ", the filler again; at a pinned commit): its camelCase word split and ASCII runs, every join of two to five neighbours, then the pool's distinct tokens by `unique` and by `Set` adds, 5 times; `split_ms`, `joins_ms`, `unique_ms`, `set_ms` and `total_ms` are the medians. It guards counted-key map inserts: until Nov 14 each hashed and probed two or three times, and lsc2's `unique` took 2.2 times the Rust lsc's time and its `Set` adds 1.4 times (on a CI host). That was a small part of the guard's decide() gap to the Rust lsc (+10% to +9%); `split_ms` times the per-character work behind the rest. The Rust port's sets hold borrowed `&str`s |
+| `long_label.lsc` | a real scan: a large program's browser guard reading a 100 KB label ("lorem ipsum dolor sit amet " 1,850 times, "City ", the filler again; at a pinned commit): its camelCase word split and ASCII runs, every join of two to five neighbours, then the pool's distinct tokens by `unique` and by `Set` adds, 5 times; `split_ms`, `joins_ms`, `unique_ms`, `set_ms` and `total_ms` are the medians. It guards counted-key map inserts: until Nov 14 each hashed and probed two or three times, and lsc's `unique` took 2.2 times the Rust lsc's time and its `Set` adds 1.4 times (on a CI host). That was a small part of the guard's decide() gap to the Rust lsc (+10% to +9%); `split_ms` times the per-character work behind the rest. The Rust port's sets hold borrowed `&str`s |
 | `pipeline_cpu.lsc` | a producer and a consumer that each do about 2 µs of CPU work per value, 20,000 values through a channel of 8 places, on default workers; not in compare's set (no ports): on main the pair runs in parallel (54.6 ms on default workers, 96.0 ms on one worker, a bench host, Nov 24), so a placement change that puts the pair on one worker shows as about the one-worker time |
 | `phase_change.lsc` | a producer and a consumer that hand off 100,000 cheap values through a channel of 16 places, then 10,000 values with about 2 µs of CPU work on each side, on default workers; not in compare's set (no ports): it guards against a reverted scheduling option under which a wake would move the producer to the consumer's worker in the cheap part and give it back once its runs turned long, so the CPU-heavy part still runs in parallel |
 
@@ -230,7 +231,7 @@ values each time.
    on Nov 13 (a CI host, lsc 46775b59) `get` took `path8_equal` from 16 ms
    to 63 ms, since each `get` retains the element it returns, so the row
    would have measured `get` rather than `==`. For the same reason k is
-   `i.bitAnd(1)`, one `and`, not `i % 2`, which lsc2 compiles to `idiv`.
+   `i.bitAnd(1)`, one `and`, not `i % 2`, which lsc compiles to `idiv`.
    lsc's loops (disassembled, lsc 46775b59) hold no `idiv`, no `lock`
    instruction and no call: the compare is inlined.
 2. The loop's own cost, per pass: the `and`, two length loads and bounds

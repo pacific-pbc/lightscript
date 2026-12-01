@@ -247,7 +247,7 @@ fn an_imported_function_past_the_stack_budget_that_main_calls_stops_the_build() 
 /// its warnings from a check child, since the build's may fall short of
 /// the check's (build.lsc, `checkWarningsShort`); the lowering's warning
 /// of an uncalled function past `--stack`, which no check computes, still
-/// reaches its standard error (run.lsc, `lsc2Pair`).
+/// reaches its standard error (run.lsc, `lscPair`).
 #[test]
 fn lsc_run_where_the_check_runs_still_warns_of_an_uncalled_function_past_the_stack_budget() {
     let dir = importer("cli-frame-importer-run", "// targets: native, node\n", "hello()");

@@ -6,8 +6,8 @@
 //! tests/numbers_more/numbers-more.lsc holds the named limits, the float
 //! parse grammar and a run of each method, with the lines it prints, and
 //! tests/help/ the misuse errors. tests/programs/numbers-edges.lsc holds the
-//! edges that lsc2 must build to match too (tests/compiler_lsc2_compare.rs,
-//! natively, and tests/compiler_lsc2_n13.rs, on node).
+//! edges that lsc must build to match too (tests/compiler_lsc_compare.rs,
+//! natively, and tests/compiler_lsc_n13.rs, on node).
 
 #[path = "support/comments.rs"]
 mod comments;

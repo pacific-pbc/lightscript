@@ -1775,18 +1775,18 @@ them.
    8. The other accessors and `copyOut` print the same lines with their
       own names. A copy whose address is outside every run prints
       `...: the address is outside the reserved runs`.
-8. lsc2 stood aside at every `arch.<group>.<op>`, as it did for
+8. lsc stood aside at every `arch.<group>.<op>`, as it did for
    `arch.barrier`, until unit U4a (Nov 10, 2026): its checker now
    types each operation as src/check/arch.rs does
    (compiler/lsc/typer_operations.lsc, `archOperation`), and its
    `[irq]` check refuses the same thirteen (compiler/lsc/irq.lsc,
-   `irqArchRefusal`). tests/lsc2_arch_check.rs holds both to the Rust
+   `irqArchRefusal`). tests/lsc_arch_check.rs holds both to the Rust
    lsc's messages through the `lsc` under test. Unit U4 builds them for
    `--target aarch64-none` (compiler/lsc/lower_arch.lsc): the pool and
    its accessors, `reserve` and the copies' check are LightScript
    functions of runtime/freestanding.lsc (`lscbare_dma_*`), with these
    semantics and messages, which take the pool's address and their panic
-   texts from the caller; tests/lsc2_freestanding.rs boots them.
+   texts from the caller; tests/lsc_freestanding.rs boots them.
 
 ## Interaction with the 2b scheduler
 

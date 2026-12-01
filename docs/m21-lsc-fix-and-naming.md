@@ -40,7 +40,7 @@ the concurrency review.
    same way.
 4. A call of an old list method's spelling that the built-in does not
    take, as `xs.sortWith(3)` or `xs.sortBy(f, 2)`, is the same error
-   (src/check/tasks.rs, `old_spelling_call`; lsc2's `oldSpellingCall`),
+   (src/check/tasks.rs, `old_spelling_call`; lsc's `oldSpellingCall`),
    where the built-in's own error said `` `map` needs a closure `` or
    counted its arguments. So is a closure of another shape, as
    `xs.sortWith(x => x)`, or one whose value the sort cannot use, as
@@ -60,7 +60,7 @@ the concurrency review.
    rename that function first (src/check.rs, `RENAME_TAKEN`). Only the
    linker can tell what a name the source does not write would bind, so
    it records that function for each such call (src/ast.rs,
-   `Program::renamed_takers`; lsc2's `Program.takers`).
+   `Program::renamed_takers`; lsc's `Program.takers`).
 
 ## `lsc fix`
 

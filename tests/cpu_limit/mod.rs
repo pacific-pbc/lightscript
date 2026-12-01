@@ -10,7 +10,7 @@
 //!
 //! The backstop's clock runs slow on a box with more runnable threads than
 //! cores (`Backstop`): at load 190 on a 64-core host, with 16 test suites
-//! at once (Nov 2), a thread gets a third of a core, and the shared lsc2
+//! at once (Nov 2), a thread gets a third of a core, and the shared lsc
 //! build (157 s by the clock and 333 s of CPU on a quiet build host, Nov 3) went
 //! past a plain 600 s clock at load 85 and over. A second counts as the
 //! share of a core that each runnable thread gets, cores / load, at most
@@ -53,16 +53,16 @@ pub fn wall_limit(limit: Duration) -> Duration {
 /// alone) took 50.5 s each on 32 cores, 68.7 s on 16 cores' 32 threads
 /// and 35.6 s squeezed onto 8 cores, and perf found no samples in
 /// runtime/heap.lsc's `spinLock`. In a CI run on a CI host (16
-/// cores, 32 threads, 32 test threads) on Nov 11 2026, compiler_lsc2_gaps'
+/// cores, 32 threads, 32 test threads) on Nov 11 2026, compiler_lsc_gaps'
 /// builds of the
-/// agent-tool programs took 3.6 times their time alone and more, and compiler_lsc2_check_jobs' checks of them at 16 jobs 4.7 times
+/// agent-tool programs took 3.6 times their time alone and more, and compiler_lsc_check_jobs' checks of them at 16 jobs 4.7 times
 /// and more. Most were stopped at their limits, so how much more
 /// is not measured. 6 leaves room past the builds', and check_jobs'
 /// `CHECK_LIMIT` keeps more than 6 times. Each suite measures its own time
 /// alone, cold, and holds its limit at or above this many times it, in a
-/// test: compiler_lsc2_gaps' `QUIET_LARGEST` and
-/// compiler_lsc2_check_jobs' `QUIET_LARGEST_CHECK`. Measure with an empty
-/// cache at an absolute path, or none: lsc2 ignores a relative
+/// test: compiler_lsc_gaps' `QUIET_LARGEST` and
+/// compiler_lsc_check_jobs' `QUIET_LARGEST_CHECK`. Measure with an empty
+/// cache at an absolute path, or none: lsc ignores a relative
 /// `XDG_CACHE_HOME` (compiler/lsc/cache.lsc, `cacheHomeDir`), and a warm
 /// cache moves the time.
 pub const LOADED_SMT_FACTOR: u32 = 6;
@@ -158,7 +158,7 @@ impl Backstop {
     /// its last `passed`, by the clock, as it read the load (each reading
     /// standing until the next, as for `counted`); the load it read at its
     /// start before any time has passed. Below one runnable thread per
-    /// core too, where the share is 1: tests/compiler_lsc2_n7.rs stretches
+    /// core too, where the share is 1: tests/compiler_lsc_n7.rs stretches
     /// its CPU limit by it.
     pub fn mean_load_per_core(&self) -> f64 {
         let seconds = (self.last - self.started).as_secs_f64();
@@ -277,6 +277,42 @@ fn drain(mut pipe: Box<dyn std::io::Read + Send>) -> std::thread::JoinHandle<Vec
     })
 }
 
+/// Runs `command` with its stdout and stderr piped and returns its output,
+/// killing it once a `Backstop` of `limit` has passed (a child that waits
+/// forever fails its test rather than hanging it), with the backstop's
+/// report on standard error. Both pipes are read from the start, each on a
+/// thread of its own (`drain`), not after the child ends: a child that
+/// writes more than a pipe holds blocks until someone reads it. A pipe
+/// holds 64 KiB on a quiet Linux box but only 8 KiB (two pages) once the
+/// user's pipes pass `fs.pipe-user-pages-soft`, as a loaded CI host's do:
+/// tests/web.rs's `a_reply_only_route_writes_no_decoder`, waiting for its
+/// child before reading, had its `lsc expand` (over 8 KiB of output, 1.5 s
+/// of CPU) block on exactly 8,192 bytes until this backstop killed it at
+/// 172 and 182 s by the clock on Nov 30, 2026, and passed alone in 0.9 s.
+/// It checks the child for a fault signal, as `timed` does.
+pub fn backstopped(command: &mut Command, limit: Duration) -> Output {
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let stdout = drain(Box::new(child.stdout.take().unwrap()));
+    let stderr = drain(Box::new(child.stderr.take().unwrap()));
+    let mut backstop = Backstop::new(limit);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if backstop.passed() {
+            child.kill().unwrap();
+            let program = std::path::Path::new(command.get_program()).file_name().unwrap_or_default();
+            let arguments: Vec<&OsStr> = command.get_args().collect();
+            eprintln!("{} {arguments:?} {}", program.to_string_lossy(), backstop.report());
+            break child.wait().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let output = Output { status, stdout: stdout.join().unwrap(), stderr: stderr.join().unwrap() };
+    check_fault(command.get_program(), &output);
+    output
+}
+
 /// Runs `command` with its stdout and stderr piped, and returns its output.
 /// It fails if the command takes more than `limit` of CPU time, or more than
 /// `wall_limit(limit)` by a `Backstop`'s clock. The kernel kills a child
@@ -306,7 +342,7 @@ const SIGXCPU: i32 = 24;
 /// stretches all three: the backstop's clock reads the load once a
 /// second, and hyperthreads that share a core each take more CPU time.
 /// tests/support/shared_build.rs builds once more after one: on Nov 8
-/// 2026 one lsc2 build passed its clock limit at a load of up to 135 on
+/// 2026 one lsc build passed its clock limit at a load of up to 135 on
 /// a 48-core host (998 s by the clock), and 557 tests of its suite
 /// failed with its report.
 /// A child that a fault signal killed, whose error starts with
@@ -344,7 +380,7 @@ pub fn run_keeping_faults(command: &mut Command, limit: Duration) -> Result<Outp
 /// children it starts join, and when it ends, or passes its clock limit,
 /// the whole group gets SIGKILL before the child is reaped.
 /// `die_with_parent` reaches the child alone, as a fork clears it, and so
-/// does `run`'s kill. Arm64 programs that compiler_lsc2_compare ran
+/// does `run`'s kill. Arm64 programs that compiler_lsc_compare ran
 /// through QEMU forked children that deadlocked with every signal but
 /// SIGKILL blocked, and those outlived the child that `run` killed at its
 /// limit by hours (6.5 h, 6 h and 49 min on a build host on Nov 7). The
@@ -364,7 +400,7 @@ pub fn run_group(command: &mut Command, limit: Duration) -> Result<Output, Strin
 /// `run_group`, which also gives what the child left running: each process
 /// other than the child that is still running in the child's group
 /// `LEFTOVER_SETTLE` after the child ended, just before the group's kill,
-/// as its pid and its name in /proc. compiler_lsc2_compare's arm64 failed
+/// as its pid and its name in /proc. compiler_lsc_compare's arm64 failed
 /// starts check that none is left. It fails when /proc cannot show
 /// the group. Elsewhere than Linux it is `run`, and the list is empty.
 pub fn run_group_leftovers(command: &mut Command, limit: Duration) -> Result<(Output, Vec<String>), String> {
@@ -738,7 +774,7 @@ pub const FAULT_MARKER: &str = "crashed by a fault signal:";
 /// test's own time limit, SIGXCPU at `RLIMIT_CPU`, and the TERM, INT and
 /// HUP that tests/cleanups.rs sends on purpose. Three test files run a
 /// child that dies by a fault signal on purpose, through
-/// `run_keeping_faults`: tests/compiler_lsc2_signal_stacks.rs's control,
+/// `run_keeping_faults`: tests/compiler_lsc_signal_stacks.rs's control,
 /// whose program's signal frames land on its stack segments without
 /// SA_ONSTACK; tests/runtime_read_bytes_limit.rs's crash children; and
 /// tests/shared_build_tries.rs's `spinfault` build.
@@ -987,7 +1023,7 @@ const WNOWAIT: i32 = 0x0100_0000;
 /// cancelled run or a harness's timeout, leaves no child behind. Without
 /// it, arm64 programs run through QEMU that deadlocked with every signal
 /// but SIGKILL blocked stayed for hours: on Nov 6, 18 on one build host and
-/// 24 on another, all `io-error-kinds` from compiler_lsc2_compare. A child whose
+/// 24 on another, all `io-error-kinds` from compiler_lsc_compare. A child whose
 /// parent ended before the call is already an orphan, so it fails to start
 /// with ESRCH. Called in the child between fork and exec, so it allocates
 /// nothing: prctl(2) and getppid(2) are each one system call whose libc

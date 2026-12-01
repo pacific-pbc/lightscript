@@ -97,7 +97,7 @@ fn not_formatted(path: &std::path::Path, difference: &str) -> String {
     format!("{shown}: not formatted\n  {difference}; to format it in place: lsc fmt --write {word}\n")
 }
 
-/// `path` as one shell word, as lsc2's `shellWord` (compiler/lsc/
+/// `path` as one shell word, as lsc's `shellWord` (compiler/lsc/
 /// node_tools.lsc) writes it: as it is when every byte is plain, else in
 /// single quotes.
 fn shell_word(path: &str) -> String {

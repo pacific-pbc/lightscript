@@ -520,7 +520,7 @@ fn a_link_to_the_root_never_lets_one_lock_name_two_folders() {
 }
 
 /// Where the spelling's check reaches a real path with bytes that are not
-/// UTF-8 (U+FFFD to lsc2), the lock, its check and the build all stand
+/// UTF-8 (U+FFFD to lsc), the lock, its check and the build all stand
 /// aside, and the lock already there stays. The
 /// folders the loader reads are clean: only `checkout/greet`, which the
 /// spelling `../greet` names from `app`'s real folder, leads to one.

@@ -4,14 +4,14 @@
 //! OS puts them, so tests/programs/task-stack-pages.lsc cannot place a
 //! live mapping where a wrong walk would land. This test can: a probe
 //! added to a copy of runtime/tasks.lsc enters ranges at fixed addresses
-//! from 16 TiB up: far above the program's image, which lsc2 links as a
+//! from 16 TiB up: far above the program's image, which lsc links as a
 //! static ET_EXEC at 0x400000 (compiler/elf/elf.lsc), and below the heap,
 //! stacks and other mappings Linux puts near the top of the address space
 //! on x86_64 and arm64 (with a 39-bit arm64 address space nothing can be
 //! mapped there at all). It checks that each range and its
 //! neighbours have no entry before it enters them. Only entries are
 //! written; the table's own pages go where the OS puts them. The probe is
-//! added the way tests/compiler_lsc2_signal_stacks.rs adds its own.
+//! added the way tests/compiler_lsc_signal_stacks.rs adds its own.
 //!
 //! 1. A 64 KiB range that crosses one boundary and a 40,001,536-byte range
 //!    that spans three leaves: each page's entry is the range's end, in
@@ -30,14 +30,14 @@
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use shared_lsc2::cpu_limit;
+use shared_lsc::cpu_limit;
 
 /// The program: `mem.stackBudget()` is the probe's result.
 const PROGRAM: &str = "\
@@ -148,7 +148,7 @@ fn replaced_once(name: &str, text: &str, from: &str, to: &str) -> String {
     text.replacen(from, to, 1)
 }
 
-/// lsc2 at `bin/lsc2` in a home under `directory` (`runtime_home`,
+/// lsc at `bin/lsc` in a home under `directory` (`runtime_home`,
 /// tests/support/patched_runtime.rs) whose runtime/ is a copy of this
 /// checkout's, with the probe in tasks.lsc and, where `split` is false,
 /// `stackPagesSet` without its split.
@@ -184,7 +184,7 @@ fn run(compiler: &Path, directory: &Path) -> Output {
         .arg("-o")
         .arg(&out);
     let built = cpu_limit::run(&mut command, Duration::from_secs(600)).unwrap();
-    assert!(built.status.success(), "lsc2 build: {}", String::from_utf8_lossy(&built.stderr));
+    assert!(built.status.success(), "lsc build: {}", String::from_utf8_lossy(&built.stderr));
     cpu_limit::run(Command::new(&out).stdin(Stdio::null()), RUN_LIMIT).unwrap()
 }
 

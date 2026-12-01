@@ -24,7 +24,7 @@
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
-// lsc_test_compiler loads its own copies through lsc2_build.rs; each copy
+// lsc_test_compiler loads its own copies through lsc_build.rs; each copy
 // is its own module, so clippy's `duplicate_mod` is allowed here.
 #[path = "support/shared_build.rs"]
 #[allow(clippy::duplicate_mod)]
@@ -58,7 +58,7 @@ const FIXTURE_LINE: &str = "lsc fix: carried lib file lsc/push/routes.lsc: dead-
 
 /// The fixture lsc's shared build (tests/support/shared_build.rs): its
 /// name, the arguments that build it before `-o`, and the CPU time it may
-/// take, as tests/support/lsc2_build.rs's `BUILD` and `BUILD_LIMIT`.
+/// take, as tests/support/lsc_build.rs's `BUILD` and `BUILD_LIMIT`.
 const FIXTURE_NAME: &str = "fix-carried-lsc";
 const FIXTURE_BUILD: [&str; 4] = ["build", "compiler/lsc", "--stack", "1_gib"];
 const FIXTURE_LIMIT: Duration = Duration::from_secs(2400);
@@ -174,7 +174,7 @@ fn fixture_lsc() -> &'static Path {
                 .args(FIXTURE_BUILD)
                 .arg("-o")
                 .arg(building.join(FIXTURE_NAME))
-                .env("LSC_COMPILER", "lsc2")
+                .env("LSC_FRONT_DOOR", "off")
                 .env("LSC_DIAGNOSTICS_LOG", "off")
                 .env("LSC_FIX", "off");
             command
@@ -223,7 +223,7 @@ fn fix_check_with(lsc: &Path, dir: &Path, carried: Option<&str>) -> Output {
     command
         .current_dir(dir)
         .args(["fix", "--check", "main.lsc"])
-        .env("LSC_COMPILER", "lsc2")
+        .env("LSC_FRONT_DOOR", "off")
         .env("LSC_DIAGNOSTICS_LOG", "off")
         .env("LSC_FIX_LOG", "off");
     match carried {

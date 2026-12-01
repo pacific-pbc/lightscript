@@ -1,7 +1,7 @@
 //! An advisory TCP port reservation for tests sharing one lock directory,
 //! lasting until the returned file lock drops: a port on 127.0.0.1, for
 //! `tests/node_net.rs`, `tests/l6_http.rs`, `tests/listen_backlog.rs`,
-//! `tests/web.rs` and `tests/compiler_lsc2_n9.rs`. A program bakes its port
+//! `tests/web.rs` and `tests/compiler_lsc_n9.rs`. A program bakes its port
 //! in, so a port from `bind(0)` was free only a moment ago: on a loaded CI
 //! box another test process could pick the same port, or the kernel could
 //! hand it to another socket. Here every such process of one user (any

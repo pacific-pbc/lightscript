@@ -8,8 +8,8 @@
 mod lsc_test_compiler;
 #[path = "support/sha256.rs"]
 mod sha256;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -190,7 +190,7 @@ fn a_stand_aside_writes_nothing_to_standard_output_and_its_reason_to_standard_er
     write(&dir, "x.lsc", "pub fn x() -> int:\n  1\n");
     std::fs::write(dir.join(OsStr::from_bytes(b"tool\xff.lsc")), "pub fn t() -> int:\n  1\n").unwrap();
     // lsc2 itself: the front door `lsc` turns a stand-aside into an error.
-    let out = Command::new(shared_lsc2::lsc2())
+    let out = Command::new(shared_lsc::lsc())
         .current_dir(&dir)
         .args(["sources", "."])
         .env("LSC_DIAGNOSTICS_LOG", "off")

@@ -8,7 +8,7 @@
 //! prints what the method call printed before. Where the function does not
 //! take `x`, the call is the built-in method's, with no error. Each program
 //! in tests/own_methods/ prints its `// expect:` lines, natively and on
-//! node. tests/compiler_lsc2_n7.rs holds lsc2's checker to the same
+//! node. tests/compiler_lsc_n7.rs holds lsc's checker to the same
 //! verdicts.
 
 #[path = "support/comments.rs"]

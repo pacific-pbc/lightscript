@@ -22,8 +22,8 @@ mod kind_of;
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
 #[cfg(target_arch = "x86_64")]
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -204,7 +204,7 @@ fn fails_inside_counts_the_prefixs_links() {
         let out = Command::new(&compiler)
             .env("LSC_DIAGNOSTICS_LOG", "off")
             .env("XDG_CACHE_HOME", root.join("cache"))
-            .args(["--dev", "--scheduled", "--target", shared_lsc2::HOST_TARGET])
+            .args(["--dev", "--scheduled", "--target", shared_lsc::HOST_TARGET])
             .arg(&src)
             .arg("-o")
             .arg(&exe)
@@ -281,7 +281,7 @@ fn fails_inside_counts_a_checked_paths_folder_links() {
         let out = Command::new(&compiler)
             .env("LSC_DIAGNOSTICS_LOG", "off")
             .env("XDG_CACHE_HOME", root.join("cache"))
-            .args(["--dev", "--scheduled", "--target", shared_lsc2::HOST_TARGET])
+            .args(["--dev", "--scheduled", "--target", shared_lsc::HOST_TARGET])
             .arg(&src)
             .arg("-o")
             .arg(&exe)

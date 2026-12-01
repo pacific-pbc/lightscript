@@ -48,7 +48,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// A fresh folder for one test's program, which is its own repository's
-/// root: lsc2 names files beside a program's folder from the repository's
+/// root: lsc names files beside a program's folder from the repository's
 /// root, so with the checkout as the root a trace would read
 /// `target/tmp/node_packages/<name>/greet/greet.lsc` where these tests
 /// expect `greet/greet.lsc` (Nov 25 2026: the

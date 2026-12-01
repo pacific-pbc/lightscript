@@ -21,9 +21,9 @@ semver tag.
 
 ## How a release is staged
 
-1. `lsc-release lsc2 <commit> --out <dir> --seed <file> --ci-record <file>
+1. `lsc-release build <commit> --out <dir> --seed <file> --ci-record <file>
    [--targets <t>[,<t>]] [--pin <file>] --asset lsc` stages a release's
-   binaries (the release tool's header, "lsc2"; the release
+   binaries (the release tool's header, "build"; the release
    bot's `stageSwitched` runs it):
    1. `<commit>` must be an ancestor of `origin/main` (`git merge-base
       --is-ancestor`; `LSC_RELEASE_MAIN_REF` names another ref).
@@ -199,7 +199,7 @@ docs/upgrading/next/the-rust-lsc-is-gone.md).
 2. A stage built without `--home` prints `lsc 0.1.0`, which no pin
    accepts.
 3. Every release path builds that way: the release tool's
-   `lsc-release lsc2` chain, from the seed the bootstrap pin file names, with stage 2
+   `lsc-release build` chain, from the seed the bootstrap pin file names, with stage 2
    building stage 3 byte for byte, and `lsc-release manifest` refuses an
    asset that does not print its commit.
 4. To build one by hand, from a clean checkout of the commit, with the
@@ -225,13 +225,15 @@ docs/upgrading/next/the-rust-lsc-is-gone.md).
 
 ## Rebuilding a release binary
 
-A release's `lsc-<target>` is reproducible: `lsc-release lsc2` builds it
+A release's `lsc-<target>` is reproducible: `lsc-release build` builds it
 twice, in two worktrees at paths of different lengths, and stages nothing
 whose two builds differ (its manifest says `"reproduced": true`). Built
 from the same commit, for the same target, from the same seed, it has the
 same bytes in any directory. So a consumer, or a consumer's CI, can check
 a release asset or a pin's `lsc_sha256` by building the commit as the
-release chain does (the release tool's `buildChain` and `stageWords`):
+release chain does (the release tool's `buildChain` and `stageWords`).
+For a commit from before the compiler moved to `compiler/lsc/`, write
+`compiler/lsc2` in both build lines:
 
 ```
 mkdir <empty dir> && git -C <clone> archive <commit> | tar -x -C <empty dir>
@@ -260,7 +262,7 @@ shasum -a 256 lsc-<target>     # the release's sha256 for <target>
    what it needs.
 6. Any program, not only lsc, built for `x86_64-linux`, `arm64-linux` or
    `arm64-macos`, has the same bytes from any folder, with the same lsc
-   (tests/compiler_lsc2_driver.rs,
+   (tests/compiler_lsc_driver.rs,
    `a_program_has_the_same_bytes_from_any_folder_under_one_name`). An
    `arm64-macos` program is signed under its output file's name (the part of `-o`
    after its last `/`, as Apple's ld64 names it), so two builds of it
@@ -296,13 +298,13 @@ checkout is only as good as that checkout; every install prints a
 
 The public copy builds lsc the way the repository does: with Bazel, from
 a seed lsc of the release that `release-hashes/bootstrap.pin` names
-(`bazel build //:lsc2 //:lsc2_reproduced`, BUILD.bazel). The pin holds the
+(`bazel build //:lsc //:lsc_reproduced`, BUILD.bazel). The pin holds the
 release's name and the sha256 of its `lsc` for each target, and the build
 takes a seed only if its sha256 is the pin's for the machine
 (bazel/lsc_seed_repo.bzl).
 
 1. Set `LSC_BAZEL_SEED` to the path of an `lsc` of that release.
-2. Run `bazel build //:lsc2 //:lsc2_reproduced`. Stage 2 builds stage 3,
+2. Run `bazel build //:lsc //:lsc_reproduced`. Stage 2 builds stage 3,
    and the build fails unless the two are the same bytes.
 
 There is no public download of a release yet. So today a public reader

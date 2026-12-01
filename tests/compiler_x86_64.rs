@@ -200,14 +200,14 @@ fn compare_with_fixtures(name: &str) -> usize {
 /// r32, imm32` and `xor r32, r32`, and `stmxcsr`, `ldmxcsr`, `fnstcw` and
 /// `fldcw` with memory.
 ///
-/// Valgrind's client request (tests/compiler_lsc2_secrets/ctgrind.lsc):
+/// Valgrind's client request (tests/compiler_lsc_secrets/ctgrind.lsc):
 /// `xchg` of two registers, which takes `90+r` with rax.
 ///
 /// The secret units' wipe and its probe (runtime/crypto.lsc, `wipeBelow`;
-/// tests/compiler_lsc2_secrets): `pxor` between xmm registers, and
+/// tests/compiler_lsc_secrets): `pxor` between xmm registers, and
 /// `movdqu` of an xmm register to memory.
 ///
-/// lsc2's x86_64 `CopyBytes` loop: `movdqu` of memory into an xmm
+/// lsc's x86_64 `CopyBytes` loop: `movdqu` of memory into an xmm
 /// register.
 ///
 /// The string search's 16 offsets at a time (runtime/strings.lsc,

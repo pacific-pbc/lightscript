@@ -7,8 +7,8 @@
 //! range proved by the author.
 //!
 //! The error programs are tests/errors/port-*.lsc, and the values
-//! tests/programs/port.lsc; both run under lsc2 too
-//! (tests/compiler_lsc2_compare.rs).
+//! tests/programs/port.lsc; both run under lsc too
+//! (tests/compiler_lsc_compare.rs).
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

@@ -33,8 +33,8 @@
 mod child_stdin;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::os::raw::c_int;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -598,10 +598,10 @@ fn shared_streams_build_for_macos() {
     build(&dir, SHARED, Some("arm64-macos"));
 }
 
-/// The host's target, for lsc2's stage 1, whose bare form builds for
+/// The host's target, for lsc's stage 1, whose bare form builds for
 /// x86_64 Linux unless told: the tests' shared word for it
-/// (tests/support/lsc2_build.rs, `HOST_TARGET`).
-use shared_lsc2::HOST_TARGET;
+/// (tests/support/lsc_build.rs, `HOST_TARGET`).
+use shared_lsc::HOST_TARGET;
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;

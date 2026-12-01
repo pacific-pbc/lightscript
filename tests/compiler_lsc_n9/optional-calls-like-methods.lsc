@@ -1,0 +1,323 @@
+// build: --memory 8_mib
+// `x?.m(args)` lowers, where `x` is not null, as the method call
+// `x.m(args)` with the `?.` call's node id (compiler/lsc/lower_typed.lsc,
+// `lowerOptionalCall`), so a check that reads that node by id and asks for
+// a method call must take an `optional-method-call` too. These did not,
+// and each `?.` form behaved unlike its method call (the lsc team's
+// probes with main's lsc, Nov 13 2026):
+// - `m?.getOr(k, Channel<int>(capacity: 1))` of a `Map<...> | null` kept
+//   its new fallback channels, 4 blocks a pass, where `m.getOr` keeps none:
+//   only a method node's fallback was pinned (lower_frees.lsc,
+//   `isMapFallback`).
+// - `ch?.tryReceive()`, `ch?.trySend(v)` and `ch?.receive(timeout_ms: t)`
+//   of a `Channel<int> | null`, and `xs?.parallelMap(f)` and
+//   `xs?.parallelMap(f, limit: n)` of a `List<int> | null`, did not build
+//   ("lsc has no scheduler to run tasks yet"): the scan for the channels
+//   and tasks units' exports took only method nodes (lower_tasks.lsc,
+//   `taskSymbols`). Once they built, `parallelMap`'s workers read the
+//   list's elements with the `?.` call's null: the first crashed, the
+//   second gave garbage (`parallelShape`).
+// - `n?.text(radix: 16)` and `f?.text(decimals: 2)` of an `int | null` and
+//   a `float64 | null` did not build ("found no label for the runtime
+//   export `lsc_int_format`"): the scan for the numbers unit's exports took
+//   only method nodes (units.lsc, `stringsNumbers`).
+// - `h?.cancel()` of a `Task<T> | null` kept the task's result, and a
+//   service's `s?.m(x)` of an `S | null` crashed (SIGSEGV): only a method
+//   node was a task's `cancel` (lower_lists.lsc, `freshIn`) or a service's
+//   request (lower_services.lsc, `isServiceCall`). Here they run with `h`
+//   null too, with a list and a struct as `T`, as `task h?.cancel()`, in a
+//   wait-bind, and as `task od?.shout(i)`.
+// A plain call of one of the first three's methods anywhere in the
+// program links its export, so this program calls each only through `?.`.
+// That shows the channel's three calls and the numbers' `text` link their
+// exports through `?.` alone. It does not show it for `parallelMap`: the
+// cancel loops start tasks of their own, which link the tasks unit's spawn
+// whatever `taskSymbols` makes of the `?.` call (a review finding).
+// optional-parallel-map.lsc and
+// optional-parallel-map-limit.lsc show it, each with its form as its only
+// task; here `parallelMap`'s lines show its workers' reads
+// (`parallelShape`).
+// Each loop that would leak makes 200,000 passes or more, each new value
+// of an 80-byte block or more, so a value kept would pass the 8 MiB budget
+// and stop the program. Whether a task runs before a `cancel` that asks at
+// once is the scheduler's (a task asked to stop before it ran never runs:
+// lower_cancel.lsc, `stopBeforeRun`), so no cancel loop leaves it to
+// chance, as in frees-new-results.lsc (a review finding):
+//
+// - the result loops wait for each task through its own handle, then
+//   cancel it through `?.`: a finished task's `cancel` gives its result,
+//   with references of its own, as a second wait does (`packetResult`), so
+//   every call gives the result;
+// - the last cancel loop cancels a task that waits on a channel nobody
+//   sends to, so it can never finish: its `cancel` gives a new
+//   `CancelledError` every time.
+// Each line ends with what the last calls gave, read after their last use,
+// so a count too low, which would free a value early, prints the wrong
+// line.
+// expect: fallbacks 200000 7 8
+// expect: tries 4950 4950
+// expect: maps 1200 item-3
+// expect: texts ff 2.50
+// expect: cancel 150000 0 50000 true
+// expect: cancel list 200000 0 true
+// expect: cancel struct 200000 0 true
+// expect: task cancel 200000 0 true
+// expect: wait-bind cancel 200000 0 200000 true
+// expect: task cancel a waiting task 200000 200000
+// expect: task service 200000 SERVICE-199999-OF-AN-80-BYTE-BLOCK-FROM-A-SERVICE-METHOD
+service Shouter:
+  let calls: int = 0
+
+  fn shout(i: int) -> str:
+    now calls = calls.add(1, saturate)
+    f'service-${i}-of-an-80-byte-block-from-a-service-method'.upper()
+
+struct Pair:
+  name: str
+  n: int
+
+fn fallbacks() -> str:
+  mut channels = Map<int, Channel<int>>()
+  now channels[1] = Channel<int>(capacity: 1)
+  let m: Map<int, Channel<int>> | null = channels
+  let made: Channel<int> | null = null
+  let kept: Channel<int> | null = null
+  let i = 0
+  while i < 200000:
+    now kept = m?.getOr(1, Channel<int>(capacity: 1))
+    now made = m?.getOr(2, Channel<int>(capacity: 1))
+    now i = i.add(1, saturate)
+  _ <= made?.send(7)
+  a <= made?.receive()
+  _ <= kept?.send(8)
+  b <= kept?.receive()
+  f'fallbacks ${i} ${a ?: -1} ${b ?: -1}'
+
+fn tries[clock]() -> str:
+  let ch: Channel<int> | null = Channel<int>(capacity: 1)
+  let polled = 0
+  let timed = 0
+  let i = 0
+  while i < 100:
+    _ <= ch?.trySend(i)
+    got <= ch?.tryReceive()
+    if got is int: now polled = polled.add(got, saturate)
+    _ <= ch?.trySend(i)
+    waited <= ch?.receive(timeout_ms: 1000)
+    if waited is int: now timed = timed.add(waited, saturate)
+    now i = i.add(1, saturate)
+  f'tries ${polled} ${timed}'
+
+fn maps[task]() -> str:
+  prefix = "item-"
+  let xs: List<int> | null = [1, 2, 3]
+  let total = 0
+  let last = ""
+  let i = 0
+  while i < 100:
+    ys = xs?.parallelMap(x => x.add(x, saturate))
+    if ys is List<int>:
+      for y in ys:
+        now total = total.add(y, saturate)
+    zs = xs?.parallelMap(x => f'${prefix}${x}', limit: 2)
+    if zs is List<str>:
+      for z in zs:
+        now last = z
+    now i = i.add(1, saturate)
+  f'maps ${total} ${last}'
+
+fn texts() -> str:
+  let n: int | null = 255
+  let f: float64 | null = 2.5
+  let a = ""
+  let b = ""
+  let i = 0
+  while i < 100:
+    now a = n?.text(radix: 16) ?: "none"
+    now b = f?.text(decimals: 2) ?: "none"
+    now i = i.add(1, saturate)
+  f'texts ${a} ${b}'
+
+fn made(i: int) -> str:
+  f'cancel-${i}-of-an-80-byte-block-from-a-task-that-never-waits'
+
+fn listed(i: int) -> List<str>:
+  [f'listed-${i}-of-an-80-byte-block-from-a-task-that-never-waits', "second"]
+
+fn paired(i: int) -> Pair:
+  Pair(name: f'paired-${i}-of-an-80-byte-block-from-a-task-that-never-waits', n: i)
+
+// Whether `s` is one of `made`'s Strings, by its two ends.
+fn madeText(s: str) -> bool:
+  s.startsWith("cancel-") and s.endsWith("-of-an-80-byte-block-from-a-task-that-never-waits")
+
+// A task that waits on `ch`, which nobody sends to, so it never finishes.
+fn waits(ch: Channel<int>) -> str:
+  got <= ch.receive()
+  if got is int: return f'got-${got}-of-an-80-byte-block-from-a-channel-nobody-sends-to'
+  "closed"
+
+// `h?.cancel()` where `h` is a finished task three passes in four and null
+// in the fourth, which gives null.
+fn cancels[task]() -> str:
+  let given = 0
+  let stopped = 0
+  let absent = 0
+  let last = ""
+  let i = 0
+  while i < 200000:
+    let h: Task<str> | null = null
+    if i % 4 != 3:
+      t = task made(i)
+      _ <= t
+      now h = t
+    r <= h?.cancel()
+    if r is str:
+      now last = r
+      now given = given.add(1, saturate)
+    elif r is CancelledError:
+      now stopped = stopped.add(1, saturate)
+    elif r is null:
+      now absent = absent.add(1, saturate)
+    now i = i.add(1, saturate)
+  f'cancel ${given} ${stopped} ${absent} ${madeText(last)}'
+
+// `h?.cancel()` of a finished `Task<List<String>> | null` and of a
+// finished `Task<Pair> | null`, whose results are a list and a struct.
+fn cancelsList[task]() -> str:
+  let given = 0
+  let stopped = 0
+  let last: List<str> = []
+  let i = 0
+  while i < 200000:
+    t = task listed(i)
+    _ <= t
+    let h: Task<List<str>> | null = t
+    r <= h?.cancel()
+    if r is List<str>:
+      now last = r
+      now given = given.add(1, saturate)
+    elif r is CancelledError:
+      now stopped = stopped.add(1, saturate)
+    now i = i.add(1, saturate)
+  first = last.get(0) ?: ""
+  ends = first.startsWith("listed-") and (last.get(1) ?: "") == "second"
+  f'cancel list ${given} ${stopped} ${ends}'
+
+fn cancelsStruct[task]() -> str:
+  let given = 0
+  let stopped = 0
+  let last = Pair(name: "", n: -1)
+  let i = 0
+  while i < 200000:
+    t = task paired(i)
+    _ <= t
+    let h: Task<Pair> | null = t
+    r <= h?.cancel()
+    if r is Pair:
+      now last = r
+      now given = given.add(1, saturate)
+    elif r is CancelledError:
+      now stopped = stopped.add(1, saturate)
+    now i = i.add(1, saturate)
+  ends = (
+    last.name.startsWith("paired-")
+    and last.name.endsWith(f'-${last.n}' + "-of-an-80-byte-block-from-a-task-that-never-waits")
+  )
+  f'cancel struct ${given} ${stopped} ${ends}'
+
+// `task h?.cancel()` of a finished task: the cancel is a task's own call
+// (lower_tasks.lsc, the task's run), whose result its handle's wait gives.
+fn taskCancels[task]() -> str:
+  let given = 0
+  let stopped = 0
+  let last = ""
+  let i = 0
+  while i < 200000:
+    m = task made(i)
+    _ <= m
+    let h: Task<str> | null = m
+    t = task h?.cancel()
+    r <= t
+    if r is str:
+      now last = r
+      now given = given.add(1, saturate)
+    elif r is CancelledError:
+      now stopped = stopped.add(1, saturate)
+    now i = i.add(1, saturate)
+  f'task cancel ${given} ${stopped} ${madeText(last)}'
+
+// A wait-bind of a finished task's `h?.cancel()` and of a null task's, each
+// a task of its own.
+fn waitBindCancels[task]() -> str:
+  let given = 0
+  let stopped = 0
+  let absent = 0
+  let last = ""
+  let i = 0
+  while i < 200000:
+    m = task made(i)
+    _ <= m
+    let h: Task<str> | null = m
+    let none: Task<str> | null = null
+    [r, n] <= [h?.cancel(), none?.cancel()]
+    if r is str:
+      now last = r
+      now given = given.add(1, saturate)
+    elif r is CancelledError:
+      now stopped = stopped.add(1, saturate)
+    if n is null: now absent = absent.add(1, saturate)
+    now i = i.add(1, saturate)
+  f'wait-bind cancel ${given} ${stopped} ${absent} ${madeText(last)}'
+
+// `task h?.cancel()` of a task that can never finish: every cancel gives a
+// new `CancelledError`, whether the task stopped before it ran or in its
+// wait.
+fn taskCancelsWaiting[task]() -> str:
+  let stopped = 0
+  let i = 0
+  while i < 200000:
+    ch = Channel<int>(capacity: 1)
+    let h: Task<str> | null = task waits(ch)
+    t = task h?.cancel()
+    r <= t
+    if r is CancelledError: now stopped = stopped.add(1, saturate)
+    now i = i.add(1, saturate)
+  f'task cancel a waiting task ${i} ${stopped}'
+
+// `task od?.shout(i)` of a `Shouter | null`: a request, as a task's call.
+fn taskShouts[task]() -> str:
+  let od: Shouter | null = Shouter()
+  let n = 0
+  let last = ""
+  let i = 0
+  while i < 200000:
+    t = task od?.shout(i)
+    r <= t
+    if r is str:
+      now last = r
+      now n = n.add(1, saturate)
+    now i = i.add(1, saturate)
+  f'task service ${n} ${last}'
+
+fn main[log, task, clock]():
+  fb <= fallbacks()
+  print(fb)
+  t <= tries()
+  print(t)
+  print(maps())
+  print(texts())
+  c <= cancels()
+  print(c)
+  cl <= cancelsList()
+  print(cl)
+  cs <= cancelsStruct()
+  print(cs)
+  tc <= taskCancels()
+  print(tc)
+  wb <= waitBindCancels()
+  print(wb)
+  tw <= taskCancelsWaiting()
+  print(tw)
+  ts <= taskShouts()
+  print(ts)

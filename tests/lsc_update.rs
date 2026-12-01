@@ -20,7 +20,7 @@ use forge::*;
 
 /// The lsc these tests run (forge.rs, `tool`): the lsc under test here
 /// (tests/support/lsc_test_compiler.rs). Unused
-/// where tests/compiler_lsc2_update.rs includes this file, which names lsc2.
+/// where tests/compiler_lsc_update.rs includes this file, which names lsc2.
 #[allow(dead_code)]
 fn lsc_under_test() -> PathBuf {
     PathBuf::from(lsc_test_compiler::path())
@@ -30,8 +30,8 @@ fn lsc_under_test() -> PathBuf {
 /// one's name, public key, and fingerprint as `ssh-keygen -l` prints it.
 /// They are AWS KMS keys whose private halves never leave KMS: the
 /// release bot's, the recovery key, then the release bot's key for public
-/// releases. tests/compiler_lsc2_update.rs
-/// holds compiler/lsc/release-keys and lsc2's copy to them.
+/// releases. tests/compiler_lsc_update.rs
+/// holds compiler/lsc/release-keys and lsc's copy to them.
 pub(crate) const RELEASE_KEYS: [(&str, &str, &str); 3] = [
     (
         "lsc-release-20261111",
@@ -578,7 +578,7 @@ fn project_pins_are_never_written() {
 
 /// A `lightscript.migrated` or `lightscript.pin` that is a link counts by what
 /// it leads to, whatever bytes the target's name holds: a name that is not
-/// UTF-8 still gives the migrate hint and the project pin (lsc2 read such a
+/// UTF-8 still gives the migrate hint and the project pin (lsc read such a
 /// link through `fs.realPath`, whose U+FFFD missed it).
 #[test]
 fn a_record_or_pin_linked_to_a_name_that_is_not_utf8_still_counts() {
@@ -1558,32 +1558,31 @@ fn an_lsc_with_a_release_key_refuses_revoked_keys() {
     );
 }
 
-/// The commit of the lsc2 release in the tests of `--check --version
-/// lsc2-<8 hex>` and `--verify-manifest`.
-const LSC2_COMMIT: &str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+/// The commit of the release under the compiler's old name in the tests
+/// that lsc update refuses it.
+const OLD_NAME_COMMIT: &str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
 
 /// A release target that is not this machine's.
 fn other_target() -> &'static str {
     if TARGET == "x86_64-unknown-linux-gnu" { "aarch64-apple-darwin" } else { "x86_64-unknown-linux-gnu" }
 }
 
-/// An lsc2 release, never downloaded or run, with another target too.
-fn lsc2_release() -> Release {
-    let mut release = Release::of(LSC2_COMMIT, LSC2_COMMIT, b"an lsc2 that never runs".to_vec());
+/// A release under the compiler's old name, tagged `lsc2-<8 hex>` (docs/update.md),
+/// which lsc update refuses: never downloaded or run.
+fn old_name_release() -> Release {
+    let mut release = Release::of(OLD_NAME_COMMIT, OLD_NAME_COMMIT, b"an old lsc that never runs".to_vec());
     release.stream = "lsc2";
-    release.others = vec![(other_target().to_string(), "d".repeat(64))];
     release
 }
 
 #[test]
-fn check_target_checks_another_targets_asset_and_lsc2_tags() {
+fn check_target_checks_another_targets_asset() {
     let setup = Setup::new("check-target");
     let other = other_target();
     let other_sha = "c".repeat(64);
     let mut a = Release::fake(A);
     a.others = vec![(other.to_string(), other_sha.clone())];
-    let c = lsc2_release();
-    setup.publish(&[&a, &c], Some(&a));
+    setup.publish(&[&a], Some(&a));
 
     // Another target's asset: its own url and hash-list line; every other
     // line as without --target, apart from `this machine:` and the needs.
@@ -1627,7 +1626,7 @@ fn check_target_checks_another_targets_asset_and_lsc2_tags() {
         "{refused}"
     );
     succeeded(&setup.run(&["--check"]));
-    setup.publish(&[&a, &c], Some(&a));
+    setup.publish(&[&a], Some(&a));
 
     // An unavailable target, and one the manifest does not list.
     let refused = failed(&setup.run(&["--check", "--target", "riscv64gc-unknown-linux-gnu"]));
@@ -1638,49 +1637,31 @@ fn check_target_checks_another_targets_asset_and_lsc2_tags() {
     let refused = failed(&setup.run(&["--check", "--target", "mips-unknown-linux-gnu"]));
     assert!(refused.contains("release lsc-a1a1a1a1 lists no mips-unknown-linux-gnu build"), "{refused}");
 
-    // An lsc2 release: checked, never installed.
-    let out = succeeded(&setup.run(&["--check", "--version", "lsc2-c3c3c3c3"]));
-    for line in [
-        "release: lsc2-c3c3c3c3 (named by --version), on main".to_string(),
-        format!("this machine: {TARGET}"),
-        format!(
-            "release-hashes/lsc.sha256: its line for lsc2-{TARGET} of lsc2-c3c3c3c3 matches the manifest"
-        ),
-        "signature: none (main has no release-hashes/releases/lsc2-c3c3c3c3.json.sig)".to_string(),
-    ] {
-        assert!(out.contains(&format!("{line}\n")), "{line}\n{out}");
-    }
-    assert!(out.ends_with("\nlsc update installs lsc releases only, not lsc2-c3c3c3c3\n"), "{out}");
-    let out = succeeded(&setup.run(&["--check", "--version", "lsc2-c3c3c3c3", "--target", other]));
-    assert!(out.contains(&format!("\nchecked for: {other} (named by --target)\n")), "{out}");
-    assert!(out.contains(&format!("its line for lsc2-{other} of lsc2-c3c3c3c3 matches the manifest")));
-    // A commit's hex names an lsc release, never an lsc2 one.
-    let refused = failed(&setup.run(&["--check", "--version", LSC2_COMMIT]));
-    assert!(refused.contains("no release-hashes/releases/lsc-c3c3c3c3.json on main"), "{refused}");
-
-    // With a release key, --target and lsc2 releases need a signature too.
+    // With a release key, --target needs a signature too.
     let (key_a, public_a) = release_key(&setup.work, "key-a");
     let keys = setup.work.join("release-keys");
     std::fs::write(&keys, format!("key-a {public_a}\n")).unwrap();
     let keyed =
         |args: &[&str]| finish(setup.command(args).env("LSC_UPDATE_RELEASE_KEYS", &keys).spawn().unwrap());
-    let args = ["--check", "--version", "lsc2-c3c3c3c3", "--target", other];
+    let args = ["--check", "--version", "lsc-a1a1a1a1", "--target", other];
     let refused = failed(&keyed(&args));
     assert!(
-        refused.contains("release lsc2-c3c3c3c3 is not signed: main has no release-hashes/releases/lsc2-c3c3c3c3.json.sig, and this lsc requires a signature by one of its release keys (key-a)"),
+        refused.contains("release lsc-a1a1a1a1 is not signed: main has no release-hashes/releases/lsc-a1a1a1a1.json.sig, and this lsc requires a signature by one of its release keys (key-a)"),
         "{refused}"
     );
-    serve_signature(&setup, &c, &signed(&key_a, "lsc-release", c.manifest(&setup.assets).as_bytes()));
+    serve_signature(&setup, &a, &signed(&key_a, "lsc-release", a.manifest(&setup.assets).as_bytes()));
     let out = succeeded(&keyed(&args));
     assert!(
-        out.contains("\nsignature: release-hashes/releases/lsc2-c3c3c3c3.json.sig verifies with the release key key-a\n"),
+        out.contains(
+            "\nsignature: release-hashes/releases/lsc-a1a1a1a1.json.sig verifies with the release key key-a\n"
+        ),
         "{out}"
     );
 
     // What the flags go with; each refused before any forge read.
     let before = setup.forge.seen().len();
-    let lsc2_install =
-        "lsc update: --version lsc2-<8 hex> goes with --check only: lsc update installs lsc releases";
+    // The compiler's old name, `lsc2-<8 hex>`, names no release now.
+    let old_name = "lsc update: --version takes 8 to 40 lowercase hex of a commit, or a tag `lsc-<8 hex>`, not `lsc2-c3c3c3c3`";
     for (args, says) in [
         (&["--target", other][..], "lsc update: --target goes with --check only"),
         (&["--dry-run", "--target", other], "lsc update: --target goes with --check only"),
@@ -1690,11 +1671,12 @@ fn check_target_checks_another_targets_asset_and_lsc2_tags() {
         ),
         (&["--check", "--target", other, "--target", other], "lsc update: --target is given twice"),
         (&["--check", "--target"], "lsc update: --target takes a release target"),
-        (&["--version", "lsc2-c3c3c3c3"], lsc2_install),
-        (&["--dry-run", "--version", "lsc2-c3c3c3c3"], lsc2_install),
+        (&["--version", "lsc2-c3c3c3c3"], old_name),
+        (&["--dry-run", "--version", "lsc2-c3c3c3c3"], old_name),
+        (&["--check", "--version", "lsc2-c3c3c3c3"], old_name),
         (
-            &["--check", "--version", "lsc2-c3c3"],
-            "lsc update: --version takes 8 to 40 lowercase hex of a commit, or a tag `lsc-<8 hex>` (with --check, also `lsc2-<8 hex>`), not `lsc2-c3c3`",
+            &["--check", "--version", "lsc-c3c3"],
+            "lsc update: --version takes 8 to 40 lowercase hex of a commit, or a tag `lsc-<8 hex>`, not `lsc-c3c3`",
         ),
     ] {
         let refused = failed(&setup.run(args));
@@ -1793,24 +1775,27 @@ fn verify_manifest_with_no_release_key_warns_and_prints_each_target() {
         "{said}"
     );
 
-    // An lsc2 release's manifest, with a signature that cannot be read.
-    let c = lsc2_release();
-    let lsc2_manifest = setup.work.join("lsc2-c3c3c3c3.json");
-    std::fs::write(&lsc2_manifest, c.manifest(&setup.assets)).unwrap();
+    // A signature that cannot be read.
     let folder = setup.work.join("a-folder");
     std::fs::create_dir_all(&folder).unwrap();
-    let output = verify(&lsc2_manifest, &folder);
+    let output = verify(&manifest, &folder);
     let said = String::from_utf8_lossy(&output.stderr).into_owned();
     let signature =
         format!("signature: not checked (this lsc trusts no release key to check {} with)", folder.display());
-    assert_eq!(succeeded(&output), verified_lines(&c, &signature));
+    assert_eq!(succeeded(&output), verified_lines(&a, &signature));
     assert!(
         said.contains(&format!(
-            "warning: release lsc2-c3c3c3c3 may have a signature, {folder}, which lsc cannot read ({folder} is not a regular file), and this lsc trusts no release key to check it with",
+            "warning: release lsc-a1a1a1a1 may have a signature, {folder}, which lsc cannot read ({folder} is not a regular file), and this lsc trusts no release key to check it with",
             folder = folder.display()
         )),
         "{said}"
     );
+    // A manifest under the compiler's old name, `lsc2-<8 hex>`: refused.
+    let old = old_name_release();
+    let old_manifest = setup.work.join("lsc2-c3c3c3c3.json");
+    std::fs::write(&old_manifest, old.manifest(&setup.assets)).unwrap();
+    let refused = failed(&verify(&old_manifest, &sig));
+    assert!(refused.contains("the release manifest's tag `lsc2-c3c3c3c3` is not lsc-c3c3c3c3"), "{refused}");
 
     // No manifest; one that is not a manifest; one too large: refused.
     let missing = setup.work.join("missing.json");
@@ -1914,18 +1899,20 @@ fn verify_manifest_with_a_release_key_requires_its_signature() {
     // The manifest changed after it was signed, by one byte: refused.
     std::fs::write(&manifest, format!("{text} ")).unwrap();
     assert!(failed(&verify(&manifest, &sig)).contains("does not verify with any release key"));
-    // An lsc2 release's manifest, signed by key-a.
-    let c = lsc2_release();
-    let lsc2_text = c.manifest(&setup.assets);
-    let lsc2_manifest = setup.work.join("lsc2-c3c3c3c3.json");
-    std::fs::write(&lsc2_manifest, &lsc2_text).unwrap();
-    let lsc2_sig = setup.work.join("lsc2-c3c3c3c3.json.sig");
-    std::fs::write(&lsc2_sig, signed(&key_a, "lsc-release", lsc2_text.as_bytes())).unwrap();
-    let signature = format!("signature: {} verifies with the release key key-a", lsc2_sig.display());
-    assert_eq!(succeeded(&verify(&lsc2_manifest, &lsc2_sig)), verified_lines(&c, &signature));
+    std::fs::write(&manifest, &text).unwrap();
+    // A manifest under the compiler's old name, `lsc2-<8 hex>`, signed by
+    // key-a: refused all the same.
+    let old = old_name_release();
+    let old_text = old.manifest(&setup.assets);
+    let old_manifest = setup.work.join("lsc2-c3c3c3c3.json");
+    std::fs::write(&old_manifest, &old_text).unwrap();
+    let old_sig = setup.work.join("lsc2-c3c3c3c3.json.sig");
+    std::fs::write(&old_sig, signed(&key_a, "lsc-release", old_text.as_bytes())).unwrap();
+    let refused = failed(&verify(&old_manifest, &old_sig));
+    assert!(refused.contains("the release manifest's tag `lsc2-c3c3c3c3` is not lsc-c3c3c3c3"), "{refused}");
 
     // The recorded forge takes lsc's own keys only, here too.
-    let args = ["--verify-manifest", lsc2_manifest.to_str().unwrap(), lsc2_sig.to_str().unwrap()];
+    let args = ["--verify-manifest", manifest.to_str().unwrap(), sig.to_str().unwrap()];
     record_source(&setup);
     let output = finish(setup.command(&args).env("LSC_UPDATE_RELEASE_KEYS", &keys).spawn().unwrap());
     assert!(failed(&output).contains("LSC_UPDATE_RELEASE_KEYS is for a forge other than the recorded one"));

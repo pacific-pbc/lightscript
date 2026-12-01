@@ -9,7 +9,7 @@
 //! receiver sits in a `( )` over several lines (`own-group-size`), whose
 //! plain call keeps the receiver, not those lines; and a generator call's
 //! `mut` with a line break after it, `g(mut` then `ys)`, which goes with
-//! that break (`generator-mut-copy`). Before the fix of that cut, lsc2 re-read the
+//! that break (`generator-mut-copy`). Before the fix of that cut, lsc re-read the
 //! mis-cut text and ended with an unrelated error ("no `fn main()`
 //! found", "module `util` has no item `answer`"); from that fix until the next one
 //! it set such a repair's function aside there.

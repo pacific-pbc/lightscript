@@ -1,4 +1,4 @@
-//! lsc2's module interfaces in verify mode (compiler/lsc/interfaces.lsc,
+//! lsc's module interfaces in verify mode (compiler/lsc/interfaces.lsc,
 //! separate compilation's second step): a native build of
 //! modules under `LSC_MODULE_INTERFACES=verify` compares each module's
 //! check stamp and its reads of its imports' interfaces with the last build
@@ -21,14 +21,14 @@
 //!    other fields, built in turn with one cache (one home), keep records
 //!    of their own and never disagree on an edit that moves only the root.
 
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use shared_lsc2::cpu_limit::CheckedOutput;
-use shared_lsc2::lsc2;
+use shared_lsc::cpu_limit::CheckedOutput;
+use shared_lsc::lsc;
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
@@ -46,7 +46,7 @@ fn scratch(name: &str) -> PathBuf {
     directory
 }
 
-/// What `command` printed, tried again where a copy of lsc2 another test
+/// What `command` printed, tried again where a copy of lsc another test
 /// thread just wrote is busy (ETXTBSY).
 fn output_of(command: &mut Command) -> Output {
     for _ in 0..100 {
@@ -56,7 +56,7 @@ fn output_of(command: &mut Command) -> Output {
             }
             other => {
                 let output = other.unwrap();
-                shared_lsc2::cpu_limit::check_fault(command.get_program(), &output);
+                shared_lsc::cpu_limit::check_fault(command.get_program(), &output);
                 return output;
             }
         }
@@ -73,7 +73,7 @@ fn build(directory: &Path, cache: &Path, mode: &str) -> String {
 
 /// `build` with `vars` set too.
 fn build_with(directory: &Path, cache: &Path, mode: &str, vars: &[(&str, &str)]) -> String {
-    let mut command = Command::new(lsc2());
+    let mut command = Command::new(lsc());
     command
         .current_dir(directory)
         .env("XDG_CACHE_HOME", cache)

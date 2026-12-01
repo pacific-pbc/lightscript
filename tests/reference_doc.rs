@@ -603,7 +603,7 @@ fn errors_fail(doc: &Doc) {
 /// `BUILD_LIMIT` and `LIMIT` leave the costliest examples room on a loaded
 /// CI host with two threads per core (`cpu_limit::LOADED_SMT_FACTOR`),
 /// where a fixed limit failed other suites' builds and checks
-/// (compiler_lsc2_gaps and compiler_lsc2_check_jobs, Nov 11
+/// (compiler_lsc_gaps and compiler_lsc_check_jobs, Nov 11
 /// 2026).
 #[test]
 fn the_limits_leave_room_on_a_loaded_smt_host() {

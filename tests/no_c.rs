@@ -36,7 +36,7 @@ fn root() -> PathBuf {
 /// Each file under `dir` with one of `EXTENSIONS`, relative to the
 /// repository, skipping `target/` and every hidden folder (`.git`,
 /// `.claude/worktrees`). A walk, not `git ls-files`: a CI run
-/// folder has no `.git` (tests/compiler_lsc2_n6.rs).
+/// folder has no `.git` (tests/compiler_lsc_n6.rs).
 fn walk(dir: &Path, relative: &Path, files: &mut Vec<String>) {
     for item in std::fs::read_dir(dir).unwrap() {
         let item = item.unwrap();

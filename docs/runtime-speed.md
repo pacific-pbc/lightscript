@@ -12,6 +12,14 @@ numbers. The compile-time half is [docs/compile-speed.md](compile-speed.md).
 
 Moved from AGENTS.md design goal 6 on Nov 15. Newest first.
 
+The Dec 1 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A, 16
+cores; load 1.10 to 2.00; release lsc ee18828a, main 87e3a00e then; 11
+runs of each program): lsc's programs take a median 0.926 times Rust's
+time over 35 programs, and 0.604 times Go's over the 29 that have a Go
+port. 20 of the 35 beat Rust; none over 2 times; the slowest is small_eq
+at 1.314. Written by the nightly's land step (a script in the nightly
+benchmark).
+
 The Nov 30 nightly (a nightly benchmark, 2:30 AM
 ET; benchmark host A, 16 cores; load 0.68 to 1.94; release lsc eb932fb8, main
 18b51aa9 then; 11 runs of each program): lsc's programs take a median
@@ -34,7 +42,7 @@ land step.
 select_fanin, Nov 24 (written by hand, not by the nightly). It joined compare's set in a separate change and has no nightly row yet. On benchmark host B it was the goal-6 program furthest over 2x Rust. Where it stands, and what is left:
 1. **Done:**
    - A select answered at once took a full yield every time, where send and receive yield once in 64; a fix took one-worker fan-in from 74.1 to 33.9 ms.
-     - Measured on benchmark host B, exclusive, 11 interleaved rounds whose order rotates each round. Both lsc2 builds were from source: base bde7b798, head 7f961d31.
+     - Measured on benchmark host B, exclusive, 11 interleaved rounds whose order rotates each round. Both lsc builds were from source: base bde7b798, head 7f961d31.
      - The record is `run2-reprofile-7f961d31-vs-bde7b798/m.txt` lines 27-28, in private records (`fanin-profile/`).
 2. **Open at this writing, not yet on main:** a change to the select shuffle. It would draw from a per-thread seed rather than one global atomic. Measured at a further 0.926 on one worker (34.6 to 32.1 ms) and 0.898 on default workers (72.9 to 65.4 ms).
    - Measured on benchmark host C, exclusive, with 7 CPUs seen and a load of 0.00 at the start. 11 rounds alternated base and head, with the order flipped each round: base main 7f65003a, head 911adb13. The head's binaries are byte-identical to that change's.
@@ -49,7 +57,7 @@ select_fanin, Nov 24 (written by hand, not by the nightly). It joined compare's 
    - **Two ways to take it, if fan-in is still over target after placement.**
      - (a) Make the check a build-time choice, on only in test and `--dev` builds (tests/stack_reserve.rs already builds with `--dev`), then add a select-only unzeroed-frame opt-in. That changes the stack-reserve guard, and a release binary would no longer take `LSC_STACK_RESERVE_CHECK`.
      - (b) Leave it. A partial zero needs an unzeroed frame too, so it doesn't help.
-   - **Moving the frames instead:** moving them into a `@noinline` wait function took one-worker fan-in to 0.758 (34.50 to 26.14 ms), but select_pingpong went to 1.037-1.039, so it was not shipped then; a later change ships it for selects of more than 4 arms; one of up to 4 declares small frames in `selectArms` after its first round. Measured on benchmark host C, exclusive, 7 CPUs seen, load 0.02 at the start, 11 alternating rounds, base main against head c1618bfa. The record is `select-seed/bench4.out` in private records. `rt.scratch` is zeroed by lsc2 as well, so switching to it changes nothing.
+   - **Moving the frames instead:** moving them into a `@noinline` wait function took one-worker fan-in to 0.758 (34.50 to 26.14 ms), but select_pingpong went to 1.037-1.039, so it was not shipped then; a later change ships it for selects of more than 4 arms; one of up to 4 declares small frames in `selectArms` after its first round. Measured on benchmark host C, exclusive, 7 CPUs seen, load 0.02 at the start, 11 alternating rounds, base main against head c1618bfa. The record is `select-seed/bench4.out` in private records. `rt.scratch` is zeroed by lsc as well, so switching to it changes nothing.
 
 The Nov 24 nightly (the nightly benchmark run, 2:30 AM
 ET; benchmark host A, 16 cores; load 0.38 to 1.90; release lsc dfbbe96b, main
@@ -114,19 +122,19 @@ pingpong Nov 15, map_int and JSON Nov 16, trim_lines and a steady
 The PRs that close these gaps were open when measured.
 
 Since then, the pingpong change (6411c2b5) on main 60c41c5c measured pingpong at 0.92
-times Rust (lsc2 21.33 ms against tokio current_thread's 23.23 ms,
+times Rust (lsc 21.33 ms against tokio current_thread's 23.23 ms,
 medians of 11 interleaved rounds) on benchmark host A, 11:20 to 11:25 PM ET
 on Nov 14. Record:
 the 20261115T042001Z-8129 results file.
 Nov 12's analysis is the next section.
 
-## Nov 12: lsc2, shipped as lsc, against C, Rust and Go
+## Nov 12: the self-hosted lsc, shipped as `lsc`, against C, Rust and Go
 
-Measured Nov 12 2026 from 01:19 UTC, at main d67f463e, after lsc2
+Measured Nov 12 2026 from 01:19 UTC, at main d67f463e, after lsc
 replaced the Rust lsc. Every lsc program was built by
-today's `lsc`, lsc2's stage 2 (sha256 11ff0e9d…, built from the seed
+today's `lsc`, the self-hosted lsc's stage 2 (sha256 11ff0e9d…, built from the seed
 lsc-b7399dd3 through stage 1 as README.md says), with no LLVM. The
-sections below it measured the Rust lsc at LLVM `-O2` (Nov 5) and lsc2
+sections below it measured the Rust lsc at LLVM `-O2` (Nov 5) and lsc
 against it (the cut-over gate, Nov 8 and 9).
 
 1. **lsc's programs take a median 2.3 times as long as Rust's,** over
@@ -197,7 +205,20 @@ self-timed rows, `value_copy`'s `copy16` takes 1,995 ms against Rust's
 2 and Go's 8, and jsonbench's `parse` 131 ms against Rust's 26 and Go's
 75.
 
-## Takeaways (from Nov 5, the Rust lsc; items 8 and 9 lsc2 from Nov 7 to 9)
+These `value_copy` numbers are out of date. A union's copy no longer
+counts its buffers, and the tag test runs once, before the loop. On Nov
+30, measured on an exclusive benchmark host (release lsc d96a00ba, the
+medians of 15 runs), each `copyN` row takes 3 ms and each `callN` row 4,
+against Rust's 2, for 1.23 times Rust's whole run. What is left is each
+`callN` loop's overhead. Unrolling a loop once its leaf is inlined
+(compiler/codegen/inline.lsc, `unrolledAfter`) cuts most of it: on the
+same host, Nov 30, the medians of 21 interleaved runs in two sessions,
+each `callN` row took 3 ms against main's 4 and Rust's 2 (about 1.1
+cycles a pass against main's 1.6 and Rust's 1.0), and value_copy took
+24.5 ms against main's 30.1 and Rust's 24.6, and 80.3M cycles against
+main's 100.4M and Rust's 80.4M.
+
+## Takeaways (from Nov 5, the Rust lsc; items 8 and 9 lsc from Nov 7 to 9)
 
 Measured Nov 5 2026 on build host F (AMD EPYC 7402P, 48 hardware threads), lsc
 at forge/main c1cbc915. Medians of 11 runs. The load is in "Setup".
@@ -231,18 +252,18 @@ at forge/main c1cbc915. Medians of 11 runs. The load is in "Setup".
 7. **Start-up is 2.5 ms slower than C's.** An empty program takes 4.3 ms
    against C's 1.8 and Go's 3.3, because the runtime starts a worker per
    CPU (about 52 threads here) before `main`.
-8. **lsc2's programs take a median 1.15 times as long as lsc's** on
+8. **lsc's programs take a median 1.15 times as long as the Rust lsc's** on
    the idle 6-CPU host at main bbfe4ae4 (Nov 9), the cut-over gate's number, and
    all 16 of the gate's programs are under 2 times, the worst
    `small_eq_paths` at 1.74. It was 1.13 at main 3d743b15 that morning
-   (1.27 against lsc's pooled medians), before the structural `==`
+   (1.27 against the Rust lsc's pooled medians), before the structural `==`
    fixes, 1.59 on Nov 8 and 5.44 on Nov 5: "Nov 9: the gate at 1.15,
    every program under 2" below.
-9. **Two-address forms on x86_64 (Nov 7)** made lsc2's programs a median
-   3% faster than main's lsc2's, up to 51% (`small_eq_paths`), and lsc2
+9. **Two-address forms on x86_64 (Nov 7)** made lsc's programs a median
+   3% faster than main's lsc's, up to 51% (`small_eq_paths`), and lsc
    builds itself in 0.75 of the time: "Step 6, part 1" below. On arm64,
    measured only under QEMU, they take a median 0.95 of the time, and
-   lsc2 built for arm64 is 0.72 the size.
+   lsc built for arm64 is 0.72 the size.
 
 ## Setup
 
@@ -412,6 +433,9 @@ lsc reads "<1" for them (Method, item 6.3).
 The full set of rows is in the JSON. Rust's rows at 0 to 4 ms mean the
 loop was reduced to almost nothing, which the borrow allows.
 
+The `value_copy` rows above are out of date: see the note under the Nov
+12 table. On Nov 30, `copy16` took 3 ms and `call16` 4, against Rust's 2.
+
 ## Why the gaps
 
 Each line names the mechanism and the fix that is decided or planned.
@@ -430,7 +454,7 @@ a profile.
    task
    (the value-copy-cost design decision).
    The inlining is to be re-measured now that parameters borrow.
-   Nov 12, lsc2: on CI host C (Xeon 8375C) each copy that retains costs
+   Nov 12, lsc: on CI host C (Xeon 8375C) each copy that retains costs
    two locked updates per buffer, about 12 ns: 16 inline `lock xadd`
    retains, then 16 calls of heap.lsc's `release`, each a `lock xadd`,
    at the block's end. A C loop of the same 32 locked updates takes
@@ -520,39 +544,39 @@ measured today:
    on build host C on Nov 5 (AGENTS.md, design goal "Builds faster than Go").
    The causes and the plan are in [docs/compile-speed.md](compile-speed.md).
 
-## lsc2 against lsc -O2 (the cut-over gate)
+## lsc against the Rust lsc -O2 (the cut-over gate)
 
-lsc2, the self-hosted compiler, replaces the Rust lsc (AGENTS.md, "One
-compiler"). One guard on the cut-over is the speed of the programs lsc2
+lsc, the self-hosted compiler, replaces the Rust lsc (AGENTS.md, "One
+compiler"). One guard on the cut-over is the speed of the programs lsc
 builds against the Rust lsc's -O2 builds. The gate's number is the median,
-over 16 pinned programs, of lsc2's median wall time over lsc's. The 16
-are those where lsc took at least 40 ms in the baseline below; shorter
+over 16 pinned programs, of lsc's median wall time over the Rust lsc's. The 16
+are those where the Rust lsc took at least 40 ms in the baseline below; shorter
 programs are mostly start-up and the 2 ms `/usr/bin/time` floor. The list
 is pinned (`gatePrograms` in the comparison harness's report), so the
 median does not move when a program's time crosses 40 ms. A program
-counts only when all of its lsc and lsc2 runs exited 0 and printed lsc's
+counts only when all of its Rust lsc and lsc runs exited 0 and printed the Rust lsc's
 output; otherwise the report names it, and the median is not the gate's
 number. It is measured on an idle host (the maintainers'
-choice). `--lsc2` in the efficiency comparison harness computes it
+choice). `--lsc2` (the harness's name for the self-hosted lsc, kept until that repo renames it) in the efficiency comparison harness computes it
 ([bench/efficiency/README.md](../bench/efficiency/README.md)), and the
 record keeps it as `lsc2_gate`.
 
 ### Takeaways
 
-Measured Nov 5 2026 on the idle 6-CPU host (AMD EPYC 7713, 6 CPUs), lsc and lsc2
-both at forge/main bc8faa16. Medians of 11 interleaved runs, every lsc2
-build's output checked against lsc's.
+Measured Nov 5 2026 on the idle 6-CPU host (AMD EPYC 7713, 6 CPUs), the Rust lsc and lsc
+both at forge/main bc8faa16. Medians of 11 interleaved runs, every lsc
+build's output checked against the Rust lsc's.
 
-1. **lsc2's programs take a median 5.44 times as long as lsc's,** over
-   the 16 programs where lsc takes at least 40 ms, the gate's programs.
-   All 23 programs built with lsc2, and every run of each printed what
-   lsc's printed.
+1. **lsc's programs take a median 5.44 times as long as the Rust lsc's,** over
+   the 16 programs where the Rust lsc takes at least 40 ms, the gate's programs.
+   All 23 programs built with lsc, and every run of each printed what
+   the Rust lsc's printed.
 2. **The five worst are maps, large copies and structural `==`,** at 9.6
    to 16 times:
-   1. `cow_copy` (15×): lsc2's stopgap heap gives each block of 1 MiB or
+   1. `cow_copy` (15×): lsc's stopgap heap gives each block of 1 MiB or
       more its own mapping and unmaps it on release, so every copy of the
       8 MB list faults in fresh zeroed pages. 580 of its 800 ms of CPU are
-      in the kernel, against 10 ms for lsc. The branch
+      in the kernel, against 10 ms for the Rust lsc. The branch
       lsc/codegen-heap-large (1922ebb9) keeps such blocks for reuse.
    2. `map_int` (13×) and `map_string` (9.6×): the maps' SipHash runs
       through helpers that are not inlined, with every value in a frame
@@ -564,21 +588,21 @@ build's output checked against lsc's.
       fits calls with no inlining and every value in a frame slot.
 3. **Scalar loops are 6.7 times** among the gate's programs (`arith`,
    `field_read`), and `m25_while`, at 17 ms outside the gate, 5.6
-   times. lsc2 has no register allocator and no
+   times. lsc has no register allocator and no
    inliner: each op loads its operands from frame slots into rax and rcx
    and stores its result back. The allocator and inliner are in
    the register-allocation design decision.
-4. **lsc2 wins where lsc's runtime pays for its worker pool.** lsc starts
-   a worker per CPU before `main`; lsc2's programs that start no task run
-   on one thread. `print` is 0.45×: under `strace -f -c`, lsc makes an
+4. **lsc wins where the Rust lsc's runtime pays for its worker pool.** The Rust lsc starts
+   a worker per CPU before `main`; lsc's programs that start no task run
+   on one thread. `print` is 0.45×: under `strace -f -c`, the Rust lsc makes an
    `fstat` per line and about 466,000 futex calls beside its 100,000
-   writes, and lsc2 makes the writes alone. `service` is 0.12× (4 ms
-   against 34; lsc2's makes no thread and no futex call) and `empty`
+   writes, and lsc makes the writes alone. `service` is 0.12× (4 ms
+   against 34; lsc's makes no thread and no futex call) and `empty`
    0.66×. `print` counts in the gate and pulls
    the median down; the other two are under 40 ms. This was measured
    before the fix of Nov 5 that runs every Linux program's
    `main` on the scheduler (compiler/lsc/units.lsc, `schedulesEveryProgram`): on Linux,
-   lsc2's programs now run on the scheduler too, with one worker until
+   lsc's programs now run on the scheduler too, with one worker until
    tasks need more, so these three need measuring again. arm64
    macOS programs run on it too since a later change.
 5. **Task programs are closest:** `then` 1.46×, `spawn` 2.91×.
@@ -604,10 +628,10 @@ build's output checked against lsc's.
 3. Built on CI host I at 18:08 UTC, since the 6-CPU host has no toolchain:
    1. lsc at forge/main bc8faa16, a release build: LLVM `-O2` with
       ThinLTO through clang 19.1.1;
-   2. lsc2 at the same commit, stage 1: built by that lsc with
+   2. lsc at the same commit, stage 1: built by that Rust lsc with
       `lsc build compiler/lsc --memory 4gb`, the spelling at bc8faa16
       (`4_gib` from c4c6a9d8; no `--memory` since 647d8dda). It builds
-      each program with `lsc2 <file.lsc> -o <out>`, its defaults;
+      each program with `lsc <file.lsc> -o <out>`, its defaults;
    3. C with clang 19.1.1 `-O2 -pthread`, Rust 1.99.0, Go 1.27.3, as in
       "Setup" above.
 4. The raw record, with every run:
@@ -623,7 +647,7 @@ build's output checked against lsc's.
 
 The 16 programs the gate counts, slowest first:
 
-| Program | lsc | lsc2 | lsc2 ÷ lsc |
+| Program | the Rust lsc | lsc | lsc ÷ the Rust lsc |
 | --- | --- | --- | --- |
 | small_eq_paths | 42.7 | 688 | 16× |
 | cow_copy | 52.5 | 809 | 15× |
@@ -679,7 +703,7 @@ and there:
 ```
 
 It prints the gate first, under "lsc2 against lsc -O2 (the cut-over
-gate)", and writes `lsc2_gate.median_ratio` to the record in
+gate)", the harness's names for lsc and the Rust lsc, and writes `lsc2_gate.median_ratio` to the record in
 `<work>/results/`. It times only the variants the last build phase
 built, so a binary left in `<work>/bin` from an earlier build, or one
 outside that build's `--only`, is reported as not built, never timed.
@@ -693,7 +717,7 @@ line and the record's `load` before taking it, and commit the record to
 
 ### Step 6, part 1: two-address forms on x86_64
 
-lsc2 against lsc2, before and after the register allocator's step 6,
+lsc against lsc, before and after the register allocator's step 6,
 part 1 on x86_64
 (the register-allocation design decision,
 "As built: step 6, part 1 (x86_64)"): ops compute in their result's
@@ -702,11 +726,11 @@ values.
 
 1. **Setup.** The 6-CPU host (AMD EPYC 7713, 6 CPUs), Nov 7 2026, load 0.11 to
    1.51 (1-minute average, read before each run; 20 of 310 runs over
-   1.5). "Main" is lsc2 at forge/main b0ea4ad8, "after" the branch
+   1.5). "Main" is lsc at forge/main b0ea4ad8, "after" the branch
    lsc/codegen-two-address-x86 on that commit, each built by itself
    (stage 2, from a stage 1 that the Rust lsc built) on CI host C with
    `--stack 1_gib`, and each program built by
-   that lsc2 with its defaults. Each program ran 5 rounds, main's and
+   that lsc with its defaults. Each program ran 5 rounds, main's and
    the branch's build in turn, which went first alternating. Every run
    exited 0, and each program printed the same both ways but for its
    timing lines. Wall time from `date +%s%N` around the run; medians.
@@ -755,14 +779,14 @@ values.
 3. **`arith`** is 2.7% faster although its loop went from 44
    instructions to 23: the loop waits on its chain of dependent adds,
    compares and selects, not on the moves that went.
-4. **lsc2 building itself** (compiler/lsc, x86_64 Linux, `--stack
+4. **lsc building itself** (compiler/lsc, x86_64 Linux, `--stack
    1_gib`), median of 5 alternating runs, load 1.37 to 2.69 (the build
-   takes about 1.5 CPUs): the forms' lsc2 builds the branch in 69.1 s
-   (65.9 to 75.4) against main's lsc2's 91.9 s (83.4 to 95.0), 0.75 of
-   the time. Main's lsc2 builds main in 89.7 s (86.3 to 99.1), so the
+   takes about 1.5 CPUs): the forms' lsc builds the branch in 69.1 s
+   (65.9 to 75.4) against main's lsc's 91.9 s (83.4 to 95.0), 0.75 of
+   the time. Main's lsc builds main in 89.7 s (86.3 to 99.1), so the
    branch's own code adds no build time past the noise. Peak RSS is 1.70
    to 1.74 GB in each.
-5. **Size.** lsc2's own binary is 41.4 MB, against 57.2 MB.
+5. **Size.** lsc's own binary is 41.4 MB, against 57.2 MB.
 
 ### Step 6, part 1: two-address forms on arm64, under QEMU
 
@@ -776,11 +800,11 @@ translates each instruction, and its costs are not a CPU's.
 1. **Setup.** build host E (x86_64, 48 hardware threads, arm64 programs run by
    qemu-aarch64 through binfmt_misc), Nov 7 2026, load 16 to 125
    (1-minute average, read before each run; the host was shared, with
-   this PR's own tests running beside it). "Main" is lsc2 at forge/main
+   this PR's own tests running beside it). "Main" is lsc at forge/main
    06c945af, which has the x86_64 half, and "after" the branch
    lsc/codegen-two-address-arm64 merged with that commit (e45a6714),
    each built by itself (stage 2) with `--stack 1_gib` and each program
-   built by that lsc2 for arm64 Linux with its defaults. Each program
+   built by that lsc for arm64 Linux with its defaults. Each program
    ran 5 rounds, main's build and the branch's in turn, which went first
    alternating. Every run exited 0, and each program printed the same
    both ways but for its timing lines. Wall time; medians.
@@ -831,12 +855,12 @@ translates each instruction, and its costs are not a CPU's.
    | push | 105.4 | 124.6 | 1.18 |
    | field_read | 260.0 | 462.9 | 1.78 |
 
-3. **lsc2 building itself for arm64 Linux** (compiler/lsc, `--stack
-   1_gib`, on x86_64, where both lsc2s are the same x86_64 code but for
+3. **lsc building itself for arm64 Linux** (compiler/lsc, `--stack
+   1_gib`, on x86_64, where both lscs are the same x86_64 code but for
    the arm64 backend), 3 alternating runs each, load 15 to 22: main's
-   lsc2 takes 72.8 s (70.0 to 78.9), the branch's 69.1 s (68.5 to
+   lsc takes 72.8 s (70.0 to 78.9), the branch's 69.1 s (68.5 to
    79.1), so the forms add no build time past the noise.
-4. **Size.** lsc2 built for arm64 Linux is 43.2 MB, against 60.2 MB,
+4. **Size.** lsc built for arm64 Linux is 43.2 MB, against 60.2 MB,
    0.72.
 
 ### Nov 8: the gate at 1.59x
@@ -846,9 +870,9 @@ the 20261108T173253Z results file.
 
 1. **Setup.** The idle 6-CPU host (AMD EPYC 7713, 6 CPUs), Nov 8 2026 from 17:33
    to 17:40 UTC, load 0.00 to 1.49 with no run over the limit. Both
-   compilers were at forge/main cd68946c and built on build host C. lsc was a
-   release build (LLVM `-O2` with ThinLTO). lsc2 was stage 1, built by
-   that lsc with `--stack 1_gib`. Each program ran a median of 5
+   compilers were at forge/main cd68946c and built on build host C. The Rust lsc was a
+   release build (LLVM `-O2` with ThinLTO). lsc was stage 1, built by
+   that Rust lsc with `--stack 1_gib`. Each program ran a median of 5
    interleaved runs (`--runs 5`). build host C has no go, so the Go column
    failed to build; it isn't in the gate. The reservation tool's exclusive mode
    gave up after 60 minutes because CI was queuing, so the measure ran on
@@ -861,16 +885,16 @@ the 20261108T173253Z results file.
 3. **20 of 23 programs are under 2 times,** and so are 14 of the gate's
    16. The two gate programs over are structural `==`: `small_eq` 2.71
    and `small_eq_paths` 2.49. Each `==` lowers to a call of `eq.T`
-   (lower_equality.lsc). lsc2's inliner (compiler/codegen/inline.lsc)
+   (lower_equality.lsc). lsc's inliner (compiler/codegen/inline.lsc)
    takes only small leaves. Whether it inlines `eq.T` here, and where
    the time goes, is the first question of the structural `==` work. Outside the gate, `m25_generator` is
    2.09. Next come allocation and copies at 1.79 to 1.95,
    scalar loops at 1.63 to 1.80, jsonbench 1.76 and the
    maps at 1.19 to 1.54, and tasks and channels at 1.18 to 1.73.
-   lsc2 is faster on `closure_map` (0.70) and `concat` (0.94),
+   lsc is faster on `closure_map` (0.70) and `concat` (0.94),
    and level on `print`, `push` and `empty`.
 
-| Program | lsc, ms | lsc2, ms | lsc2 ÷ lsc |
+| Program | the Rust lsc, ms | lsc, ms | lsc ÷ the Rust lsc |
 | --- | --- | --- | --- |
 | small_eq | 258 | 698 | 2.71 |
 | small_eq_paths | 42.9 | 107 | 2.49 |
@@ -899,10 +923,10 @@ the 20261108T173253Z results file.
 Seven of these are outside the gate's 16: `m25_generator`, `list_pass`,
 `alloc_parallel`, `service`, `m25_while`, `push` and `empty`. With 5 runs,
 the spread (max minus min, over the median) is under 10% for only 9 of
-the 23 programs, in each column. For lsc2 it is 10% to 43% for 13
+the 23 programs, in each column. For lsc it is 10% to 43% for 13
 programs and 90% for `push`, so read a ratio near 1 as level and a
 small difference as noise. For each of the 14 programs over 1.5 times,
-gate or not, lsc2's fastest run is slower than lsc's slowest.
+gate or not, lsc's fastest run is slower than the Rust lsc's slowest.
 
 ### Nov 9: the gate at 1.13 to 1.21
 
@@ -918,35 +942,35 @@ the 20261109T023501Z results file (main with five PRs).
    `and`, `or` and `not` branches per operand), the stub inlining (stubs inlined
    like leaves), the bounds-check change (`xs.get(i) ?: fallback` is one bounds check),
    the alignment change (code and loop tops on 32-byte boundaries) and the web-join change (a web
-   inside another of its value's joins it). Each lsc2 is stage 1, built
-   from its own tree by the release lsc on CI host C, which also built
-   every program. The lsc that built the lsc column changed between the
+   inside another of its value's joins it). Each lsc is stage 1, built
+   from its own tree by the release Rust lsc on CI host C, which also built
+   every program. The Rust lsc that built the Rust lsc column changed between the
    two builds (`lsc --version` b17480a7, then 401b9cd6), but only in
    release hashes, a design document and a PR description: the compiler,
    runtime and lib are the same.
 2. **The gate is 1.13 on main and 1.21 with the five PRs,** every run
-   matching lsc's output. The median rose although lsc2 got faster:
-   lsc2's own times fell by a geometric mean of 3.7% over the 16. lsc's
+   matching the Rust lsc's output. The median rose although lsc got faster:
+   lsc's own times fell by a geometric mean of 3.7% over the 16. The Rust lsc's
    times differed between the two work dirs by up to 30% (`concat` 45.2
    and 34.8 ms, `cow_copy` 62.9 and 50.7) with the same compiler,
    which fits the 6-CPU host's noise between dirs, and the two programs at the
    median, `map_int` and `cow_copy`, are among those. Divided by each
-   program's median over both work dirs' 10 lsc runs, the gate is 1.27
+   program's median over both work dirs' 10 Rust lsc runs, the gate is 1.27
    on main and 1.17 with the PRs. Read main as 1.13 to 1.27 and the PRs
    as 1.17 to 1.21. On Nov 8 it was 1.59.
-3. **What moved, in lsc2's own times.** `jsonbench` -6.5% (the bounds-check change cuts
+3. **What moved, in lsc's own times.** `jsonbench` -6.5% (the bounds-check change cuts
    its instructions 9.6% under callgrind), `pingpong` -7.0% (the stub inlining and
    the branch change cut its instructions 6.2% and 7.6%), `map_string` -12% and
    `map_int` -9.6% (the web-join change cuts 3.0% and 3.3%, the stub inlining 2.7% and 1.1%,
    the branch change 1.5% and 2.3%), and `closure_map` -12% and `cow_copy` -11%,
    which the PRs' instruction counts don't explain (each 0.04% or less
    where a PR reports it). `then` +7.6% and `spawn` +7.0% fit noise,
-   though a regression is neither shown nor ruled out: their lsc2 runs
+   though a regression is neither shown nor ruled out: their lsc runs
    span 1,302 to 1,866 ms and 246 to 398 ms over both
    dirs, and the branch change cuts their instructions by 9.4% and 11.2% and the stub inlining
    by 4.5% and 5.2%. `value_copy` +2.2% and `small_eq` +5.1% may be
    real: the middle three runs of the two dirs don't overlap for
-   either. But the same test flags lsc's own `value_copy`, the same
+   either. But the same test flags the Rust lsc's own `value_copy`, the same
    program in both dirs, so a shift between the dirs can pass it too.
    No PR's instruction count for them moves more than 0.04% (the branch change
    reports `small_eq` only), which leaves code layout (the alignment change pads loop
@@ -960,7 +984,7 @@ the 20261109T023501Z results file (main with five PRs).
    `small_eq_paths` 2.51), `jsonbench` 1.52, `pingpong` 1.47,
    `map_string` 1.45, `alloc_serial` 1.44 and `spawn` 1.41.
 
-| Program | lsc, ms (main / PRs) | lsc2 main, ms | lsc2 with PRs, ms | lsc2 change | main ÷ lsc | PRs ÷ lsc |
+| Program | the Rust lsc, ms (main / PRs) | lsc main, ms | lsc with PRs, ms | lsc change | main ÷ the Rust lsc | PRs ÷ the Rust lsc |
 | --- | --- | --- | --- | --- | --- | --- |
 | small_eq | 257 / 263 | 682 | 717 | +5.1% | 2.65 | 2.73 |
 | small_eq_paths | 44.5 / 44.9 | 113 | 113 | +0.2% | 2.53 | 2.51 |
@@ -987,8 +1011,8 @@ is the 20261109T090918Z results file.
 
 1. **Setup.** The idle 6-CPU host (as on Nov 8), Nov 9 2026 from 09:09 to 09:16
    UTC, load 0.07 to 1.50 with no run over the limit of 1.5. Both
-   compilers were at forge/main bbfe4ae4 and built on CI host A: lsc as
-   a release build, lsc2 as stage 1, built by that lsc with
+   compilers were at forge/main bbfe4ae4 and built on CI host A: the Rust lsc as
+   a release build, lsc as stage 1, built by that Rust lsc with
    `--stack 1_gib`. Each program ran a median of 5 interleaved runs.
    CI host A has no go, so the Go column failed to build; it isn't in
    the gate. Since 3d743b15, the main of the record before, main has
@@ -1001,16 +1025,16 @@ is the 20261109T090918Z results file.
    It was 1.13 at 3d743b15 this morning (1.27 against both work dirs'
    pooled lsc medians, above), 1.59 on Nov 8 and 5.44 on Nov 5.
 3. **Structural `==` moved the most**: `small_eq` from 2.65 at
-   3d743b15 to 1.15 (lsc2 682 to 288 ms) and `small_eq_paths` from 2.53
-   to 1.74 (113 to 76.4 ms). `small_eq`'s lsc2 runs spread from 274 to
+   3d743b15 to 1.15 (lsc 682 to 288 ms) and `small_eq_paths` from 2.53
+   to 1.74 (113 to 76.4 ms). `small_eq`'s lsc runs spread from 274 to
    450 ms, so read it as 1.1 to 1.8.
 4. **Over 1.25 still:** `small_eq_paths` 1.74, `jsonbench` 1.72,
    `map_string` 1.56, `alloc_serial` 1.44 and
-   `pingpong` 1.41. lsc2 is faster on `closure_map` (0.57),
+   `pingpong` 1.41. lsc is faster on `closure_map` (0.57),
    `arith` (0.77) and `field_read` (0.86). Outside the gate,
    `m25_generator` is 2.02 and `list_pass` 1.71.
 
-| Program | lsc, ms | lsc2, ms | lsc2 ÷ lsc |
+| Program | the Rust lsc, ms | lsc, ms | lsc ÷ the Rust lsc |
 | --- | --- | --- | --- |
 | m25_generator | 32.3 | 65.3 | 2.02 |
 | small_eq_paths | 44.0 | 76.4 | 1.74 |
@@ -1038,7 +1062,7 @@ is the 20261109T090918Z results file.
 
 Seven of these are outside the gate's 16: `m25_generator`, `list_pass`,
 `alloc_parallel`, `service`, `push`, `m25_while` and `empty`. For 13
-programs, 9 of them in the gate, lsc2's fastest run is slower than lsc's
+programs, 9 of them in the gate, lsc's fastest run is slower than the Rust lsc's
 slowest: `value_copy` (1.13) and every one at 1.15 or more apart from
 `then` and `spawn`, whose runs overlap.
 

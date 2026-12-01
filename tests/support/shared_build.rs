@@ -4,16 +4,16 @@
 //! process of its own, so a program that each binary or test built for
 //! itself was built many times over. Now the first process that asks builds
 //! it into `CARGO_TARGET_TMPDIR`, under a name keyed by a hash of what goes
-//! into it: the compiler that builds it (a release lsc2's code digest, which
+//! into it: the compiler that builds it (a release lsc's code digest, which
 //! leaves its commit out, else its bytes: `code_digest`; a seed's semantic
 //! digest first, `sem_digest`, `key_by_semantic_digest`), the path and bytes
 //! of each file under its sources, and its other inputs, such as the
 //! build's arguments. The key is the sha256 of that written out as text
 //! (`key_text`), so another program can name a build as a test names it:
-//! Our CI's ahead build of a new tree's lsc2 does.
+//! Our CI's ahead build of a new tree's lsc does.
 //! The other processes, and the tests of another worktree that shares the
-//! target directory, run that file while the key holds. tests/support/lsc2.rs
-//! builds lsc2 this way, and tests/ot_lsc_common/ the vectors program of
+//! target directory, run that file while the key holds. tests/support/lsc.rs
+//! builds lsc this way, and tests/ot_lsc_common/ the vectors program of
 //! lib/ot.
 //!
 //! A file lock makes a second process wait for a build in progress, then find
@@ -58,7 +58,7 @@ pub struct Program<'a> {
     /// builds, and the start of each build's file name.
     pub name: &'a str,
     /// The compiler that builds the program: its code digest, where it is a
-    /// release lsc2 (`code_digest`), else its bytes, goes into the key; a
+    /// release lsc (`code_digest`), else its bytes, goes into the key; a
     /// seed that carries a semantic digest, its semantic digest first
     /// (`key_by_semantic_digest`). (A
     /// key of the Rust `lsc`'s sources stood for its bytes until that
@@ -85,7 +85,7 @@ const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a failed build's report stands for its key: the processes of
 /// one test run that wait on the lock fail with it, and a later run builds
 /// again. Under nextest a report stands only for the run that wrote it
-/// (`RUN`): on Nov 6 one stage-2 build of lsc2 ran out of its heap on one
+/// (`RUN`): on Nov 6 one stage-2 build of lsc ran out of its heap on one
 /// CI host (main@395a15ed), though the same build passed on the other
 /// three. For this half hour its report failed our CI's rerun of the test
 /// alone, so that run was red rather than flaky, and a test of the next
@@ -94,7 +94,7 @@ const FAILED_FOR: Duration = Duration::from_secs(30 * 60);
 
 /// How many times a build runs in all when each one runs out of time
 /// (`cpu_limit::ran_out_of_time`): its clock limit or its CPU limit,
-/// which a loaded box stretches. On Nov 8 2026 the shared lsc2 build of
+/// which a loaded box stretches. On Nov 8 2026 the shared lsc build of
 /// a suite passed its clock limit at a load of up to 135 on a
 /// 48-core host, and its report failed 557 tests. A build that failed any
 /// other way, such as a compile error, runs once: it would fail again.
@@ -161,7 +161,7 @@ fn build_in(program: &Program, keep: bool) -> (PathBuf, bool) {
         .unwrap();
     lock.lock().unwrap();
     if built.exists() && !usable(&built) {
-        // An empty build is no build: a PR build host ran an empty lsc2-unbound
+        // An empty build is no build: a PR build host ran an empty lsc-unbound
         // in 435 tests on Nov 25 2026 (`place`), and our CI keeps this
         // directory from run to run (`KEEP_MARKER`), so it is built again.
         let line = format!("{}: {} is empty, so it is built again\n", program.name, built.display());
@@ -171,8 +171,8 @@ fn build_in(program: &Program, keep: bool) -> (PathBuf, bool) {
     if built.exists() {
         // A use counts as an access, so that `remove_unused` keeps the
         // file. Its modification time stays: a test may key a cache on the
-        // file's identity, as tests/compiler_lsc2_build_cache.rs does with
-        // lsc2's, and another test's use must not change it.
+        // file's identity, as tests/compiler_lsc_build_cache.rs does with
+        // lsc's, and another test's use must not change it.
         let used = std::fs::FileTimes::new().set_accessed(SystemTime::now());
         std::fs::File::open(&built).unwrap().set_times(used).unwrap();
         return (built, false);
@@ -270,7 +270,7 @@ pub fn usable(path: &Path) -> bool {
 /// `std::fs::copy(from, to)`. On a PR build host two tests of tests/fs_watch.rs
 /// made the same home at once, so one's link failed for the other's
 /// (EEXIST), and its copy opened that link, `from` itself, with
-/// O_TRUNC: lsc2-unbound became an empty file under all of its 159 names
+/// O_TRUNC: lsc-unbound became an empty file under all of its 159 names
 /// at 1:18 PM ET, a test running it at that moment got ETXTBSY, and 435
 /// later tests ENOEXEC. Nothing here writes into a file that is there, so
 /// a race like that one fails the test loudly, if at all, and no build is
@@ -341,7 +341,7 @@ pub fn key_under(root: &Path, program: &Program) -> u64 {
 /// 2. for a seed (`key_by_semantic_digest`), `compiler sem-digest <64 hex>`,
 ///    its semantic digest (`sem_digest`), where it carries one; else, and
 ///    for every other compiler, `compiler code-digest <64 hex>`, a release
-///    lsc2's code digest (`code_digest`), else `compiler sha256 <64 hex>`,
+///    lsc's code digest (`code_digest`), else `compiler sha256 <64 hex>`,
 ///    of the compiler's bytes;
 /// 3. `file <64 hex> <path>`: each file under its sources, the sha256 of
 ///    its bytes and its path relative to `root`, `/` between the folders,
@@ -349,7 +349,7 @@ pub fn key_under(root: &Path, program: &Program) -> u64 {
 /// 4. `input <n> <text>`: each input in order, its length in bytes first.
 ///
 /// Our CI's ahead build writes the same text for main's new trees before
-/// a run tests them, so the lsc2 it builds is the file the tests look for
+/// a run tests them, so the lsc it builds is the file the tests look for
 /// (the CI service's `lsc2AheadTestsKeyText`); one vector,
 /// pinned in tests/shared_build_tries.rs and the CI service's ahead test,
 /// holds the two to the same text. Until Nov 22 2026 the key was Rust's
@@ -386,8 +386,8 @@ pub fn key_text(root: &Path, program: &Program) -> String {
     text
 }
 
-/// The text before the place where `lsc2 build --home` writes a release
-/// lsc2's code digest (compiler/lsc/home.lsc, `codeRegion`).
+/// The text before the place where `lsc build --home` writes a release
+/// lsc's code digest (compiler/lsc/home.lsc, `codeRegion`).
 const CODE_DIGEST_MARK: &[u8] = b"lsc-code-digest ";
 
 /// The text before the place where it writes the semantic digest
@@ -396,9 +396,9 @@ const CODE_DIGEST_MARK: &[u8] = b"lsc-code-digest ";
 const SEM_DIGEST_MARK: &[u8] = b"lsc-sem-digest  ";
 
 /// The compilers `key_text` names by their semantic digest: the seeds
-/// (tests/support/lsc2_build.rs, `stage_1_compiler`). A compiler built from
+/// (tests/support/lsc_build.rs, `stage_1_compiler`). A compiler built from
 /// this tree, as stage 2 and `lsc_test_compiler::path()` are, keeps its code
-/// digest, the digest of its image: a codegen fault in the lsc2 that this
+/// digest, the digest of its image: a codegen fault in the lsc that this
 /// tree's sources make shows in its bytes and not in its tokens, so a
 /// build it makes is never taken for the build of another image of the
 /// same tokens.
@@ -406,7 +406,7 @@ static SEEDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Names `compiler`, a seed, as a compiler `key_text` keys by its semantic
 /// digest.
-// A binary that loads this file and builds no lsc2 from a seed never calls it.
+// A binary that loads this file and builds no lsc from a seed never calls it.
 #[allow(dead_code)]
 pub fn key_by_semantic_digest(compiler: &str) {
     let mut seeds = SEEDS.lock().unwrap();
@@ -419,7 +419,7 @@ fn keyed_by_semantic_digest(compiler: &str) -> bool {
     SEEDS.lock().unwrap().iter().any(|seed| seed == compiler)
 }
 
-/// The semantic digest that the release lsc2 `compiler` carries: the sha256 of
+/// The semantic digest that the release lsc `compiler` carries: the sha256 of
 /// the tokens of its sources and carried files, with the comments nothing
 /// reads and the spacing within a line left out
 /// (compiler/lsc/sem_digest.lsc). Two seeds that differ only by a comment
@@ -432,15 +432,15 @@ fn sem_digest(compiler: &[u8]) -> Option<&[u8]> {
     marked_digest(compiler, SEM_DIGEST_MARK)
 }
 
-/// The code digest that the release lsc2 `compiler` carries: the sha256 of its code and of the
+/// The code digest that the release lsc `compiler` carries: the sha256 of its code and of the
 /// files it carries, not of the commit it names. A seed is a release, so a stamped stage 2:
 /// the release bot moves the bootstrap pin at every release, and
 /// the next release of the same code differs from the last only in the
 /// commit its home names and the sha256 of that home bound into its code.
-/// Two such seeds build the same lsc2, as lsc2's own build cache holds
+/// Two such seeds build the same lsc, as lsc's own build cache holds
 /// (compiler/lsc/build_cache.lsc, `ownIdentity`), and the builds here,
 /// made without `--home`, name no commit, so keying by this digest builds
-/// lsc2 once for them, not once per release on each host (on Nov 21 2026,
+/// lsc once for them, not once per release on each host (on Nov 21 2026,
 /// 17 of 20 main runs on our CI rebuilt it, about 55 s each). Read as
 /// lsc-fleet reads it (tools/lsc-follow/fleet/common/closure.lsc,
 /// `codeDigestOf`): the 64 lowercase hex digits after `CODE_DIGEST_MARK`,

@@ -18,25 +18,13 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 /// Runs `lsc` in `directory`, killed after two minutes of a quiet box's
-/// time (tests/cpu_limit/'s `Backstop`), as tests/l6_http.rs does.
+/// time, reading its output as it comes (tests/cpu_limit/'s `backstopped`),
+/// as tests/l6_http.rs does.
 fn invoke(directory: &Path, arguments: &[&str]) -> Output {
-    let mut child = Command::new(lsc_test_compiler::path())
-        .current_dir(directory)
-        .args(arguments)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut backstop = cpu_limit::Backstop::new(Duration::from_secs(120));
-    while child.try_wait().unwrap().is_none() {
-        if backstop.passed() {
-            child.kill().unwrap();
-            eprintln!("lsc {arguments:?} {}", backstop.report());
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    child.wait_with_output().unwrap()
+    cpu_limit::backstopped(
+        Command::new(lsc_test_compiler::path()).current_dir(directory).args(arguments),
+        Duration::from_secs(120),
+    )
 }
 
 fn succeeded(output: Output) -> String {

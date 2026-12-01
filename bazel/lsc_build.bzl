@@ -1,9 +1,9 @@
 """lsc2's stage chain as cached actions: `lsc build` with a given lsc (`lsc_build`) and `lsc --write-home` (`lsc_home`).
 
 The shipped rules (bazel/lightscript.bzl) take a released lsc from a
-toolchain; these take the seed (@lsc_seed) or an lsc2 this build makes,
-for the chain BUILD.bazel builds as CI's `lsc2 stages` phase does
-(CI's lsc2 suite, `lsc2StageStepsIn`).
+toolchain; these take the seed (@lsc_seed) or an lsc this build makes,
+for the chain BUILD.bazel builds as CI's `lsc stages` phase does
+(CI's lsc suite, `lsc2StageStepsIn`).
 """
 
 # Only these: no HOME and no XDG_CACHE_HOME, so lsc keeps no cache of its
@@ -77,7 +77,7 @@ lsc_build = rule(
         "srcs": attr.label_list(allow_files = True, doc = "Every file the build reads."),
         "build_args": attr.string_list(doc = "More of lsc build's arguments, before the folder."),
         "home": attr.label(providers = [LscHomeInfo], doc = "An `lsc_home`: its home file and checked units, which the output carries."),
-        "target": attr.string(doc = "lsc2's word for the target, such as `x86_64-linux`."),
+        "target": attr.string(doc = "lsc's word for the target, such as `x86_64-linux`."),
         "out": attr.string(doc = "The output's name; the target's name by default."),
         # The seed's file, or an lsc_build target of the target
         # configuration, the same binary the tests run, so it is built once

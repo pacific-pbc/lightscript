@@ -25,8 +25,8 @@ mod lsc_test_compiler;
 #[path = "support/sha256.rs"]
 mod sha256;
 
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -347,8 +347,8 @@ fn check_node_no_select(js: &str, budgets: &[(&str, usize)], compiler: &str) -> 
 /// `KEY_SCHEDULE_NATIVE_ENTRY`, on lib/tls, lib/sha256 and the built-in
 /// SHA-256 and HMAC: every function of
 /// `KEY_SCHEDULE_FUNCTIONS` has code of its own, no select and no branch
-/// beyond `NODE_KEY_SCHEDULE_BRANCHES`. lsc2's module must also be lsc's,
-/// byte for byte, as tests/compiler_lsc2_n13.rs holds for tests/programs.
+/// beyond `NODE_KEY_SCHEDULE_BRANCHES`. lsc-bound's module must also be lsc's,
+/// byte for byte, as tests/compiler_lsc_n13.rs holds for tests/programs.
 #[test]
 fn the_node_key_schedule_has_no_select() {
     let listed: Vec<&str> = NODE_KEY_SCHEDULE_BRANCHES.iter().map(|&(function, _)| function).collect();
@@ -366,20 +366,21 @@ fn the_node_key_schedule_has_no_select() {
     ));
     let lsc_js = std::fs::read_to_string(&by_lsc).unwrap();
     check_node_no_select(&lsc_js, &NODE_KEY_SCHEDULE_BRANCHES, "lsc").unwrap_or_else(|e| panic!("{e}"));
-    let by_lsc2 = directory.join("lsc2.mjs");
+    let by_bound = directory.join("bound.mjs");
     succeeded(
-        Command::new(shared_lsc2::lsc2())
+        Command::new(shared_lsc::lsc())
             .current_dir(&directory)
             .args(["--target", "node", "--main", ".", "-o"])
-            .arg(&by_lsc2)
+            .arg(&by_bound)
             .output()
             .unwrap(),
     );
-    let lsc2_js = std::fs::read_to_string(&by_lsc2).unwrap();
-    check_node_no_select(&lsc2_js, &NODE_KEY_SCHEDULE_BRANCHES, "lsc2").unwrap_or_else(|e| panic!("{e}"));
+    let bound_js = std::fs::read_to_string(&by_bound).unwrap();
+    check_node_no_select(&bound_js, &NODE_KEY_SCHEDULE_BRANCHES, "lsc-bound")
+        .unwrap_or_else(|e| panic!("{e}"));
     // The modules differ only in the source map each names on its last line.
     let body = |js: &str| js.rsplit_once("\n//# sourceMappingURL=").map_or(js, |(body, _)| body).to_string();
-    assert!(body(&lsc_js) == body(&lsc2_js), "lsc2's node module of the key schedule is not lsc's");
+    assert!(body(&lsc_js) == body(&bound_js), "lsc-bound's node module of the key schedule is not lsc's");
 }
 
 /// The negative controls of the node check: the shift that was removed,
@@ -680,17 +681,17 @@ fn rsa_wycheproof_vectors_on_native_and_node() {
 /// 3a). Its programs run on x86_64 Linux, where the build must give
 /// `rsa_subset`'s verdicts too.
 #[test]
-fn lsc2_builds_the_rsa_vectors_program() {
+fn lsc_builds_the_rsa_vectors_program() {
     let cases = rsa_cases();
-    let (directory, want) = rsa_vectors_workspace("rsa-lsc2", &rsa_subset(&cases));
-    let out = directory.join("vectors-lsc2");
+    let (directory, want) = rsa_vectors_workspace("rsa-lsc", &rsa_subset(&cases));
+    let out = directory.join("vectors-lsc");
     let built =
-        Command::new(shared_lsc2::lsc2()).current_dir(root()).arg(&directory).arg("-o").arg(&out).output();
+        Command::new(shared_lsc::lsc()).current_dir(root()).arg(&directory).arg("-o").arg(&out).output();
     succeeded(built.unwrap());
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         same_lines(&succeeded(Command::new(&out).output().unwrap()), &want);
     } else {
-        eprintln!("not running lsc2's build: its programs run on x86_64 Linux");
+        eprintln!("not running lsc's build: its programs run on x86_64 Linux");
     }
 }
 
@@ -1043,21 +1044,21 @@ fn rsa_odd_moduli_on_native_and_node() {
     same_lines(&same_on_native_and_node(&directory), &want);
 }
 
-/// lsc2 builds the vectors program on the copy of lib/tls, lib/bigint and
+/// lsc builds the vectors program on the copy of lib/tls, lib/bigint and
 /// lib/sha256 as `lsc build` does. Its programs run on x86_64 Linux, where
 /// the build must give the subset's verdicts too.
 #[test]
-fn lsc2_builds_the_verify_vectors_program() {
+fn lsc_builds_the_verify_vectors_program() {
     let (ecdsa, ed25519, rsa) = (ecdsa_cases(), ed25519_cases(), rsa_verify_cases());
-    let (directory, want) = verify_vectors_workspace("verify-lsc2", &verify_subset(&ecdsa, &ed25519, &rsa));
-    let out = directory.join("vectors-lsc2");
+    let (directory, want) = verify_vectors_workspace("verify-lsc", &verify_subset(&ecdsa, &ed25519, &rsa));
+    let out = directory.join("vectors-lsc");
     let built =
-        Command::new(shared_lsc2::lsc2()).current_dir(root()).arg(&directory).arg("-o").arg(&out).output();
+        Command::new(shared_lsc::lsc()).current_dir(root()).arg(&directory).arg("-o").arg(&out).output();
     succeeded(built.unwrap());
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         same_lines(&succeeded(Command::new(&out).output().unwrap()), &want);
     } else {
-        eprintln!("not running lsc2's build: its programs run on x86_64 Linux");
+        eprintln!("not running lsc's build: its programs run on x86_64 Linux");
     }
 }
 

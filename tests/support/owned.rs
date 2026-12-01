@@ -1,6 +1,6 @@
-//! An lsc2 command a test owns, and the process helpers it uses:
-//! tests/compiler_lsc2_run.rs and tests/compiler_lsc2_test.rs, whose tests
-//! of the compiler children that `lsc2Pair` runs (the build, then the
+//! An lsc command a test owns, and the process helpers it uses:
+//! tests/compiler_lsc_run.rs and tests/compiler_lsc_test.rs, whose tests
+//! of the compiler children that `lscPair` runs (the build, then the
 //! check only where the build fails) hold each child stopped (SIGSTOP) to
 //! see which runs and in what order. The externs here have
 //! the run test's own signatures, so clippy's
@@ -39,7 +39,7 @@ fn pgrep_children(parent: u32) -> Vec<i32> {
 /// A handle on the process `pid` (pidfd_open(2), number 434 on x86_64
 /// Linux) if it is `parent`'s child, or None. A signal through the handle
 /// reaches that process alone, never one that takes its pid after its
-/// reap, which a `kill(pid, ...)` could reach. lsc2 reaps its program on a
+/// reap, which a `kill(pid, ...)` could reach. lsc reaps its program on a
 /// thread of its own (runtime/processes.lsc), so a pid from `pgrep -P` may
 /// be free, or another's, by the time the handle is taken. The handle comes
 /// first; then /proc says whose child the process with that pid is; then a
@@ -107,20 +107,20 @@ pub fn children_now(pid: u32) -> Vec<i32> {
     found
 }
 
-/// An lsc2 command (`lsc2 run`, `lsc2 test`) a test started in a process
+/// An lsc command (`lsc run`, `lsc test`) a test started in a process
 /// group of its own, with SIGINT at its default (a test run from a shell
 /// job that ignores SIGINT would else pass the ignore on), its standard
 /// output and error to files in `dir`, and handles on the children of it
-/// that the test stopped. It also holds a guard, a `sleep` in lsc2's group
-/// whose parent is the test, so the group is never orphaned when lsc2
-/// ends (`spawn_guarded`). lsc2 is never reaped while it is owned, so its
-/// group's number stays its own. On drop, Owned sends SIGKILL to lsc2's
+/// that the test stopped. It also holds a guard, a `sleep` in lsc's group
+/// whose parent is the test, so the group is never orphaned when lsc
+/// ends (`spawn_guarded`). lsc is never reaped while it is owned, so its
+/// group's number stays its own. On drop, Owned sends SIGKILL to lsc's
 /// process group and each retained child handle, waits up to 10 seconds to
-/// reap lsc2, then kills and reaps the guard; `finish` kills the group once
-/// lsc2 has ended, then reaps lsc2 and the guard. Test programs run in separate process groups and
-/// rely on testShell's watchdog after lsc2 dies.
+/// reap lsc, then kills and reaps the guard; `finish` kills the group once
+/// lsc has ended, then reaps lsc and the guard. Test programs run in separate process groups and
+/// rely on testShell's watchdog after lsc dies.
 pub struct Owned {
-    lsc2: Option<std::process::Child>,
+    lsc: Option<std::process::Child>,
     guard: Option<std::process::Child>,
     pub handles: Vec<std::os::fd::OwnedFd>,
     pub out: PathBuf,
@@ -150,7 +150,7 @@ pub fn handle_pid(handle: &std::os::fd::OwnedFd) -> String {
 }
 
 impl Owned {
-    /// `command`, an lsc2 `word` (`run`, `test`), started and owned, with
+    /// `command`, an lsc `word` (`run`, `test`), started and owned, with
     /// its guard (`spawn_guarded`, `sleep 3600`).
     pub fn spawn(command: &mut Command, dir: &Path, word: &'static str) -> Owned {
         Owned::spawn_guarded(command, dir, word, &mut Command::new("sleep"), &["3600"])
@@ -165,8 +165,8 @@ impl Owned {
         guard: &mut Command,
         args: &[&str],
     ) -> Owned {
-        let out = dir.join("lsc2.out");
-        let err = dir.join("lsc2.err");
+        let out = dir.join("lsc.out");
+        let err = dir.join("lsc.err");
         command.stdout(std::fs::File::create(&out).unwrap()).stderr(std::fs::File::create(&err).unwrap());
         std::os::unix::process::CommandExt::process_group(command, 0);
         // SAFETY: signal(2) is async-signal-safe, and only it runs between
@@ -182,14 +182,14 @@ impl Owned {
         }
         let program = command.get_program().to_owned();
         let started = command.spawn().unwrap();
-        // Owned requires a live guard in lsc2's group through the
+        // Owned requires a live guard in lsc's group through the
         // pre-cleanup observation; its parent is the test in another group
         // of the same session, preventing orphan-group SIGHUP/SIGCONT when
-        // lsc2 exits. lsc2 is owned first,
-        // so a guard that cannot start panics with lsc2 still cleaned up.
+        // lsc exits. lsc is owned first,
+        // so a guard that cannot start panics with lsc still cleaned up.
         let id = started.id() as i32;
         let mut owned = Owned {
-            lsc2: Some(started),
+            lsc: Some(started),
             guard: None,
             handles: Vec::new(),
             out,
@@ -215,11 +215,11 @@ impl Owned {
     /// Panics unless the guard is still running.
     pub fn assert_guard(&mut self) {
         let alive = self.guard.as_mut().is_some_and(|guard| matches!(guard.try_wait(), Ok(None)));
-        assert!(alive, "Owned: the guard ended, so lsc2's group may have been orphaned");
+        assert!(alive, "Owned: the guard ended, so lsc's group may have been orphaned");
     }
 
     pub fn pid(&self) -> u32 {
-        self.lsc2.as_ref().unwrap().id()
+        self.lsc.as_ref().unwrap().id()
     }
 
     /// Whether the child at `index` is stopped now.
@@ -245,10 +245,10 @@ impl Owned {
         false
     }
 
-    /// A handle on lsc2's next compiler child, by its index in `handles`:
-    /// a child that runs lsc2's own executable with a first word that is
-    /// not empty and not lsc2's own (`run`, `test`), and is not a child
-    /// already held; None where lsc2 ends or `deadline` comes first.
+    /// A handle on lsc's next compiler child, by its index in `handles`:
+    /// a child that runs lsc's own executable with a first word that is
+    /// not empty and not lsc's own (`run`, `test`), and is not a child
+    /// already held; None where lsc ends or `deadline` comes first.
     /// `child` stops each candidate, validates its executable and
     /// arguments while stopped, and resumes rejected candidates. It
     /// returns the child stopped; the test can then read its first word
@@ -279,11 +279,11 @@ impl Owned {
                 let words = command_line(pid);
                 let word = words.split(' ').nth(1);
                 let ours = std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_ref() == Some(&compiler);
-                // Until it executes, a child started by vfork shows lsc2's
-                // own command line, `run` or `test` and all; a program lsc2
+                // Until it executes, a child started by vfork shows lsc's
+                // own command line, `run` or `test` and all; a program lsc
                 // runs is another executable. A program with no arguments
                 // shows one word and a trailing space, so an empty second
-                // word is no word. Under lsc2 test, holding a compiler
+                // word is no word. Under lsc test, holding a compiler
                 // child stopped keeps the test's shell and program from
                 // starting.
                 let wanted = ours && word.is_some_and(|w| !w.is_empty()) && word != Some(self.word);
@@ -300,7 +300,7 @@ impl Owned {
     }
 
     /// The first word after the program of the held child at `index`
-    /// (`--warnings-to` for lsc2Pair's build, `--target` for a node
+    /// (`--warnings-to` for lscPair's build, `--target` for a node
     /// test's build, `check` for the check), read while it is stopped, or
     /// "" once it has gone.
     pub fn first_word(&self, index: usize) -> String {
@@ -308,13 +308,13 @@ impl Owned {
         command_line(pid).split(' ').nth(1).unwrap_or("").to_string()
     }
 
-    /// Panics where lsc2 starts another compiler child (`child`) before
-    /// `wait` has passed or lsc2 has ended; `what` says which child the
+    /// Panics where lsc starts another compiler child (`child`) before
+    /// `wait` has passed or lsc has ended; `what` says which child the
     /// test held meanwhile. The child found stays held, so the drop ends
     /// it.
     pub fn assert_no_child(&mut self, wait: Duration, what: &str) {
         if let Some(index) = self.child(Instant::now() + wait) {
-            panic!("{what}: lsc2 started a second compiler child, `{}`", self.first_word(index));
+            panic!("{what}: lsc started a second compiler child, `{}`", self.first_word(index));
         }
     }
 
@@ -334,9 +334,9 @@ impl Owned {
 
     /// Whether the child has ended and been reaped: the observation saved
     /// by finish before cleanup, or its current state before finish. With
-    /// the guard verified alive, lsc2's exit cannot trigger orphan-group
+    /// the guard verified alive, lsc's exit cannot trigger orphan-group
     /// SIGHUP/SIGCONT, so a held child is gone at that observation only if
-    /// lsc2 ended it.
+    /// lsc ended it.
     pub fn gone(&self, index: usize) -> bool {
         match self.gone_at_exit.get(index) {
             Some(gone) => *gone,
@@ -344,25 +344,25 @@ impl Owned {
         }
     }
 
-    /// lsc2's output once it exits; a panic at `deadline`, after which the
+    /// lsc's output once it exits; a panic at `deadline`, after which the
     /// drop kills its process group, where the guard has ended
-    /// (`assert_guard`), or where a fault signal killed lsc2
+    /// (`assert_guard`), or where a fault signal killed lsc
     /// (`cpu_limit::check_fault`). Its output is in files, so reading it
     /// never waits on a process that still holds a pipe.
     pub fn finish(&mut self, deadline: Instant, what: &str) -> Output {
         while !self.exited() {
-            assert!(Instant::now() < deadline, "{what}: lsc2 still runs at its deadline");
+            assert!(Instant::now() < deadline, "{what}: lsc still runs at its deadline");
             std::thread::sleep(Duration::from_millis(5));
         }
-        // With the guard verified alive, lsc2's exit cannot trigger
+        // With the guard verified alive, lsc's exit cannot trigger
         // orphan-group SIGHUP/SIGCONT.
         self.assert_guard();
-        // After observing lsc2's exit, record which held children are gone
+        // After observing lsc's exit, record which held children are gone
         // before killing the group.
         self.gone_at_exit = self.handles.iter().map(|handle| !signal_handle(handle, 0)).collect();
-        // lsc2 has ended and is not reaped, so its group's number is still
-        // its own: what it left in the group goes, then lsc2 is reaped.
-        let mut child = self.lsc2.take().unwrap();
+        // lsc has ended and is not reaped, so its group's number is still
+        // its own: what it left in the group goes, then lsc is reaped.
+        let mut child = self.lsc.take().unwrap();
         kill_group(child.id());
         let status = child.wait().unwrap();
         if let Some(mut guard) = self.guard.take() {
@@ -373,35 +373,35 @@ impl Owned {
         let stderr = std::fs::read(&self.err).unwrap_or_default();
         let output = Output { status, stdout, stderr };
         // A crash is never a flake: a fault signal
-        // that killed lsc2 fails the test, as in `cpu_limit::run`.
+        // that killed lsc fails the test, as in `cpu_limit::run`.
         crate::cpu_limit::check_fault(&self.program, &output);
         output
     }
 }
 
 impl Owned {
-    /// Whether lsc2 has ended, leaving it unreaped (tests/cpu_limit/mod.rs's
+    /// Whether lsc has ended, leaving it unreaped (tests/cpu_limit/mod.rs's
     /// `exited`, waitid(2) with `WNOWAIT`), so its process id, its group's,
     /// stays its own until `finish` or the drop reaps it; a waitid error
     /// fails the test.
     pub fn exited(&self) -> bool {
-        let Some(child) = self.lsc2.as_ref() else { return true };
-        crate::cpu_limit::exited(child.id() as i32).unwrap_or_else(|error| panic!("waitid on lsc2: {error}"))
+        let Some(child) = self.lsc.as_ref() else { return true };
+        crate::cpu_limit::exited(child.id() as i32).unwrap_or_else(|error| panic!("waitid on lsc: {error}"))
     }
 }
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        // lsc2 is reaped only below (or by `finish`, which clears it), so
+        // lsc is reaped only below (or by `finish`, which clears it), so
         // while it is here its group's number is still its own.
-        if let Some(child) = self.lsc2.as_ref() {
+        if let Some(child) = self.lsc.as_ref() {
             kill_group(child.id());
         }
         for handle in &self.handles {
             signal_handle(handle, 9);
         }
         let mut ended = None;
-        if let Some(mut child) = self.lsc2.take() {
+        if let Some(mut child) = self.lsc.take() {
             let _ = child.kill();
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(10) {
@@ -420,7 +420,7 @@ impl Drop for Owned {
             let _ = guard.wait();
         }
         // A crash is never a flake, on this path
-        // too: once the guard is reaped, a fault signal that killed lsc2
+        // too: once the guard is reaped, a fault signal that killed lsc
         // before the kill above fails the test, or, while a panic already
         // unwinds (a failed assertion, `child` finding no child), is printed
         // with `FAULT_MARKER` beside it, since a second panic would abort.

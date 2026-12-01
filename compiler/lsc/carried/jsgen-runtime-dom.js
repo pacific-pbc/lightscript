@@ -402,7 +402,8 @@ function $islandsSync() {
   let top = 0;
   for (let i = 0; i < $mStack.n; i++) {
     const x = $mStackAt(i);
-    if (x !== undefined && x.layer.open && typeof x.layer.seq === "number" && x.layer.seq > top) top = x.layer.seq;
+    // A manual popover is no island's newest layer: Escape passes it by ($mTop).
+    if (x !== undefined && x.layer.open && !x.layer.manual && typeof x.layer.seq === "number" && x.layer.seq > top) top = x.layer.seq;
   }
   if (top === $islandsTop || typeof $islandsName !== "string") return;
   $islandsTop = top;
@@ -4408,7 +4409,7 @@ function $mAttrProblem(tag, name, value) {
   if (name === "popover") {
     // A dialog is a layer of its own, as check.lsc says.
     if (tag === "dialog") return "a dialog is no popover";
-    return value === "auto" || value === "flow" ? "" : "popover is auto or flow";
+    return value === "auto" || value === "flow" || value === "manual" ? "" : "popover is auto, flow or manual";
   }
   if (name === "sheet") {
     if (tag !== "div" && tag !== "section" && tag !== "aside") return "a sheet is a div, a section or an aside";
@@ -4912,6 +4913,12 @@ function $mLayerOf(kind) {
     placed: false,
     // In the flow, never the top layer.
     flow: false,
+    // A manual popover (`ui.popover(manual: true)`): in the top layer, but
+    // only the view opens and closes it, or a layer or `details` element that holds it closing.
+    // Focus does not move into it, and goes back to its opener only when it
+    // closes with focus inside it. No Escape, press outside or focus leaving
+    // closes it by itself.
+    manual: false,
     // A sheet's frame children it made inert, each with its own state.
     lent: null,
   };
@@ -5006,7 +5013,8 @@ function $mPull(info) {
   $mStack.n = j;
 }
 // The newest open layer that no open modal blocks: one outside the newest
-// open modal is inert under it, whichever opened first.
+// open modal is inert under it, whichever opened first. A manual popover
+// is never it: Escape and Tab pass it by.
 function $mTop() {
   let modal = null;
   for (let i = $mStack.n - 1; i >= 0 && modal === null; i--) {
@@ -5015,6 +5023,7 @@ function $mTop() {
   }
   for (let i = $mStack.n - 1; i >= 0; i--) {
     const x = $mStackAt(i);
+    if (x.layer.manual) continue;
     if (modal === null || $mInside(modal.node, x.node)) return x;
   }
   return null;
@@ -5081,7 +5090,10 @@ function $mGiveBack(info, was) {
   L.prior = null;
   if (back === null || !$apply($mConnected, back, [])) return;
   const active = $mActiveEl();
-  const ok = was || active === null || active === $mBodyEl() || $mInside(info.node, active) || active === prior;
+  // A manual popover, which took no focus, gives it back only from inside it.
+  const ok = L.manual
+    ? was || $mInside(info.node, active)
+    : was || active === null || active === $mBodyEl() || $mInside(info.node, active) || active === prior;
   if (ok) $mFocusOn(back);
 }
 // Whether the Popover API shows popover `info`: not a flow one.
@@ -5771,7 +5783,7 @@ function $mOpened(info, active, free) {
   // A modal or a sheet makes a shown hint's trigger inert.
   $mHintCheck();
   $mPlace(info);
-  if (!L.open) return;
+  if (!L.open || L.manual) return;
   // So that focus can enter a popover or a sheet, one the browser opened
   // (a `popovertarget` button) too.
   const n = info.node;
@@ -5856,7 +5868,7 @@ function $mOpen(info) {
     $mReport(info);
     return;
   }
-  if (!L.modal && !$apply($mHasAttr, n, ["tabindex"])) $apply($domSetAttribute, n, ["tabindex", "-1"]);
+  if (!L.modal && !L.manual && !$apply($mHasAttr, n, ["tabindex"])) $apply($domSetAttribute, n, ["tabindex", "-1"]);
   $mUnhold(info);
   try {
     if (L.modal) $apply($mShowModal, n, []);
@@ -5899,7 +5911,8 @@ function $mShutNow(info, giveBack, byPage) {
   if (!L.open) return false;
   $mShutInside(n, info, byPage);
   const active = $mActiveEl();
-  const was = giveBack && (active === null || active === $mBodyEl() || $mInside(n, active));
+  // A manual popover gives focus back only from inside it: it took none.
+  const was = giveBack && (L.manual ? $mInside(n, active) : active === null || active === $mBodyEl() || $mInside(n, active));
   L.open = false;
   if (L.modal) $apply($mCloseDialog, n, []);
   else if (L.kind === "popover" && $mNative(info)) $apply($mHidePopover, n, []);
@@ -6159,14 +6172,16 @@ function $mSetAttr(info, name, value) {
     // element that changes kind, or moves into or out of the flow, is no
     // layer of the old kind first: the diff sets the new attribute first.
     const flow = value === "flow";
+    const manual = value === "manual";
     const L = info.layer;
-    if (L !== null && (L.kind !== name || L.flow !== flow)) {
+    if (L !== null && (L.kind !== name || L.flow !== flow || L.manual !== manual)) {
       $mDropLayer(info);
       $apply($mRemoveAttr, n, ["popover"]);
     }
     if (info.layer === null) {
       info.layer = $mLayerOf(name);
       info.layer.flow = flow;
+      info.layer.manual = manual;
     }
     if (!info.layer.open && $mOwnsHidden(info)) $apply($domSetAttribute, n, ["hidden", ""]);
     $mHintOwn(info);
@@ -6217,7 +6232,7 @@ function $mPopoverKind(info) {
   const L = info.layer;
   if (L === null || L.kind !== "popover" || L.open || !$mPopoverApi) return;
   if (!$apply($mHasAttr, info.node, ["popover"])) return;
-  $apply($domSetAttribute, info.node, ["popover", info.popup || info.hint ? "manual" : "auto"]);
+  $apply($domSetAttribute, info.node, ["popover", info.popup || info.hint || L.manual ? "manual" : "auto"]);
 }
 // It is no layer now: closed, with no record, and shown as the page shows
 // it.
@@ -6381,10 +6396,11 @@ function $mOnPress(e) {
     $mPressing = true;
     if (inRoot) $mNoteControl(target);
     // The page has no light dismiss for these (a popup is a manual
-    // popover). A press on the anchor is the click's.
+    // popover). A press on the anchor is the click's. A manual popover
+    // stays: only the view closes it.
     for (let i = $mStack.n - 1; i >= 0; i--) {
       const x = $mStackAt(i);
-      if (x === undefined || x.layer.kind !== "popover" || !x.layer.open || ($mNative(x) && !x.popup)) continue;
+      if (x === undefined || x.layer.kind !== "popover" || !x.layer.open || x.layer.manual || ($mNative(x) && !x.popup)) continue;
       const a = $mAnchorEl(x);
       if (!$mInside(x.node, target) && !(a !== null && $mInside(a, target))) $mShut(x, false, true);
     }
@@ -6516,13 +6532,23 @@ function $mOnKey(e, target, page) {
   if (key !== "Escape" && key !== "Tab") $apply($mPrevent, e, []);
   $mEnqueue("keydown", info, "", false, hit, mods, 0, "");
 }
+// Whether a layer other than a manual popover is open: a toast holds no
+// page shortcut back.
+function $mLayerOpen() {
+  for (let i = 0; i < $mStack.n; i++) {
+    const x = $mStackAt(i);
+    if (x !== undefined && x.layer.open && !x.layer.manual) return true;
+  }
+  return false;
+}
 // A key with focus on nothing (the body) is for the view's top element's
-// bindings, the page's shortcuts (F29), while no layer or page modal is
-// open and the page draws the view, unless the page took it first.
-// Escape, Tab and the keys that scroll the page stay the browser's.
+// bindings, the page's shortcuts (F29), while no layer (but a manual
+// popover) or page modal is open and the page draws the view, unless the
+// page took it first. Escape, Tab and the keys that scroll the page stay
+// the browser's.
 function $mOnPageKey(e) {
   try {
-    if (!$mMounted || $mStack.n > 0 || $apply($mPrevented, e, [])) return;
+    if (!$mMounted || $mLayerOpen() || $apply($mPrevented, e, [])) return;
     // Item 5: not while another island has a layer open.
     if ($islandsOthersOpen()) return;
     const target = $apply($mTarget, e, []);
@@ -6724,7 +6750,8 @@ function $mOnMouseDown(e, target) {
 function $mOnFocusOut(e, target) {
   const to = $apply($mRelated, e, []);
   if (to === null || $mRefocusing) return;
-  const info = $mUp(target, (i) => i.layer !== null && i.layer.kind === "popover" && i.layer.open);
+  // A manual popover stays open as focus leaves it: only the view closes it.
+  const info = $mUp(target, (i) => i.layer !== null && i.layer.kind === "popover" && i.layer.open && !i.layer.manual);
   // A press on its anchor, a menu's button, or on its `popovertarget`
   // button, is the click's to close it.
   // Safari focuses the nearest focusable ancestor of a pressed button, not

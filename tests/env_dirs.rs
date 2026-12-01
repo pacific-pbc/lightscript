@@ -115,7 +115,7 @@ fn check(dir: &std::path::Path, name: &str, source: &str) -> Output {
 
 /// Each misuse names what to write instead.
 #[test]
-#[ignore = "lsc2 gap"]
+#[ignore = "lsc gap"]
 fn misuse_says_what_to_write() {
     let dir = fresh("misuse");
     for (i, (source, message, help)) in MISUSES.iter().enumerate() {

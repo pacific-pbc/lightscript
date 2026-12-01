@@ -55,7 +55,7 @@ design.
    dropping the label would not compile (tests/help/label-struct-positional.lsc,
    tests/help/label-module-type.lsc); a method of a value that is not a
    name is "the method `slice`" (tests/help/label-chained-method.lsc).
-   lsc2 prints the same lines.
+   lsc prints the same lines.
 
 ## Compressing
 
@@ -227,9 +227,9 @@ loops on node: an integer conversion such as `int(i)` of an `int32` is
 rendered as the number it is, not a new bigint, where its range fits a
 number (`Ctx::safe_for` in src/jsgen.rs); and `b.get(i)` passes its
 index in its own representation, as `xs.get(i)` already did
-(src/jsgen/bytes.rs). lsc2's node target makes the same two changes
+(src/jsgen/bytes.rs). lsc's node target makes the same two changes
 (`safe` and `bytesMethod` in compiler/lsc/js_gen.lsc), so it still
-writes lsc's JavaScript byte for byte.
+writes the Rust lsc's JavaScript byte for byte.
 
 ## The cost of hostile input
 
@@ -274,24 +274,24 @@ decode time for comparison:
    node's time. A builtin that decodes with node's zlib (Decisions, 1)
    would remove this.
 
-## lsc2
+## lsc
 
-1. `lsc2 check --lib lib/gzip` prints what lsc prints
-   (tests/compiler_lsc2_n13_tools.rs), and lsc2's node target writes
-   lsc's JavaScript for a program that imports `lsc/gzip`.
-2. lsc2 stands aside at lib/gzip/tests, which reads its standard input
+1. `lsc check --lib lib/gzip` prints what the Rust lsc prints
+   (tests/compiler_lsc_n13_tools.rs), and lsc's node target writes
+   the Rust lsc's JavaScript for a program that imports `lsc/gzip`.
+2. lsc stands aside at lib/gzip/tests, which reads its standard input
    through `stdio.input.reader()`, as it does at any Stream's Reader.
-3. lsc2's native target cannot build a program that imports `lsc/gzip`
+3. lsc's native target cannot build a program that imports `lsc/gzip`
    yet: it has no List `take` or `drop` and no labeled `text`, which the
    package uses.
-4. Since round 3, `lsc2 check` prints lsc's help line for a label on a
+4. Since round 3, `lsc check` prints the Rust lsc's help line for a label on a
    call that takes none, a type's literal and a method of a value
    included (compiler/lsc/parser.lsc, `labelHelp`, which typer.lsc
    gives a call's refused labels; six cases in
-   tests/compiler_lsc2_n13_tools.rs,
+   tests/compiler_lsc_n13_tools.rs,
    `lsc2_check_prints_the_help_lines_lsc_prints`).
-5. Round 3's copy of a constant list literal (Size and speed) is lsc's
-   native code generator only. lsc2's native lowering is unchanged: its
+5. Round 3's copy of a constant list literal (Size and speed) is the Rust lsc's
+   native code generator only. lsc's native lowering is unchanged: its
    lists are the same, and whether it pays the same cost for a large
    literal is not measured, since it cannot build the package yet.
 

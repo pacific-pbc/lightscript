@@ -16,7 +16,7 @@
 //! The program is built by the lsc under test. With the Rust lsc, the
 //! program got a `pthread_create` of its own, spliced into its LLVM IR, which
 //! wrote a line for each thread the scheduler asked for and could refuse
-//! threads past a count; an lsc2 program links no C library and starts its
+//! threads past a count; an lsc program links no C library and starts its
 //! threads with clone(2) (runtime/linux.lsc, `threadCreate`), so the tests
 //! no longer count thread starts, and the partial-start test
 //! (`two_threads_run_the_program_whatever_the_override`) went

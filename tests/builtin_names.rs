@@ -1514,7 +1514,7 @@ fn a_failed_rename_link_leaves_its_module_and_the_rest_is_fixed() {
 /// whole fix, as lsc's own did; now the module is left, said once with
 /// what to do, and nothing else changes. A failed rename link of the
 /// program the root reaches still stands aside, as before
-/// (compiler_lsc2_fix.rs, `rename-skip-retry-modules`).
+/// (compiler_lsc_fix.rs, `rename-skip-retry-modules`).
 #[test]
 fn an_unreached_module_whose_rename_link_fails_is_left() {
     let extra = "import dep\n\npub fn count(w: dep.MyWatch) -> int: w.n\n";

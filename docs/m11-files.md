@@ -133,7 +133,7 @@ and writes at an offset, sync and locks, is `fs.open`'s `FileHandle`
        `modifiedNs` that every literal gives since the release after
        2026-11 (upgrading N22), by floor division by 1,000,000. A fake
        with `modifiedNs: 1700000000000000000` reads `modifiedMs`
-       1700000000000, as the real one would. lsc2 lowers it the same way
+       1700000000000, as the real one would. lsc lowers it the same way
        (its `fileInfoMs` default). The other choice was a compile error
        for a literal without it, which would break every test's fake
        `FileInfo` for a field none of them uses.
@@ -274,8 +274,8 @@ any `IoError` as "missing", so a permission error read as absence.
 7. A check then an act races with any other process. To create a file
    only when nothing is there, write `createNew: true`, not `exists` then
    `writeText`.
-8. Native and node, with the same results, and lsc2's builds for each
-   target too (tests/programs/fs-exists.lsc, tests/compiler_lsc2_n9.rs).
+8. Native and node, with the same results, and lsc's builds for each
+   target too (tests/programs/fs-exists.lsc, tests/compiler_lsc_n9.rs).
 9. An unknown `fs` operation named as other languages name this one
    (`fs.existsSync`, `fs.fileExists`, `fs.pathExists`, `fs.isFile`,
    `fs.isDir`, ...) is a compile error whose help names `fs.exists` and
@@ -433,8 +433,11 @@ search walked a tree with `fs.list` and an `fs.info` per entry.
       write `fs.info(entry.path, follow: true)`.
    4. It is one call: src/fs_listing.lsc reads
       the hidden `fs.listStats`, which lists the directory and lstats
-      each name in it. Natively that is one hand-off to an I/O thread,
-      which opens the directory once and calls fstatat(2) on each name;
+      each name in it. Natively a small directory is read, and each name
+      lstat'd with fstatat(2), on the calling task's worker, as a small
+      `fs.list` is; a bigger one is handed to an I/O thread after one or
+      two reads and before any lstat, and that thread lists it and calls
+      fstatat(2) on each name;
       on node one `readdir`, then the names' lstats on node's thread pool,
       up to 32 at a time. The entries are then built on the calling
       task's worker, about 0.9 µs each on a build host: a loop with no wait, as
@@ -1565,8 +1568,8 @@ host where a watch must never hang or leak.
    `..` included; on Linux, a second of waiting costs under 100 ms of CPU.
    src/check/streams.rs checks the types, `fs.read` and the waits.
    tests/bounded_waits.rs runs `w.next()` and `w.next(timeout_ms:)`
-   (S1-12), and tests/compiler_lsc2_bounded_waits.rs, on x86_64 Linux,
-   runs the same programs built by lsc2, whose typed path links
+   (S1-12), and tests/compiler_lsc_bounded_waits.rs, on x86_64 Linux,
+   runs the same programs built by lsc, whose typed path links
    runtime/watch.lsc as a scheduled unit (compiler/lsc/lower_io.lsc,
    units.lsc).
 8. tests/fs_exists.rs, on native, and tests/node_fs.rs on node: `exists`
@@ -1609,5 +1612,5 @@ host where a watch must never hang or leak.
     for one without `modifiedNs`; and the error for a local `fs` whose
     methods take these names.
     Neither build may warn. Its tests/fs_more/golden.lsc is a program of
-    `// expect:` lines, outside tests/programs, since lsc2 stands aside at
+    `// expect:` lines, outside tests/programs, since lsc stands aside at
     these calls.

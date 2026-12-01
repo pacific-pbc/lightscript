@@ -701,7 +701,7 @@ fn session_of_needs_proc_takes_a_pid_and_does_not_wait() {
     }
 }
 
-/// `proc.sessionOf` is among `proc`'s operations in lsc2's lists
+/// `proc.sessionOf` is among `proc`'s operations in lsc's lists
 /// (compiler/lsc/operation_help.lsc, `capabilityOperations`): a misspelling of it is guessed, the help
 /// lists it after `proc.alive`, as the reference does (and
 /// `proc.sendSignal`, after `proc.disableCoreDumps`), and the name

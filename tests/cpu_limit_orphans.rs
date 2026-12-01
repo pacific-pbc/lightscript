@@ -1,6 +1,6 @@
 //! A child that tests/cpu_limit's `run` starts ends with the test process
 //! that started it, so a killed test leaves nothing behind. Arm64 programs
-//! that compiler_lsc2_compare ran through QEMU, deadlocked with every signal
+//! that compiler_lsc_compare ran through QEMU, deadlocked with every signal
 //! but SIGKILL blocked, outlived their killed tests by hours (Nov 6: 18 on
 //! one build host, 24 on another). And a child that `run_group` starts takes the
 //! children it started with it, when it ends and when it passes its clock

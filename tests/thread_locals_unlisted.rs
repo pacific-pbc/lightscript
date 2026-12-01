@@ -1,10 +1,10 @@
-//! A runtime unit may hold a thread-local of any name. lsc2 lays out every
+//! A runtime unit may hold a thread-local of any name. lsc lays out every
 //! thread-local a program has (compiler/codegen/ops.lsc, `tlsImage`), on
 //! arm64 macOS as elsewhere: a thread's block is a page of its mapping
 //! (runtime/darwin.lsc, `threadCreate`), the main thread's is sized to the
 //! program's image, and no code reads a thread-local at a fixed offset off
 //! bare metal (compiler/lsc/bare.lsc, `bareThreadOffset`). The Rust lsc
-//! placed four names in a fixed arm64 macOS block, and `lsc2 --check-unit`
+//! placed four names in a fixed arm64 macOS block, and `lsc --check-unit`
 //! refused any other until a follow-up.
 //!
 //! Here runtime/worker.lsc keeps its worker slot under a fifth name,
@@ -16,13 +16,13 @@
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use shared_lsc2::HOST_TARGET;
+use shared_lsc::HOST_TARGET;
 
 const SLOT: &str = "rt.threadLocal(int, \"lsc.worker_slot\", 0)";
 const FIFTH: &str = "rt.threadLocal(int, \"lsc.test.fifth_slot\", 0)";
@@ -93,7 +93,7 @@ fn a_fifth_thread_local_checks_builds_and_runs() {
     let checked = run(&compiler, &dir.join("home"), &["--check-unit", "--target", "arm64-macos", worker]);
     assert!(
         checked.status.success() && said(&checked) == format!("{worker}: passes\n"),
-        "lsc2 --check-unit --target arm64-macos: {}",
+        "lsc --check-unit --target arm64-macos: {}",
         said(&checked)
     );
 
@@ -108,7 +108,7 @@ fn a_fifth_thread_local_checks_builds_and_runs() {
         &dir,
         &["--dev", "--scheduled", "--target", HOST_TARGET, source, "-o", program.to_str().unwrap()],
     );
-    assert!(built.status.success(), "lsc2 --target {HOST_TARGET}: {}", said(&built));
+    assert!(built.status.success(), "lsc --target {HOST_TARGET}: {}", said(&built));
     let ran = Command::new(&program).stdin(Stdio::null()).output().unwrap();
     assert!(ran.status.success(), "{}: {}", program.display(), said(&ran));
     // Each task's sum is 0 + 1 + ... + 19999 plus 20000 times its seed.
@@ -122,7 +122,7 @@ fn a_fifth_thread_local_checks_builds_and_runs() {
         &dir,
         &["--dev", "--scheduled", "--target", "arm64-macos", source, "-o", mach.to_str().unwrap()],
     );
-    assert!(built.status.success(), "lsc2 --target arm64-macos: {}", said(&built));
+    assert!(built.status.success(), "lsc --target arm64-macos: {}", said(&built));
     let head = std::fs::read(&mach).unwrap();
     assert_eq!(
         head.get(..4),

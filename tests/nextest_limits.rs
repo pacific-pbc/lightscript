@@ -20,10 +20,10 @@ fn root() -> PathBuf {
 /// check_jobs, over 15 minutes then at 16 shards, left on Nov 25 2026: at
 /// 32 shards its longest was 475 s (.config/nextest.toml).
 const LONG_BINARIES: &[(&str, u64)] = &[
-    ("compiler_lsc2_gaps", 3321),
+    ("compiler_lsc_gaps", 3321),
     ("claude_team", 2274),
     ("tools_programs", 1967),
-    ("compiler_lsc2_parse_parts", 954),
+    ("compiler_lsc_parse_parts", 954),
     ("help_lines", 905),
 ];
 
@@ -31,10 +31,10 @@ const LONG_BINARIES: &[(&str, u64)] = &[
 /// value: one for each of LONG_BINARIES (parse_parts and help_lines share
 /// one). Any other table that sets one fails `nothing_else_sets_a_slow_timeout`.
 const REVIEWED_FILTERS: &[&str] = &[
-    "'binary(compiler_lsc2_gaps)'",
+    "'binary(compiler_lsc_gaps)'",
     "'binary(claude_team)'",
     "'binary(tools_programs)'",
-    "'binary(compiler_lsc2_parse_parts) | binary(help_lines)'",
+    "'binary(compiler_lsc_parse_parts) | binary(help_lines)'",
 ];
 
 /// An override's limit must leave this much room above its binary's
@@ -291,8 +291,8 @@ fn a_binary_is_skipped_only_in_the_public_copy_without_its_source() {
 fn a_reviewed_filter_names_its_binaries() {
     assert_eq!(binaries_of("'binary(help_lines)'"), ["help_lines"]);
     assert_eq!(
-        binaries_of("'binary(compiler_lsc2_parse_parts) | binary(help_lines)'"),
-        ["compiler_lsc2_parse_parts", "help_lines"]
+        binaries_of("'binary(compiler_lsc_parse_parts) | binary(help_lines)'"),
+        ["compiler_lsc_parse_parts", "help_lines"]
     );
     for filter in REVIEWED_FILTERS {
         assert!(!binaries_of(filter).is_empty(), "{filter} names no binary");
@@ -366,7 +366,7 @@ fn a_slow_timeout_nested_in_a_value_is_seen() {
         ("slow-timeout", "{ period = \"60s\", terminate-after = 20 }"),
         (" slow-timeout ", "{ period = \"60s\", terminate-after = 20 }"),
         ("filter", "'binary(help_lines)'"),
-        ("lsc2", "{ max-threads = 6 }"),
+        ("lsc", "{ max-threads = 6 }"),
         ("slow-timeouts", "1"),
     ] {
         assert!(
@@ -418,7 +418,7 @@ fn a_slow_timeout_the_checks_cant_read_is_refused() {
         "[profile.default]\nslow-timeout = { period = \"60s\", terminate-after = 20 }\n\n\
          [[profile.default.overrides]]\nfilter = 'binary(x)'\n\
          slow-timeout = { period = \"60s\", terminate-after = 30 }\n",
-        "retries = 1\n\n[test-groups]\nlsc2 = { max-threads = 6 }\n\n[profile.wide]\nretries = 2\n",
+        "retries = 1\n\n[test-groups]\nlsc = { max-threads = 6 }\n\n[profile.wide]\nretries = 2\n",
     ] {
         assert_eq!(unread_slow_timeout(text), None, "wrongly refused:\n{text}");
     }

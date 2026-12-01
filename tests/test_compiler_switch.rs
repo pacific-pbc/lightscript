@@ -2,7 +2,7 @@
 //! under tests/ (the deleted merge queue ran them for every landing)
 //! (our CI's picking rules, rule 14): every test that runs the `lsc`
 //! binary runs the one tests/support/lsc_test_compiler.rs names, so
-//! `LSC_TEST_COMPILER` can point the suites at lsc2. cargo's path
+//! `LSC_TEST_COMPILER` can point the suites at lsc. cargo's path
 //! of the Rust `lsc` (`RUST_LSC_VARIABLE`) is unset since the Rust `lsc` was deleted, so a test
 //! that reads it with `env!` does not compile and one that reads it with `option_env!` tests
 //! nothing; this test finds either.

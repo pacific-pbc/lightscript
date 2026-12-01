@@ -32,4 +32,4 @@ pr: 20663
    `json.decode<T>` body per type, as one downstream project's schema module does, can become one generic function each way.
 4. What to do. Nothing. Where the type is concrete, keep calling
    `json.decode<T>` and `json.encode<T>`; write `json.codec<T>()` only to
-   hand a codec to generic code (`lsc doc json`, item 11).
+   hand a codec to generic code (`lsc doc json`, item 12).

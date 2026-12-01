@@ -37,10 +37,10 @@
 //!    src/codegen/kept_tests.rs checked the mark's place in the read, and
 //!    src/heap_runtime_tests.rs `lsc.mark_static`; they went with its
 //!    sources (14f0e75ac9), and nothing checks either apart from these runs
-//!    (lsc2 marks a kept buffer in compiler/lsc/lower_constants.lsc,
+//!    (lsc marks a kept buffer in compiler/lsc/lower_constants.lsc,
 //!    `markStatic`).
 //!
-//! lsc2's half of U1 (compiler/lsc) runs these with `LSC_TEST_COMPILER`
+//! lsc's half of U1 (compiler/lsc) runs these with `LSC_TEST_COMPILER`
 //! set to its `lsc`, and must give the same text. What lsc2 matches, as the
 //! Rust lsc does it:
 //!

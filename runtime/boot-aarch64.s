@@ -40,7 +40,7 @@
 // M1 phase 2b, version 2 in M3: the per-core block's offsets the stub
 // writes or reads, and the block's size (runtime/freestanding.lsc lists the
 // offsets; the Rust lsc's tests/freestanding_image.rs once checked these
-// against the list, and tests/lsc2_freestanding.rs checks only the offsets
+// against the list, and tests/lsc_freestanding.rs checks only the offsets
 // it uses, such as 56).
         .equ    LSCBARE_CPU_CPU_INDEX, 40
         .equ    LSCBARE_CPU_EXCEPTION_STACK_TOP, 48

@@ -904,7 +904,7 @@ fn spawn_lsc_with(dir: &Path, args: &[&str], set: &[(&str, &str)]) -> std::proce
 
 /// A fix that stands aside writes nothing, and the build fails with its
 /// first errors and the fix's own stand-aside line: a source with the
-/// sticky bit, whose mode lsc2's write cannot keep.
+/// sticky bit, whose mode lsc's write cannot keep.
 #[cfg(unix)]
 #[test]
 fn a_fix_that_stands_aside_leaves_the_first_failure() {

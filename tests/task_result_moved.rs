@@ -115,7 +115,7 @@ fn main[task]():
 }
 
 /// A wait, then a `cancel` through a copy of the handle made after the
-/// wait, as tests/compiler_lsc2_n9/frees-new-results.lsc does: the cancel
+/// wait, as tests/compiler_lsc_n9/frees-new-results.lsc does: the cancel
 /// reads the result again, so the wait keeps it (the handle is named
 /// twice). A `cancel` of the waited name itself is a second wait, which the
 /// checker refuses.

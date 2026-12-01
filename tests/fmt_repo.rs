@@ -29,7 +29,7 @@
 //!
 //! The files are the ones `git ls-files` lists. Where git cannot list them
 //! (a copy of the tree with no `.git`), the test walks the tree instead, as
-//! tests/compiler_lsc2_n6.rs does, and both skip hidden folders, `target`
+//! tests/compiler_lsc_n6.rs does, and both skip hidden folders, `target`
 //! and `vendor`. In a checkout with a `.git` that git can't list, it fails.
 
 #[path = "support/lsc_test_compiler.rs"]

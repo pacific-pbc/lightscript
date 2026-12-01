@@ -1,0 +1,373 @@
+// `lsc fingerprint --canary <file> [--tree <dir>] [--jobs <n>]`: this
+// lsc's codegen fingerprint, one line on standard output, for a build
+// cache that keys compiled programs on what the compiler emits rather than
+// on the compiler's bytes.
+//
+// What it aims at: two lsc builds that print the same `fingerprint` line
+// build byte-identical programs from the same sources in Bazel's `--dev
+// --reached-only` form. It samples that on a canary rather than proving
+// it, so a codegen change no canary program reaches escapes it; the
+// cache's own byte checks (compiling a sample fresh and comparing; plan
+// step 5) are to catch such an escape, and the salt clears it. It builds
+// a frozen canary of programs (the repo's own canary list, `--canary`,
+// which it requires) in Bazel's build form for test programs (`lsc build
+// --dev --reached-only <deps> <path> -o <out>`, with only that rule's
+// environment), each in a child of this very lsc, and hashes, in the
+// canary's order, each program's bytes, with the runtime this lsc links
+// (runtime/'s unit files as this lsc reads them, home_file.lsc,
+// `runtimeFiles`), the canary list itself and a salt (`fingerprintSalt`).
+// lib/ is not in it: a program compiles the lib modules it imports, and
+// the compile key holds lib/ as a declared source.
+//
+// It fails closed. Where any canary program does not build, or the
+// runtime cannot be read, it prints `binary <sha256 of this lsc's file>`,
+// with a warning on standard error that says why: a key that holds that
+// line keys on the compiler's bytes, as Bazel's compile key does until
+// plan step 5 keys it on this line.
+// `LSC_FINGERPRINT=off` (lsc_switches.lsc) prints the same line without
+// building anything, the kill switch. Either way it exits 0: the line is
+// the answer, and a caller keys on it whole. Where it cannot read its own
+// file to hash it, it prints no line and exits 1, so the caller's action
+// fails rather than keying every such lsc alike.
+//
+// For Bazel's compile key of test programs only, where the cache's byte
+// checks (plan step 5) compare fresh and cached bytes and set
+// LSC_FINGERPRINT=off on any mismatch. It is not
+// lsc's own build cache identity (build_cache.lsc, `ownBuildIdentity`) and
+// not a key for anything that runs lsc itself, whose results depend on the
+// compiler's behaviour, not only its codegen: either needs its own doc.
+//
+// The canary builds in `--tree` (default: the working directory), which
+// should be a checkout of the canary's commit (its `tree` line), so the
+// programs and the files they import are frozen and only the compiler
+// changes. A tree at another commit gives another line where the canary's
+// sources differ: a miss, never a wrong hit. So it checks the tree's
+// commit (`git rev-parse HEAD`) and warns on standard error where it is
+// another or cannot be read (`treeWarning`).
+
+// The usage `lsc fingerprint --help` prints, and its words' errors.
+fn fingerprintUsage() -> str:
+  "usage: lsc fingerprint --canary <file> [--tree <dir>] [--jobs <n>]\n  print this lsc's codegen fingerprint: `fingerprint <sha256>`, a hash of the\n  canary programs it builds in Bazel's build form, the runtime it links and a\n  salt; or `binary <sha256 of this lsc>`, with a warning on standard error,\n  where a canary program does not build or LSC_FINGERPRINT=off.\n  --tree   the checkout the canary builds in (default: the working directory),\n           a checkout of the canary's `tree` commit\n  --canary the canary list, the repo's own (required): `tree <commit>`, then\n           `dep <name>=<dir>` and `program <path>` lines\n  --jobs   programs built at once (default: half the CPUs), 2 jobs each\n  Exit 0 with the line; 1 where lsc can't find or read its own file, with no\n  line; 2 a word or a --canary list it can't read."
+
+// Bumped when a change is known to escape the canary, and after a byte
+// check sets LSC_FINGERPRINT=off: an escape hatch, not a gate, so no
+// change must touch it. Each bump changes the fingerprint once.
+fn fingerprintSalt() -> str:
+  "1"
+
+// The format's first line, hashed first: a change to what is hashed or
+// how bumps it.
+fn fingerprintFormat() -> str:
+  "lsc codegen fingerprint 1"
+
+// Jobs each canary build takes (LSC_JOBS), as the timing of the canary
+// that set the doc's cost ran them (16 builds of 2 jobs on 32 CPUs).
+fn canaryBuildJobs() -> int:
+  2
+
+// The longest one canary build may take before it counts as failed: a
+// hung build would otherwise hold the follower forever; one of the
+// canary's programs builds in well under a minute.
+fn canaryBuildTimeoutMs() -> int:
+  600000
+
+// A canary: the commit its programs are frozen at, the `--dep`s each
+// build takes (`name=dir`), and its programs, in the order they are
+// hashed.
+struct FingerprintCanary:
+  tree: str
+  deps: List<str>
+  programs: List<str>
+
+// What `lsc fingerprint` was asked for.
+struct FingerprintAsk:
+  tree: str = "."
+  canary: str = ""
+  jobs: int in 0..1024 = 0
+  help: bool = false
+
+// The words after `fingerprint`: what they ask for, or the message of
+// the usage error.
+fn fingerprintAsk(words: List<str>) -> FingerprintAsk | str:
+  let ask = FingerprintAsk()
+  let at = 0
+  while at < words.length():
+    word = words.get(at) ?: break
+    if word == "--help" or word == "-h": return FingerprintAsk(help: true)
+    value = words.get(at.add(1, saturate))
+    if word == "--tree" or word == "--canary" or word == "--jobs":
+      given = value ?: return f'lsc fingerprint: `${word}` needs a value'
+      if word == "--tree":
+        now ask = FingerprintAsk(...ask, tree: given)
+      elif word == "--canary":
+        now ask = FingerprintAsk(...ask, canary: given)
+      else:
+        n = int.parse(given) catch -1
+        if n < 1 or n > 1024:
+          return f'lsc fingerprint: `--jobs ${given}` is not a count from 1 to 1024'
+        now ask = FingerprintAsk(...ask, jobs: n)
+      now at = at.add(2, saturate)
+      continue
+    return f'lsc fingerprint: `${word}` is no word of it'
+  if ask.canary == "":
+    return "lsc fingerprint: name the canary list with `--canary <file>`: the repo keeps its own, not the compiler"
+  ask
+
+// The canary list's text: `tree <commit>`, then `dep <name>=<dir>` and
+// `program <path>` lines; `#` starts a comment line and blank lines are
+// skipped. Or the message of what is wrong with it.
+fn canaryOf(text: str) -> FingerprintCanary | str:
+  let tree = ""
+  mut deps: List<str> = []
+  mut programs: List<str> = []
+  let number = 0
+  for raw in text.split("\n"):
+    now number = number.add(1, saturate)
+    line = raw.trim()
+    if line == "" or line.startsWith("#"): continue
+    if commit := line.stripPrefix("tree "):
+      now tree = commit.trim()
+    elif dep := line.stripPrefix("dep "):
+      now deps.push(dep.trim())
+    elif program := line.stripPrefix("program "):
+      now programs.push(program.trim())
+    else:
+      return f'line ${number}: `${line}` is no `tree`, `dep` or `program` line'
+  if programs.length() == 0: return "it names no program"
+  FingerprintCanary(tree: tree, deps: deps, programs: programs)
+
+// The environment each canary build gets: Bazel's for the rule
+// (its `_ENV`), no HOME and so no build cache,
+// and its jobs.
+fn canaryBuildEnv() -> List<str>:
+  [
+    "PATH=/usr/local/bin:/usr/bin:/bin"
+    "LSC_DIAGNOSTICS_LOG=off"
+    "LSC_FIX=off"
+    "LSC_SERVER=off"
+    f'LSC_JOBS=${canaryBuildJobs()}'
+  ]
+
+// The words of the build of `program` to `out`, as the rule builds a
+// program (`build_one`).
+fn canaryBuildWords(canary: FingerprintCanary, program: str, out: str) -> List<str>:
+  mut words = ["build", "--dev", "--reached-only"]
+  for dep in canary.deps:
+    now words.push("--dep")
+    now words.push(dep)
+  now words.push(program)
+  now words.push("-o")
+  now words.push(out)
+  words
+
+// One canary program's build: the sha256 of its bytes, or why it has
+// none.
+struct CanaryBuilt:
+  program: str
+  digest: str = ""
+  failure: str = ""
+
+// The last few lines of `text`, for a warning.
+fn lastLines(text: str, count: int) -> str:
+  lines = text.trim().split("\n")
+  from = if lines.length() > count: lines.length().sub(count, saturate) else: 0
+  joinTexts(lines.slice(from, lines.length()) ?: [], "\n")
+
+// Builds canary program `index` with `compiler` in `tree`, into `work`.
+fn canaryBuild[fs.read, proc](
+  compiler: str
+  tree: str
+  canary: FingerprintCanary
+  index: int
+  work: str
+) -> CanaryBuilt:
+  program = canary.programs.get(index) ?: return CanaryBuilt(program: "", failure: "no program")
+  out = under(work, f'p${index}')
+  ran <= proc.output(
+    compiler
+    args: canaryBuildWords(canary, program, out)
+    cwd: tree
+    env: canaryBuildEnv()
+    timeout_ms: canaryBuildTimeoutMs()
+  )
+  if ran is IoError:
+    return CanaryBuilt(program: program, failure: f'cannot build it: ${ran.message}')
+  if ran.status != 0:
+    said = lastLines(ran.stderr.textLossy() + "\n" + ran.stdout.textLossy(), 6)
+    return CanaryBuilt(program: program, failure: f'its build exited ${ran.status}:\n${said}')
+  read <= fs.readBytes(out)
+  if read is IoError:
+    return CanaryBuilt(program: program, failure: f'cannot read what it built: ${read.message}')
+  CanaryBuilt(program: program, digest: hash.sha256(read).finish().hex())
+
+// The fingerprint's answer: the line for standard output, and the
+// warning for standard error, "" where there is none.
+struct FingerprintLine:
+  line: str
+  warning: str = ""
+
+// The fallback line: `binary <sha256 of compiler's file>`; no line, "",
+// where its file cannot be read, which the command turns into exit 1: a
+// constant line would key every such compiler alike.
+fn binaryLine[fs.read](compiler: str, why: str) -> FingerprintLine:
+  read <= fs.readBytes(compiler)
+  if read is IoError:
+    return FingerprintLine(
+      line: ""
+      warning: f'lsc fingerprint: ${why}; and cannot read this lsc (${compiler}) to hash it: ${read.message}'
+    )
+  FingerprintLine(
+    line: "binary " + hash.sha256(read).finish().hex()
+    warning: f'lsc fingerprint: ${why}; printing this lsc\'s own sha256 instead, so a key on it misses'
+  )
+
+// The text hashed for the fingerprint of `built`, with `salt`, the
+// runtime's hash `runtime` and the canary they came from: one line each,
+// the format's first.
+fn fingerprintText(
+  salt: str
+  runtime: str
+  canary: FingerprintCanary
+  built: List<CanaryBuilt>
+) -> str:
+  mut lines = [fingerprintFormat(), f'salt ${salt}', f'runtime ${runtime}', f'tree ${canary.tree}']
+  for dep in canary.deps:
+    now lines.push(f'dep ${dep}')
+  for one in built:
+    now lines.push(f'program ${one.program} ${one.digest}')
+  joinTexts(lines, "\n") + "\n"
+
+// The fingerprint line of `canary` built by `compiler` in `tree`, `jobs`
+// builds at once, hashed with `salt` and `runtime` (the runtime's hash,
+// or a CompileError where it could not be read). Where anything fails,
+// the binary line with a warning that names it.
+fn canaryFingerprint[fs.read, fs.write, proc, task](
+  compiler: str
+  tree: str
+  canary: FingerprintCanary
+  salt: str
+  runtime: str | CompileError
+  jobs: int in 1..1024
+) -> FingerprintLine:
+  if runtime is CompileError:
+    return await binaryLine(compiler, f'cannot read the runtime it links: ${runtime.message}')
+  made <= fs.makeTempDir("lsc-fingerprint-")
+  if made is IoError:
+    return await binaryLine(
+      compiler
+      f'cannot make a folder to build the canary in: ${made.message}'
+    )
+  mut indexes: List<int> = []
+  let i = 0
+  while i < canary.programs.length():
+    now indexes.push(i)
+    now i = i + 1
+  built = indexes.parallelMap(
+    at => canaryBuild(compiler, tree, canary, at, made).await
+    limit: jobs
+  )
+  _ <= fs.removeTree(made)
+  for one in built:
+    if one.failure != "":
+      return await binaryLine(
+        compiler
+        f'canary program ${one.program} did not build: ${one.failure}'
+      )
+  text = fingerprintText(salt, runtime, canary, built)
+  FingerprintLine(line: "fingerprint " + hash.sha256(text.bytes()).finish().hex())
+
+// The hash of the runtime this lsc links: each of runtime/'s unit files
+// it compiles (home_file.lsc, `runtimeFiles`), as it reads them (home.lsc,
+// `homeText`: the region it carries, else its checkout), path and sha256 a
+// line each.
+fn runtimeHash[args, fs.read]() -> str | CompileError:
+  mut texts: List<(str, str)> = []
+  for path in runtimeFiles():
+    text <= homeText(path)
+    if text is CompileError: return text
+    if text is null: return CompileError(message: f'cannot read ${path}')
+    now texts.push((path, text))
+  runtimeHashOf(texts)
+
+// The hash of the runtime files `texts`, each a path and its text.
+fn runtimeHashOf(texts: List<(str, str)>) -> str:
+  let lines = ""
+  for one in texts:
+    (path, text) = one
+    now lines = lines + f'${path} ${hash.sha256(text.bytes()).finish().hex()}\n'
+  hash.sha256(lines.bytes()).finish().hex()
+
+// The warning where `tree` is not a checkout of `commit`, the canary's
+// `tree` line, or "" where it is: its HEAD as `git rev-parse` reads it.
+// A warning, not a refusal: another tree gives only misses, and a tree
+// exported without git is still a tree.
+fn treeWarning[proc](tree: str, commit: str) -> str:
+  let head = ""
+  for git in ["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"]:
+    ran <= proc.output(
+      git
+      args: ["-C", tree, "rev-parse", "HEAD"]
+      env: ["PATH=/usr/local/bin:/usr/bin:/bin"]
+      timeout_ms: 30000
+    )
+    if ran is IoError: continue
+    if ran.status == 0: now head = ran.stdout.textLossy().trim()
+    break
+  if head == commit: return ""
+  shown = if head == "": "cannot read its commit" else: f'is at ${head}'
+  f'lsc fingerprint: warning: the tree ${tree} ${shown}, not the canary\'s ${commit}; its line moves with the canary\'s sources there, so a key on it misses (build in `git worktree add <dir> ${commit}`)'
+
+// The canary list in the file `path`, or the message of why it can't be
+// read; the command exits 2 on it.
+fn canaryFrom[fs.read](path: str) -> FingerprintCanary | str:
+  read <= fs.readTextStrict(path)
+  if read is IoError: return f'cannot read ${path}: ${read.message}'
+  canary = canaryOf(read)
+  if canary is str: return f'the canary list ${path}: ${canary}'
+  canary
+
+// Builds at once where `--jobs` is not given: half the CPUs, each build
+// taking `canaryBuildJobs`.
+fn fingerprintJobs(cpus: int) -> int in 1..1024:
+  half = cpus / 2
+  if half < 1: return 1
+  if half > 1024: return 1024
+  half
+
+// `lsc fingerprint`'s command.
+fn codegenFingerprintTool[args, clock, env, fs.read, fs.write, log, proc, task](
+  words: List<str>
+) -> int in 0..255:
+  asked = fingerprintAsk(words)
+  if asked is str:
+    _ <= log.err(f'${asked}\n${fingerprintUsage()}')
+    return 2
+  if asked.help:
+    _ <= log.out(fingerprintUsage())
+    return 0
+  self <= selfProgram()
+  if self is DriverError:
+    _ <= log.err(f'lsc fingerprint: ${self.message}')
+    return 1
+  let answer = FingerprintLine(line: "")
+  if lscSwitchMode("LSC_FINGERPRINT") == "off":
+    now answer <= binaryLine(self, "LSC_FINGERPRINT=off")
+  else:
+    canary <= canaryFrom(asked.canary)
+    if canary is str:
+      _ <= log.err(f'lsc fingerprint: ${canary}')
+      return 2
+    tree_said <= treeWarning(asked.tree, canary.tree)
+    if tree_said != "": _ <= log.err(tree_said)
+    jobs = if asked.jobs > 0: asked.jobs else: fingerprintJobs(env.cpuCount())
+    runtime <= runtimeHash()
+    started = clock.monoMs()
+    now answer <= canaryFingerprint(self, asked.tree, canary, fingerprintSalt(), runtime, jobs)
+    took = clock.monoMs() - started
+    _ <= log.err(
+      f'lsc fingerprint: ${canary.programs.length()} canary programs, ${jobs} at once, ${took} ms'
+    )
+  if answer.warning != "": _ <= log.err(answer.warning)
+  if answer.line == "": return 1
+  _ <= log.out(answer.line)
+  0

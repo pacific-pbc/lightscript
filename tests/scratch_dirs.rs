@@ -3,12 +3,12 @@
 //! removes only the old directories named `<name>-<digits>` in its root,
 //! never a file, a link, what a link leads to or another name, and never
 //! sweeps a root that is a link. `sweep_once` sweeps each root once a
-//! process, and `homed_scratch` (tests/support/lsc2_build.rs) sweeps every
+//! process, and `homed_scratch` (tests/support/lsc_build.rs) sweeps every
 //! checkout's home, skipping a home or a scratch folder that is a link, and
-//! nothing when `lsc2-homes` is a link (`sweep_homes`). Each removal,
+//! nothing when `lsc-homes` is a link (`sweep_homes`). Each removal,
 //! at exit, by the sweep or by a dropped `RemovedOnDrop` (also when its
 //! test panics), takes a tree whose paths are longer than PATH_MAX too.
-// lsc2_build.rs (`mod build` below) loads its own copy too; each copy is
+// lsc_build.rs (`mod build` below) loads its own copy too; each copy is
 // its own module, with its own `SWEPT`, so clippy's `duplicate_mod` is
 // allowed here.
 #[path = "support/scratch_dirs.rs"]
@@ -17,7 +17,7 @@ mod scratch_dirs;
 
 /// For `homed_scratch` and `sweep_homes`, which load their own copy of
 /// scratch_dirs.rs.
-#[path = "support/lsc2_build.rs"]
+#[path = "support/lsc_build.rs"]
 mod build;
 
 use std::path::{Path, PathBuf};
@@ -386,11 +386,11 @@ fn a_root_that_is_a_link_is_never_swept() {
 }
 
 /// `homed_scratch` sweeps the scratch folder of another checkout's home
-/// under `lsc2-homes` by age, as it does its own, and follows no link: not
+/// under `lsc-homes` by age, as it does its own, and follows no link: not
 /// a home that is a link, nor a home's `scratch` that is one.
 #[test]
 fn homed_scratch_sweeps_every_homes_scratch_by_age_and_follows_no_link() {
-    /// Removes this test's homes from `lsc2-homes` when dropped, also when
+    /// Removes this test's homes from `lsc-homes` when dropped, also when
     /// a check fails, as no sweep removes a home itself.
     struct Homes(Vec<PathBuf>);
     impl Drop for Homes {
@@ -404,7 +404,7 @@ fn homed_scratch_sweeps_every_homes_scratch_by_age_and_follows_no_link() {
             }
         }
     }
-    let homes = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("lsc2-homes");
+    let homes = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("lsc-homes");
     // A home no other invocation has (`exclusive`); the other two are
     // named for its digits, so they are this invocation's too, and each
     // fails rather than take one that is there. Each goes in `made` once
@@ -443,7 +443,7 @@ fn homed_scratch_sweeps_every_homes_scratch_by_age_and_follows_no_link() {
     std::fs::remove_dir_all(&linked_scratch_target).unwrap();
 }
 
-/// `sweep_homes`, which `homed_scratch` calls on `lsc2-homes`, sweeps
+/// `sweep_homes`, which `homed_scratch` calls on `lsc-homes`, sweeps
 /// nothing when that folder is a link, and sweeps the same homes when given
 /// the real folder: a home's old directory stays behind the link and goes
 /// by the real path.
@@ -453,7 +453,7 @@ fn sweep_homes_never_sweeps_a_homes_folder_that_is_a_link() {
     std::fs::create_dir_all(real.join("home/scratch")).unwrap();
     let (old, young) = old_and_young(&real.join("home/scratch"));
     let parent = test_root("linked-homes");
-    let link = parent.join("lsc2-homes");
+    let link = parent.join("lsc-homes");
     std::os::unix::fs::symlink(&real, &link).unwrap();
 
     build::sweep_homes(&link);

@@ -1,8 +1,8 @@
 //! tests/support/shared_build.rs runs a build that ran out of time once
 //! more, and only once more; a build that failed another way runs once.
-//! On Nov 8 2026 one shared lsc2 build passed its clock limit on a loaded
+//! On Nov 8 2026 one shared lsc build passed its clock limit on a loaded
 //! build host, and its report failed 557 tests of the suite. And the
-//! compiler's bytes key the build, or a release lsc2's code digest, which
+//! compiler's bytes key the build, or a release lsc's code digest, which
 //! leaves its commit out (a seed's semantic digest first), and each input
 //! changes the key. The key is the
 //! sha256 of a text that our CI's ahead build writes too, held to one
@@ -10,7 +10,7 @@
 //! keys it, tests/support/sha256.rs, gives FIPS 180-4's vectors. And an
 //! empty build is never run: one found kept is built again, one a build
 //! writes fails it, and `place` never writes into a file that is there
-//! (a PR build host, Nov 25 2026: an empty lsc2-unbound failed 435 tests).
+//! (a PR build host, Nov 25 2026: an empty lsc-unbound failed 435 tests).
 
 #[path = "support/shared_build.rs"]
 mod shared_build;
@@ -222,7 +222,7 @@ fn a_build_that_writes_an_empty_file_fails() {
     assert!(report.contains("or an empty one"), "{report}");
 }
 
-/// A kept build found empty, as a PR build host's lsc2-unbound was once a copy
+/// A kept build found empty, as a PR build host's lsc-unbound was once a copy
 /// onto one of its links truncated it (shared_build.rs, `place`), is built
 /// again, not handed to the test to run.
 #[test]
@@ -273,7 +273,7 @@ fn a_kept_build_found_empty_is_built_again_not_used() {
 
 /// `place`, and its copy for a build on another file system, never write
 /// into the file at `to`: onto a link of the build itself it leaves the
-/// build whole (the copy that emptied lsc2-unbound on a PR build host opened
+/// build whole (the copy that emptied lsc-unbound on a PR build host opened
 /// such a link with O_TRUNC), and over another file it puts the build at
 /// that name with its mode and leaves the file that was there, under its
 /// other name, as it was. An empty build is no build to place.
@@ -452,9 +452,9 @@ fn each_input_changes_the_key() {
     std::fs::remove_dir_all(&compilers).ok();
 }
 
-/// A stand-in for a release lsc2's bytes: the sha256 of its home bound
+/// A stand-in for a release lsc's bytes: the sha256 of its home bound
 /// into its code (`lsc-home-digest`), each of `codes` after
-/// `lsc-code-digest `, where `lsc2 build --home` writes its code's own
+/// `lsc-code-digest `, where `lsc build --home` writes its code's own
 /// digest, and the head of the home it carries, naming `commit`
 /// (compiler/lsc/home_file.lsc, `bindHome`).
 fn release_bytes(commit: &str, bound: &str, codes: &[&str]) -> Vec<u8> {
@@ -466,7 +466,7 @@ fn release_bytes(commit: &str, bound: &str, codes: &[&str]) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// `release_bytes` with each of `sems` after `lsc-sem-digest  `, where `lsc2
+/// `release_bytes` with each of `sems` after `lsc-sem-digest  `, where `lsc
 /// build --home` writes the semantic digest (two spaces after the word).
 fn release_bytes_sem(commit: &str, bound: &str, codes: &[&str], sems: &[&str]) -> Vec<u8> {
     let mut bytes = release_bytes(commit, bound, codes);
@@ -509,11 +509,11 @@ fn key_of(compilers: &Path, root: &Path, bytes: &[u8], seed: bool) -> u64 {
     key
 }
 
-/// A release lsc2 keys the build by its code digest, which leaves its
-/// commit out, as lsc2's own build cache keys it (compiler/lsc/
+/// A release lsc keys the build by its code digest, which leaves its
+/// commit out, as lsc's own build cache keys it (compiler/lsc/
 /// build_cache.lsc, `ownIdentity`). So the release bot's move of
 /// the bootstrap pin to the next release of the same code,
-/// which changes only the seed's commit, no longer builds lsc2 again on
+/// which changes only the seed's commit, no longer builds lsc again on
 /// each of our CI hosts: on Nov 21 2026 that cost 17 of 20 main runs about
 /// 55 s each. Another code digest builds again. The digest is read as
 /// our CI fleet reads it: the 64 lowercase hex digits after the mark, once or
@@ -623,11 +623,11 @@ fn the_pinned_seed_stamped_with_another_commit_keeps_the_key() {
 }
 
 /// The key of one fixed tree, as our CI's ahead build computes it for the
-/// tests' lsc2 before any test has run: the text, and its sha256's first 16 hex
+/// tests' lsc before any test has run: the text, and its sha256's first 16 hex
 /// digits, the same vector as our CI's own test.
 /// A change to either side that the other lacks fails one of them, rather
 /// than leaving our CI to fill a file no test names, which costs main's
-/// first run of each key its builder's lsc2 build again (about 50 to 90 s).
+/// first run of each key its builder's lsc build again (about 50 to 90 s).
 /// The paths are in the order of their bytes, so `a-b/` comes before `a/`
 /// (Rust's `Path` order puts it after).
 #[test]
@@ -646,7 +646,7 @@ fn the_key_is_the_sha256_of_the_text_lsc_ci_writes() {
     std::fs::write(&compiler_path, bytes).unwrap();
     let command = |_: &Path| -> Command { unreachable!("a key runs no build") };
     let program = shared_build::Program {
-        name: "lsc2",
+        name: "lsc",
         compiler: compiler_path.to_str().unwrap(),
         sources: &["compiler", "lib"],
         inputs: &["build", "compiler/lsc", "--stack", "1_gib"],
@@ -717,7 +717,7 @@ fn a_seeds_semantic_digest_keys_the_build_before_its_code_digest() {
         shared_build::key_by_semantic_digest(path.to_str().unwrap());
         let command = |_: &Path| -> Command { unreachable!("a key runs no build") };
         let program = shared_build::Program {
-            name: "lsc2",
+            name: "lsc",
             compiler: path.to_str().unwrap(),
             sources: &["compiler", "lib"],
             inputs: &["build", "compiler/lsc", "--stack", "1_gib"],
@@ -769,7 +769,7 @@ fn a_seeds_semantic_digest_keys_the_build_before_its_code_digest() {
 /// A compiler this tree built, stage 2 and the `lsc` under test, is no seed:
 /// it keys the builds it makes by its code digest, the digest of its image,
 /// though it carries a semantic digest. A fault in the code generation of
-/// the lsc2 this tree's sources make shows in its bytes and not in its
+/// the lsc this tree's sources make shows in its bytes and not in its
 /// tokens, so two images of the same tokens must not share a build.
 #[test]
 fn a_compiler_built_from_this_tree_keeps_its_code_digest() {

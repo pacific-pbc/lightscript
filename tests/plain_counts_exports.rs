@@ -362,7 +362,7 @@ fn every_thread_the_runtime_starts_is_audited() {
         found, audited,
         "the runtime's threadCreate sites changed. A thread that counts a program buffer while the program's one task runs would race with plain counts. Check each new site's thread against the audit in `plainCounts`' comment (compiler/lsc/lower_lists.lsc), update that comment, then set AUDITED_THREADS here to what this test found"
     );
-    // Program code never starts a thread of its own: lsc2 emits no call of
+    // Program code never starts a thread of its own: lsc emits no call of
     // the runtime's thread export.
     let mut stack = vec![root().join("compiler/lsc")];
     while let Some(dir) = stack.pop() {

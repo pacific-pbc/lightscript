@@ -1,4 +1,4 @@
-//! lsc2's arm64 assembler (compiler/arm64/assemble.lsc), which turns the
+//! lsc's arm64 assembler (compiler/arm64/assemble.lsc), which turns the
 //! bare-metal boot stub, runtime/boot-aarch64.s, into bytes with no clang or
 //! ld.lld, checked byte for byte against them.
 //!
@@ -118,11 +118,11 @@ fn compare(name: &str) {
         .enumerate()
         .filter(|(_, (got, want))| got != want)
         .take(12)
-        .map(|(index, (got, want))| format!("line {index}: lsc2 `{got}`, clang and ld.lld `{want}`"))
+        .map(|(index, (got, want))| format!("line {index}: lsc `{got}`, clang and ld.lld `{want}`"))
         .collect();
     assert!(
         differences.is_empty() && got.len() == want.len(),
-        "`== {name}`: lsc2 printed {} lines, boot.txt has {}; the first differences:\n{}",
+        "`== {name}`: lsc printed {} lines, boot.txt has {}; the first differences:\n{}",
         got.len(),
         want.len(),
         differences.join("\n")

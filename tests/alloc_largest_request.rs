@@ -21,11 +21,11 @@
 
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use patched_runtime::{Change, patched_lsc};
-use shared_lsc2::HOST_TARGET;
+use shared_lsc::HOST_TARGET;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

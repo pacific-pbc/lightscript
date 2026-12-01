@@ -34,8 +34,13 @@ does not change then.
       repository.
 4. `fn main[fs, log, clock, random]()` receives the root capabilities it
    lists. `main` may list any subset.
-5. The OS can hold a program to that list too, Linux only (`lsc doc sandbox`):
-   `lsc run --os-sandbox prog.lsc` applies a Landlock ruleset and
+5. The OS can hold a program to that list too, on Linux and macOS (`lsc doc
+   sandbox`; `lsc build` refuses the flag, which only `run` takes). On macOS,
+   `lsc run --os-sandbox prog.lsc` starts the program through
+   `/usr/bin/sandbox-exec` with a deny-by-default Seatbelt profile built
+   from the list (docs/reference.md, "Sandbox", item 6;
+   `LSC_CONFINE_MACOS=refuse` in lsc's environment turns that off,
+   and the flag is then refused). On Linux it applies a Landlock ruleset and
    a seccomp filter for `main`'s list before `exec`, and every child the
    program starts inherits them, so a patched binary, a runtime bug or a
    child gets EACCES, EPERM or EXDEV for most of what the list leaves out
@@ -60,10 +65,10 @@ does not change then.
    `net.only=<host>:<port>`. `check`, `build` and `run` take it, before
    the first source; a built binary keeps its grants. The grants are an
    input of the build, as a source is, and `lsc run`'s cache keys them.
-   lsc2 compiles them itself (the doc's follow-up 6,
+   lsc compiles them itself (the doc's follow-up 6,
    compiler/lsc/launch_grants.lsc): `main` makes a link for each
-   narrowed grant in its own frame, and lsc2's check, build, lowering and
-   run caches key the grants. lsc2's native cross targets, as `--target
+   narrowed grant in its own frame, and lsc's check, build, lowering and
+   run caches key the grants. lsc's native cross targets, as `--target
    arm64-linux`, take them too. tests/launch_grants.rs has the cases.
 
 ## Calls

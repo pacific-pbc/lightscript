@@ -220,7 +220,7 @@ body runs only at its first read, so `<name>` is a plain function that
 copies each `mut` argument out of its box (`$listCopy` and the rest, as
 `copy_value` picks) and returns the generator object of `<name>$frame`,
 the body. The box is never written back with the generator's changes.
-lsc2's node target writes the same text (compiler/lsc/js_gen.lsc,
+lsc's node target writes the same text (compiler/lsc/js_gen.lsc,
 `jsGenerator`). The checkers of both compilers refuse a
 generator's `mut` parameter, whose writes no caller ever saw, so this
 copy is reached by no program that checks.
@@ -253,24 +253,24 @@ runtime's comments, and needs no bundler.
    print code in every program.
 3. A kept runtime function reads as it does in its file in src/, with its
    indentation; only comments, blank lines and trailing spaces go.
-4. In lsc2 the pass costs about 10 ms. On Nov 6, on a build host (busy, at a
-   load of about 30 of its 48 cores), lsc2's node build of a small
+4. In lsc the pass costs about 10 ms. On Nov 6, on a build host (busy, at a
+   load of about 30 of its 48 cores), lsc's node build of a small
    program that uses `math.sin`, `exp`, `pow`, `upper` and graphemes took
    a median 84 ms with it and 74 ms without it (15 runs each), and the
    pass took the module from 844,087 bytes to 173,649. `shakeLex` is
    about 40% of the pass; the rest, the statements and the reach, was
    not timed apart. Making the reach cheaper is tracked separately.
 
-**Design** (`src/jsgen/shake.rs`; lsc2's copy is
-compiler/lsc/js_shake.lsc, and tests/compiler_lsc2_n13.rs holds the two to
+**Design** (`src/jsgen/shake.rs`; lsc's copy is
+compiler/lsc/js_shake.lsc, and tests/compiler_lsc_n13.rs holds the two to
 the same bytes).
 
 1. The pass runs last, on the finished module: after the hash, `ed25519`,
    `crypto`, Unicode and `math` parts are added at the marker. A page
    whose shaken code makes a `ui.Drag` then gets the drag runtime
-   (jsgen-runtime-drag.js) at the marker too, and the pass runs again. lsc runs
+   (jsgen-runtime-drag.js) at the marker too, and the pass runs again. The Rust lsc runs
    it in `jsgen::generate`, `generate_main` and, for a `--target dom`
-   page, `generate_page` (`finish`); lsc2 at the end of `nodeModule` and
+   page, `generate_page` (`finish`); lsc at the end of `nodeModule` and
    `nodeModuleFor`. A program's header goes on after it.
 2. The runtime is the text before the newline before
    `// --- runtime ready ---`. The pass lexes it once (strings, template
@@ -319,10 +319,10 @@ the same bytes).
    nested templates, an empty module, modules without the marker or
    with it first, licence notices, a top-level comma declaration, text
    that is not ASCII, and generated functions left out and kept (item 9). shake.rs's `the_shared_fixtures_shake_as_written`
-   runs lsc's pass on them, and compiler/lsc/js_shake.test.lsc runs
-   lsc2's (tests/compiler_lsc2_unit.rs). The lsc2 test holds the texts as
+   runs the Rust lsc's pass on them, and compiler/lsc/js_shake.test.lsc runs
+   lsc's (tests/compiler_lsc_unit.rs). The lsc test holds the texts as
    string literals: a test's `describe "x" [fs.read]:` gives `main` all
-   of `fs`, which lsc2's package, listing only `fs.read` and `fs.write`,
+   of `fs`, which lsc's package, listing only `fs.read` and `fs.write`,
    does not allow. The Rust test checks that each row's literals
    match its files, and that the table has no other row.
 8. A page keeps what its code
@@ -364,7 +364,7 @@ the same bytes).
    a template literal, which only a misread form can make, no function
    goes. A function no kept code names goes, whole; the lines
    it took go from the source map's mappings too (`shake_lines`,
-   `source_map::drop_lines`; lsc2's `jsShakeLines`, `jsDropLines`). On
+   `source_map::drop_lines`; lsc's `jsShakeLines`, `jsDropLines`). On
    Nov 7 (main 26b4a63c) the page that draws one `lsc/icons`
    icon went from 379,006 bytes raw and 85,519 gzipped to 331,999 and
    76,133, one icon costing 657 bytes gzipped over its `svg` written by
@@ -622,8 +622,8 @@ frontend.
    browser runtime.
 5. A waiting export whose work passes one slice runs in a browser through
    M1's browser scheduler ("Slices without `setImmediate`", above).
-6. lsc2 takes `lsc2 --target js <source> -o <out>` and writes the same
-   bytes, with the same refusals (`tests/compiler_lsc2_n13_tools.rs`,
+6. lsc takes `lsc --target js <source> -o <out>` and writes the same
+   bytes, with the same refusals (`tests/compiler_lsc_n13_tools.rs`,
    `lsc2_builds_for_js_as_lsc_does`).
 
 **The tests** (`tests/js_target.rs`): both names write `lib.mjs` and
@@ -716,8 +716,8 @@ and events came in U2 (the next section); `dom.links`, `storage` and
    build` comes later.
 7. `--target dom` works with `build` and `check` only, and refuses
    `--main`, `--tests`, `--memory`, `--stack`, `--opt-level` and
-   Ed25519, each with what to do instead. lsc2 checks a file for the
-   target its name marks and builds a page's entry as lsc does (parts 1 and 2), and stands aside at a folder that holds a file whose
+   Ed25519, each with what to do instead. lsc checks a file for the
+   target its name marks and builds a page's entry as the Rust lsc does (parts 1 and 2), and stands aside at a folder that holds a file whose
    name marks a target, until it selects a folder's files by target.
 8. A page shares its realm with the browser's other scripts, so it locks
    less than a program ("Node's own objects", item 4):
@@ -781,7 +781,7 @@ obs` writes a typed observer as one function for a browser-automation tool to se
    is the lowercase hex sha256 of the file's bytes and a newline. The
    bytes depend on the source and the lsc commit alone: the file has no
    path or time, and tests/callable_target.rs builds one source in two
-   folders and by both command lines (`lsc build` and lsc2's own
+   folders and by both command lines (`lsc build` and lsc's own
    `lsc --target dom --callable x.dom.lsc -o x`) and compares.
    `--callable` with any other target is refused, naming `--target dom`,
    and it builds one file (not a folder, a package or several files).
@@ -968,7 +968,7 @@ obs` writes a typed observer as one function for a browser-automation tool to se
 **The tests** (`tests/callable_target.rs`, fixtures in
 `tests/callable_target/`): the files a build writes and their digests;
 the frame's key recomputed from the file; the same bytes in two folders
-and from lsc2's command line; the file as one function expression under
+and from lsc's command line; the file as one function expression under
 node, in a `vm` world that has no `process`; good calls, a State that
 carries across calls, the clock and a float receipt; each kind of bad
 arguments (an extra, an absent or a mistyped field, a nested one, an
@@ -1206,7 +1206,13 @@ the membrane costs no budget.
    shown that way with the Popover API too, never in the top layer, and
    the membrane places it `absolute` by its anchor, measured where it
    sits; a press outside it and its anchor closes it, as Escape and focus
-   leaving it do.
+   leaving it do. A manual popover (`ui.popover(manual: true)`) is
+   shown in the top layer as the Popover API's manual popover, so its
+   `position: fixed` escapes the root's `contain: paint`. The view opens
+   and closes it, and it closes, with a record, when a layer or
+   `details` element that holds it closes; no Escape, press outside it or focus leaving it closes it
+   by itself. Focus stays where it is as it opens, and goes back to where
+   it was when it opened only if it closes with focus inside it.
 
 **The tests** (`tests/dom_membrane.rs`): lib/ui/tests/membrane's patch
 lists, made natively by `lsc/ui`, applied in headless Chrome under a downstream app's
@@ -1226,8 +1232,8 @@ grep of the membrane's source for HTML and code sinks.
 `lsc/page`, the loop that runs a view on a page; a page's `net`,
 `dom.links` and `storage`; `main`'s grants from the page's script; and
 U2's follow-ups. Islands, `mount` and `unmount` from a `dom`
-library, are the second PR. lsc2 refuses `--target dom`, so
-only lsc builds it. Several page entries can share one
+library, are the second PR. lsc refuses `--target dom`, so
+only the Rust lsc builds it. Several page entries can share one
 server page, each from its own script with its own root, apart from
 the others' (compiler/lsc/carried/jsgen-runtime-dom.js, header item
 5). A page also ends an island with an `lsc-unmount` event on its
@@ -1790,7 +1796,7 @@ names the `.lsc` file and line.
    program or page, write `<out>.mjs.map` beside `<out>.mjs`, an
    ECMA-426 (version 3) map, and end the module with `//# sourceMappingURL=<name>.mjs.map`,
    `<name>` being the last part of `<out>`, URL-encoded.
-   `lsc run` and `lsc test` write none (lsc2's write one beside their
+   The Rust lsc's `lsc run` and `lsc test` write none (lsc's write one beside their
    temporary module, which nothing reads). A build whose map would be a
    file it read fails before it writes; one two of whose outputs are
    links to one file fails after, when the module or map does not read
@@ -1812,7 +1818,7 @@ names the `.lsc` file and line.
    marker have no segment.
 3. The hidden modules of the builtin package are unmapped, and so are the
    JSON codecs, which link parses from their own generated text: it
-   records their linked names (`Program::codec_functions`, lsc2's
+   records their linked names (`Program::codec_functions`, lsc's
    `Program.codec_functions`), and `mapped_function` (`jsMappedFunction`)
    leaves them out.
 4. `sources` lists each file with a mapping, as the path from the map's
@@ -1825,12 +1831,12 @@ names the `.lsc` file and line.
 5. Node applies the map to `Error.stack` under `--enable-source-maps`;
    Chrome applies it in DevTools (its console and Sources panel), not to
    `Error.stack` itself.
-6. lsc2 writes the same bytes (tests/compiler_lsc2_n13.rs compares each
+6. lsc writes the same bytes (tests/compiler_lsc_n13.rs compares each
    map), and neither compiler writes the map over a file the build read.
 
 **Design.**
 
-1. While it compiles a statement, the generator (`FnGen`, lsc2's
+1. While it compiles a statement, the generator (`FnGen`, lsc's
    `JsGen`) writes a marker line, `//@lsc <line>:<col>`, before each
    line it emits, and restores the enclosing statement's place when a
    nested block ends. So a hoist that moves a line moves its marker too.
@@ -1839,7 +1845,7 @@ names the `.lsc` file and line.
    before the `function` line, after the body and before the `}`),
    `write_export`, `FnGen::operand`'s copies of earlier operands, and
    `closure_expr`.
-2. At the end of generation one pass (`source_map::strip`, lsc2's
+2. At the end of generation one pass (`source_map::strip`, lsc's
    `jsStrip`) removes the markers after the ready marker and records each
    line's place: the last marker before it, until a line at column 0
    that has no marker right before it. The module's text is then exactly
@@ -1859,12 +1865,12 @@ its `.lsc` line; under `node --enable-source-maps` a stack taken in a JS
 object's method that LightScript calls names `lib.lsc` at the calling
 statements; in headless Chrome the same stack's `lib.mjs` frames, looked
 up in the map, give the calling statements and the export's `pub fn`
-line; and lsc, lsc2's `build` and lsc2's `--target node` refuse a map
+line; and the Rust lsc, lsc's `build` and lsc's `--target node` refuse a map
 path that is a source; and after `é` and `😀𝔸` on its line, node reads a
 statement at its UTF-16 column, in a one-file and a two-file build, from
-maps that lsc2's two build forms write as lsc does; and every line of a
+maps that lsc's two build forms write as the Rust lsc does; and every line of a
 JSON codec is unmapped while the library's own function maps. A
-`--target dom` page writes its map in lsc and both lsc2 forms,
+`--target dom` page writes its map in the Rust lsc and both lsc forms,
 byte for byte, refuses a map over a source or linked to its module, and
 in headless Chrome a stack taken inside `dom.writeText`, by a script
 that wrapped `Document.prototype.createTextNode` before the page
@@ -1952,7 +1958,7 @@ library's export takes.
    reaches an override, and whose own program fails the catalog's
    checks, fails the page, though the page's program, whose libraries
    share their scopes, passes them.
-9. lsc2 writes the same bytes, libraries with a package.lsc among them:
+9. lsc writes the same bytes, libraries with a package.lsc among them:
    each library's lock is checked before the page links, and the
    libraries' manifest rules, each package's once, on the page's program
    after the read overrides. It stands aside at a file whose
@@ -1964,7 +1970,7 @@ library's export takes.
    its root package `""` to its key, compares what each key names
    (`Loaded::package_sources`, only packages with a module in the
    program), and joins the modules, each `(package, path)` once, after
-   an empty root module whose dependencies are the libraries. lsc2's
+   an empty root module whose dependencies are the libraries. lsc's
    `pageMerged` (page.lsc) does the same with its `ModuleUnit`s and
    renumbers their lines.
 2. `jsgen::generate_page_build` runs the library generator with the
@@ -1975,7 +1981,7 @@ library's export takes.
    the lone-build declaration for the facade (`Exports`).
    `page_facades` writes each facade's re-exports and `.d.mts`, and the
    constructors each library's exports reach through fields.
-3. The CLI (`page_build`; lsc2's `pageBuild`) writes the module with its
+3. The CLI (`page_build`; lsc's `pageBuild`) writes the module with its
    `$build` line and map comment, the map, the facades, then the
    declarations, and reads back the modules, the map and the
    declarations: a link from one output to another fails the build, and
@@ -1991,10 +1997,10 @@ build's page module throws at load; the page module's exports and
 and 8, and the files read for the target; `tsc --strict` takes a host
 of the page and refuses a `Pair` for a `Point`; the size; and the
 follow-ups: each library's `main` left out, `lsc` beside an `lsc/`
-import, a linked declaration file and a write-only one (lsc and lsc2),
-and `dom` and `targets` per library. tests/compiler_lsc2_n13.rs
-(`lsc2_writes_the_page_build_lsc_writes`) compares every file lsc2 writes
-for the pages in tests/compiler_lsc2_n13/pages.
+import, a linked declaration file and a write-only one (the Rust lsc and lsc),
+and `dom` and `targets` per library. tests/compiler_lsc_n13.rs
+(`lsc2_writes_the_page_build_lsc_writes`) compares every file lsc writes
+for the pages in tests/compiler_lsc_n13/pages.
 
 ## Interface values across a library export
 
@@ -2839,8 +2845,8 @@ refusal of `caps` and of an export, another copy's object, `log` to
 standard output and standard error, a sleep, a `within` that stops a 60 s
 sleep, and a call whose JS method throws while another of its tasks
 sleeps 60 s, which must not keep node alive. It also checks the `.d.ts`
-and the compile errors. `tests/compiler_lsc2_n13/libraries/caps-*.lsc`
-hold lsc2 to the same module and `.d.ts`.
+and the compile errors. `tests/compiler_lsc_n13/libraries/caps-*.lsc`
+hold lsc to the same module and `.d.ts`.
 
 ## A JS method that returns a promise
 
@@ -2875,7 +2881,7 @@ any `async` method, could not meet a requirement.
 **Design** ("Awaiting a host's promise" in
 `src/jsgen-runtime-library.js`; `host_entry`, `host_wait_error` and
 `host_result` in `src/jsgen/objects.rs`; `requirement_call` in
-`src/check.rs`; lsc2's `jsHostEntryBody` and `jsHostWaitError` in
+`src/check.rs`; lsc's `jsHostEntryBody` and `jsHostWaitError` in
 `compiler/lsc/js.lsc`).
 
 1. The JS entry of a requirement that lists `task` is a generator that
@@ -2944,7 +2950,7 @@ twenty calls at once; a `within` that stops a wait, before and after the
 promise rejects; a failed call whose wait settles later; and a loop over
 fulfilled promises that a host timer interrupts. No run sees an unhandled
 rejection. It also checks the `.d.ts` and both compile errors.
-`tests/compiler_lsc2_n13/libraries/host-promise*.lsc` hold lsc2 to the
+`tests/compiler_lsc_n13/libraries/host-promise*.lsc` hold lsc to the
 same module, `.d.ts` and errors.
 
 ## Unions and `null` across a library export
@@ -3073,7 +3079,7 @@ out through `result_out`; and `write_boundary_structs`, which writes
 `crosses`, `holds_list`, the union arm of `value_out`'s helper,
 `result_out`, `param_in_ts`, `value_in_ts` and `interface_in_ts`; and in
 src/jsgen.rs `ts_param_type` and `ts_unnamable_struct`.
-src/jsgen-runtime.js: `$Struct`'s `$type`. lsc2 has the same in
+src/jsgen-runtime.js: `$Struct`'s `$type`. lsc has the same in
 compiler/lsc/js.lsc (`jsUnionProblem`, `jsUnionInterface`,
 `jsUnionCheck`, `jsResultOut`, `jsStructConstructor`, `jsParamInTs`,
 `jsTsParamType`, `jsTsUnnamableStruct`).
@@ -3082,7 +3088,7 @@ compiler/lsc/js.lsc (`jsUnionProblem`, `jsUnionInterface`,
 
 1. `tests/node_export_unions.rs`:
    1. `unions_cross_from_js` calls the library
-      tests/compiler_lsc2_n13/libraries/unions-library.lsc from JS with
+      tests/compiler_lsc_n13/libraries/unions-library.lsc from JS with
       good and bad values: parameters, results, struct fields, list
       elements, an interface member beside `null`, a struct and a string,
       a JS object whose methods take and return unions, and waiting
@@ -3094,17 +3100,17 @@ compiler/lsc/js.lsc (`jsUnionProblem`, `jsUnionInterface`,
       `tests/support/tsc.rs`, and skips with a line when there is none.
    4. `structs_cross_from_js`, `the_dts_gives_constructors_and_type` and
       `the_structs_dts_type_checks_under_tsc_strict` do the same for
-      tests/compiler_lsc2_n13/libraries/structs-library.lsc: constructors
+      tests/compiler_lsc_n13/libraries/structs-library.lsc: constructors
       with good and bad fields (a getter read once, an inherited field, a
       field planted on `Object.prototype`, a list the caller changes
       after), `$type` on results, spread copies, two-struct unions,
       waiting results, and a JS object that returns a struct. It pins 49
       lines.
-   5. `refusals` builds each tests/compiler_lsc2_n13/libraries/
+   5. `refusals` builds each tests/compiler_lsc_n13/libraries/
       refuse-union-*.lsc, refuse-struct-then.lsc and the
       refuse-struct-reserved, -default and -ts-type libraries and
       checks its message; `pub struct static` builds.
-2. `tests/compiler_lsc2_n13.rs`: lsc2 writes the same `.mjs` and `.d.ts`
+2. `tests/compiler_lsc_n13.rs`: lsc writes the same `.mjs` and `.d.ts`
    for unions-library, structs-library and the four libraries that were
    refusals (union-param, union-return, nullable-field and
    union-two-structs), and the same first error line for each refusal.
@@ -3123,7 +3129,7 @@ compiler/lsc/js.lsc (`jsUnionProblem`, `jsUnionInterface`,
 
 ## Foreign values: `js.Value` and JS function fields
 
-Unit R2, lsc2 only.
+Unit R2, lsc only.
 
 **Scope.** A JS host hands a LightScript library values it has no type
 for: DOM nodes, events, the host's own objects, and the host's callbacks.
@@ -3210,7 +3216,7 @@ js.lsc; `foreignCall` and `memberTest` in js_gen.lsc).
 4. The `.d.mts` writes a function field as `(a0: A) => R`, `=> void` for
    `null`, its parameters as a JS method's.
 
-**Tests.** `tests/node_js_values.rs`, against lsc2: identity through an
+**Tests.** `tests/node_js_values.rs`, against lsc: identity through an
 export, a struct, a list and a JS method; a props callback called and
 passed on; `null` and `undefined`; the `.d.mts` under `tsc --strict`; and
 the compile errors (a native file, `==`, `print`, `log.out`, `${}`, a
@@ -5272,7 +5278,7 @@ the other elements, and the stop at a `!` exit run on node as on native
    `$CANCEL` again there, until its frame has ended; then `$CANCEL` goes
    on to the reader's frame. A generator that starts tasks has a `catch`
    for `$CANCEL` around its body (src/jsgen/generators.rs, `stop_catch`;
-   lsc2's `stopCatch`) that runs `$cancelSince` and joins the tasks it
+   lsc's `stopCatch`) that runs `$cancelSince` and joins the tasks it
    started since its mark, a kept handle's included. It is a `catch`, not
    a `finally`: on every other exit those tasks are already joined, and
    after an error's last item the mark may be another reader's, whose own
@@ -7234,7 +7240,7 @@ The next greedy steps are all tasks, channels or interfaces: `as` (+2),
     xs.enumerate()` (a statement or a clause) is the loop `for x in xs`
     makes, over the same snapshot, with `i` the loop's own index as a
     `bigint`: it builds no list of pairs, and no copy of one
-    (`enumerate_for`; lsc2's `enumerateFor`).
+    (`enumerate_for`; lsc's `enumerateFor`).
 11. **A native-parity bug fix**: `shiftLeft(n, checked)` now checks the
     arithmetic value `a * 2**n`, as native does: `int8 -1` shifted by 1 is
     `-2` (it was reported as overflow), `int8 64` shifted by 1 overflows (it
@@ -7608,7 +7614,7 @@ Two references render by more than their declared type (`FnGen::safe`):
    rendered where it is read, by its range, and nothing stores it.
 2. An `int` local whose every `let` and plain `now` the checker bounds
    within `+-(2**53-1)` holds a `number` whatever its declared width
-   (`src/jsgen/int_locals.rs`; lsc2's `compiler/lsc/js_int_locals.lsc`).
+   (`src/jsgen/int_locals.rs`; lsc's `compiler/lsc/js_int_locals.lsc`).
    Each write stores a `number`, so each read is one, and every other
    use converts by asking `safe`, as for a fresh value. A local that a
    parameter, a `for`, `:=` or other binding, a closure or a write in an
@@ -7641,7 +7647,7 @@ when six things hold (`FnGen::lends_arguments` and `lendable` in
 3. No argument can write a local while the arguments run
    (`FnGen::may_write`), or else no other argument mentions the
    argument's root at all (`alone` in `FnGen::call_with`, `mentions`;
-   lsc2's `jsAlone`).
+   lsc's `jsAlone`).
    1. A write is a `now`, a `mut` argument, an assignment, or a call to a
       function with a `mut` parameter, at any depth: in a nested call, a
       block or a closure.
@@ -7974,13 +7980,13 @@ array that may be the host's (`$listElem`) throws rather than invoking a
 getter installed at an index. A list the runtime made has no hole and no
 accessor, so a plain read of one of its indexes finds an own data
 property and consults no prototype. That holds because the host never
-holds one of these arrays: each list that goes out while lsc may still
+holds one of these arrays: each list that goes out while the Rust lsc may still
 hold it goes as a copy. Since Nov 9 that includes a plain export's
 result: a struct's freeze is shallow, so a plain export that returned a
 struct which a handle still held used to give the host the handle's own
 list arrays (review). Each list inside a struct, a union or a
 list now goes out as a fresh copy, left unfrozen as before
-(`plain_result_out`, lsc2's `jsPlainResultOut`, `$copyOut`'s `open`); a
+(`plain_result_out`, lsc's `jsPlainResultOut`, `$copyOut`'s `open`); a
 list result whose elements hold no list was already a copy.
 Every property-descriptor literal the runtime builds (for a list write, or
 in a struct's own field descriptors) is written `{ __proto__: null, ... }`:

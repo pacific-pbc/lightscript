@@ -25,9 +25,9 @@ limited to the years 1970 to 2099 that reported errors as `IoError`, and ran
       `2026-11-02T15:04:05.123456789Z`.
    3. `parseMs(text: String) -> int in -62_167_305_600_000..253_402_387_199_999 | ParseError`:
       milliseconds since 1970-01-01T00:00:00Z, at any offset; the range is
-      the years 0000 to 9999, widened by a day each way for the offset. Digits past the millisecond are
-      dropped, which rounds toward the past, as JavaScript's `Date.parse`
-      does.
+      the years 0000 to 9999, widened by a day each way for the offset.
+      Digits past the millisecond are dropped, which rounds toward the
+      past, as JavaScript's `Date.parse` does.
    4. `parseNs(text: String) -> int | ParseError`: nanoseconds. An int
       holds them from 1677-09-21T00:12:43.145224192Z to
       2262-04-11T23:47:16.854775807Z; a time outside is a `ParseError` at
@@ -151,7 +151,7 @@ rules, an `H:MM:SS` formatter, `sqlite3 strftime` calls, and 61
    "Capabilities"): `monoNs`'s clock divided by 1,000,000, natively
    (`sdiv` of `@lsc.mono_ns`, src/codegen/capabilities.rs) and on node
    (`process.hrtime.bigint() / 1000000n`, src/jsgen-runtime-caps.js), and
-   in lsc2 (compiler/lsc/lower_io.lsc, `typer.lsc`, `js_gen.lsc`). It is
+   in lsc (compiler/lsc/lower_io.lsc, `typer.lsc`, `js_gen.lsc`). It is
    an operation of the `clock` capability, not a new capability.
 2. `Date` (lib/time/calendar.lsc): `year: int`, `month: int in 1..12`,
    `day: int in 1..31`, with no time and no offset. `time.Date(...)`,
@@ -229,8 +229,8 @@ Design choices, each easy to reverse before a release carries them:
    a type error ("expected `int`, found `String`") with the help line
    "a pattern such as `%Y-%m-%d` goes to `strftime`: write
    `v.strftime("%Y-%m-%d")`" (src/check/menus.rs, `STRFTIME_HELP`), as
-   is `d.format(...)` on a `Date`, which has no `format`: lsc gives it
-   for a struct with a `strftime` method. lsc2 prints the same line
+   is `d.format(...)` on a `Date`, which has no `format`: the Rust lsc gives it
+   for a struct with a `strftime` method. lsc prints the same line
    (compiler/lsc/typer.lsc, `strftimeHelped`; doc_topics.lsc,
    `docStrftimeHelp`).
 2. The new methods on `Timestamp`, and `Date`'s, win over a program's
@@ -285,8 +285,8 @@ civil time in a zone (docs/reference.md, "Time zones").
       and about 50 more) as symbolic links, where macOS installs copies,
       and `fs.open`'s default, `noFollow: true`, refused each as `isLink`.
       Under a narrowing of `fs.read`, a link that leads outside it is
-      refused, as `fs.open` refuses any. lsc2 builds a program that
-      imports lsc/zoneinfo as lsc does: it lowers `fs.open` and a
+      refused, as `fs.open` refuses any. lsc builds a program that
+      imports lsc/zoneinfo as the Rust lsc does: it lowers `fs.open` and a
       `FileHandle`'s methods (compiler/lsc/lower_io.lsc,
       `lowerFileHandleOperation`).
    3. `time.parseZone(name, data) -> Zone | ParseError`: TZif bytes the
@@ -407,7 +407,7 @@ module's items, its `pub` ones for another package's module: `` module
 `parseNs` `` (value items for `m.x`, type items for a type, both for
 `import m.{x}`; at most 20). For lsc/time the failure line names `lsc doc
 time` (S2-13), and for another package lsc carries `lsc doc libraries`,
-in lsc (src/doc.rs) and lsc2 (compiler/lsc/doc_topics.lsc) alike. An
+in the Rust lsc (src/doc.rs) and lsc (compiler/lsc/doc_topics.lsc) alike. An
 unknown method of `Date` or `Timestamp` names `lsc doc time` too, which
 lists their methods.
 

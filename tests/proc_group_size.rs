@@ -163,7 +163,7 @@ fn built(dir: &Path, name: &str, source: &str) -> PathBuf {
 /// process has is that program's or one of its descendants: under a plain
 /// `cargo test`, whose tests share one process, another test's child is
 /// never among them. A panic while held leaves it usable. `lsc` holds it
-/// while `lsc_test_compiler::path()` builds lsc2's stage 2 too, once per
+/// while `lsc_test_compiler::path()` builds lsc's stage 2 too, once per
 /// run where no compiler is named, since that build's processes are this
 /// process's children; so another test can wait a minute or more for it.
 static SPAWN: Mutex<()> = Mutex::new(());
@@ -538,7 +538,7 @@ fn holds(status: &str, gid: u32) -> bool {
 /// this host's /proc gives (by the runtime's own rule, `host_seen`), where
 /// the counts are not required. They are required with
 /// `LSC_REQUIRE_PROC_COUNT=1`, and on CI (`CI` set, or `LSC_CI_HOME` on
-/// a CI runner, as tests/compiler_lsc2_secrets.rs's
+/// a CI runner, as tests/compiler_lsc_secrets.rs's
 /// `LSC_REQUIRE_VALGRIND` does) unless the rule's mirror says this host's
 /// /proc hides other processes (`Seen::Hidden`). Our CI's hosts with
 /// hidepid (three of them) keep their test user out of /proc's `gid=`
@@ -1401,7 +1401,7 @@ fn run_within_ends_what_a_slow_program_left() {
 /// `ends_a_slow_program_soon` times the run and its cleanup, not the wait
 /// for the spawn lock. Under `cargo test`, whose tests share one process,
 /// another test can hold the lock for a minute or more while it builds
-/// lsc2's stage 2 (`SPAWN`): beside the count tests on a PR host a timer
+/// lsc's stage 2 (`SPAWN`): beside the count tests on a PR host a timer
 /// started before the lock read 65 and 76 s, past the 30 s bound, though
 /// the cleanup itself took milliseconds. Here a thread holds the lock for
 /// 5 s first, as such a test would; the run's limit is 1 s and the bound

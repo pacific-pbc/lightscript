@@ -50,9 +50,9 @@ impl Program {
     /// As `start`, with `args` on the program's command line.
     fn start_with(name: &str, source: &str, args: &[&str]) -> Self {
         // The Rust lsc's library also checked that the generated LLVM IR held
-        // no trap, abort or panic; lsc2 makes no LLVM IR, and its own check
+        // no trap, abort or panic; lsc makes no LLVM IR, and its own check
         // of the program for traps is `--no-traps`
-        // (tests/compiler_lsc2_no_traps.rs).
+        // (tests/compiler_lsc_no_traps.rs).
         let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("m13-stop");
         std::fs::create_dir_all(&directory).unwrap();
         let executable = build(&directory, name, source);

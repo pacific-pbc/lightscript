@@ -72,7 +72,7 @@ Unverified: everything in item 3 and the intrinsic figures are estimates from th
 
 The decisions on this read:
 
-1. **No `JSON.parse` for `Doc`,** including the narrow typed-decode fast path in Recommendation item 1. Recorded here so it isn't proposed again.
+1. **No `JSON.parse` for `Doc`,** including the narrow typed-decode fast path in Recommendation item 1. Recorded here so it isn't proposed again. *Changed on Nov 30 for the typed-decode half:* on the JS targets `json.decode<T>` now tries the engine's `JSON.parse` first, guarded, with lib/json's own parse and decode as the fallback for every text the guard can't prove reads the same, so every refusal, offset and message is still lib/json's ("Guarded `JSON.parse` for typed decode (Nov 30)", below). The `Doc` half stands: `json.parse`, `parseStrict`, `decodeDoc` and every read of a `Doc` stay on lib/json's own parse, on every target.
 2. **Number-represented ints** (range types that fit 2^53, or `int32`, kept as `number` across params, returns and fields): a separate decision later, not now. Don't start a lib/json `int32` rewrite.
 3. **Two cheap JS-backend wins are approved,** as separate PRs, each with a JS-target jsonbench before and after and the node test suite, and program output byte-identical on both targets:
    - (a) a proven-in-bounds `bytes[i]` becomes a direct read of the backing `Uint8Array`, hoisted out of loops where it is loop-invariant;
@@ -140,6 +140,58 @@ Measured as before, one bench host, 15 runs each, alternated, as [run7-typed-dec
 
 Outputs were identical on every build and target.
 
+## Guarded `JSON.parse` for typed decode (Nov 30)
+
+On `--target node`, `js` and `dom`, `json.decode<T>(text)` now tries the engine's `JSON.parse` first, for a `T` whose every part a decoder over a JS value can read (the int types, `float64`, `bool`, `str`, their ranges, lists, maps whose key has no range, `T | null`, enums and plain structs; not `json.Raw`, `float32`, `Secret`, a tagged union, a model's rules or `@check`). The runtime's helper gives a value only when its checks prove it is the one lib/json would read: the text is well formed (`isWellFormed`; an engine without it never takes the path), `JSON.parse` takes it, it holds no `\u` escape of a lone surrogate, no object repeats a key (a pass over the text outside strings counts the keys, and a walk of the value counts each object's), and nothing nests 512 deep. The decoder then reads the value as the tape's decoder would, and gives way wherever that one would give a problem or a warning, or where an int field's number equals a fraction or exponent token in the text (`2.0`, `1e2`, `-0.0`), so every refusal, offset and message is still lib/json's. Natively nothing changes. `LSC_JSON_HOST_PARSE=off` at build time builds programs without it.
+
+Measured on a bench host (7 cpus, node v26.4.0, load 2.3 to 2.7 before each run), 15 rounds alternated, as [run14-guarded-parse.log](js-json-parse/run14-guarded-parse.log). Both compilers were built in the job from one tree: "old" with lib/json and the compiler as main had them, "new" with this change; "aa" is old's programs run again. The queue bench's figures are each run's median over warm rounds 1 to 8, then the median over runs. dq is a program that reads the queue text from a file and runs `json.decode<outbox.Saved>` alone, nine times: its round 0 is the first call in a fresh process on a string the engine has not seen.
+
+| measure, on node | old | new | new/old | aa/old |
+|---|---|---|---|---|
+| queue `decode`, warm (µs) | 2,140 | 596 | 0.279 | 1.034 |
+| queue `restore`, warm (µs) | 2,126 | 454 | 0.214 | 1.014 |
+| queue `decode`, round 0 (µs) | 4,426 | 2,499 | 0.565 | 1.010 |
+| dq, first call in a fresh process (µs) | 9,724 | 3,325 | 0.342 | 1.013 |
+| dq, warm (µs) | 2,926 | 1,240 | 0.424 | 0.982 |
+
+native.mjs's `JSON.parse` and plain walk took 246 µs warm in the same job, so a typed decode on the queue text went from 8.7 times that to 2.4.
+
+A text the guard turns away pays for the guard and then lib/json's whole parse and decode. On the queue text with the change put in the last entry (dq, same job):
+
+| text | outcome, both | first call new/old (aa) | warm new/old (aa) |
+|---|---|---|---|
+| a repeated key | refused | 1.112 (1.020) | 1.083 (1.025) |
+| `"attempts":0.0` in an int field | refused | 1.121 (0.952) | 1.141 (1.009) |
+| the last byte cut off | refused | 1.070 (1.008) | 1.035 (1.007) |
+| an unknown member | read (the path serves it) | 0.340 (0.987) | 0.427 (1.003) |
+| `queued_at` past 2^53 | read (the path serves it) | 0.342 (1.018) | 0.488 (1.017) |
+| an unknown member `"extra":0.0` beside int fields equal to 0, a valid clash (run 15) | read (lib/json reads it) | 1.131 (0.990) | 1.147 (0.998) |
+
+Each text gave the same value or the same problems (code, offset and path) on both builds.
+
+Two more texts, measured in a third job on the same host ([run17-warning-and-lone-surrogate.log](js-json-parse/run17-warning-and-lone-surrogate.log), load 1.72 to 1.85 before each run), with both compilers built in the job the same way and 15 rounds alternated, old's programs twice a round. Each program reads the queue text from a file, makes its text from it before its rounds, and decodes it nine times; round 0 is the first call in a fresh process.
+
+| text | outcome, both | first call, old / new (µs) | first new/old (aa) | warm, old / new (µs) | warm new/old (aa) |
+|---|---|---|---|---|---|
+| a decode that gives a warning: a type like `outbox.Saved` whose `entries` are `@wire(items: lenient)`, read with `warnings:`, entry 50's `key` written as an int | read, 96 entries and one `item_dropped` warning | 10,587 / 11,078 | 1.046 (1.030) | 3,144 / 3,208 | 1.021 (0.990) |
+| a raw lone surrogate (U+D800, not an escape) in entry 0's `key`, decoded as `outbox.Saved` | read, the surrogate kept | 13,942 / 14,067 | 1.009 (1.017) | 3,516 / 3,443 | 0.979 (0.991) |
+| the queue text as it is, for scale | read | 10,066 / 3,351 | 0.333 (0.978) | 2,884 / 1,213 | 0.421 (1.020) |
+
+A call that passes `warnings:` never takes the path: new's module calls no host helper for it, and with `isWellFormed` wrapped to count, its decodes made no call. The lone-surrogate text pays one `isWellFormed` over its 130,637 units, which says false (two calls, both false, for two decodes), then lib/json's own parse. A string read from a file can't hold a lone surrogate, as it is decoded from UTF-8, so the program took it from its arguments, which node keeps as given: a module loaded first with `node --import` put U+D800 in `process.argv`, which the runtime copies at load.
+
+[run15-guarded-parse-chrome.log](js-json-parse/run15-guarded-parse-chrome.log) is a second job on the same host (load 1.1 to 2.1 before each run), with both compilers built the same way:
+
+- **Chrome**, tests/dom_queue.rs's measurement of a page's queue at its cap, as [run13-chrome.log](js-json-parse/run13-chrome.log), four runs alternated (new, old, new, old), three rounds each. `restore`, the decode alone:
+
+  | Chrome CPU | first restore, old (ms) | first restore, new (ms) | later restores, old (median, ms) | later restores, new (median, ms) | later new/old |
+  |---|---|---|---|---|---|
+  | as it is | 3.5 to 4.0 | 1.0 to 1.2 | 1.9 | 0.6 | 0.308 |
+  | slowed 4 times | 11.5 to 13.0 | 4.5 to 5.8 | 8.3 | 2.6 | 0.319 |
+  | slowed 6 times | 17.5 to 20.8 | 5.8 to 6.7 | 13.3 | 4.1 | 0.311 |
+
+- **The queue bench's `parse`.** In run 14 the queue bench's warm `parse` read 1.217 of old (aa 1.018), and here 1.328 (aa 1.001), though `json.parse` did not change. The same compiler with `LSC_JSON_HOST_PARSE=off` gives 1.004, and a program that runs `json.parse` alone gives 1.013 warm (whose own aa, 0.823, is wide) and 0.984 on its first call (aa 1.006). So it is the bench, not the parse: each of its rounds runs `json.parse`, `decodeDoc`, `decode` and `restore`, and with the path `decode` and `restore` no longer parse with lib/json, so `json.parse` runs once a round instead of three times and is less warmed by round 8. `decodedoc` moved the same way: 1.059 (aa 0.995), and 0.986 with the switch off.
+- **Native.** callgrind counts the native queue bench at 71,001,389 and then 70,999,377 instructions for old's binary run twice, and 70,999,377 both times for new's, so native work is unchanged; the two binaries differ in bytes, as lsc/json gains a file.
+
 ## Harness
 
 Each run was one job on an isolated CI build host, from a scratch commit of main 5e62571e1b6 that carried the harness; the scratch commit was never pushed. What is committed:
@@ -150,6 +202,9 @@ Each run was one job on an isolated CI build host, from a scratch commit of main
 - [bench/js-json-parse/jp.mjs](../../bench/js-json-parse/jp.mjs) and [jstape.mjs](../../bench/js-json-parse/jstape.mjs): the JS baselines, kept under bench/ with the other code LightScript is measured against.
 - [bench/js-json-parse/guard.mjs](../../bench/js-json-parse/guard.mjs): what a guarded `JSON.parse` path would cost on the queue text and jsonbench's lines: `JSON.parse`, each check such a guard makes, alone and together, and first calls in a fresh process (Nov 30).
 - [js-json-parse/run11-guard.log](js-json-parse/run11-guard.log), [run12-cold.log](js-json-parse/run12-cold.log) and [run13-chrome.log](js-json-parse/run13-chrome.log): guard.mjs warm, alternated with the queue bench, jsonbench, jstape.mjs and native.mjs; first calls, a struct-building stand-in ([rebuild/main.lsc.txt](js-json-parse/rebuild/main.lsc.txt), kept as decomp's program is) and a CPU profile of `decodeDoc`; and tests/dom_queue.rs's Chrome measurement of a page's queue at its cap (Nov 30).
+- [js-json-parse/run14-guarded-parse.log](js-json-parse/run14-guarded-parse.log) and [run15-guarded-parse-chrome.log](js-json-parse/run15-guarded-parse-chrome.log): the guarded `JSON.parse` path's two jobs, old and new compilers built in each from one tree (Nov 30). Each job also built the no-`isWellFormed` check below; both builds of it failed there (a `--main` program can't export, and one can't be imported), so their lines are left out of these two logs, and run 16 is that check.
+- [js-json-parse/run17-warning-and-lone-surrogate.log](js-json-parse/run17-warning-and-lone-surrogate.log): a decode that gives a warning and a text holding a raw lone surrogate, old and new compilers built in the job from one tree (Nov 30).
+- [js-json-parse/run16-no-wellformed.log](js-json-parse/run16-no-wellformed.log): what runs on node with `String.prototype.isWellFormed` deleted (Nov 30), from [no-wellformed/program.lsc.txt](js-json-parse/no-wellformed/program.lsc.txt) and [library.lsc.txt](js-json-parse/no-wellformed/library.lsc.txt), kept as decomp's program is, driven by [bench/js-json-parse/no-wellformed.mjs](../../bench/js-json-parse/no-wellformed.mjs).
 
 The three driver scripts were shell and the input generator Python, which this repo does not commit, so here is what each did:
 
@@ -159,3 +214,5 @@ The three driver scripts were shell and the input generator Python, which this r
 4. **decomp** ([main.lsc.txt](js-json-parse/decomp/main.lsc.txt)), built for node, times one pass of each step separately: `line.bytes()`, `line.compact()`, `json.parse`, parse plus every key and raw member text, and parse plus `getInt("id")` (section 1's 80 to 120 ms and 1,246 ms).
 5. **Run 2** ([run2.log](js-json-parse/run2.log)). `node jstape.mjs in.jsonl 7` three times, then three jsonbench runs. jstape.mjs is section 2's prototype: a hand JS tape scanner over the UTF-16 string, keeping UTF-8 byte offsets as it goes, with jsonTape's validation (strings, escapes, control bytes, numbers, literals, nesting) and 9 fields a node, in three layouts (objects of numbers, objects of BigInts, one `Int32Array`).
 6. **Run 3** ([run3.log](js-json-parse/run3.log)). Variant B built for node and natively; `lsc test lib/json` and `lsc test --target node lib/json` on it; 7 rounds alternating main's and variant B's jsonbench on each target; a `cmp` of all four outputs; one profile of variant B on node.
+7. **Runs 14 and 15** ([run14-guarded-parse.log](js-json-parse/run14-guarded-parse.log), [run15-guarded-parse-chrome.log](js-json-parse/run15-guarded-parse-chrome.log)). Each built lsc twice in the job, stage 1 and then stage 2 as section "Number-represented tape" did: "new" from the tree as it is, "old" from the same tree with the change's compiler/ and lib/ files put back as main had them. Each built the queue bench with each lsc, and dq, which reads a text from a file and runs `json.decode<outbox.Saved>` nine times; run 15 also pq, the same with `json.parse`, and the queue bench built by new with `LSC_JSON_HOST_PARSE=off`. dq's texts were the queue bench's own and copies with one change in the last entry: in run 14 a repeated `group` key, `"attempts":0.0`, the last byte cut off, an unknown member `"extra":1` and `queued_at` 9007199254740993; in run 15 an unknown member `"extra":0.0`. 15 rounds, each running every program once in an order reversed on alternate rounds, the load before each run; old's programs ran twice a round, the A/A pair. Run 14 also ran native.mjs and a 200,000-case parity run of tests/json_typed/host_parity.lsc natively and on node (seed 20261201: 0 differ, the two outputs identical); run 15 ran callgrind on the native queue bench and then tests/dom_queue.rs's Chrome measurement with `LSC_TEST_COMPILER` set to each lsc in turn.
+8. **Run 17** ([run17-warning-and-lone-surrogate.log](js-json-parse/run17-warning-and-lone-surrogate.log)). Both lsc built as in runs 14 and 15, and with each, the queue bench (to write the queue text), dq, and one program for the two new texts. That program reads the queue text from a file and, by its first argument, either decodes it with `warnings:` as a struct like `outbox.Saved` whose `entries` field is `@wire(items: lenient)`, after writing entry 50's `"k10050"` key as `50`, or decodes it as `outbox.Saved` after putting its fourth argument inside entry 0's key. For the second, a module loaded with `node --import` before the program replaced that argument in `process.argv` with U+D800. 15 rounds of each program old, new and old again, in an order reversed on alternate rounds, the load before each run; then one run of each with that module also wrapping `String.prototype.isWellFormed`, which the runtime captures at load, to count its calls and false answers (the COUNTED lines).

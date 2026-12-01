@@ -2,7 +2,7 @@
 //!
 //! A test that starts a thread for each case runs every case's processes
 //! at once, and each holds pipes and files open: the 338 cases of
-//! tests/compiler_lsc2_fix.rs ran past the soft limit of 1,024 open files
+//! tests/compiler_lsc_fix.rs ran past the soft limit of 1,024 open files
 //! on a 96-core CI host, and the test failed with EMFILE ("Too many
 //! open files", os error 24) where it wrote a file or started a process.
 //! `each_bounded` first raises the process's soft limit to its hard one, as
@@ -88,8 +88,8 @@ fn workers() -> usize {
 /// The jobs the host scheduler reserved for this run (`PICK_JOBS`, a count of 1 or
 /// more), or `usize::MAX` outside a reservation, as tests/support/
 /// pick_jobs.rs's `reserved_jobs` reads it. Not that file loaded here:
-/// compiler_lsc2_fix.rs and compiler_lsc2_migrate.rs load it through
-/// tests/support/lsc2.rs, and clippy refuses a file loaded twice
+/// compiler_lsc_fix.rs and compiler_lsc_migrate.rs load it through
+/// tests/support/lsc.rs, and clippy refuses a file loaded twice
 /// (`duplicate_mod`).
 fn reserved_jobs() -> usize {
     let jobs = std::env::var("PICK_JOBS").ok().and_then(|jobs| jobs.trim().parse::<usize>().ok());

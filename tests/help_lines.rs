@@ -37,7 +37,7 @@ fn lsc() -> Command {
 /// twin and `target` (`native`, `node`), under this binary's scratch
 /// folder. A twin's run starts there, never in the repository's folder:
 /// `method-stream-read-text`'s `stdout: "pipe"` names a file, and run in
-/// the repository's folder it left `pipe` beside the sources, where compiler_lsc2_check_jobs's
+/// the repository's folder it left `pipe` beside the sources, where compiler_lsc_check_jobs's
 /// `kept_apart_errors_match_the_serial_loop_with_jobs`, which lists that
 /// folder before and after, would see it.
 fn run_folder(fixed: &Path, target: &str) -> PathBuf {

@@ -3,8 +3,8 @@
 //! flag, files and standard input, the exit statuses, and, where the host has `jq`,
 //! agreement with it on filters taken from real shell scripts.
 //!
-//! CI runs this suite on each change to lsc2's source: it picks the
-//! suites whose text names support/lsc2.rs, as this line does.
+//! CI runs this suite on each change to lsc's source: it picks the
+//! suites whose text names support/lsc.rs, as this line does.
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

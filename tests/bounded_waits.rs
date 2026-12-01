@@ -9,8 +9,8 @@
 //! programs that node has on node too.
 //!
 //! The programs are in tests/bounded_waits/, each with its expected output
-//! beside it (`.out`). tests/compiler_lsc2_bounded_waits.rs runs these
-//! tests again on lsc2's builds of them.
+//! beside it (`.out`). tests/compiler_lsc_bounded_waits.rs runs these
+//! tests again on lsc's builds of them.
 
 #[path = "bounded_waits/support.rs"]
 mod support;
@@ -21,26 +21,26 @@ use std::process::{Command, Output, Stdio};
 use support::*;
 
 /// How `support::build` builds a program natively here: with the Rust lsc.
-/// Where tests/compiler_lsc2_bounded_waits.rs holds these tests, its own
-/// `native_build` builds with lsc2, and this one goes unused.
+/// Where tests/compiler_lsc_bounded_waits.rs holds these tests, its own
+/// `native_build` builds with lsc, and this one goes unused.
 #[allow(dead_code)]
 fn native_build(source: &Path, exe: &Path) -> Output {
     lsc_build(source, exe)
 }
 
-/// Whether the test binary builds the programs with lsc2: false here, true
-/// in tests/compiler_lsc2_bounded_waits.rs, which defines its own. The
+/// Whether the test binary builds the programs with lsc: false here, true
+/// in tests/compiler_lsc_bounded_waits.rs, which defines its own. The
 /// tests that build no program, and only run the Rust lsc's check, fix or
 /// node build, return at once there, so they run once, here.
 #[allow(dead_code)]
-const BUILDS_WITH_LSC2: bool = false;
+const BUILDS_WITH_LSC: bool = false;
 
-/// Whether the programs are built by an lsc2 that stands aside at
-/// `fs.watch`: false here, true in tests/compiler_lsc2_bounded_waits.rs
+/// Whether the programs are built by an lsc that stands aside at
+/// `fs.watch`: false here, true in tests/compiler_lsc_bounded_waits.rs
 /// since stdlib S2-02. The tests whose programs call it return at
 /// once there.
 #[allow(dead_code)]
-const LSC2_STANDS_ASIDE_AT_WATCH: bool = false;
+const LSC_STANDS_ASIDE_AT_WATCH: bool = false;
 
 /// `ch.receive(timeout_ms: t)` ends at its deadline on an empty channel,
 /// with `TimedOutError`, at once with 0 or less, at the first send or the close
@@ -171,7 +171,7 @@ fn signals_next_takes_a_deadline() {
 /// change that comes within it, and null once the watch is closed.
 #[test]
 fn watch_next_takes_a_deadline() {
-    if crate::LSC2_STANDS_ASIDE_AT_WATCH {
+    if crate::LSC_STANDS_ASIDE_AT_WATCH {
         return;
     }
     let (exe, expected) = build("watch");
@@ -207,7 +207,7 @@ fn timed_out_socket_waits_hold_no_descriptor() {
 /// after them.
 #[test]
 fn timed_out_watch_signal_and_lock_waits_hold_no_descriptor() {
-    if cfg!(target_os = "macos") && !cfg!(target_arch = "aarch64") || crate::LSC2_STANDS_ASIDE_AT_WATCH {
+    if cfg!(target_os = "macos") && !cfg!(target_arch = "aarch64") || crate::LSC_STANDS_ASIDE_AT_WATCH {
         return;
     }
     let (exe, expected) = build("leaks_native");
@@ -240,7 +240,7 @@ fn check_error(source: &str) -> (String, String) {
 /// the bounded form.
 #[test]
 fn misuse_says_what_to_write() {
-    if crate::BUILDS_WITH_LSC2 {
+    if crate::BUILDS_WITH_LSC {
         return;
     }
     let cases: &[(&str, &str, &str)] = &[
@@ -460,7 +460,7 @@ fn misuse_says_what_to_write() {
 /// receive.
 #[test]
 fn own_methods_keep_unlabeled_arguments() {
-    if crate::BUILDS_WITH_LSC2 {
+    if crate::BUILDS_WITH_LSC {
         return;
     }
     let dir = fresh("unchanged");
@@ -523,7 +523,7 @@ fn own_methods_keep_unlabeled_arguments() {
 /// topic that explains the waits' deadlines.
 #[test]
 fn older_deadlines_are_refused_on_every_target() {
-    if crate::BUILDS_WITH_LSC2 {
+    if crate::BUILDS_WITH_LSC {
         return;
     }
     let dir = fresh("older");
@@ -559,7 +559,7 @@ use fix_first_line::after_fix_line;
 /// `read`, `write` or `wait` as it was, and a second run changes nothing.
 #[test]
 fn lsc_fix_labels_the_older_deadlines() {
-    if crate::BUILDS_WITH_LSC2 {
+    if crate::BUILDS_WITH_LSC {
         return;
     }
     let dir = fresh("fix");
@@ -582,12 +582,12 @@ fn lsc_fix_labels_the_older_deadlines() {
 /// `lsc fix` of a program labels the deadlines in a module it imports too:
 /// the module's file gets each `timeout_ms: `, the root's file is left as it
 /// was, and a second run changes nothing. Main's
-/// tests/compiler_lsc2_fix.rs held this as `deadline-labels-module`, which
+/// tests/compiler_lsc_fix.rs held this as `deadline-labels-module`, which
 /// compared lsc2's fix with the Rust lsc's; that compare went with the Rust
 /// lsc.
 #[test]
 fn lsc_fix_labels_the_older_deadlines_in_an_imported_module() {
-    if crate::BUILDS_WITH_LSC2 {
+    if crate::BUILDS_WITH_LSC {
         return;
     }
     let dir = fresh("fix-module");
@@ -668,7 +668,7 @@ fn older_deadlines() -> (String, String) {
 /// `fs.lock` is native's, as `fs.tryLock` is: node has no OS lock backend.
 #[test]
 fn node_refuses_fs_lock() {
-    if crate::BUILDS_WITH_LSC2 {
+    if crate::BUILDS_WITH_LSC {
         return;
     }
     let dir = fresh("node-lock");

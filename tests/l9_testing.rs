@@ -14,10 +14,10 @@
 //! 5. each program in tests/l9_testing/, `callerLocation()` at work, prints
 //!    its `// expect:` lines.
 //!
-//! That program is not in tests/programs: lsc2's node target stands aside
-//! at `callerLocation` for now, and tests/compiler_lsc2_n13.rs builds every
-//! program there as a node library with lsc2, with no list. `debugText`
-//! and the `Equal` bound, which lsc2 builds, are tests/programs/
+//! That program is not in tests/programs: lsc's node target stands aside
+//! at `callerLocation` for now, and tests/compiler_lsc_n13.rs builds every
+//! program there as a node library with lsc, with no list. `debugText`
+//! and the `Equal` bound, which lsc builds, are tests/programs/
 //! debug-text.lsc and equal-bound.lsc, which golden.rs and golden_node.rs
 //! run. tests/errors/ and tests/help/ hold the features' misuses, and
 //! tests/lsc_test.rs and node_lsc_test.rs the line `lsc test` prints under

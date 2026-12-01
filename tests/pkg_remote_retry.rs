@@ -13,7 +13,7 @@
 //! and one reset failed the command; another found about 7 GETs on
 //! fresh connections answered 502 at each rollback of a failed release.
 //!
-//! Each test serves tests/compiler_lsc2_pkg_registry/reg over HTTPS with
+//! Each test serves tests/compiler_lsc_pkg_registry/reg over HTTPS with
 //! `openssl s_server -HTTP`, from a copy whose files are whole HTTP
 //! answers (`serve_copy`), with a certificate of 127.0.0.1 from a
 //! throwaway CA that `CURL_CA_BUNDLE` names, behind a proxy on 127.0.0.1
@@ -21,7 +21,7 @@
 //! reset it once the client's TLS hello has come, close it there, or pass
 //! it to the server. `lsc pkg witness-status` then reads the log's
 //! checkpoint and w's cosignature, as the `ws-file-url` case of
-//! tests/compiler_lsc2_pkg_registry/cases.txt reads them from disk.
+//! tests/compiler_lsc_pkg_registry/cases.txt reads them from disk.
 //!
 //! They need `curl` and `openssl` on PATH. Where there is no `openssl`,
 //! the tests that serve say so on standard error and pass, as
@@ -46,7 +46,7 @@ const W_OK: &str = "SHA256:RXGJu17ub4bavlJ7mAaTBYmL3bBZ2Jy8M/3n0EhtObo: ok, cosi
 const RETRY: &str = "lsc pkg: no answer from ";
 
 fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/compiler_lsc2_pkg_registry")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/compiler_lsc_pkg_registry")
 }
 
 /// A fresh folder for the test `name`.
@@ -440,6 +440,7 @@ fn witness_status(dir: &Path, port: u16, ca: Option<&str>) -> (Output, Duration)
         .env("LSC_DIAGNOSTICS_LOG", "off")
         .env_remove("LSC_FIX_LOG")
         .env_remove("LSC_COMPILER")
+        .env_remove("LSC_FRONT_DOOR")
         .env_remove("LSC_TEST_COMPILER")
         .env_remove("LSC_RUST")
         .stdin(Stdio::null())

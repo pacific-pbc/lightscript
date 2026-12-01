@@ -131,9 +131,9 @@ The change:
    (read through `stdio.input.reader()`), `proc.exit` (`main` returns
    the status), `proc.run` and `exec` (`proc.output`, `proc.start`),
    `args.get`, `args.at` and `args.len` (`args.list()`), `args` used as
-   a value and `args.list.get(0)` (lsc called both an unknown name with
+   a value and `args.list.get(0)` (the Rust lsc called both an unknown name with
    no help), `#` comments, `s.len()` on a String, and a String's method
-   on Bytes. lsc2 prints the same lines. `List.len`, `String.parseInt`,
+   on Bytes. lsc prints the same lines. `List.len`, `String.parseInt`,
    `toInt` and `toLower` already had help lines that name the form; the
    models still wrote them first, which only the docs can change.
 2. The skill's core rule 16 (15 then): how a command-line program

@@ -10,7 +10,7 @@ From a security follow-up.
 
 1. What changed. The test hook `LSC_TEST_PAIR_BUILD_START=fail` of
    `lsc run` and `lsc test` (compiler/lsc/run.lsc, `pairChildOrRefused`,
-   which `lsc2Pair` calls for both) refuses to start the build child only
+   which `lscPair` calls for both) refuses to start the build child only
    where `LSC_TEST_COMPILER` is set and not empty, as CI and Bazel set
    it for the test suites. Alone, it does nothing.
 2. What they see. With `LSC_TEST_PAIR_BUILD_START=fail` and

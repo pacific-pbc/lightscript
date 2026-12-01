@@ -171,7 +171,7 @@ fn the_host_marks_a_module_that_does_not_load() {
 
 /// A module with only `memory` and `main`, whose body is `body` with no
 /// locals: hand-encoded, so the host's own handling is tested apart from
-/// lsc2.
+/// lsc.
 fn tiny_module(body: &[u8]) -> Vec<u8> {
     let mut out = b"\0asm\x01\0\0\0".to_vec();
     // One type, () -> i32; one function of it; one memory of one page.

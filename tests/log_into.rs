@@ -432,7 +432,7 @@ fn main[stdio, log]() -> int in 0..255:
 /// A program that makes a `log.into` and holds a Writer whose stream is
 /// closed before exit: the exit flush (the hidden `flushAtExit`, which
 /// holds `log`) writes its note on the real standard error, with status 1,
-/// as a program without `log.into` does (tests/stdio_log.rs). lsc2's "no
+/// as a program without `log.into` does (tests/stdio_log.rs). lsc's "no
 /// exit flush that passes capability values" refused it natively from
 /// the exit-flush check on (found by the first log.into test); on node the
 /// flush got no value for `log` and threw.
@@ -468,7 +468,7 @@ fn main[stdio, log]() -> null | IoError:
 
 /// A program that makes a `log.into` and holds a Writer at exit: the exit
 /// flush (the hidden `flushAtExit`, which holds `log`) takes the whole
-/// `log`, so it builds and the held line is written at exit (lsc2's "no
+/// `log`, so it builds and the held line is written at exit (lsc's "no
 /// exit flush that passes capability values" refused it, natively, from
 /// the exit-flush check on; found by the first log.into test).
 #[test]

@@ -351,7 +351,7 @@ fn main[log]():
 /// members, each passed up once by a `!` while the caller still holds it,
 /// so the `!` copies the box, fit in an 8 MiB heap with their traces.
 #[test]
-#[ignore = "lsc2 gap, tracked in the issue tracker"]
+#[ignore = "lsc gap, tracked in the issue tracker"]
 fn family_traces_are_freed_with_their_errors() {
     let source = "error interface Failure:
   message: str

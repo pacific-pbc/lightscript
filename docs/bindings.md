@@ -123,8 +123,8 @@ on a system stack, and it wipes that stack.
          and on arm64 v0 to v7, v16 to v31 and the upper halves of v8 to
          v15, whose lower halves a call keeps. A call gives the rest back
          as its caller had them; clang's Linux arm64 build reserves x18 in
-         the unit and in the copy unit it calls, as lsc2 does everywhere.
-         tests/compiler_lsc2_secrets.rs checks, as lsc2 and as clang build
+         the unit and in the copy unit it calls, as lsc does everywhere.
+         tests/compiler_lsc_secrets.rs checks, as lsc and as clang build
          the unit, that after an entry no register holds a secret word,
          each register the wipe names is zero or the caller's own value,
          and each one a call keeps holds what it held before.

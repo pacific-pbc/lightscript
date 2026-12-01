@@ -18,7 +18,7 @@ fn version_prints_the_release_version() {
     let commit = version.len() == 40 && version.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     assert!(
         commit || version == env!("CARGO_PKG_VERSION"),
-        "lsc2 printed {printed:?}, not `lsc <commit>` or `lsc {}`",
+        "lsc printed {printed:?}, not `lsc <commit>` or `lsc {}`",
         env!("CARGO_PKG_VERSION")
     );
     assert!(output.stderr.is_empty());

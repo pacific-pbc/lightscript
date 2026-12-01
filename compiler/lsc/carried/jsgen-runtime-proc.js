@@ -320,7 +320,7 @@ const $msgProcConfineLandlock =
 const $msgProcConfineSeccomp =
   '": confine: this kernel has no seccomp filter, so the grants cannot hold; `proc.grantsOf(names, best_effort: true)` starts the child with the layers this system has';
 const $msgProcConfineSystem =
-  "\": confine: the OS sandbox is built for Linux only so far, so the grants cannot hold here; `proc.grantsOf(names, best_effort: true)` starts the child with the language's checks alone";
+  "\": confine: node has no OS sandbox (lsc confines on Linux and macOS), so the grants cannot hold here; `proc.grantsOf(names, best_effort: true)` starts the child with the language's checks alone";
 const $msgProcConfineRule = '": confine: a Landlock rule could not be made ready';
 const $msgProcConfineStep =
   '": confine: the child could not apply its Landlock or seccomp rules, so it ran nothing';

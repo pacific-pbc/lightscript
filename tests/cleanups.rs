@@ -271,7 +271,7 @@ fn cleanups_run_after_the_heap_budget_line_before_sigkill() {
 /// A stop with a line of its own, `s.repeat(n)` past the longest
 /// String, runs the cleanups after its line and before SIGKILL, as the
 /// Rust lsc's `lsc.stop_line` does through `lsc.must`, and writes no heap
-/// line after it. lsc2's stop was a bare SIGKILL.
+/// line after it. lsc's stop was a bare SIGKILL.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn cleanups_run_after_a_stop_line_before_sigkill() {
@@ -299,7 +299,7 @@ const REPEATED: &str = r#"fn main[args]():
   print("ab".repeat(n).length())
 "#;
 
-/// A stop's own line (lsc2's `stopWithLine`) reaches a standard error
+/// A stop's own line (lsc's `stopWithLine`) reaches a standard error
 /// that is a full nonblocking socket, which nobody reads until the program
 /// has found it full: the write that finds no room (EAGAIN) waits for room
 /// and writes the line whole, where it lost the line before. The bytes that

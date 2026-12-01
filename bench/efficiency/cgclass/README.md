@@ -1,6 +1,6 @@
 # cgclass: executed instructions by kind
 
-The callgrind classifier of the project's study of keeping lsc2's values
+The callgrind classifier of the project's study of keeping lsc's values
 in registers across calls (the study's files here are named `22njkv`). It
 sorts a program's executed instructions into kinds, for
 the whole program and each function: register-to-register moves, the kinds
@@ -37,7 +37,7 @@ From the repository root:
    (`jsonTape` or `lsc/json::jsonTape`). A checked entry `f.entry` counts
    with `f`, as the doc's figures do.
 2. `--slots jsonTape` lists one function's value slots by their rbp
-   displacement, by slot kind. lsc2's allocation report
+   displacement, by slot kind. lsc's allocation report
    (`LSC_ALLOC_REPORT=jsonTape`, compiler/lsc/alloc_report.lsc) gives each
    value's slot at the same displacement, so the two join: which values
    the slot instructions are on, and why each is in its slot.

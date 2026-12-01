@@ -5,7 +5,9 @@
 //! from the UI-layers design, `ui.switch`, Radix's Switch ported
 //! (F8), and punctuation key bindings, as an app's `[` (F29); and from
 //! the hints design: hints, which show on a mouse's or a
-//! pen's hover and on keyboard focus, and never on a touch.
+//! pen's hover and on keyboard focus, and never on a touch; and a toast,
+//! a manual popover (`ui.popover(manual: true)`), fixed to the
+//! window's foot from a root far taller than the window.
 //!
 //! lib/ui/tests/layers makes, natively, every patch list each scene's model
 //! can need, and tests/dom_layers/driver.js plays U4's loop with them and
@@ -215,6 +217,8 @@ button { min-height: 28px; min-width: 28px; }
 .drow > span { display: block; }
 .drow[data-lsc-at="0"] { --lsc-drag: 0px; }
 .drow[data-lsc-at="1"] { --lsc-drag: -80px; }
+.ttall { height: 3000px; }
+.toast { position: fixed; inset: auto 8px 0 auto; margin: 0; padding: 8px; border: 1px solid #000; background: #fff; }
 </style>
 </head>
 <body>
@@ -273,7 +277,7 @@ const IOS: &str = "Object.defineProperty(Navigator.prototype, \"userAgentData\",
 Object.defineProperty(Navigator.prototype, \"platform\", { get: () => \"Linux armv8l\", configurable: true });";
 
 /// The pages, each a scene and a variant.
-const MODES: [&str; 21] = [
+const MODES: [&str; 23] = [
     "menu",
     "menu-fallback",
     "menu-safari",
@@ -295,6 +299,8 @@ const MODES: [&str; 21] = [
     "hint",
     "hint-fallback",
     "hint-noanchor",
+    "toast",
+    "toast-fallback",
 ];
 
 /// Serves `routes` on a loopback port, one thread per connection, closing
@@ -568,6 +574,20 @@ fn answer(cdp: &mut Cdp, session: &str, ask: &str) -> Result<String, String> {
             }
             Ok(String::new())
         }
+        "viewport" => {
+            // The window's size in CSS pixels, as a phone's: the toast
+            // scene's 390 by 844.
+            let width: u32 = words[1].parse().map_err(|_| format!("viewport width {:?}", words[1]))?;
+            let height: u32 = words[2].parse().map_err(|_| format!("viewport height {:?}", words[2]))?;
+            cdp.call(
+                Some(session),
+                "Emulation.setDeviceMetricsOverride",
+                &format!(
+                    "{{\"width\":{width},\"height\":{height},\"deviceScaleFactor\":1,\"mobile\":false}}"
+                ),
+            )?;
+            Ok(String::new())
+        }
         "counters" => {
             // A GC first, where the protocol gives one, so that the counts are
             // of what is still held.
@@ -747,7 +767,7 @@ fn layers_work_with_trusted_input_under_notes_csp() {
 /// The open states driver.js's `a11yCheck` measures, each four ways: as it
 /// is, with its layer's faults, with the page's faults, and with a bad
 /// `lang` and links in text.
-const A11Y_STATES: usize = 20;
+const A11Y_STATES: usize = 21;
 
 /// Whether a line of the checker's is a pass, `<name>: ok, ...`. A
 /// snapshot's name holds no `": "`, so a `FAIL` line that quotes `": ok"`

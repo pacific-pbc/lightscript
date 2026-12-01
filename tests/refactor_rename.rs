@@ -966,8 +966,9 @@ fn renames_another_modules_type_argument() {
 /// a file whose folder holds a `.lsc` file
 /// whose name is not UTF-8, which lsc2 would read as U+FFFD, and that
 /// folder itself as the source. lsc rewrites a stand-aside as its error
-/// only where `LSC_TEST_COMPILER` and `LSC_COMPILER` are unset
-/// (compiler/lsc/front.lsc, `asideIsError`), so this test unsets them.
+/// only where `LSC_TEST_COMPILER` is unset and neither `LSC_FRONT_DOOR=off`
+/// nor its old name, `LSC_COMPILER=lsc2`, turns the front door off
+/// (compiler/lsc/front.lsc, `asideIsError`), so this test unsets all three.
 #[cfg(unix)]
 #[test]
 fn a_later_sources_stand_aside_names_that_source() {
@@ -981,6 +982,7 @@ fn a_later_sources_stand_aside_names_that_source() {
             .current_dir(&w.0)
             .env_remove("LSC_TEST_COMPILER")
             .env_remove("LSC_COMPILER")
+            .env_remove("LSC_FRONT_DOOR")
             .args(["refactor", "rename", "more", "extra", sources[0], sources[1]])
             .output()
             .unwrap();
@@ -1280,7 +1282,7 @@ fn renames_a_pattern_name_and_a_loops_second_name_in_an_interpolation() {
     w.runs("main.lsc", "1 2\n3 4\n7\n");
 }
 
-/// A local read in a closure that nothing calls. lsc2 types a closure
+/// A local read in a closure that nothing calls. lsc types a closure
 /// with no parameters even when nothing calls it, so the read is a use
 /// like any other and renames with it; one with a parameter it cannot
 /// infer does not check, and lsc refactor needs a program that checks.

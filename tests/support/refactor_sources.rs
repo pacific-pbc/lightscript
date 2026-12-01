@@ -1,5 +1,5 @@
 //! The programs `lsc refactor rename` is tested on: tests/refactor_rename.rs
-//! renames in them with lsc, and tests/compiler_lsc2_refactor.rs with lsc
+//! renames in them with lsc, and tests/compiler_lsc_refactor.rs with lsc
 //! and lsc2 both, to compare the two.
 
 #![allow(dead_code)]

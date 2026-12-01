@@ -48,9 +48,9 @@ and the other packages under `lib/` with no `--dep` flag and no
    `tls`, `tls_client`, `tls_roots`, `toml`, `tzdata`, `ui`, `url`,
    `utf8`, `wasm`, `web`, `websocket`, `which`, `yaml` and `zoneinfo`.
    <!-- /docs-packages: list -->
-   1. tests/compiler_lsc2_n7.rs fails while compiler/lsc/carried.lsc
+   1. tests/compiler_lsc_n7.rs fails while compiler/lsc/carried.lsc
       is stale, and writes it again from these files with
-      `LSC2_WRITE_CARRIED=1`, so a package added under `lib/` is carried
+      `LSC_WRITE_CARRIED=1`, so a package added under `lib/` is carried
       once that file is written again.
 2. `import a/b` (P0) resolves, in order:
    1. the directory `a/b` under the importing module's package root;

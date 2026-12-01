@@ -35,8 +35,8 @@ mod chrome;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -460,11 +460,11 @@ fn main[dom]():
 /// The forms that build a page's entry, `<out>.mjs` and its map: lsc's,
 /// and lsc2's two.
 fn page_forms() -> [(&'static str, PathBuf, &'static [&'static str]); 3] {
-    let lsc2 = shared_lsc2::lsc2().to_path_buf();
+    let lsc_bound = shared_lsc::lsc().to_path_buf();
     [
         ("lsc", PathBuf::from(lsc_test_compiler::path()), &["build", "--target", "dom"]),
-        ("lsc2-build", lsc2.clone(), &["build", "--target", "dom"]),
-        ("lsc2", lsc2, &["--target", "dom"]),
+        ("bound-build", lsc_bound.clone(), &["build", "--target", "dom"]),
+        ("bound", lsc_bound, &["--target", "dom"]),
     ]
 }
 
@@ -516,7 +516,7 @@ fn a_page_writes_its_map_and_names_it() {
     assert_eq!(at("$domWriteText($v_t)"), Some(2), "the module:\n{}", lines[ready..].join("\n"));
     assert_eq!(at("$f_show(\"mapped\")"), Some(5), "the module:\n{}", lines[ready..].join("\n"));
     assert!(decoded.iter().take(ready).all(Option::is_none), "a runtime line has a segment");
-    for form in ["lsc2-build", "lsc2"] {
+    for form in ["bound-build", "bound"] {
         assert_eq!(
             std::fs::read_to_string(dir.join(form).join("page.mjs")).unwrap(),
             module,
@@ -637,20 +637,20 @@ fn no_page_build_writes_its_map_over_a_source_or_its_module() {
 
 /// lsc's and lsc2's two forms of a node build of `lib.lsc` to `out.mjs`.
 fn node_builds() -> [(&'static str, Command); 3] {
-    let lsc2 = shared_lsc2::lsc2();
+    let lsc_bound = shared_lsc::lsc();
     [
         ("lsc build", {
             let mut c = Command::new(lsc_test_compiler::path());
             c.args(["build", "--target", "node", "lib.lsc", "-o", "out"]);
             c
         }),
-        ("lsc2 build", {
-            let mut c = Command::new(lsc2);
+        ("bound build", {
+            let mut c = Command::new(lsc_bound);
             c.args(["build", "--target", "node", "lib.lsc", "-o", "out"]);
             c
         }),
-        ("lsc2 --target node", {
-            let mut c = Command::new(lsc2);
+        ("lsc --target node", {
+            let mut c = Command::new(lsc_bound);
             c.args(["--target", "node", "lib.lsc", "-o", "out"]);
             c
         }),
@@ -739,7 +739,7 @@ fn each_file_of_a_two_file_build_maps_to_itself() {
         "// The second file.\n\nfn two(n: int) -> int:\n  if n > 1:\n    return 3\n  n\n",
     );
     let compilers =
-        [(PathBuf::from(lsc_test_compiler::path()), "out"), (shared_lsc2::lsc2().to_path_buf(), "out2")];
+        [(PathBuf::from(lsc_test_compiler::path()), "out"), (shared_lsc::lsc().to_path_buf(), "out2")];
     for (compiler, out) in compilers {
         std::fs::create_dir_all(dir.join(out)).unwrap();
         let built = Command::new(compiler)
@@ -751,7 +751,7 @@ fn each_file_of_a_two_file_build_maps_to_itself() {
         assert!(built.status.success(), "{out}: {}", String::from_utf8_lossy(&built.stderr));
     }
     let map = std::fs::read_to_string(dir.join("out/lib.mjs.map")).unwrap();
-    assert_eq!(map, std::fs::read_to_string(dir.join("out2/lib.mjs.map")).unwrap(), "lsc2's map differs");
+    assert_eq!(map, std::fs::read_to_string(dir.join("out2/lib.mjs.map")).unwrap(), "lsc's map differs");
     assert!(map.contains("\"sources\":[\"../a.lsc\",\"../b.lsc\"]"), "the sources differ:\n{map}");
     let module = std::fs::read_to_string(dir.join("out/lib.mjs")).unwrap();
     let lines: Vec<String> = module.lines().map(str::to_string).collect();
@@ -804,7 +804,7 @@ fn a_line_separator_is_refused_and_fixed_before_it_shifts_a_map() {
     );
     write(&dir.join("a.lsc"), source);
     let compilers =
-        [(PathBuf::from(lsc_test_compiler::path()), "out"), (shared_lsc2::lsc2().to_path_buf(), "out2")];
+        [(PathBuf::from(lsc_test_compiler::path()), "out"), (shared_lsc::lsc().to_path_buf(), "out2")];
     let build = |compiler: &Path, out: &str| {
         std::fs::create_dir_all(dir.join(out)).unwrap();
         Command::new(compiler)
@@ -830,7 +830,7 @@ fn a_line_separator_is_refused_and_fixed_before_it_shifts_a_map() {
         assert!(built.status.success(), "{out}: {}", String::from_utf8_lossy(&built.stderr));
     }
     let map = std::fs::read_to_string(dir.join("out/lib.mjs.map")).unwrap();
-    assert_eq!(map, std::fs::read_to_string(dir.join("out2/lib.mjs.map")).unwrap(), "lsc2's map differs");
+    assert_eq!(map, std::fs::read_to_string(dir.join("out2/lib.mjs.map")).unwrap(), "lsc's map differs");
     let module = std::fs::read_to_string(dir.join("out/lib.mjs")).unwrap();
     let lines: Vec<String> = module.lines().map(str::to_string).collect();
     let ready = lines.iter().position(|l| l == "// --- runtime ready ---").expect("a ready marker");
@@ -891,12 +891,12 @@ fn columns_count_utf16_units() {
         ("two", &["a.lsc", "b.lsc"], ["../b.lsc:3:15", "../b.lsc:4:18"]),
         ("imported", &["imp.lsc"], ["../wide/wide.lsc:3:15", "../wide/wide.lsc:4:18"]),
     ];
-    let lsc2 = shared_lsc2::lsc2();
+    let lsc_bound = shared_lsc::lsc();
     for (name, files, want) in builds {
         let forms: [(&str, &Path, &[&str]); 3] = [
             ("lsc", Path::new(lsc_test_compiler::path()), &["build", "--target", "node"]),
-            ("lsc2-build", lsc2, &["build", "--target", "node"]),
-            ("lsc2", lsc2, &["--target", "node"]),
+            ("bound-build", lsc_bound, &["build", "--target", "node"]),
+            ("bound", lsc_bound, &["--target", "node"]),
         ];
         for (form, compiler, words) in forms {
             let out = format!("{name}-{form}");
@@ -912,7 +912,7 @@ fn columns_count_utf16_units() {
             assert!(built.status.success(), "{out}: {}", String::from_utf8_lossy(&built.stderr));
         }
         let map = std::fs::read_to_string(dir.join(format!("{name}-lsc/lib.mjs.map"))).unwrap();
-        for form in ["lsc2-build", "lsc2"] {
+        for form in ["bound-build", "bound"] {
             let other = std::fs::read_to_string(dir.join(format!("{name}-{form}/lib.mjs.map"))).unwrap();
             assert_eq!(map, other, "{name}: {form}'s map differs from lsc's");
         }
@@ -979,11 +979,11 @@ pub fn roundTrip(x: int) -> int:
 fn json_codec_lines_are_unmapped() {
     let dir = fresh("codecs");
     write(&dir.join("lib.lsc"), CODECS);
-    let lsc2 = shared_lsc2::lsc2();
+    let lsc_bound = shared_lsc::lsc();
     let forms: [(&str, &Path, &[&str]); 3] = [
         ("lsc", Path::new(lsc_test_compiler::path()), &["build", "--target", "node"]),
-        ("lsc2-build", lsc2, &["build", "--target", "node"]),
-        ("lsc2", lsc2, &["--target", "node"]),
+        ("bound-build", lsc_bound, &["build", "--target", "node"]),
+        ("bound", lsc_bound, &["--target", "node"]),
     ];
     for (form, compiler, words) in forms {
         // Not `lsc/`, which would be the `lsc` package beside the source.
@@ -998,7 +998,7 @@ fn json_codec_lines_are_unmapped() {
         assert!(built.status.success(), "{form}: {}", String::from_utf8_lossy(&built.stderr));
     }
     let map = std::fs::read_to_string(dir.join("out-lsc/lib.mjs.map")).unwrap();
-    for form in ["lsc2-build", "lsc2"] {
+    for form in ["bound-build", "bound"] {
         let other = std::fs::read_to_string(dir.join(format!("out-{form}/lib.mjs.map"))).unwrap();
         assert_eq!(map, other, "{form}'s map differs from lsc's");
     }

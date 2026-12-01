@@ -3,8 +3,8 @@
 //! `lsc` library byte for byte as the running lsc carries them, each in
 //! `<dir>/<name>/`, and a stamp, `<dir>/lightscript.carried`.
 //!
-//! 1. lsc2 bound to its home (tests/support/lsc2.rs, `lsc2`) reads the files
-//!    from the region it carries, and the unbound lsc2 from the checkout
+//! 1. lsc bound to its home (tests/support/lsc.rs, `lsc`) reads the files
+//!    from the region it carries, and the unbound lsc from the checkout
 //!    above it, held to carried.lsc's sha256. Both are built from this tree,
 //!    so each exported file is this checkout's lib/<name>/ file, byte for
 //!    byte, and the files are those carried.lsc lists under lib/<name>/, no
@@ -19,14 +19,14 @@
 
 #[path = "support/sha256.rs"]
 mod sha256;
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use shared_lsc2::{lsc2, lsc2_unbound};
+use shared_lsc::{lsc as lsc_bound, lsc_unbound};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -131,7 +131,7 @@ fn check_export(what: &str, dir: &Path, packages: &[&str]) {
 #[test]
 fn an_export_is_the_carried_files_and_a_stamp() {
     let work = scratch("one");
-    for (compiler, what) in [(lsc2(), "bound lsc2"), (lsc2_unbound(), "unbound lsc2")] {
+    for (compiler, what) in [(lsc_bound(), "bound lsc"), (lsc_unbound(), "unbound lsc")] {
         for (index, name) in ["ot", "lsc/ot"].into_iter().enumerate() {
             let out = format!("out-{}-{index}", what.replace(' ', "-"));
             let ran = lsc(compiler, &work, &["carried", "export", name, &out]);
@@ -152,17 +152,17 @@ fn refusals_write_nothing() {
     let full = work.join("full");
     std::fs::create_dir_all(&full).unwrap();
     std::fs::write(full.join("keep"), "mine\n").unwrap();
-    let ran = lsc(lsc2(), &work, &["carried", "export", "ot", "full"]);
+    let ran = lsc(lsc_bound(), &work, &["carried", "export", "ot", "full"]);
     assert_eq!(ran.status.code(), Some(1), "{}", shown("a folder with a file", &ran));
     assert!(text(&ran.stderr).contains("full is not empty, so it writes nothing"), "{}", shown("full", &ran));
     assert_eq!(files_under(&full), BTreeSet::from(["keep".to_string()]));
 
     std::fs::write(work.join("plain"), "a file\n").unwrap();
-    let ran = lsc(lsc2(), &work, &["carried", "export", "ot", "plain"]);
+    let ran = lsc(lsc_bound(), &work, &["carried", "export", "ot", "plain"]);
     assert_eq!(ran.status.code(), Some(1), "{}", shown("a file", &ran));
     assert!(text(&ran.stderr).contains("plain is not a folder"), "{}", shown("a file", &ran));
 
-    let ran = lsc(lsc2(), &work, &["carried", "export", "ot", "lsc/nope", "fresh"]);
+    let ran = lsc(lsc_bound(), &work, &["carried", "export", "ot", "lsc/nope", "fresh"]);
     assert_eq!(ran.status.code(), Some(1), "{}", shown("an unknown package", &ran));
     let said = text(&ran.stderr);
     assert!(
@@ -176,7 +176,7 @@ fn refusals_write_nothing() {
 
     // An empty folder is taken.
     std::fs::create_dir_all(work.join("empty")).unwrap();
-    let ran = lsc(lsc2(), &work, &["carried", "export", "sha256", "empty"]);
+    let ran = lsc(lsc_bound(), &work, &["carried", "export", "sha256", "empty"]);
     assert!(ran.status.success(), "{}", shown("an empty folder", &ran));
     check_export("an empty folder", &work.join("empty"), &["sha256"]);
 
@@ -187,11 +187,11 @@ fn refusals_write_nothing() {
         &["carried", "export", "--x", "ot", "o"],
     ];
     for words in unreadable {
-        let ran = lsc(lsc2(), &work, words);
+        let ran = lsc(lsc_bound(), &work, words);
         assert_eq!(ran.status.code(), Some(2), "{}", shown(&words.join(" "), &ran));
         assert!(text(&ran.stderr).contains("usage: lsc carried export"), "{}", shown(&words.join(" "), &ran));
     }
-    let help = lsc(lsc2(), &work, &["carried", "export", "--help"]);
+    let help = lsc(lsc_bound(), &work, &["carried", "export", "--help"]);
     assert!(
         help.status.success() && text(&help.stdout).starts_with("usage: lsc carried export"),
         "{}",
@@ -207,7 +207,7 @@ fn a_folder_named_carried_gets_a_hint() {
     let work = scratch("hint");
     std::fs::create_dir_all(work.join("carried")).unwrap();
     std::fs::write(work.join("carried/main.lsc"), "fn main() -> int in 0..255:\n  0\n").unwrap();
-    let ran = lsc(lsc2(), &work, &["carried", "export", "ot", "out"]);
+    let ran = lsc(lsc_bound(), &work, &["carried", "export", "ot", "out"]);
     assert_eq!(ran.status.code(), Some(0), "{}", shown("with a carried folder", &ran));
     assert!(
         text(&ran.stderr)
@@ -216,7 +216,7 @@ fn a_folder_named_carried_gets_a_hint() {
         shown("the hint", &ran)
     );
     let plain = scratch("no-hint");
-    let ran = lsc(lsc2(), &plain, &["carried", "export", "ot", "out"]);
+    let ran = lsc(lsc_bound(), &plain, &["carried", "export", "ot", "out"]);
     assert!(ran.status.success(), "{}", shown("no carried folder", &ran));
     assert!(!text(&ran.stderr).contains("is now an lsc command"), "{}", shown("no carried folder", &ran));
     let _ = std::fs::remove_dir_all(&work);
@@ -229,11 +229,11 @@ fn a_folder_named_carried_gets_a_hint() {
 #[test]
 fn ot_with_its_dependencies_builds_a_program() {
     let work = scratch("deps");
-    let ran = lsc(lsc2(), &work, &["carried", "export", "--with-deps", "lsc/ot", "deps"]);
+    let ran = lsc(lsc_bound(), &work, &["carried", "export", "--with-deps", "lsc/ot", "deps"]);
     assert!(ran.status.success(), "{}", shown("--with-deps", &ran));
     assert_eq!(text(&ran.stdout), "deps/ot\ndeps/json\ndeps/sha256\n", "{}", shown("--with-deps", &ran));
     check_export("--with-deps", &work.join("deps"), &["ot", "json", "sha256"]);
-    let ran = lsc(lsc2(), &work, &["carried", "export", "ot", "json", "sha256", "named"]);
+    let ran = lsc(lsc_bound(), &work, &["carried", "export", "ot", "json", "sha256", "named"]);
     assert!(ran.status.success(), "{}", shown("ot json sha256", &ran));
     check_export("ot json sha256", &work.join("named"), &["ot", "json", "sha256"]);
 
@@ -244,9 +244,9 @@ fn ot_with_its_dependencies_builds_a_program() {
     std::fs::write(work.join("carried/main.lsc"), format!("import lsc/ot\n\n{program}")).unwrap();
     let deps = ["--dep", "ot=deps/ot", "--dep", "json=deps/json", "--dep", "sha256=deps/sha256"];
     let words: Vec<&str> = ["run"].into_iter().chain(deps).chain(["vendored/main.lsc"]).collect();
-    let vendored = lsc(lsc2(), &work, &words);
+    let vendored = lsc(lsc_bound(), &work, &words);
     assert!(vendored.status.success(), "{}", shown("the program on the exported ot", &vendored));
-    let carried = lsc(lsc2(), &work, &["run", "carried/main.lsc"]);
+    let carried = lsc(lsc_bound(), &work, &["run", "carried/main.lsc"]);
     assert!(carried.status.success(), "{}", shown("the program on lsc/ot", &carried));
     assert_eq!(text(&vendored.stdout), text(&carried.stdout));
     assert!(!text(&vendored.stdout).is_empty());

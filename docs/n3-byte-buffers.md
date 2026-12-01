@@ -127,7 +127,7 @@ surface.
    uniqueness and growth. Do not write a new allocator path.
 2. The codecs read and write through byte loads and stores, with no
    unaligned wide loads, so that the same IR works on arm64 and x86_64.
-   (The plan as first written for N3. lsc2 has since read a little-endian
+   (The plan as first written for N3. lsc has since read a little-endian
    codec with one unaligned load; see "Implemented behavior and
    choices" below.)
 3. Keep the PR under 100 changed files. If a language gap blocks a clean
@@ -166,7 +166,7 @@ surface.
       big-endian codec. LLVM splits the load into byte loads where the
       target needs alignment. Few IR values keep the function's checked
       stack need small (`frame_bytes`).
-   2. lsc2 (`lowerBytesRead` in `compiler/lsc/lower_bytes.lsc`) emits one
+   2. lsc (`lowerBytesRead` in `compiler/lsc/lower_bytes.lsc`) emits one
       unaligned load of the codec's width for a little-endian codec (since
       a later change), and one byte load and a shift for each byte for a big-endian
       one.
@@ -219,7 +219,7 @@ surface.
        buffer: `new Uint8Array(n)` throws a `RangeError`.
     5. Tests:
        1. `tests/programs/n3-try-with-capacity.lsc`, on native, node and
-          lsc2.
+          lsc.
        2. `tests/heap_exhaustion.rs`: a refusal under a 1 MiB budget, on
           native.
        3. `tests/freestanding_image.rs`: a refusal under a 64 KiB budget,
@@ -239,12 +239,12 @@ surface.
        loop over the bytes, against one copy per byte for a `set` loop.
     4. The two-argument form passes the length of `src` as `to`.
     5. Tests:
-       1. `tests/programs/n3-set-bytes.lsc`, on native, node and lsc2: the
+       1. `tests/programs/n3-set-bytes.lsc`, on native, node and lsc: the
           bounds, an empty range, a copy into itself, and copy on write.
        2. `tests/freestanding_image.rs`: the same edits on aarch64-none
           under QEMU.
-       3. `tests/compiler_lsc2_n9/frees-bytes-sources.lsc`, under a 64 MiB
-          heap on native (`tests/n3_bytes.rs`) and lsc2: `append`'s and
+       3. `tests/compiler_lsc_n9/frees-bytes-sources.lsc`, under a 64 MiB
+          heap on native (`tests/n3_bytes.rs`) and lsc: `append`'s and
           `setBytes`'s source is released when it is a new value, and when
           a later argument returns or leaves a loop.
 12. Loops and searches (S1-19, friction log Stdlib 5):
@@ -274,9 +274,9 @@ surface.
        needle help to build a one-byte `Bytes`.
     6. Tests: `tests/programs/s1-bytes-for.lsc`,
        `tests/programs/s1-bytes-search.lsc` and
-       `tests/programs/node-bytes-loops.lsc` on native, node and lsc2, the
+       `tests/programs/node-bytes-loops.lsc` on native, node and lsc, the
        last also under `tests/golden_node.rs`'s CPU limit;
-       `tests/errors/s1-*.lsc` on lsc and lsc2; and `tests/help/bytes-*.lsc`
+       `tests/errors/s1-*.lsc` on the Rust lsc and lsc; and `tests/help/bytes-*.lsc`
        for the help.
 13. `a.equalSecret(b) -> bool` (S1-09, for MACs, tokens and password
     hashes; docs/reference.md, "Random numbers and secrets"):
@@ -295,7 +295,7 @@ surface.
        `runtime/ed25519.lsc`'s `hiddenMask` keeps its mask.
        `src/runtime_units.rs` checks that the IR keeps both volatile
        accesses. No timing measurement (ctgrind, dudect) has been run.
-    4. lsc2 calls the same export (`compiler/lsc/lower_bytes.lsc`). Its
+    4. lsc calls the same export (`compiler/lsc/lower_bytes.lsc`). Its
        code generator (`compiler/codegen/ops.lsc`) turns each load and
        store into an instruction of its own, so the loop stays as written.
     5. Node: `$bytesEqualSecret` in `src/jsgen-runtime-bytes.js` runs the
@@ -308,7 +308,7 @@ surface.
     7. `lib/catalog_server` compares cursor tags with it, in place of its
        own `constantTimeEqual`.
     8. Tests: `tests/programs/n3-equal-secret.lsc`, on native, node and
-       lsc2: equal values, a difference in the first, a middle and the
+       lsc: equal values, a difference in the first, a middle and the
        last byte, lengths that differ, empty values, a slice, a buffer
        with spare capacity, and 64 KiB values that differ only in the
        last byte. Also `tests/random_secret.rs` and

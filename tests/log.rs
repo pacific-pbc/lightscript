@@ -396,3 +396,327 @@ fn legacy_log_packages_stay_p2() {
     std::fs::rename(w.path("reg/log"), w.path("legacy")).unwrap();
     w.ok(&["pkg", "registry", "init", "reg", "--origin", "test.local/reg", "--log-key", "keys/log"]);
 }
+
+/// `lsc` with LSC_PKG_MIRRORS set to `mirrors`, or unset where it is
+/// `None`, whatever the host sets.
+fn lsc_mirrors(w: &Workspace, args: &[&str], mirrors: Option<&str>) -> Output {
+    let mut command = Command::new(lsc_test_compiler::path());
+    command.current_dir(&w.0).env("LSC_CACHE", w.0.join("cache")).env_remove("LSC_PKG_MIRRORS");
+    if let Some(bases) = mirrors {
+        command.env("LSC_PKG_MIRRORS", bases);
+    }
+    command.args(args).output().unwrap()
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+const DEPS_TOOL: &str =
+    "[\n  Registry(at: \"../reg\")\n  Dep(name: \"tool\", pkg: \"pacific/tool\", version: \"1.0\")\n]\n";
+
+/// A deps.lsc folder, `dapp`, locked against the logged registry, and
+/// `eapp`, locked against `evil`, a registry with no log whose `pacific/tool`
+/// 1.0.0 has other files; both releases' tars in the folder mirror
+/// `by-hash/`, with the logged registry's log under `by-hash/registry/reg/`.
+/// The registry is then emptied and the cache keeps only this host's trust
+/// record (the log key it pinned and the checkpoint it saw), so only the
+/// mirror serves the release and the log.
+fn mirrored_log(name: &str) -> Workspace {
+    let w = logged(name);
+    // The log before `pacific/tool` is published, as a stale mirror holds it.
+    copy_tree(&w.path("reg/log"), &w.path("stale/registry/reg/log"));
+    let ok = |w: &Workspace, args: &[&str]| {
+        let out = lsc_mirrors(w, args, None);
+        assert!(out.status.success(), "lsc {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    ok(
+        &w,
+        &["pkg", "owner", "add", "--registry", "reg", "--log-key", "keys/log", "pacific", "keys/alice.pub"],
+    );
+    w.write("src/tool/package.lsc", "Package(name: \"pacific/tool\", version: \"1.0.0\")\n");
+    w.write("src/tool/tool.lsc", "pub fn one() -> int in 0..10: 1\n");
+    let out = publish(&w, "keys/alice", "src/tool");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    w.write("dapp/deps.lsc", DEPS_TOOL);
+    w.write("src/evil/package.lsc", "Package(name: \"pacific/tool\", version: \"1.0.0\")\n");
+    w.write("src/evil/tool.lsc", "pub fn one() -> int in 0..10: 7\n");
+    ok(&w, &["pkg", "publish", "--registry", "evil", "src/evil"]);
+    w.write("eapp/deps.lsc", &DEPS_TOOL.replace("../reg", "../evil"));
+    for app in ["dapp", "eapp"] {
+        ok(&w, &["pkg", "lock", app]);
+        ok(&w, &["pkg", "mirror", app, "--to", "by-hash"]);
+    }
+    copy_tree(&w.path("reg/log"), &w.path("by-hash/registry/reg/log"));
+    std::fs::rename(w.path("cache/registries"), w.path("registries-kept")).unwrap();
+    std::fs::remove_dir_all(w.path("cache")).unwrap();
+    std::fs::create_dir_all(w.path("cache")).unwrap();
+    std::fs::rename(w.path("registries-kept"), w.path("cache/registries")).unwrap();
+    std::fs::rename(w.path("reg"), w.path("reg-away")).unwrap();
+    std::fs::create_dir_all(w.path("reg")).unwrap();
+    w
+}
+
+/// With LSC_PKG_MIRRORS set, `lsc pkg lock --check` reads the registry's
+/// log through the mirror, at `<base>/registry/<registry>/log/`, and checks
+/// what the registry route checks: each locked tree is
+/// the one the log states, the checkpoint is signed by the key this host
+/// pinned (never one the mirror offers), `--bzl` and the update gates hold,
+/// and a mirror without the log fails naming each source.
+#[test]
+fn mirror_lock_check_reads_the_log_through_the_mirror() {
+    let w = mirrored_log("mirror-lock-check");
+    let url = format!("file://{}", w.path("by-hash").display());
+    let check = |w: &Workspace, flags: &[&str]| {
+        let mut args = vec!["pkg", "lock", "--check"];
+        args.extend_from_slice(flags);
+        args.push("dapp");
+        lsc_mirrors(w, &args, Some(&url))
+    };
+    let fails = |out: Output, message: &str| {
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "lock --check succeeded; expected `{message}`");
+        assert!(err.contains(message), "expected `{message}` in:\n{err}");
+    };
+    // Without the mirror, the check reads the registry, which shows no log.
+    assert!(!lsc_mirrors(&w, &["pkg", "lock", "--check", "dapp"], None).status.success());
+    let out = check(&w, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let lock = std::fs::read_to_string(w.path("dapp/deps.lock")).unwrap();
+    assert!(lock.contains("  log    ../reg "), "{lock}");
+    // A hand-edited lock naming another tree the mirror holds, with its tar:
+    // the files agree with the lock, but the log states the release's tree.
+    let evil = std::fs::read_to_string(w.path("eapp/deps.lock")).unwrap();
+    let tree =
+        |text: &str| text.split("pacific/tool 1.0.0\n  tree   sha256:").nth(1).unwrap()[..64].to_string();
+    let tar = |text: &str| text.lines().find(|l| l.starts_with("  tar ")).unwrap().to_string();
+    assert_ne!(tree(&lock), tree(&evil));
+    let swapped = lock.replace(&tree(&lock), &tree(&evil)).replace(&tar(&lock), &tar(&evil));
+    w.write("dapp/deps.lock", &swapped);
+    let out = check(&w, &[]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    // What the checked log states fails at once, not as a log that could
+    // not be read.
+    assert!(!err.contains("Could not read the log"), "{err}");
+    fails(out, "but the registry's log states sha256:");
+    w.write("dapp/deps.lock", &lock);
+    // `--bzl` asks for deps.lock.bzl, which is not there.
+    fails(check(&w, &["--bzl"]), "dapp/deps.lock.bzl is not current: run `lsc pkg lock dapp`");
+    // The update gates: an acceptance that names a change the build lacks.
+    w.write(
+        "dapp/deps.lsc",
+        &DEPS_TOOL.replace("]\n", "  Accept(accept: [NewPackage(pkg: \"pacific/other\")])\n]\n"),
+    );
+    fails(check(&w, &[]), "names a change the build does not have");
+    w.write("dapp/deps.lsc", DEPS_TOOL);
+    // A checkpoint signed by another key, with that key offered as the
+    // log's: the pinned key refuses it, and no other source serves the log.
+    let served = w.path("by-hash/registry/reg/log");
+    let signed = std::fs::read_to_string(served.join("checkpoint")).unwrap();
+    let (body, _) = signed.split_once("\n\n").unwrap();
+    w.write("forged", &format!("{body}\n"));
+    let out = Command::new("ssh-keygen")
+        .args(["-q", "-Y", "sign", "-n", "lightscript-log", "-f"])
+        .arg(w.path("keys/mallory"))
+        .arg(w.path("forged"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let sig = std::fs::read_to_string(w.path("forged.sig")).unwrap();
+    std::fs::write(served.join("checkpoint"), format!("{body}\n\n{sig}")).unwrap();
+    std::fs::copy(w.path("keys/mallory.pub"), served.join("key.pub")).unwrap();
+    fails(check(&w, &[]), "not signed by its pinned log key");
+    std::fs::write(served.join("checkpoint"), &signed).unwrap();
+    // A mirror without the log names each source it tried.
+    std::fs::rename(w.path("by-hash/registry"), w.path("by-hash/away")).unwrap();
+    let out = check(&w, &[]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success());
+    assert!(err.contains("Could not read the log of the registry `"), "{err}");
+    assert!(err.contains(&format!("{url}/registry/reg/log/: ")), "{err}");
+    std::fs::rename(w.path("by-hash/away"), w.path("by-hash/registry")).unwrap();
+    let out = check(&w, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A plain HTTP server on 127.0.0.1 for the files under `root`, for the
+/// rest of the test: GET and HEAD, each answered 200 with the file or 404.
+/// Each request's path is added to the returned list.
+fn http_serve(root: PathBuf) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = paths.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                match reader.read_line(&mut header) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if header.trim().is_empty() => break,
+                    Ok(_) => {}
+                }
+            }
+            let mut words = line.split_whitespace();
+            let method = words.next().unwrap_or("").to_string();
+            let path = words.next().unwrap_or("").to_string();
+            log.lock().unwrap().push(path.clone());
+            let file = root.join(path.trim_start_matches('/'));
+            let body = if path.contains("..") || !file.is_file() { None } else { std::fs::read(&file).ok() };
+            let _ = match body {
+                Some(bytes) => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    stream
+                        .write_all(head.as_bytes())
+                        .and_then(|_| if method == "HEAD" { Ok(()) } else { stream.write_all(&bytes) })
+                }
+                None => stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            };
+        }
+    });
+    (base, paths)
+}
+
+/// The real mirror is plain `http://` on the tailnet: `lsc pkg lock --check`
+/// reads the release and the registry's log from an `http://` base, and
+/// asks it only for the tar and the log's checkpoint and tiles, never a
+/// key.
+#[test]
+fn mirror_lock_check_reads_the_log_over_http() {
+    let w = mirrored_log("mirror-lock-check-http");
+    let (base, paths) = http_serve(w.path("by-hash"));
+    let out = lsc_mirrors(&w, &["pkg", "lock", "--check", "dapp"], Some(&base));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let asked = paths.lock().unwrap().clone();
+    assert!(asked.iter().any(|p| p == "/registry/reg/log/checkpoint"), "{asked:?}");
+    assert!(asked.iter().any(|p| p.starts_with("/registry/reg/log/tile/entries/")), "{asked:?}");
+    assert!(asked.iter().any(|p| p.starts_with("/registry/reg/log/tile/0/")), "{asked:?}");
+    assert!(asked.iter().any(|p| p.starts_with("/sha256-") && p.ends_with(".tar")), "{asked:?}");
+    for p in &asked {
+        let allowed = p == "/registry/reg/log/checkpoint"
+            || p.starts_with("/registry/reg/log/tile/")
+            || (p.starts_with("/sha256-") && p.ends_with(".tar"));
+        assert!(allowed, "asked for {p}: {asked:?}");
+    }
+}
+
+/// The log key is the one lsc pins or this host pinned before: on a host
+/// that has pinned none, the mirror's log is not read on its say-so.
+#[test]
+fn mirror_lock_check_needs_a_pinned_log_key() {
+    let w = mirrored_log("mirror-lock-check-unpinned");
+    std::fs::remove_dir_all(w.path("cache/registries")).unwrap();
+    let url = format!("file://{}", w.path("by-hash").display());
+    let out = lsc_mirrors(&w, &["pkg", "lock", "--check", "dapp"], Some(&url));
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success());
+    assert!(err.contains("this host has not pinned the log key of `"), "{err}");
+}
+
+/// A checked log that shows a locked release blocked fails at once, since a
+/// block is final: a later source whose log is older, and shows the
+/// release unblocked, is never tried.
+#[test]
+fn mirror_lock_check_fails_on_a_block_in_a_checked_log() {
+    let w = mirrored_log("mirror-lock-check-blocked");
+    let url = |dir: &str| format!("file://{}", w.path(dir).display());
+    // The log as it is now, with the release unblocked, as a mirror that
+    // has not caught up holds it.
+    copy_tree(&w.path("by-hash/registry/reg/log"), &w.path("unblocked/registry/reg/log"));
+    let out = lsc_mirrors(
+        &w,
+        &[
+            "pkg",
+            "block",
+            "--registry",
+            "reg-away",
+            "--log-key",
+            "keys/log",
+            "pacific/tool",
+            "1.0.0",
+            "malware",
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    copy_tree(&w.path("reg-away/log"), &w.path("blocked/registry/reg/log"));
+    // The release's tar is under `by-hash/` alone, which every check names
+    // last; its log is the unblocked one too.
+    let check = |bases: &str| {
+        let bases = format!("{bases},{}", url("by-hash"));
+        lsc_mirrors(&w, &["pkg", "lock", "--check", "dapp"], Some(&bases))
+    };
+    // The unblocked copy first passes: what a stale mirror can still hide.
+    let out = check(&url("unblocked"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = check(&format!("{},{}", url("blocked"), url("unblocked")));
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "a block in the first source passed");
+    assert!(err.contains("`pacific/tool` 1.0.0 is blocked: ") && err.contains("malware"), "{err}");
+    assert!(!err.contains("Could not read the log"), "{err}");
+}
+
+/// The log's sources in order: each base, then the registry. A base with
+/// no log, or with an older log that lacks the locked release, is passed
+/// over for the next base; with no base serving it, the registry does.
+#[test]
+fn mirror_lock_check_falls_through_to_a_later_source() {
+    let w = mirrored_log("mirror-lock-check-sources");
+    let url = |dir: &str| format!("file://{}", w.path(dir).display());
+    let check = |bases: &str| lsc_mirrors(&w, &["pkg", "lock", "--check", "dapp"], Some(bases));
+    // The first base has no log at all.
+    std::fs::create_dir_all(w.path("bare")).unwrap();
+    let out = check(&format!("{},{}", url("bare"), url("by-hash")));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // This host forgets the checkpoint it saw, which an older log does not
+    // extend, and keeps its key.
+    let forget = || {
+        for entry in std::fs::read_dir(w.path("cache/registries")).unwrap() {
+            let dir = entry.unwrap().path();
+            for name in ["checkpoint", "received"] {
+                let file = dir.join(name);
+                if file.is_dir() {
+                    std::fs::remove_dir_all(&file).unwrap();
+                } else if file.exists() {
+                    std::fs::remove_file(&file).unwrap();
+                }
+            }
+        }
+    };
+    // The first base's log is older than the release.
+    forget();
+    let out = check(&format!("{},{}", url("stale"), url("by-hash")));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // The stale log alone: the release is not in it, and the registry is gone.
+    forget();
+    let out = check(&url("stale"));
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success());
+    assert!(err.contains("`pacific/tool` 1.0.0 is not in the registry's log"), "{err}");
+    // No base serves the log, and the registry is back: it serves it.
+    std::fs::rename(w.path("by-hash/registry"), w.path("by-hash-log")).unwrap();
+    std::fs::remove_dir(w.path("reg")).unwrap();
+    std::fs::rename(w.path("reg-away"), w.path("reg")).unwrap();
+    let out = check(&url("by-hash"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}

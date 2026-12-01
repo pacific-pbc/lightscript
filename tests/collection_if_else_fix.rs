@@ -4,7 +4,7 @@
 //! the `if` expression and its whole `elif` and `else` chain in
 //! parentheses, which keeps that join, so the program prints what the old
 //! one did; the fixed text checks clean and a second `lsc fix --check`
-//! changes nothing. lsc2 makes the same rewrite (tests/compiler_lsc2_fix.rs,
+//! changes nothing. lsc makes the same rewrite (tests/compiler_lsc_fix.rs,
 //! `collection-if-else`).
 
 #[path = "support/lsc_test_compiler.rs"]

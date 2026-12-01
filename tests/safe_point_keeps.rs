@@ -1,4 +1,4 @@
-//! lsc2's loop safe point keeps every register a value may be in
+//! lsc's loop safe point keeps every register a value may be in
 //! (the in-place and registers design, step 1): its call goes through a stub of the function's own that saves
 //! the registers a call may change (codegen's `Call.keeps`), so the
 //! allocator gives a loop's values those registers too. Here four tasks

@@ -298,14 +298,14 @@ and `T | null` where M4 first had `Option[T]`.
        through each method in linear time, `take` and `drop` results that
        hold room only for what they keep, and 20,000 rounds of every
        method under a 64 KiB heap, which a leak would exhaust.
-    4. lsc2 checks each method as lsc does (tests/compiler_lsc2_compare.rs)
-       and its node target writes lsc's module (compiler_lsc2_n13.rs). Its
+    4. lsc checks each method as the Rust lsc does (tests/compiler_lsc_compare.rs)
+       and its node target writes the Rust lsc's module (compiler_lsc_n13.rs). Its
        native target lowers `sortedBy` and `sortedWith` with `sorted`'s
        merge sort (compiler/lsc/lower_order.lsc, `lowerSort`), and the
        others as src/codegen/list_methods.rs and maps.rs do
        (compiler/lsc/lower_list_reshape.lsc, and `mapGetOr` in
-       lower_maps.lsc), so the four programs build the same with lsc2
-       (tests/compiler_lsc2_compare.rs).
+       lower_maps.lsc), so the four programs build the same with lsc
+       (tests/compiler_lsc_compare.rs).
 28. Flattening and the extremes by key (stage 1):
     each returns a new value and leaves `xs` as it is.
     1. `xs.flatMap(x => ys)`: `List<U>`, the lists the closure gives,
@@ -347,7 +347,7 @@ and `T | null` where M4 first had `Option[T]`.
        The rules are rows of one table (`flRules` in
        compiler/lsc/fix_fluent_rules.lsc), and each rewrite is checked
        again before it is written. Tests:
-       tests/compiler_lsc2_fix_fluent.rs.
+       tests/compiler_lsc_fix_fluent.rs.
     6. Tests: tests/programs/list-flat-min-by.lsc and
        list-flat-min-by-waiting.lsc on both targets and both compilers;
        tests/errors/list-flat-map-not-list.lsc, list-flatten-not-lists.lsc,
@@ -459,7 +459,7 @@ and `T | null` where M4 first had `Option[T]`.
          line ([M9](m9-runtime.md)), then this one.
       3. The place is missing for a stop on an I/O thread, a runtime
          helper reached through a tail call or another helper, and a
-         program built by lsc2.
+         program built by lsc.
    7. `--target node` has no heap budget, so no such line: it has no
       `--memory` (a CLI error). Node's V8 heap has
       its own limit (`--max-old-space-size`), and lsc does not change what
@@ -474,7 +474,7 @@ and `T | null` where M4 first had `Option[T]`.
       until Oct 13 2026) prints `bare-metal: panic memory budget exhausted`
       and `bare-metal: exit 101` on the console, then powers off.
    8. Tests: tests/heap_exhaustion.rs; for the stack's line,
-      src/codegen/stack_tests.rs and tests/compiler_lsc2_n9.rs
+      src/codegen/stack_tests.rs and tests/compiler_lsc_n9.rs
       (`lsc2_scheduled_stack_stop_writes_the_rust_lsc_line`).
 
 ## Code generation
@@ -484,7 +484,7 @@ and `T | null` where M4 first had `Option[T]`.
    string literal's buffer is a global with a static count, 2^62 +
    2^61, which retain and release leave alone, so evaluating a literal
    allocates nothing and tasks that share it never write it (since Nov 5
-   2026; lsc2 builds its literals as data items too, with 2^62 references).
+   2026; lsc builds its literals as data items too, with 2^62 references).
 2. The runtime (allocation, release, copy on write) is LLVM IR that `lsc`
    emits into every module; there is no libc allocator. When M4 landed
    there was no C runtime at all. Since then, later milestones added C

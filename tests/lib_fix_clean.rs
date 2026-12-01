@@ -77,14 +77,14 @@ fn lsc_fix_proposes_no_edit_to_a_lib_file() {
     std::fs::write(dir.join("main.lsc"), &source).unwrap();
 
     let out = Command::new(lsc_test_compiler::path())
-        .env("LSC_COMPILER", "lsc2")
+        .env("LSC_FRONT_DOOR", "off")
         .current_dir(&dir)
         .args(["fix", "--check", "main.lsc"])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    // Under LSC_COMPILER=lsc2 the stand-aside line is on standard output
+    // Under LSC_FRONT_DOOR=off the stand-aside line is on standard output
     // (compiler/lsc/fix.lsc, "stands aside"); scan both streams.
     let refused: Vec<&str> = stdout
         .lines()
@@ -122,7 +122,7 @@ fn a_lib_authors_fix_proposes_no_edit_to_a_lib_file() {
     std::fs::write(dir.join("main.lsc"), &source).unwrap();
 
     let out = Command::new(lsc_test_compiler::path())
-        .env("LSC_COMPILER", "lsc2")
+        .env("LSC_FRONT_DOOR", "off")
         .env("LSC_FIX_CARRIED", "report")
         .current_dir(&dir)
         .args(["fix", "--check", "main.lsc"])

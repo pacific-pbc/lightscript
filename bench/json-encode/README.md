@@ -18,7 +18,7 @@ Run it on a build host, with the host's load noted. There is no pass or fail thr
 
 ## Why it is here
 
-A maintainer measured the heartbeat at 60 ms with the codec and 49 ms by hand, per 100,000 encodes on a PR host. The derived encoder appended one member at a time. Each `+` with a call in it took lsc2's general append (`appendedText`), not the summed chain (`chainTakes`). The derived encoder now writes a run of string, int and bool members as one chain, with each call's value bound first. lib/json's later encoder work must keep that win, so this bench is the check (for example, for a table-driven encoder).
+A maintainer measured the heartbeat at 60 ms with the codec and 49 ms by hand, per 100,000 encodes on a PR host. The derived encoder appended one member at a time. Each `+` with a call in it took lsc's general append (`appendedText`), not the summed chain (`chainTakes`). The derived encoder now writes a run of string, int and bool members as one chain, with each call's value bound first. lib/json's later encoder work must keep that win, so this bench is the check (for example, for a table-driven encoder).
 
 ## Under node
 

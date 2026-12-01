@@ -180,8 +180,8 @@ fn answer(mut stream: TcpStream, state: &Mutex<State>) {
 /// lsc `lsc_test_compiler::path()` names for tests/lsc_update.rs and
 /// tests/lsc_pin_upgrade.rs (`LSC_TEST_COMPILER`, else a Rust `lsc` this
 /// cargo build made, where one is built, which Cargo.toml no longer does,
-/// else lsc2's stage 2; tests/support/lsc_test_compiler.rs),
-/// and lsc2 for tests/compiler_lsc2_update.rs, which runs both files' tests
+/// else lsc's stage 2; tests/support/lsc_test_compiler.rs),
+/// and lsc for tests/compiler_lsc_update.rs, which runs both files' tests
 /// again. The fake releases are built by `lsc_test_compiler::path()` either
 /// way (`fake_lsc`).
 pub fn tool() -> PathBuf {
@@ -535,18 +535,37 @@ impl Setup {
     }
 }
 
+/// Reads all of `pipe`, if piped, on a thread of its own.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut bytes).ok();
+        }
+        bytes
+    })
+}
+
 /// Waits for `child`, killed after four minutes, and checks that its output
-/// holds no token.
+/// holds no token. Its pipes are read while it runs, not after: a child
+/// that writes more than a pipe holds (8 KiB on a loaded CI host, where
+/// the user's pipes pass `fs.pipe-user-pages-soft`) would otherwise block
+/// until the kill (tests/cpu_limit's `backstopped`).
 pub fn finish(mut child: Child) -> Output {
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
     let deadline = Instant::now() + Duration::from_secs(240);
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         if Instant::now() > deadline {
             child.kill().unwrap();
-            break;
+            break child.wait().unwrap();
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
-    let output = child.wait_with_output().unwrap();
+    };
+    let output = Output { status, stdout: stdout.join().unwrap(), stderr: stderr.join().unwrap() };
     for stream in [&output.stdout, &output.stderr] {
         let text = String::from_utf8_lossy(stream);
         assert!(!text.contains(TOKEN) && !text.contains("wrong-token"), "lsc printed a token:\n{text}");

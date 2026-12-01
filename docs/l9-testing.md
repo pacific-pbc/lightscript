@@ -202,34 +202,34 @@ A `deps.lsc` in the test's folder lists the dependencies that `--dep`
 gave (docs/p0-modules.md, item 4.2), so `lsc test app` runs every test,
 and `lsc run --dev` of any one needs no flag (friction log, toolchain 5).
 
-## lsc2
+## lsc
 
-lsc2 checks `debugText` and the `Equal` bound as lsc does, with lsc's
+lsc checks `debugText` and the `Equal` bound as the Rust lsc does, with the Rust lsc's
 errors and help lines (compiler/lsc/typer.lsc, `equalConforms`,
 `dataStandIn` and the `debugText` call), and builds them natively
-(lower_show.lsc, `lowerDebugText`) and on node (js_gen.lsc) as lsc does.
+(lower_show.lsc, `lowerDebugText`) and on node (js_gen.lsc) as the Rust lsc does.
 
-lsc2 links `callerLocation()` as lsc does (compiler/lsc/modules.lsc,
+lsc links `callerLocation()` as the Rust lsc does (compiler/lsc/modules.lsc,
 `callerLocations`): each function that calls it takes the hidden last
 parameter, each call passes its own `file:line`, natively and on node,
 and a node export passes `(JavaScript)`; it refuses each misuse with
-lsc's error. A file that calls it links even alone, as one whose item
+the Rust lsc's error. A file that calls it links even alone, as one whose item
 takes a built-in's name does (compiler/lsc/main.lsc, `linksAlone`).
-It refuses the new builtin names as lsc does.
+It refuses the new builtin names as the Rust lsc does.
 
-`main`'s error prints its other fields from lsc2's programs too. On node,
+`main`'s error prints its other fields from lsc's programs too. On node,
 every field, through the same `$mainError` and with the same show helpers
-after `main` (compiler/lsc/js.lsc), so the module is lsc's byte for
-byte; lsc2's `IoError` has `kind` and `path` (compiler/lsc/types.lsc),
+after `main` (compiler/lsc/js.lsc), so the module is the Rust lsc's byte for
+byte; lsc's `IoError` has `kind` and `path` (compiler/lsc/types.lsc),
 so their entries come from its fields as any struct's do. On native, a
 String, integer, bool or `String | null` field (an `IoError`'s `path`),
-through the `mainError` helper, as lsc's runtime writes them
+through the `mainError` helper, as the Rust lsc's runtime writes them
 (compiler/lsc/heap.lsc, `mainFieldOps`); any other field that `print`
 shows (a float, Bytes, a list, a map, a tuple, another union or a struct)
-lsc2 refuses to build, rather than leave its line out. Both leave
-out a field that `print` cannot show, as lsc does (typer.lsc,
-`unprintable`). tests/compiler_lsc2_n9/main-error.lsc compares the lines
-with lsc's.
+lsc refuses to build, rather than leave its line out. Both leave
+out a field that `print` cannot show, as the Rust lsc does (typer.lsc,
+`unprintable`). tests/compiler_lsc_n9/main-error.lsc compares the lines
+with the Rust lsc's.
 
 ## Tests
 
@@ -240,13 +240,13 @@ with lsc's.
    files, a node export's hidden parameter, and `debugText` in a prod
    build.
 2. tests/programs/debug-text.lsc and equal-bound.lsc, which golden.rs and
-   golden_node.rs run, and which the lsc2 compare suites build natively
+   golden_node.rs run, and which the lsc compare suites build natively
    and on node; and tests/l9_testing/caller-location.lsc, which
    tests/l9_testing.rs runs as those run tests/programs.
-3. tests/compiler_lsc2_n7.rs, `lsc2_gives_each_call_its_place_as_lsc_does`:
-   lsc2's native and node programs print the places `lsc run` prints, for
-   one file and for a program of modules; tests/compiler_lsc2_n13.rs holds
-   lsc2's node modules, and a library export's, to lsc's byte for byte.
+3. tests/compiler_lsc_n7.rs, `lsc2_gives_each_call_its_place_as_lsc_does`:
+   lsc's native and node programs print the places the Rust `lsc run` prints, for
+   one file and for a program of modules; tests/compiler_lsc_n13.rs holds
+   lsc's node modules, and a library export's, to the Rust lsc's byte for byte.
 4. tests/errors/ and tests/help/: each misuse, and each help line's fix.
 5. tests/lsc_test.rs and tests/node_lsc_test.rs: the line under a failed
    check's verdict; src/test_runner.rs's unit test of its parsing.
@@ -255,8 +255,8 @@ with lsc's.
    an integer's and a bool's lines need no heap.
 7. tests/fmt.rs: `lsc fmt --write` and `lsc fix --fmt` rewrite a test
    whose checks move lines.
-8. tests/compiler_lsc2_n9.rs: lsc2's field lines (main-error.lsc), and its
-   refusal of a field it cannot write yet; tests/compiler_lsc2_n13.rs and
-   n13_tools.rs: lsc2's node modules, `IoError`'s fields among them
+8. tests/compiler_lsc_n9.rs: lsc's field lines (main-error.lsc), and its
+   refusal of a field it cannot write yet; tests/compiler_lsc_n13.rs and
+   n13_tools.rs: lsc's node modules, `IoError`'s fields among them
    (tests/programs/node-capability-forms.lsc, and the packages whose
    `main` can return one).

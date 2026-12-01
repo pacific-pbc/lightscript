@@ -104,7 +104,7 @@ fn a_shell_reports_the_stop_as_status_137() {
 
 /// Two tasks that grow lists until the budget runs out, on two workers:
 /// one line, whole, then SIGKILL, each run. One thread claims the line; the
-/// other's stop finds the claim taken and waits for the kill (lsc2's
+/// other's stop finds the claim taken and waits for the kill (lsc's
 /// heap.lsc, `allocOps`, which gives the heap's lock back first;
 /// runtime/heap.lsc, `heapStop`).
 const TWO_TASKS: &str = r#"fn grow(tag: int) -> int:
@@ -508,7 +508,7 @@ fn a_budget_heap_fits_a_block_at_its_own_size_when_mapping_fails() {
 /// 8,000 to 280,000 bytes, 5,000 calls one at a time under a 64 MiB
 /// budget, so about 300 KB is live. Each call's output buffer grows by
 /// doubling, so its blocks take many sizes; without size classes under a
-/// budget (lsc2's heap.lsc, `midClasses`) each new size bumps new bytes.
+/// budget (lsc's heap.lsc, `midClasses`) each new size bumps new bytes.
 /// Run r10477r10 (a PR build host, Nov 17): this head grew `mem.taken()` by
 /// 15.7 MB (16.5 MB built `--scheduled`), and stayed there to 20,000 calls;
 /// main (90e298e1) by 37 to 47 MB, and on without bound under larger budgets
@@ -516,7 +516,7 @@ fn a_budget_heap_fits_a_block_at_its_own_size_when_mapping_fails() {
 /// `midClasses(memory)` set to `memory == 0` by 54 to 59 MB, so this test
 /// fails with both. No call failed on any. A checked build (`--checked-heap`)
 /// grows about 48 MB here, over the 32 MiB bound, so this is not one of
-/// tests/programs, which tests/compiler_lsc2_checked_runs.rs runs checked
+/// tests/programs, which tests/compiler_lsc_checked_runs.rs runs checked
 /// too.
 const SHIFTING_OUTPUTS: &str = r#"fn run[proc](n: int) -> int:
   out <= proc.output("/usr/bin/head", args: ["-c", n.text(), "/dev/zero"], timeout_ms: 30000)

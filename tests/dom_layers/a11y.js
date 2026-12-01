@@ -425,11 +425,14 @@ const lscA11yLineFaults = () => {
 
 // The faults' box: in a modal, above its content, so that a popover
 // anchored there stays clear of it; with none open, along the bottom of
-// the page's window.
+// the page's window, or its top where the page sets `lscA11yBoxTop` (the
+// toast scene, whose toast sits in the top layer at the window's foot and
+// would cover the box's last row).
 const lscA11yBoxStyle = (host) => {
   const style = { display: "flex", "flex-wrap": "wrap", "align-items": "center", gap: "14px", padding: "4px", background: "#fff", "font-size": "12px" };
   if (host !== null) return { ...style, width: "600px" };
-  return { ...style, position: "fixed", left: "0", right: "0", bottom: "0", "z-index": "10" };
+  const edge = globalThis.lscA11yBoxTop === true ? { top: "0" } : { bottom: "0" };
+  return { ...style, position: "fixed", left: "0", right: "0", ...edge, "z-index": "10" };
 };
 
 // Puts `faults` in a box in `host` (the top modal), or in a box fixed

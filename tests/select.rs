@@ -508,7 +508,7 @@ fn watch_and_signals_arms_wake_a_native_select() {
 /// A Watch's arm, as the program alone drives it (node's `select`
 /// has none): a ready channel beside it answers at once, a file another
 /// task makes wakes it with its `WatchEvent`, an arm with no name drops its
-/// event, and a closed watch's arm gives null. tests/compiler_lsc2_n9.rs
+/// event, and a closed watch's arm gives null. tests/compiler_lsc_n9.rs
 /// runs lsc2's build of it against lsc's.
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[test]

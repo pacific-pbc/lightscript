@@ -15,11 +15,11 @@
 mod lsc_test_compiler;
 
 // `HOST_TARGET` alone; lsc_test_compiler.rs loads its own copy.
-#[path = "support/lsc2_build.rs"]
+#[path = "support/lsc_build.rs"]
 #[allow(unused_imports, clippy::duplicate_mod)]
-mod lsc2_build;
+mod lsc_build;
 
-use lsc2_build::HOST_TARGET;
+use lsc_build::HOST_TARGET;
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -114,9 +114,9 @@ fn the_own_form_is_a_prod_build_unless_dev_as_lsc_build_is() {
     assert!(programs[0] == programs[1], "the own form wrote different programs prod and dev");
 }
 
-/// A program with no `print` that lsc2's checker stands aside at
+/// A program with no `print` that lsc's checker stands aside at
 /// (compiler/lsc/typer_receivers.lsc, `placeReceiver`; the source is
-/// tests/compiler_lsc2_n9.rs's `FAMILY_NARROWED_GROW`): a changing method
+/// tests/compiler_lsc_n9.rs's `FAMILY_NARROWED_GROW`): a changing method
 /// on a field of a binding narrowed from a union holding an error family.
 const STANDS_ASIDE: &str = "error interface Failure:\n  message: str\n\nerror struct Missing impl Failure:\n  message: str\n\nstruct In:\n  mut name: str\n\n  fn grow(mut self):\n    now self.name = self.name + \"+\"\n\nstruct H2:\n  mut inner: In\n  label: str\n\nfn makeH2(ok: bool) -> H2 | Failure:\n  if ok: return H2(inner: In(name: \"w1\" + \"w2\"), label: \"h\")\n  Missing(message: \"no\")\n\nfn main[log]():\n  x = makeH2(true)\n  if x is Failure: return\n  now x.inner.grow()\n  log(x.inner.name)\n";
 
@@ -129,7 +129,7 @@ const STANDS_ASIDE: &str = "error interface Failure:\n  message: str\n\nerror st
 /// with no N5 message, prod or dev, and write nothing; and `lsc build
 /// --target wasm32`, whose `main` is never scheduled, takes N5's path in
 /// a dev build, which refuses this program at its first form outside N5's
-/// subset, and does not in a prod one. This runs on any host: lsc2 builds
+/// subset, and does not in a prod one. This runs on any host: lsc builds
 /// for arm64 macOS and wasm32 from each.
 #[test]
 fn a_prod_own_form_build_takes_no_n5_path_where_the_checker_stands_aside() {

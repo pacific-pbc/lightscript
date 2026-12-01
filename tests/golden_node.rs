@@ -1344,7 +1344,7 @@ fn programs_print_expected_output_on_node(shard: usize) {
             if stderr.trim_end().ends_with("not yet on the node target") {
                 skipped += 1;
             } else {
-                // lsc2 says where it stands aside on standard output, so a
+                // lsc says where it stands aside on standard output, so a
                 // failure with an empty stderr still says why.
                 let stdout = String::from_utf8_lossy(&build.stdout);
                 failures.push(format!(

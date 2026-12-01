@@ -789,7 +789,7 @@ fn main[proc, log]() -> null | IoError:
     let said = text(&out.stdout);
     assert!(said.starts_with("true: ran 0\n"), "best_effort starts the child: {said} {}", text(&out.stderr));
     assert!(
-        said.contains("false: ") && said.contains("built for Linux only so far"),
+        said.contains("false: ") && said.contains("node has no OS sandbox"),
         "without best_effort the start fails as unsupported: {said} {}",
         text(&out.stderr)
     );

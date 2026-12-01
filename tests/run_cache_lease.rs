@@ -375,7 +375,7 @@ fn a_program_that_prunes_the_cache_and_runs_its_own_path_again_keeps_its_entry()
     std::fs::write(dir.join("d.lsc"), "fn main[log]():\n  log(\"d ran\")\n").unwrap();
     // Each source, and the folder that holds them, an hour old, so the
     // manifest's racy rule trusts them on a fast host (run_manifest.lsc,
-    // `manifestRacyNs`), as tests/compiler_lsc2_run_manifest.rs ages its own.
+    // `manifestRacyNs`), as tests/compiler_lsc_run_manifest.rs ages its own.
     // The cache home is made first, as a name made in the folder would
     // change its time.
     std::fs::create_dir_all(cache_home(&dir)).unwrap();

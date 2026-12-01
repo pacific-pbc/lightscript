@@ -8,7 +8,7 @@
 //! Each library is built by the lsc under test (`lsc build --target node`).
 //!
 //! 1. `unions_cross_from_js`: the library in
-//!    tests/compiler_lsc2_n13/libraries/unions-library.lsc, called from JS with
+//!    tests/compiler_lsc_n13/libraries/unions-library.lsc, called from JS with
 //!    good and bad values: parameters, results, struct fields, list
 //!    elements, an interface member beside `null`, a struct and a string, a
 //!    JS object's methods that take and return unions, and waiting exports.
@@ -19,7 +19,7 @@
 //!    line where none runs.
 //! 4. `structs_cross_from_js`, `the_dts_gives_constructors_and_type` and
 //!    `the_structs_dts_type_checks_under_tsc_strict`: the same for
-//!    tests/compiler_lsc2_n13/libraries/structs-library.lsc, whose `pub
+//!    tests/compiler_lsc_n13/libraries/structs-library.lsc, whose `pub
 //!    struct`s have constructors, and whose structs have `$type` for TS to
 //!    tell a union's struct members apart.
 //! 5. `refusals`: each union or struct that cannot cross, and its message.
@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const LIBRARY: &str = include_str!("compiler_lsc2_n13/libraries/unions-library.lsc");
+const LIBRARY: &str = include_str!("compiler_lsc_n13/libraries/unions-library.lsc");
 
 fn node_available() -> bool {
     let found =
@@ -371,7 +371,7 @@ fn the_dts_type_checks_under_tsc_strict() {
     type_check(&dir, TS_HOST);
 }
 
-const STRUCTS: &str = include_str!("compiler_lsc2_n13/libraries/structs-library.lsc");
+const STRUCTS: &str = include_str!("compiler_lsc_n13/libraries/structs-library.lsc");
 
 const STRUCTS_HOST: &str = r#"import * as L from "./structs.mjs";
 const show = (v) => typeof v === "bigint" ? v + "n" : JSON.stringify(v, (k, x) => typeof x === "bigint" ? x + "n" : x);
@@ -504,7 +504,7 @@ $type getter on non-objects => [true,true,true,true,true,true]
 "#;
 
 /// A `pub struct`'s constructor, `$type`, and unions of structs
-/// (tests/compiler_lsc2_n13/libraries/structs-library.lsc), from JS.
+/// (tests/compiler_lsc_n13/libraries/structs-library.lsc), from JS.
 #[test]
 fn structs_cross_from_js() {
     if !node_available() {
@@ -586,54 +586,54 @@ fn the_structs_dts_type_checks_under_tsc_strict() {
 }
 
 /// Each union that cannot cross fails the build with a message that names
-/// it (tests/compiler_lsc2_n13/libraries/refuse-union-*.lsc).
+/// it (tests/compiler_lsc_n13/libraries/refuse-union-*.lsc).
 #[test]
 fn refusals() {
     let cases = [
         (
-            include_str!("compiler_lsc2_n13/libraries/refuse-union-ambiguous-number.lsc"),
+            include_str!("compiler_lsc_n13/libraries/refuse-union-ambiguous-number.lsc"),
             "exporting a `float64 | int32` value, whose members `float64` and `int32` are both a JS number (wrap one in a struct)",
         ),
         (
-            include_str!("compiler_lsc2_n13/libraries/refuse-union-two-lists.lsc"),
+            include_str!("compiler_lsc_n13/libraries/refuse-union-two-lists.lsc"),
             "exporting a `List<str> | List<int>` value, whose members `List<str>` and `List<int>` are both a JS array (wrap one in a struct)",
         ),
         (
-            include_str!("compiler_lsc2_n13/libraries/refuse-union-two-interfaces.lsc"),
+            include_str!("compiler_lsc_n13/libraries/refuse-union-two-interfaces.lsc"),
             "exporting a `G | H | null` value, whose members `G` and `H` are both interfaces, which a JS object could implement both of (return one from another export)",
         ),
         (
-            include_str!("compiler_lsc2_n13/libraries/refuse-union-interface-field.lsc"),
+            include_str!("compiler_lsc_n13/libraries/refuse-union-interface-field.lsc"),
             "exported struct field `Kennel.pet` of type `Named | null`",
         ),
         (
-            include_str!("compiler_lsc2_n13/libraries/refuse-union-interface-list.lsc"),
+            include_str!("compiler_lsc_n13/libraries/refuse-union-interface-list.lsc"),
             "an exported parameter of type `List<Named | null>`",
         ),
         (
-            include_str!("compiler_lsc2_n13/libraries/refuse-union-nested-list-param.lsc"),
+            include_str!("compiler_lsc_n13/libraries/refuse-union-nested-list-param.lsc"),
             "an exported parameter of type `List<List<int>>`",
         ),
         (
-            include_str!("compiler_lsc2_n13/libraries/refuse-union-list-element-list.lsc"),
+            include_str!("compiler_lsc_n13/libraries/refuse-union-list-element-list.lsc"),
             "an exported parameter of type `List<List<int> | null>`",
         ),
         (
-            include_str!("compiler_lsc2_n13/libraries/refuse-union-builtin-error.lsc"),
+            include_str!("compiler_lsc_n13/libraries/refuse-union-builtin-error.lsc"),
             "exporting the built-in `TimedOutError` (declare the library's own struct or `error struct` with the fields the host needs)",
         ),
         (
-            include_str!("compiler_lsc2_n13/libraries/refuse-union-builtin-error-waiting.lsc"),
+            include_str!("compiler_lsc_n13/libraries/refuse-union-builtin-error-waiting.lsc"),
             "exporting the built-in `TimedOutError` (declare the library's own struct or `error struct` with the fields the host needs)",
         ),
         (
-            include_str!("compiler_lsc2_n13/libraries/refuse-union-field-bytes.lsc"),
+            include_str!("compiler_lsc_n13/libraries/refuse-union-field-bytes.lsc"),
             "exported struct field `Blob.data` of type `Bytes`",
         ),
         // An exported struct named `Promise` beside a host requirement that waits, whose interface member
         // the `.d.ts` writes with `Promise<T>`.
         (
-            include_str!("compiler_lsc2_n13/libraries/struct-promise-host.lsc"),
+            include_str!("compiler_lsc_n13/libraries/struct-promise-host.lsc"),
             "exporting struct `Promise` beside a waiting export or a host requirement that waits (rename the struct)",
         ),
     ];
@@ -650,7 +650,7 @@ fn refusals() {
     }
     // A module namespace with a `then` export is a thenable, which
     // `await import()` would call.
-    let then = include_str!("compiler_lsc2_n13/libraries/refuse-struct-then.lsc");
+    let then = include_str!("compiler_lsc_n13/libraries/refuse-struct-then.lsc");
     match compile_to_js(then) {
         Ok(_) => panic!("`pub struct then` built"),
         Err(e) => {
@@ -659,7 +659,7 @@ fn refusals() {
         }
     }
     // A struct with `fn new`: its exported constructor would build it from the host's fields without `new`.
-    let made = include_str!("compiler_lsc2_n13/libraries/refuse-struct-new.lsc");
+    let made = include_str!("compiler_lsc_n13/libraries/refuse-struct-new.lsc");
     match compile_to_js(made) {
         Ok(_) => panic!("`pub struct Name` with `fn new` built"),
         Err(e) => {
@@ -670,9 +670,9 @@ fn refusals() {
     // A struct the boundary reaches whose name TypeScript reserves, `pub`
     // or not: no `.d.mts` could declare its type.
     for (source, name) in [
-        (include_str!("compiler_lsc2_n13/libraries/refuse-struct-reserved.lsc"), "delete"),
-        (include_str!("compiler_lsc2_n13/libraries/refuse-struct-default.lsc"), "default"),
-        (include_str!("compiler_lsc2_n13/libraries/refuse-struct-ts-type.lsc"), "string"),
+        (include_str!("compiler_lsc_n13/libraries/refuse-struct-reserved.lsc"), "delete"),
+        (include_str!("compiler_lsc_n13/libraries/refuse-struct-default.lsc"), "default"),
+        (include_str!("compiler_lsc_n13/libraries/refuse-struct-ts-type.lsc"), "string"),
     ] {
         match compile_to_js(source) {
             Ok(_) => panic!("struct `{name}` built"),
@@ -686,7 +686,7 @@ fn refusals() {
     }
     // A word JS reserves only in strict mode is a name a declaration file
     // may use (`tsc --strict` 5.9.3), so `pub struct static` builds.
-    let reserved = include_str!("compiler_lsc2_n13/libraries/refuse-struct-reserved.lsc");
+    let reserved = include_str!("compiler_lsc_n13/libraries/refuse-struct-reserved.lsc");
     if let Err(e) = compile_to_js(&reserved.replace("delete", "static")) {
         panic!("`pub struct static` did not build: {e}");
     }

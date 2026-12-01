@@ -902,6 +902,168 @@ fn the_json_tapes_offsets_are_numbers_on_node() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `value ?: fallback` with an `int` result writes the fallback in the
+/// value's own representation (js_gen.lsc, `coalesce`), so a `List<int>`
+/// read with an integer default, `xs.get(i) ?: 0`, is `bigint` on both
+/// sides and converts nothing, where the whole was wrapped in a `$BigInt`
+/// that converted a `bigint` again at every read. A nullable range-typed
+/// parameter is held as a `bigint` too, so its fallback is one, and the
+/// result converts once only where it is a `number`. A fallback that runs
+/// statements (`catch`) goes in an `if`, and its temp is the result.
+/// `LSC_JS_NUMBER_INTS=off`
+/// coerces the whole, as before. Each prints the same on node and natively.
+#[test]
+fn a_coalesce_writes_its_fallback_in_the_values_representation() {
+    let dir = scratch("coalesce-repr");
+    let source = dir.join("main.lsc");
+    std::fs::write(
+        &source,
+        "type Small = int in 0..10\n\n\
+         error struct Bad:\n  why: str\n\n\
+         fn parsedInt(k: int) -> int | Bad:\n  if k == 0: return Bad(why: \"zero\")\n  k\n\n\
+         fn pick(xs: List<int>, i: int) -> int:\n  xs.get(i) ?: 0\n\n\
+         fn pick2(xs: List<int>, i: int, k: int) -> int:\n  xs.get(i) ?: (parsedInt(k) catch 9)\n\n\
+         fn small(x: Small | null) -> Small:\n  x ?: 3\n\n\
+         fn widen(x: Small | null) -> int:\n  x ?: 7\n\n\
+         fn main[log]():\n\
+         \x20 xs = [5, 9007199254740993]\n\
+         \x20 log(f'${pick(xs, 0)} ${pick(xs, 1)} ${pick(xs, 5)} ${small(4)} ${small(null)} ${widen(null)} ${widen(2)}')\n\
+         \x20 log(f'${pick2(xs, 1, 0)} ${pick2(xs, 7, 0)} ${pick2(xs, 7, 4)}')\n",
+    )
+    .unwrap();
+    let expected = "5 9007199254740993 0 4 3 7 2\n9007199254740993 9 4";
+    let module = number_ints_build(&dir, &source, false, None);
+    let body = |name: &str| -> String {
+        let f =
+            module.split(&format!("function $f_{name}(")).nth(1).unwrap_or_else(|| panic!("no `$f_{name}`"));
+        f.split("\n}\n").next().unwrap().to_string()
+    };
+    let pick = body("pick");
+    assert!(pick.contains("?? 0n)"), "pick's fallback is not a `bigint`:\n{pick}");
+    assert!(!pick.contains("$BigInt(") && !pick.contains("$Number("), "a conversion in pick:\n{pick}");
+    let small = body("small");
+    assert!(small.contains("return $Number(($v_x ?? 3n));"), "small does not convert once:\n{small}");
+    // A fallback that runs statements moves into an `if` on the value,
+    // which is held in a temp of the value's representation; the temp is
+    // the result, with no conversion around it.
+    let pick2 = body("pick2");
+    let last = pick2.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("");
+    assert!(pick2.contains("=== null)) {"), "pick2's fallback is not in an `if`:\n{pick2}");
+    assert!(
+        last.starts_with("return $t") && last.ends_with(';') && !last.contains('('),
+        "pick2's result is converted:\n{pick2}"
+    );
+    let widen = body("widen");
+    assert!(widen.contains("?? 7n)"), "widen's fallback is not a `bigint`:\n{widen}");
+    assert!(!widen.contains("$BigInt(") && !widen.contains("$Number("), "a conversion in widen:\n{widen}");
+    if let Ok(run) = Command::new("node").arg(dir.join("main.mjs")).output() {
+        assert_eq!(text(&run.stdout).trim(), expected, "{}", text(&run.stderr));
+    } else {
+        assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+    }
+    // `LSC_JS_NUMBER_INTS=off` coerces the whole, as before.
+    let off = number_ints_build(&dir, &source, false, Some("off"));
+    let off_pick =
+        off.split("function $f_pick(").nth(1).expect("no `$f_pick`").split("\n}\n").next().unwrap();
+    assert!(off_pick.contains("$BigInt(("), "off: pick is not coerced as a whole:\n{off_pick}");
+    if let Ok(run) = Command::new("node").arg(dir.join("main.mjs")).output() {
+        assert_eq!(text(&run.stdout).trim(), expected, "off: {}", text(&run.stderr));
+    }
+    let native = dir.join("native");
+    let built = lsc(&["build", source.to_str().unwrap(), "-o", native.to_str().unwrap()]);
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    let run = Command::new(&native).output().unwrap();
+    assert_eq!(text(&run.stdout).trim(), expected, "native: {}", text(&run.stderr));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `value catch fallback` with an `int` result writes an integer fallback
+/// in the representation of the value's integer member, that member's own
+/// type's (js_gen.lsc, `coalesce`), as `?:` does (the test above). So
+/// `int.parse(s) catch 0` is a `bigint` on both sides and converts nothing,
+/// where the whole was wrapped in a `$BigInt` that converted a `bigint`
+/// again (lib/yaml's `floatText`). An `int32` member is a `number`
+/// and takes a `number` fallback. A range-typed `Small | Bad` member is a
+/// `bigint`, so its fallback is one, and the `Small` result converts once,
+/// to the `number` the function returns. A fallback that runs statements
+/// goes in the `if` on the error test, and its temp is the result.
+/// `LSC_JS_NUMBER_INTS=off` coerces the whole, as before. Each prints the
+/// same on node and natively.
+#[test]
+fn a_catch_writes_its_fallback_in_the_values_representation() {
+    let dir = scratch("catch-repr");
+    let source = dir.join("main.lsc");
+    std::fs::write(
+        &source,
+        "type Small = int in 0..10\n\n\
+         error struct Bad:\n  why: str\n\n\
+         fn parsed(s: str) -> int:\n  int.parse(s) catch 0\n\n\
+         fn parsed32(s: str) -> int32:\n  int32.parse(s) catch 0\n\n\
+         fn costly(k: int) -> int | Bad:\n  if k == 0: return Bad(why: \"zero\")\n  k\n\n\
+         fn guarded(s: str, k: int) -> int:\n  int.parse(s) catch (costly(k) catch 9)\n\n\
+         fn smallOr(k: Small) -> Small | Bad:\n  if k == 0: return Bad(why: \"zero\")\n  k\n\n\
+         fn small(k: Small) -> Small:\n  smallOr(k) catch 3\n\n\
+         fn main[log]():\n\
+         \x20 log(f'${parsed(\"9007199254740993\")} ${parsed(\"x\")} ${parsed32(\"-7\")} ${parsed32(\"x\")}')\n\
+         \x20 log(f'${guarded(\"5\", 0)} ${guarded(\"x\", 0)} ${guarded(\"x\", 4)} ${small(4)} ${small(0)}')\n",
+    )
+    .unwrap();
+    let expected = "9007199254740993 0 -7 0\n5 9 4 4 3";
+    let module = number_ints_build(&dir, &source, false, None);
+    let body = |module: &str, name: &str| -> String {
+        let f =
+            module.split(&format!("function $f_{name}(")).nth(1).unwrap_or_else(|| panic!("no `$f_{name}`"));
+        f.split("\n}\n").next().unwrap().to_string()
+    };
+    let last_line = |f: &str| f.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
+    let converts = |f: &str| f.contains("$BigInt(") || f.contains("$Number(");
+    // `int.parse(s) catch 0`: a `bigint` fallback and no conversion.
+    let parsed = body(&module, "parsed");
+    assert!(parsed.contains(" = 0n;"), "parsed's fallback is not a `bigint`:\n{parsed}");
+    assert!(!converts(&parsed), "a conversion in parsed:\n{parsed}");
+    // `int32.parse(s) catch 0`: a `number` member, fallback and result.
+    let parsed32 = body(&module, "parsed32");
+    assert!(parsed32.contains(" = 0;"), "parsed32's fallback is not a `number`:\n{parsed32}");
+    assert!(!converts(&parsed32), "a conversion in parsed32:\n{parsed32}");
+    // A fallback that runs statements (an inner `catch`) stays in the
+    // `if`, and the outer temp is the result, unconverted.
+    let guarded = body(&module, "guarded");
+    let last = last_line(&guarded);
+    assert!(!converts(&guarded), "a conversion in guarded:\n{guarded}");
+    assert!(
+        last.starts_with("return $t") && last.ends_with(';') && !last.contains('('),
+        "guarded's result is converted:\n{guarded}"
+    );
+    // `Small | Bad` holds its `Small` as a `bigint`: the fallback is one,
+    // and the only conversion is the `number` result's.
+    let small = body(&module, "small");
+    assert!(small.contains(" = 3n;"), "small's fallback is not a `bigint`:\n{small}");
+    assert!(!small.contains("$BigInt("), "small converts to a `bigint`:\n{small}");
+    assert_eq!(small.matches("$Number(").count(), 1, "small does not convert once:\n{small}");
+    if let Ok(run) = Command::new("node").arg(dir.join("main.mjs")).output() {
+        assert_eq!(text(&run.stdout).trim(), expected, "{}", text(&run.stderr));
+    } else {
+        assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+    }
+    // `LSC_JS_NUMBER_INTS=off` coerces the whole, as before.
+    let off = number_ints_build(&dir, &source, false, Some("off"));
+    let off_parsed = body(&off, "parsed");
+    assert!(off_parsed.contains(" = 0;"), "off: parsed's fallback is not natural:\n{off_parsed}");
+    assert!(
+        last_line(&off_parsed).starts_with("return $BigInt($t"),
+        "off: parsed is not coerced as a whole:\n{off_parsed}"
+    );
+    if let Ok(run) = Command::new("node").arg(dir.join("main.mjs")).output() {
+        assert_eq!(text(&run.stdout).trim(), expected, "off: {}", text(&run.stderr));
+    }
+    let native = dir.join("native");
+    let built = lsc(&["build", source.to_str().unwrap(), "-o", native.to_str().unwrap()]);
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    let run = Command::new(&native).output().unwrap();
+    assert_eq!(text(&run.stdout).trim(), expected, "native: {}", text(&run.stderr));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A library's exported signature is the same with the switch on and off:
 /// the wrapper takes a `bigint`, checks its range and passes the function a
 /// `number`, and a `number` result leaves as a `bigint`.
@@ -1150,7 +1312,7 @@ fn a_build_that_wont_ship_checks_a_proven_bytes_index() {
     }
 
     // `lsc test --target node` builds through the form without `build`
-    // (tester.lsc, `lsc2Pair`: `--target node [--dev] --tests|--main ... -o`),
+    // (tester.lsc, `lscPair`: `--target node [--dev] --tests|--main ... -o`),
     // which is node_build.lsc's path, not `lsc build`'s.
     for (name, flags, source) in [
         ("tester-tests", vec!["--tests"], tested.clone()),

@@ -625,7 +625,7 @@ fn a_symbol_prints_its_own_doc() {
 /// `lsc doc` copies from source; prose and table rows stay as written. A
 /// signature over several lines is respelled on its first line only: its
 /// continuation lines (parameters, `) -> T`) are not. The language's full
-/// list of top-level forms is tests/compiler_lsc2_link_cache.rs's
+/// list of top-level forms is tests/compiler_lsc_link_cache.rs's
 /// `is_declaration`; a new declaration form goes in both.
 fn declarations_spelled(text: &str) -> String {
     text.split_inclusive('\n')

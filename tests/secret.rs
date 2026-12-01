@@ -5,8 +5,8 @@
 //! value is written: `print`, `log.debug`, `debugText`, `${...}`,
 //! `.text()`, `json.encode` and `main`'s error report. Natively and on
 //! node, neither output may hold the marker, and both must be the same.
-//! tests/programs/secret.lsc holds each text form's line, which lsc2's
-//! compare test holds lsc2 to, and tests/errors/secret-*.lsc the misuses.
+//! tests/programs/secret.lsc holds each text form's line, which lsc's
+//! compare test holds lsc to, and tests/errors/secret-*.lsc the misuses.
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

@@ -971,7 +971,7 @@ fn sources_lists_a_dom_and_a_js_build() {
 /// import, and `--lib` what `lsc check --lib` reads, the plain list, so
 /// that the check_jobs corpus can key each check by the files it reads. A
 /// folder of test files alone lists with `--tests`, as the corpus checks
-/// tests/compiler_lsc2_test_tool. Each flag is taken once, and not both.
+/// tests/compiler_lsc_test_tool. Each flag is taken once, and not both.
 #[test]
 fn sources_lists_what_a_tests_and_a_lib_check_read() {
     let dir = workspace("sources-tests-lib");

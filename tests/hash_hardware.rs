@@ -17,7 +17,7 @@
 //! 3. The same program built for arm64 Linux, run where the kernel runs
 //!    it (natively, or through qemu-user's binfmt handler), or through
 //!    `qemu-aarch64` on PATH; else skipped, unless `LSC_ARM64_RUNS` (as
-//!    tests/compiler_lsc2_n9.rs's arm64 runs) or `LSC_QEMU_AARCH64_RUNS`
+//!    tests/compiler_lsc_n9.rs's arm64 runs) or `LSC_QEMU_AARCH64_RUNS`
 //!    (tests/runtime_byte_scan_arm64.rs) is set.
 //! 4. Each build holds its loop: the x86_64 build SHA-NI's `sha256rnds2`,
 //!    the arm64 build SHA2's `sha256h`, wherever the test runs. Where the
@@ -569,9 +569,9 @@ fn the_qemu_log_reader_matches_whole_words() {
 /// `schedulesEveryProgram`), so all three run `lsc.start`, their `getenv`
 /// is the weak null function, and each reads the switch through
 /// `lsc.environment_value`, from what `lsc.start` recorded:
-/// - `PLAIN` (`main[log]` alone) and `SPEED`, which lsc2 scheduled on
+/// - `PLAIN` (`main[log]` alone) and `SPEED`, which lsc scheduled on
 ///   macOS only from that change on; before, neither ran `lsc.start`, and each
-///   read the switch through lsc2's own `getenv`.
+///   read the switch through lsc's own `getenv`.
 /// - `SCHEDULED`, `SPEED` with a `clock.sleepMs(1)` first, which parks its
 ///   task and so was scheduled before that change too (`isScheduled`). It is
 ///   now redundant with `SPEED`, and kept so that the test still covers a

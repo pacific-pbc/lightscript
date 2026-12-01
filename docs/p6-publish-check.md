@@ -17,7 +17,7 @@ the publish check's design decision
      breaking: removes `fn two() -> int in 0..10`
    ```
    A larger version than needed is allowed. There is no override, but
-   where lsc2 stands aside at a surface, the publish goes on without the
+   where lsc stands aside at a surface, the publish goes on without the
    comparison that surface is needed for and prints a warning that names
    the version published and the comparison it skipped (pkg_publish.lsc,
    `pkgPublishSurface`): at the new version's own surface, `warning: the
@@ -130,12 +130,12 @@ surface       a breaking change
 When either release no longer loads, the line says why:
 `surface       cannot compare: …`.
 
-## lsc2
+## lsc
 
 `lsc pkg` is Rust-only tooling. compiler/lsc has no `pkg` command and
 sets registry dependencies aside (compiler/lsc/packages.lsc), so the
 check needs nothing there. `check::call_wait` names a rule both compilers
-already had; lsc2's behaviour does not change.
+already had; lsc's behaviour does not change.
 
 ## Not built
 

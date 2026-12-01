@@ -606,7 +606,7 @@ fn readme_can_spell(path: &Path) -> bool {
     !path.display().to_string().contains([' ', '\t', '"', '\'', '`', ')'])
 }
 
-/// `word` as lsc2's `runShellWord` gives it: as it is where it needs no
+/// `word` as lsc's `runShellWord` gives it: as it is where it needs no
 /// shell quoting, else in single quotes.
 fn shell_word(word: &str) -> String {
     let plain = word.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-+@%,:=".contains(&c));

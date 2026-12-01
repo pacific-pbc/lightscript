@@ -59,7 +59,7 @@ Tentatively decided Sep 26 2026; it can be overruled
 
 1. tests/m12.rs: status values, the error line and its field lines, the
    trace lines, `!` out of `main`, flushed output, and a `null` return.
-   tests/error_traces.rs checks traces on native, node and lsc2. tests/l9_testing.rs
+   tests/error_traces.rs checks traces on native, node and lsc. tests/l9_testing.rs
    checks the field lines on node too, the fields left out and an empty
    one, and tests/m12_shutdown.rs that an integer's and a bool's lines need
    no heap.

@@ -476,7 +476,7 @@ fn a_codec_chain_split_across_lines_is_left_with_its_warning() {
 }
 
 /// A program that imports a real lsc/ module and names an item it lacks
-/// (`json.foo`): lsc2's fix stands aside at the link, as before, but the
+/// (`json.foo`): lsc's fix stands aside at the link, as before, but the
 /// source-level rewrites, which read one file's text and nothing linked,
 /// are written first (fix_past_stop.lsc; a tuning replay on
 /// lsc-a8ae6bb0: 537 runs stood aside with no edit). The second `total =`,

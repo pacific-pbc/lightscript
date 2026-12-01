@@ -9,7 +9,7 @@
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
-// lsc_test_compiler.rs loads its own copy through lsc2_build.rs; each copy
+// lsc_test_compiler.rs loads its own copy through lsc_build.rs; each copy
 // is its own module, so clippy's `duplicate_mod` is allowed here.
 #[path = "support/scratch_dirs.rs"]
 #[allow(clippy::duplicate_mod)]

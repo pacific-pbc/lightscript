@@ -1,7 +1,7 @@
 """A repository rule that provides the seed lsc: the release the bootstrap pin names, for this host.
 
 The Rust lsc that BUILD.bazel used to build lsc2 with is gone, so
-lsc2 is built as CI's `lsc2 stages` phase builds it (BUILD.bazel): stage 1
+lsc is built as CI's `lsc stages` phase builds it (BUILD.bazel): stage 1
 with the seed, then the home, stages 2 and 3 and their comparison.
 
 The seed is the first of these whose sha256 is the pin's for this

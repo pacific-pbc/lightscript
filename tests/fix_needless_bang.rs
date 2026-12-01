@@ -167,7 +167,7 @@ fn lsc_fix_leaves_a_bang_on_a_value_that_may_be_null() {
     assert_eq!(read(&dir), main);
 }
 
-/// A function whose body holds an error lsc2's fix does not repair, here a
+/// A function whose body holds an error lsc's fix does not repair, here a
 /// `JsonError` test that never holds, is set aside, and the rest of the
 /// program is still fixed: the needless `!` in `main` goes, the set-aside
 /// function keeps its text, and its error is still reported (as in a tuning

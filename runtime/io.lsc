@@ -61,10 +61,14 @@ fn textData(buffer: Addr, word: int) -> Addr:
 // on a stalled network file system it holds its worker, and the other tasks
 // that wait for that worker, where the I/O pool would have held one of its
 // four threads. A listing (`fs.list`, `fs.listInfo`'s `listStats`) costs
-// what its directory holds, so it stays on the I/O threads: on the worker,
+// what its directory holds, so a big one goes to the I/O threads: on the worker,
 // a directory of 20,000 names held the other tasks there for its whole call
 // (a sleeping task, 4.1-5.4 s late), and `within` and `cancel` could not
-// stop it until it was done.
+// stop it until it was done. Only a small one runs on the worker: fs.list,
+// fs.listRaw or fs.listInfo of a directory whose first 4 KiB read leaves
+// room for another entry and whose second finds its end (`listSmallCall`);
+// a bigger one is handed on after one or two reads, before any of
+// fs.listInfo's lstats.
 @extern("lsc_system_call_worker")
 fn workerCall(callback: Addr, packet: Addr)
 
@@ -272,7 +276,21 @@ fn systemNames(names: Addr) -> int
 fn environmentCopy(name: Addr, length: Addr, cap: Addr) -> Addr
 
 @extern("lsc_sys_geteuid")
-fn systemEffectiveUser() -> int
+fn systemEffectiveUserCall() -> int
+
+// The effective user id, from geteuid(2) the first time a process asks
+// (every fs.info compares a file's owner with it). The runtime never
+// changes its own user ids (no setuid, seteuid, setresuid or user
+// namespace), so the first answer holds for the process: a forked child
+// keeps the same ids, and a program it runs starts with none held. The
+// global holds the id plus one, 0 until the first ask.
+fn systemEffectiveUser() -> int:
+  held = rt.global(int, 1, "lsc.io.effective_user")
+  known = held.load(int, relaxed)
+  if known != 0: return known.sub(1, wrap)
+  user = systemEffectiveUserCall()
+  held.store(int, user.add(1, wrap), relaxed)
+  user
 
 @extern("lsc_sys_getuid")
 fn systemRealUser() -> int
@@ -611,6 +629,14 @@ fn noSystemCall() -> int:
 @target("macos-arm64")
 fn noSystemCall() -> int:
   78
+
+@target("linux-x86_64", "linux-arm64")
+fn tryAgain() -> int:
+  11
+
+@target("macos-arm64")
+fn tryAgain() -> int:
+  35
 
 @target("linux-x86_64", "linux-arm64")
 fn notEmpty() -> int:
@@ -1191,7 +1217,7 @@ fn resolve(input: Addr, length: int, out: Addr) -> int:
 // pool callback, a worker's `workerCall`, `redirectOpen` under
 // `proc.start`, or files.lsc's `walkChecked`), with only system calls and
 // no wait between them. Runtime code has no preemption safe point either:
-// lsc2 places one only where `program_lines` is set, which is never in the
+// lsc places one only where `program_lines` is set, which is never in the
 // runtime unit (lower.lsc, `startLowering`; lower_tasks.lsc, `safePoint`).
 // So no other task can run on this thread and overwrite the word in
 // between.
@@ -2285,8 +2311,13 @@ fn infoCall(packet: Addr):
   out = packet.load(Addr)
   info = packet.offset(24).load(Addr)
   cap = packet.offset(16).load(Addr)
-  canonical = rt.scratch(uint64, 512)
   clear(out)
+  if packet.offset(40).load(int) == 0:
+    direct = rt.scratch(uint64, 18)
+    if infoDirect(cap, packet.offset(8).load(Addr), direct):
+      infoFields(info, direct, packet.offset(32).load(int))
+      return
+  canonical = rt.scratch(uint64, 512)
   if not authorized(out, cap, packet.offset(8).load(Addr), canonical): return
   if packet.offset(40).load(int) != 0 and not infoUnresolvedHook():
     resolved = rt.scratch(uint64, 512)
@@ -2329,6 +2360,11 @@ fn infoCall(packet: Addr):
   if stated < 0:
     failNumbered(out, 0.sub(stated, wrap))
     return
+  infoFields(info, status, packet.offset(32).load(int))
+
+// `infoCall`'s fields from the lstat at `status`, with the times where
+// `times` is 1 or 2.
+fn infoFields(info: Addr, status: Addr, times: int):
   kind = kindText(kindOf(status))
   retain(kind)
   info.store(Addr, kind)
@@ -2337,7 +2373,6 @@ fn infoCall(packet: Addr):
   owner = int(status.offset(userAt()).load(uint32))
   info.offset(24).store(int, if owner == systemEffectiveUser(): 1 else: 0)
   info.offset(32).store(int, status.offset(sizeAt()).load(int))
-  times = packet.offset(32).load(int)
   if times == 1 or times == 2:
     info.offset(40).store(int, status.offset(modifiedAt()).load(int))
     info.offset(48).store(int, deviceOf(status).to(int, wrap))
@@ -2346,6 +2381,75 @@ fn infoCall(packet: Addr):
   if times == 2:
     info.offset(72).store(int, modifiedNs(status))
     fillIdentity(info, status)
+
+// fs.info's lstat in three system calls, where an unnarrowed `fs` asks
+// for a path with no link before its last name and does not follow: one
+// openat2 of the path as given, from the current directory, with O_PATH
+// and O_NOFOLLOW, refusing a link before its last name
+// (RESOLVE_NO_SYMLINKS, with RESOLVE_NO_MAGICLINKS); a link at the last
+// name is opened itself, as O_PATH with O_NOFOLLOW does, so its fstat is
+// the link's lstat, as the slow route gives it. Then fstat of that
+// descriptor and its close. It gives true with the status at `status`, as
+// `openTextDirect` does for fs.readText: where it opens, the slow route
+// would have stated the same file, apart from a relative path whose
+// current directory and name together reach 4,096 bytes, a current
+// directory outside the root, or a relative path under a current
+// directory below one this process may not search (the slow route walks
+// from "/"), or a relative path that climbs out of a current directory
+// that has been removed ("../x", where getcwd fails), which the slow route
+// refuses and this states, as Rust does.
+// That route took getcwd, an O_PATH openat2 and its close
+// (`quickResolve`), then the directory's O_PATH openat2, the name's
+// fstatat and the directory's close: six system calls for a relative path
+// (five for an absolute one) where this takes three, each of its two
+// openat2 a walk of the whole absolute path
+// (bench/efficiency/testrunner_affected's walk of a tree, 1,175 fs.info
+// calls a round, went from 23 to 17 ms a round, where Rust's one statx a
+// call takes 9 for the whole walk, Nov 30). O_PATH opens no
+// device and no FIFO, and reads nothing, as the slow route's O_PATH opens
+// do. A path that ends in "/", or whose last name is "." or "..", which
+// the slow route spells over (`filePath`), takes it; so does any failure
+// here (a link before the last name, a missing name, no openat2, no
+// descriptor left), and the slow route gives the error itself. A narrowed
+// `fs` always takes the slow route, which checks the resolved path against
+// each narrowing.
+@target("linux-x86_64", "linux-arm64")
+fn infoDirect(cap: Addr, path: Addr, status: Addr) -> bool:
+  if not cap.isNull() or openat2Missing() or not statRefusedPath().isNull(): return false
+  word = path.offset(8).load(int)
+  length = textLength(word)
+  if length == 0 or length >= 256: return false
+  data = textData(path.load(Addr), word)
+  if data.offset(length.sub(1, wrap)).load(uint8) == 47: return false
+  if lastNameDots(data, length): return false
+  input = rt.scratch(uint64, 32)
+  if not cString(data, length, input): return false
+  how = rt.scratch(uint64, 3)
+  flags = pathOnly().bitOr(noFollow()).bitOr(closeOnExec())
+  how.store(uint64, int(flags).to(uint64, wrap))
+  how.offset(8).store(uint64, uint64(0))
+  how.offset(16).store(uint64, uint64(6))
+  got = systemOpenat2(here(), input, how, uint64(24))
+  if got < 0: return false
+  fd = got.to(int32, wrap)
+  stated = systemFstat(fd, status)
+  systemClose(fd)
+  stated == 0
+
+@target("macos-arm64")
+fn infoDirect(cap: Addr, path: Addr, status: Addr) -> bool:
+  if cap.isNull() and path.isNull() and status.isNull(): return false
+  false
+
+// Whether the last name of the `length` bytes at `data` is "." or "..".
+fn lastNameDots(data: Addr, length: int) -> bool:
+  let at = length
+  while at > 0 and data.offset(at.sub(1, wrap)).load(uint8) != 47:
+    now at = at.sub(1, wrap)
+  name_length = length.sub(at, wrap)
+  if name_length < 1 or name_length > 2: return false
+  if data.offset(at).load(uint8) != 46: return false
+  name_length == 1 or data.offset(at.add(1, wrap)).load(uint8) == 46
 
 // `fs.info(path, follow: true)` of a /proc link whose text is no path
 // (`pathless`: `net:[4026531992]` in /proc/<pid>/ns, `pipe:[N]` in
@@ -2747,17 +2851,17 @@ fn dropNames(data: Addr, length: uint64, pending: Addr):
 
 // Releases a list of names made with `dropNames` as its callback (null for
 // none): each name its length (the buffer's length word, at 32) counts,
-// then the list itself, with no callback. lsc2's heap never runs a runtime
+// then the list itself, with no callback. lsc's heap never runs a runtime
 // unit's callback and keeps every block that has one
 // (compiler/lsc/heap.lsc, `releaseOps`), so `rt.release(names)` kept the
 // list and every name in it: fs.listInfo of 60 names kept 4,912 bytes a
 // call, and a mail daemon, whose round lists folders of 300 to 600 names
 // every second, grew about 100 MB an hour
 // (the mail daemon's tick test). Each leak is as old as its bare
-// release, in lsc2's builds: `removeContents`' (fs.removeTree), on its
-// success path too; `listStatsCall`'s (fs.listInfo); `grownNames`'
+// release, in lsc's builds: `removeContents`' (fs.removeTree), on its
+// success path too; `statsOf`'s (fs.listInfo); `grownNames`'
 // (fs.list past 64 names). The Rust lsc's heap freed the same blocks
-// either way. tests/compiler_lsc2_n9/frees-listings.lsc checks all three.
+// either way. tests/compiler_lsc_n9/frees-listings.lsc checks all three.
 fn releaseNames(names: Addr):
   if names.isNull(): return
   length = names.offset(32).load(int)
@@ -2826,30 +2930,51 @@ fn before(a: Addr, b: Addr) -> bool:
 // fails the listing with an InvalidDataError, never a name with U+FFFD,
 // which could read as another entry's; fs.listRaw's (the packet's fourth
 // word, 1) keeps its exact bytes. Memory beyond the budget is an error.
+// On an I/O thread, where the worker's `listSmallCall` could not rewind
+// the directory it opened (-2, `listRestCall`), so this checks and opens
+// the path again.
 fn listCall(packet: Addr):
+  fd = listOpened(packet)
+  if fd < 0: return
+  out = packet.load(Addr)
+  entries = rt.scratch(uint64, 512)
+  listInto(out, fd.to(int32, wrap), entries, packet.offset(24).load(int) != 0)
+  listDone(packet, fd)
+
+// The end of a listing of the directory open as `fd`, which it closes:
+// for fs.listInfo (the packet's fifth word -1) that has its names, each
+// name's info (`statsOf`).
+fn listDone(packet: Addr, fd: int):
+  out = packet.load(Addr)
+  if packet.offset(32).load(int) == -1 and out.load(int) == 0:
+    statsOf(out, fd)
+    return
+  systemClose(fd.to(int32, wrap))
+
+// `listCall`'s checks and open of the packet's path: the directory's
+// descriptor, or -1 with the failure at `out`, which it clears first.
+fn listOpened(packet: Addr) -> int:
   out = packet.load(Addr)
   cap = packet.offset(16).load(Addr)
-  raw = packet.offset(24).load(int) != 0
   canonical = rt.scratch(uint64, 512)
   resolved = rt.scratch(uint64, 512)
-  entries = rt.scratch(uint64, 512)
   clear(out)
-  if not authorized(out, cap, packet.offset(8).load(Addr), canonical): return
+  if not authorized(out, cap, packet.offset(8).load(Addr), canonical): return -1
   got = resolveChecked(canonical, resolved)
   if got != 0:
     if cap.isNull() or failsInside(cap, canonical, got, checkedLinks().loadAligned(int)):
       failNumbered(out, got)
     else:
       sandbox(out)
-    return
+    return -1
   if not underEach(cap, resolved):
     sandbox(out)
-    return
+    return -1
   name_at = rt.scratch(int, 1)
   dir = parentOf(resolved, name_at)
   if dir < 0:
     failNumbered(out, 0.sub(dir, wrap))
-    return
+    return -1
   flags = directoryOnly().bitOr(noFollow()).bitOr(closeOnExec())
   fd = systemOpenat(dir.to(int32, wrap), resolved.offset(name_at.load(int)), flags, 0)
   systemClose(dir.to(int32, wrap))
@@ -2858,14 +2983,54 @@ fn listCall(packet: Addr):
       fail(out, notDirectoryText())
     else:
       failNumbered(out, 0.sub(fd, wrap))
+    return -1
+  fd
+
+// fs.list, fs.listRaw and fs.listInfo on the task's own worker, as fs.info
+// runs (`workerCall`), for a small directory: the same checks and open
+// (`listOpened`), then at most two 4 KiB getdents64 reads, where the first
+// leaves room for another entry of the longest name (it is at most 4096 -
+// `longestEntry()` bytes) and the second finds the end. A directory whose
+// first read leaves no room goes on after that read, before any name is
+// made; one whose second read still finds entries, or a read that was
+// interrupted (EINTR, EAGAIN), goes on too. It goes to an I/O thread,
+// which reads it again from its start (`listRestCall`), so the worker
+// never holds more than two such reads for a listing, and fs.listInfo's
+// one lstat a name runs on the worker only for the names those two reads
+// held. The packet's sixth word is -1 when this answered, else the
+// directory to read there, rewound, or -2 for `listCall` itself where the
+// rewind failed.
+fn listSmallCall(packet: Addr):
+  fd = listOpened(packet)
+  if fd < 0: return
+  out = packet.load(Addr)
+  entries = rt.scratch(uint64, 512)
+  r = namesInto(out, fd.to(int32, wrap), entries, packet.offset(24).load(int) != 0, 2)
+  if r == 3:
+    if systemSeek(fd.to(int32, wrap), 0, 0) == 0:
+      packet.offset(40).store(int, fd)
+      return
+    systemClose(fd.to(int32, wrap))
+    packet.offset(40).store(int, -2)
     return
-  listInto(out, fd.to(int32, wrap), entries, raw)
-  // `listStatsCall` asks for the open directory in the packet's fifth
-  // word (-1), and closes it itself.
-  if packet.offset(32).load(int) == -1 and out.load(int) == 0:
-    packet.offset(32).store(int, fd)
+  listAnswer(out, r)
+  listDone(packet, fd)
+
+// The most bytes one getdents64 entry takes on Linux: its 19-byte head, a
+// name of 255 bytes and its NUL, rounded up to 8. On macOS an entry can be
+// longer, and there the second read still finds the rest.
+fn longestEntry() -> int:
+  280
+
+// The rest of a listing `listSmallCall` handed on, on an I/O thread.
+fn listRestCall(packet: Addr):
+  fd = packet.offset(40).load(int)
+  if fd < 0:
+    listCall(packet)
     return
-  systemClose(fd.to(int32, wrap))
+  entries = rt.scratch(uint64, 512)
+  listInto(packet.load(Addr), fd.to(int32, wrap), entries, packet.offset(24).load(int) != 0)
+  listDone(packet, fd)
 
 // The sorted names of the directory open as `fd`, into `out`'s bytes,
 // each as it is; unless `raw`, a name that is not UTF-8 fails the
@@ -2878,7 +3043,11 @@ fn listCall(packet: Addr):
 // pid order, and on a build host its listing left out one user's manager,
 // the highest of that user's pids once the pids had wrapped.
 fn listInto(out: Addr, fd: int32, entries: Addr, raw: bool):
-  r = namesInto(out, fd, entries, raw)
+  listAnswer(out, namesInto(out, fd, entries, raw, 0))
+
+// `namesInto`'s answer `r` as the listing's failure at `out`, where it is
+// one.
+fn listAnswer(out: Addr, r: int):
   if r == 1:
     fail(out, outOfMemoryText())
   elif r == 2:
@@ -2895,19 +3064,35 @@ fn notUtf8(out: Addr):
 // `listInto`'s reading of the directory: 0, with the names at `out`'s 24
 // and their count at 32, both left as they are when there is none; 1
 // when the memory budget refuses them; 2, unless `raw`, at a name that is
-// not UTF-8; or getdents64's negated error number. On a failure `out` is
-// as it was.
-fn namesInto(out: Addr, fd: int32, entries: Addr, raw: bool) -> int:
+// not UTF-8; or getdents64's negated error number. With `calls` over 0,
+// it reads the directory at most that many times: 3 where it has not
+// found the end by then, where the first read left no room for another
+// entry, or where a read was interrupted (EINTR, EAGAIN). On a failure,
+// or 3, `out` is as it was.
+fn namesInto(out: Addr, fd: int32, entries: Addr, raw: bool, calls: int) -> int:
   let names = rt.null()
   let room = 0
   let length = 0
+  let made = 0
   item = rt.scratch(uint64, 2)
   while true:
+    if calls > 0 and made >= calls:
+      releaseNames(names)
+      return 3
     got = systemGetdents(fd, entries, 4096)
+    now made = made.add(1, wrap)
     if got < 0:
       releaseNames(names)
+      if calls > 0 and (got == 0.sub(interrupted(), wrap) or got == 0.sub(tryAgain(), wrap)):
+        return 3
       return got
     if got == 0: break
+    // A first read with no room left for one more entry of the longest
+    // name almost always means more follow: give it up before making any
+    // name, so a big directory costs the worker one read, not two and
+    // the names of both.
+    if calls > 0 and made == 1 and got > 4096.sub(longestEntry(), wrap):
+      return 3
     let at = 0
     while at < got:
       entry = entries.offset(at)
@@ -2980,7 +3165,7 @@ fn linkTextAt(out: Addr, dir: int32, name: Addr) -> int:
 @export("lsc.io.names_of")
 fn namesOf(out: Addr, fd: int32) -> int:
   entries = rt.scratch(uint64, 512)
-  namesInto(out, fd, entries, false)
+  namesInto(out, fd, entries, false, 0)
 
 // A DirHandle's `d.listRaw()` (runtime/files.lsc): `namesOf`'s reading
 // with each name's exact bytes, as `fs.listRaw` gives them, so a name
@@ -2989,7 +3174,7 @@ fn namesOf(out: Addr, fd: int32) -> int:
 @export("lsc.io.raw_names_of")
 fn rawNamesOf(out: Addr, fd: int32) -> int:
   entries = rt.scratch(uint64, 512)
-  namesInto(out, fd, entries, true)
+  namesInto(out, fd, entries, true, 0)
 
 // `listInto`'s list of names with room for `room` of them, holding the
 // first `length` names of `names` (null while there are none), which
@@ -3001,7 +3186,7 @@ fn grownNames(names: Addr, length: int, room: int) -> Addr:
   rt.copy(rt.data(grown), rt.data(names), length.mul(16, wrap).to(uint64, wrap))
   rt.setLength(grown, length.to(uint64, wrap))
   // The old list gives its names up first (length 0), so `releaseNames`
-  // frees only the list: kept by lsc2's heap before, 7,312 bytes for a
+  // frees only the list: kept by lsc's heap before, 7,312 bytes for a
   // listing of 300 names.
   rt.setLength(names, uint64(0))
   releaseNames(names)
@@ -3171,43 +3356,37 @@ fn swapNames(items: Addr, a: int, b: int):
 
 @export("lsc_fs_list")
 fn fsList(out: Addr, path: Addr, cap: Addr):
-  listWith(out, path, cap, 0)
+  listWith(out, path, cap, 0, 0)
 
 // fs.listRaw: fs.list, each name's exact bytes.
 @export("lsc_fs_list_raw")
 fn fsListRaw(out: Addr, path: Addr, cap: Addr):
-  listWith(out, path, cap, 1)
+  listWith(out, path, cap, 1, 0)
 
-// The packet: out, path, cap, `raw`, and 0, which asks
-// `listCall` to close the directory (`listStatsCall` puts -1 there).
-fn listWith(out: Addr, path: Addr, cap: Addr, raw: int):
-  packet = rt.frame(uint64, 5)
+// The packet: out, path, cap, `raw`, `stats` (-1 for fs.listInfo, whose
+// listing goes on to each name's info, else 0), and -1, which
+// `listSmallCall` replaces with a directory it hands on, or with -2 where
+// it could not rewind it. It runs on the worker first, then on an I/O
+// thread for a directory too big for it.
+fn listWith(out: Addr, path: Addr, cap: Addr, raw: int, stats: int):
+  packet = rt.frame(uint64, 6)
   packet.store(Addr, out)
   packet.offset(8).store(Addr, path)
   packet.offset(16).store(Addr, cap)
   packet.offset(24).store(int, raw)
-  packet.offset(32).store(int, 0)
-  systemCall(rt.function(listCall), packet)
+  packet.offset(32).store(int, stats)
+  packet.offset(40).store(int, -1)
+  workerCall(rt.function(listSmallCall), packet)
+  if packet.offset(40).load(int) == -1: return
+  systemCall(rt.function(listRestCall), packet)
 
-// `fs.listInfo`'s one call (compiler/lsc/carried/fs_listing.lsc's
-// `fs.listStats`): fs.list's names, each with fs.info's fields from
-// fstatat(2) on the directory that fs.list read, so a listing of n entries
-// checks and opens its path once, in one hand-off to the I/O threads, and
-// makes n more system calls there, where fs.list and n calls of fs.info
-// checked and walked n + 1 paths in n + 1 hand-offs. The result is Bytes:
-// for each name in fs.list's order, its length in 8 bytes, its bytes, then
-// the fourteen 8-byte words of `statWords`, each little-endian. node's
-// `$fsListStatsOp` writes the same.
-fn listStatsCall(packet: Addr):
-  listCall(packet)
-  out = packet.load(Addr)
-  if out.load(int) != 0: return
+// `listDone`'s part for fs.listInfo: `out` holds the listing of the
+// directory open as `fd`, which this closes.
+fn statsOf(out: Addr, fd: int):
   names = out.offset(24).load(Addr)
   count = out.offset(32).load(int)
   out.offset(24).store(Addr, rt.null())
   out.offset(32).store(int, 0)
-  fd = packet.offset(32).load(int)
-  packet.offset(32).store(int, -1)
   if count == 0:
     if fd >= 0: systemClose(fd.to(int32, wrap))
     releaseNames(names)
@@ -3290,15 +3469,19 @@ fn fileKindCode(kind: uint32) -> int:
   if kind == 49152: return 3
   4
 
+// `fs.listInfo`'s one call (compiler/lsc/carried/fs_listing.lsc's
+// `fs.listStats`): fs.list's names, each with fs.info's fields from
+// fstatat(2) on the directory that fs.list read, so a listing of n entries
+// checks and opens its path once and makes n more system calls, where
+// fs.list and n calls of fs.info checked and walked n + 1 paths in n + 1
+// hand-offs. It takes fs.list's route (`listWith`): a small directory and
+// its lstats on the task's worker, a bigger one on an I/O thread. The
+// result is Bytes: for each name in fs.list's order, its length in 8
+// bytes, its bytes, then the fourteen 8-byte words of `statWords`, each
+// little-endian (`statsOf`). node's `$fsListStatsOp` writes the same.
 @export("lsc_fs_list_stats")
 fn fsListStats(out: Addr, path: Addr, cap: Addr):
-  packet = rt.frame(uint64, 5)
-  packet.store(Addr, out)
-  packet.offset(8).store(Addr, path)
-  packet.offset(16).store(Addr, cap)
-  packet.offset(24).store(int, 0)
-  packet.offset(32).store(int, -1)
-  systemCall(rt.function(listStatsCall), packet)
+  listWith(out, path, cap, 0, -1)
 
 // fs.removeTree: remove a path and, if it is a directory, its whole
 // subtree. A link, at the path or within, is removed, never followed.
@@ -4842,7 +5025,7 @@ fn writeText(cap: Addr, path: Span, text: Span, kind: Addr) -> (bool, Span):
 // fs.readText's and fs.writeText's failure of kind code `kind`: "permission
 // denied" for a narrowing's refusal (4, `sandbox`), else "file I/O failed".
 // The kind goes in `fifo`'s second int32 when there is one, as there is
-// in lsc2's programs too (`blocking`).
+// in lsc's programs too (`blocking`).
 fn textError(fifo: Addr, kind: int32) -> (bool, Span):
   if not fifo.isNull(): fifo.offset(4).store(int32, kind)
   (false, textFailure(kind == 4))
@@ -4870,7 +5053,7 @@ fn isFifo(fd: int32) -> bool:
 // null `fifo` keeps the earlier blocking read: the open waits for a FIFO's
 // writer, and a FIFO is read here too. So does a `fifo` whose first int32
 // is -3 (`blocking`), whose second still takes a failure's kind code
-// (`textError`). lsc2's programs, which have no event loop yet, call this
+// (`textError`). lsc's programs, which have no event loop yet, call this
 // so (compiler/lsc/lower_io.lsc, `textOperation`).
 @export("lsc.read_text_open")
 fn readTextOpen(cap: Addr, path: Span, fifo: Addr) -> (bool, Span):
@@ -4910,10 +5093,14 @@ fn readTextOpen(cap: Addr, path: Span, fifo: Addr) -> (bool, Span):
 // directory, with O_RDONLY and `flags`, refusing a link anywhere on it
 // (RESOLVE_NO_SYMLINKS, with RESOLVE_NO_MAGICLINKS). Where it opens, the
 // slow route would have opened the same file, apart from a relative path
-// whose current directory and name together reach 4,096 bytes, or a
-// current directory outside the root, which the slow route refuses and
-// this reads, as Rust does: `resolve` would have followed no link, and
-// `openResolved` would have opened its last name from its directory.
+// whose current directory and name together reach 4,096 bytes, a
+// current directory outside the root, or a relative path under a current
+// directory below one this process may not search (the slow route walks
+// from "/"), or a relative path that climbs out of a current directory
+// that has been removed ("../x", where getcwd fails), which the slow route
+// refuses and this reads, as Rust does: `resolve` would have followed no
+// link, and `openResolved` would have opened its last name from its
+// directory.
 // That route took getcwd, an O_PATH openat2 and its close
 // (`quickResolve`), then the directory's openat2, the name's openat and
 // the directory's close: 6 system calls for a relative path, 5 for an
@@ -4972,7 +5159,7 @@ fn openTextDirect(cap: Addr, path: Span, flags: int32) -> int:
 
 // Whether `readTextOpen` or `writeTextOpen` opens on its own thread and
 // waits for a FIFO's other end there: `fifo` is null, or its first int32
-// is -3, as lsc2's programs pass it.
+// is -3, as lsc's programs pass it.
 fn blocking(fifo: Addr) -> bool:
   if fifo.isNull(): return true
   fifo.load(int32) == -3

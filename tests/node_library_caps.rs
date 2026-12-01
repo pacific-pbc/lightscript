@@ -67,8 +67,8 @@ fn poison_prelude() -> String {
     source[from..from + len].to_string()
 }
 
-/// The library. tests/compiler_lsc2_n13/libraries/caps-library.lsc is a
-/// copy, so lsc2 writes the same module.
+/// The library. tests/compiler_lsc_n13/libraries/caps-library.lsc is a
+/// copy, so lsc writes the same module.
 const LIBRARY: &str = "
 pub interface Pinger:
   fn ping(self) -> int

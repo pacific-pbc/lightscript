@@ -3,7 +3,7 @@
 `cases.txt` holds lsc/bigint's cases with Python's answers, one per line:
 `op operand... = answer`, operands in hexadecimal, a `-` before a negative
 one. tests/l8_bigint.rs runs `cases.lsc` over it, natively, on node and
-under lsc2, and checks every answer.
+under lsc, and checks every answer.
 
 It was written by a Python script, `cases.py`, with Python's `int` as the
 oracle and a fixed seed (`random.Random(0x8E5C)`), so it is the same each

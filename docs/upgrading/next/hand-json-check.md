@@ -21,7 +21,9 @@ pr: 30527
    `startsWith`, `endsWith`, `contains`, `indexOf`, `stripPrefix`,
    `stripSuffix` or `json.decode<T>`; a constant key literal; a
    `json.quote` with no key literal in its chain; a file in no checkout (no
-   `lsc-baselines.txt` or `.git` in a folder above it).
+   `lsc-baselines.txt` or `.git` in a folder above it), or under a
+   `target` or `node_modules` folder below the checkout's root (build
+   output and copies, such as a test's program under target/tmp).
    A deliberate hand writer takes `// allow: hand-json: <reason>` on the
    line above the expression's first line, at that line's indentation; a
    bare allow, an empty reason, `hand-json` in a column-1 `// allow:` list,

@@ -7,15 +7,15 @@
 //!    rare refine and add-back steps, modular powers up to RSA-4096's size,
 //!    decimal text, shifts, bytes and ints;
 //! 2. the package's own cases, lib/bigint/tests, at each method's edges;
-//! 3. lsc2 builds the cases program too, and on x86_64 Linux, where its
+//! 3. lsc builds the cases program too, and on x86_64 Linux, where its
 //!    programs run, the build prints the same;
 //! 4. an ignored test that times RSA-4096's public operation, as
 //!    docs/l8-tls.md records it.
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
-#[path = "support/lsc2.rs"]
-mod shared_lsc2;
+#[path = "support/lsc.rs"]
+mod shared_lsc;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -156,20 +156,20 @@ fn python_cases_on_native_and_node() {
     same_lines(&same_on_native_and_node(&directory), &cases);
 }
 
-/// lsc2 builds the cases program, a package with lib/bigint as a
+/// lsc builds the cases program, a package with lib/bigint as a
 /// dependency, as `lsc build` does. Its programs run on x86_64 Linux,
 /// where the build must print cases.txt too.
 #[test]
-fn lsc2_builds_the_cases_program() {
-    let (directory, cases) = cases_workspace("lsc2-cases");
-    let out = directory.join("cases-lsc2");
+fn lsc_builds_the_cases_program() {
+    let (directory, cases) = cases_workspace("lsc-cases");
+    let out = directory.join("cases-lsc");
     let built =
-        Command::new(shared_lsc2::lsc2()).current_dir(root()).arg(&directory).arg("-o").arg(&out).output();
+        Command::new(shared_lsc::lsc()).current_dir(root()).arg(&directory).arg("-o").arg(&out).output();
     succeeded(built.unwrap());
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         same_lines(&succeeded(Command::new(&out).output().unwrap()), &cases);
     } else {
-        eprintln!("not running lsc2's build: its programs run on x86_64 Linux");
+        eprintln!("not running lsc's build: its programs run on x86_64 Linux");
     }
 }
 

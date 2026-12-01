@@ -321,7 +321,7 @@ belongs to no compile request.
    5. `unexpected indent` at a line that starts with `.`, and the error
       at a line that starts with `.await` or `.then`
       (``` `.await` needs a value before it ```).
-4. lsc records codes on every command it logs. lsc2 records them on
+4. The Rust lsc records codes on every command it logs. lsc records them on
    `check` and `build`; its `fix`, `migrate` and `schema` records carry
    none yet (a follow-up).
 
@@ -411,16 +411,16 @@ Its diagnostic counts, caller groups and failure-retention window are unchanged.
 3. The log is written after the command's work, once per command. A
    success reads at most the log's last 64 KiB. Neither step changes a
    compile's time measurably.
-4. lsc2 rotates under the record lock of `<path>.lock`, a file it makes
+4. lsc rotates under the record lock of `<path>.lock`, a file it makes
    beside the log with mode 0644 reduced by the process umask, and looks
    at the log's size again once it holds the lock
-   (compiler/lsc/diag_log.lsc, `diagRotate`). So two lsc2 processes
+   (compiler/lsc/diag_log.lsc, `diagRotate`). So two lsc processes
    that both find the log full rotate it once: the second finds the
    first's new, short log below the limit and leaves it, rather than
    renaming it over the full `<path>.1`. Where the lock can't be had (a
    FIFO or anything but a regular file at `<path>.lock`, which the
    nonblocking open refuses, or a lock held for half a second), the
-   rotation goes on unlocked, as before. The Rust lsc and an older lsc2
+   rotation goes on unlocked, as before. The Rust lsc and an older lsc
    take no lock, so a rotation of theirs at the same moment can still
    replace the older `<path>.1`; the log is for review, not for audit,
    so that is accepted.
@@ -486,10 +486,10 @@ Its diagnostic counts, caller groups and failure-retention window are unchanged.
    17. each `leading-dot` diagnostic logs `code: leading-dot`, and an
        unrelated error and the error for a qualified `Type.name` case
        log no code.
-   `tests/compiler_lsc2_diag_log.rs` runs lsc2 and checks its records,
+   `tests/compiler_lsc_diag_log.rs` runs lsc and checks its records,
    codes and summary, its redaction, and whole lines from concurrent
    writers, an unlocked appender's included. Its `rotation_lock` cases
-   (Linux) hold a full log's rotation lock from the test process: lsc2
+   (Linux) hold a full log's rotation lock from the test process: lsc
    waits for it and, given it, leaves a log another writer rotated
    meanwhile; a lock held past half a second lets the rotation go on
    unlocked; a FIFO at `<path>.lock` does not hang the command.
@@ -500,5 +500,5 @@ Its diagnostic counts, caller groups and failure-retention window are unchanged.
    log or write-and-search folder is written. Kinds, syntax guesses,
    positions, redaction and command words are tested end to end, in
    `tests/a2_diagnostics_log.rs` (item 3's cases 1, 2 and 10 to 13);
-   `tests/compiler_lsc2_diag_log.rs` checks lsc2's summary of kinds and
+   `tests/compiler_lsc_diag_log.rs` checks lsc's summary of kinds and
    guesses and its redaction.
