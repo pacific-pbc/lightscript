@@ -129,7 +129,7 @@ impl Drop for Searchable {
 /// searched (mode 0644), so `fs.info` of `locked/f.txt` fails. A strict
 /// walk reports that IoError and a plain walk skips the name. With lsc the
 /// `?: null` that an earlier change removed did nothing; this catches its harm with
-/// `LSC_TEST_COMPILER` set to an lsc2 from before the fix this test guards.
+/// `LSC_TEST_COMPILER` set to an lsc from before the fix this test guards.
 #[test]
 fn a_strict_walk_reports_a_name_it_cannot_stat() {
     use std::os::unix::fs::PermissionsExt;

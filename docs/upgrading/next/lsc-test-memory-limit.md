@@ -37,7 +37,7 @@ under two minutes, inside its 15-minute `--timeout`.
 `lsc test` runs each native test with its data size limited to `--memory`,
 else a quarter of the machine's memory and at most 8 GiB, so a test that
 allocates past it fails with the heap's out-of-memory line and a note that
-`lsc test --memory <size>` raises it. tests/compiler_lsc2_test.rs,
+`lsc test --memory <size>` raises it. tests/compiler_lsc_test.rs,
 `a_test_whose_memory_grows_without_end_fails_at_its_limit`, holds it.
 
 Not loud: ☑️ the limit is `lsc test`'s run-time default, not anything a

@@ -1,7 +1,7 @@
 //! `lsc check` and `lsc build` name a place only in the program being
 //! checked, never in a file of lsc's own sources.
 //!
-//! The program caches key a release lsc2 by its semantic digest, which
+//! The program caches key a release lsc by its semantic digest, which
 //! leaves out the comments of its sources and so the line numbers of
 //! compiler/ (compiler/lsc/build_cache.lsc, `ownBuildIdentity`). That holds
 //! only while no message, help line or cached warning a user sees carries a

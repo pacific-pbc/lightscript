@@ -1,6 +1,6 @@
-//! Computed constants (compute-once; on by default), in lsc2 (compiler/lsc): the programs of
+//! Computed constants (compute-once; on by default), in lsc (compiler/lsc): the programs of
 //! tests/computed_const/, which tests/computed_const.rs runs with the lsc
-//! under test, run with the shared lsc2 and give the text they expect.
+//! under test, run with the shared lsc and give the text they expect.
 //!
 //! 1. A program with `// error:` lines fails `lsc check --dev` with one
 //!    error line per `// error:` line, in order, each holding its message,
@@ -320,7 +320,8 @@ fn lsc_run_takes_computed_constants() {
     );
 }
 
-/// Part 3: every command refuses the flag, as lsc does.
+/// Part 3: every command but `server`, `ir` and `json` refuses the flag, as
+/// lsc does.
 #[test]
 fn the_flag_is_refused_now_that_they_are_on() {
     let list = dir().join("list.lsc");

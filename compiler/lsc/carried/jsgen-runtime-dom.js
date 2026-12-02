@@ -3367,9 +3367,9 @@ function $sharedDo(cap, session, kind, key, value) {
   }
 }
 // A grant whose value is "" or templates (F27b): `data-lsc-title`,
-// `data-lsc-notify` or `data-lsc-clipboard` (F19). `named` says that `main` lists the part by name,
-// so the page must grant it; with `dom` whole, a page without it refuses
-// each call.
+// `data-lsc-notify` or `data-lsc-clipboard` (F19). `named` says that
+// `main` lists the part by name, so the page must grant it; with `dom`
+// whole, a page without it refuses each call.
 function $pageFlag(script, attr, named, part, shapes) {
   const v = $apply($domGetAttribute, script, [attr]);
   if (v === null) {

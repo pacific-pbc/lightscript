@@ -20,7 +20,7 @@ From a security follow-up.
    failed with "cannot start lsc2: refused for a test
    (LSC_TEST_PAIR_BUILD_START)".
 3. Who it hits. Only a run with that test variable set by mistake, or a
-   test that set it without `LSC_TEST_COMPILER`: tests/compiler_lsc2_run.rs
+   test that set it without `LSC_TEST_COMPILER`: tests/compiler_lsc_run.rs
    now sets both.
 4. What to do. A test that wants the injected failure sets
    `LSC_TEST_COMPILER` too.

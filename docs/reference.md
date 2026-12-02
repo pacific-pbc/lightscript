@@ -7706,7 +7706,7 @@ in `TMPDIR` instead), made 0700 at each start where missing and left
       list is where to look.
    A refused call is an `IoError` the program sees (EACCES, EPERM or
    EXDEV; ENOSYS for the keyrings and, without `proc`, for System V IPC
-   and POSIX message queues, and before Linux 6.12 for `clone3`), never
+   and POSIX message queues and, before Linux 6.12, for `clone3`), never
    a kill.
 2. Where it refuses. The program never starts, and lsc exits with status
    1, saying why and that running without `--os-sandbox` relies on the
@@ -9876,7 +9876,9 @@ check_failed: $.id: expected lowercase hex
        `stripPrefix`, `stripSuffix` or `json.decode<T>`; a constant JSON
        literal; a `json.quote` with no key literal in its chain; and a file
        in no checkout (no `lsc-baselines.txt` or `.git` in a folder
-       above it). A deliberate hand writer takes
+       above it), or under a `target` or `node_modules` folder below the
+       checkout's root (build output and copies, such as a test's program
+       under target/tmp). A deliberate hand writer takes
        `// allow: hand-json: <reason>` on the line above the expression's
        first line, at the expression's indentation; the reason is all the
        text after the colon. A bare allow, an empty reason, `hand-json` in a
@@ -10110,14 +10112,16 @@ needs no capability and runs the same on node.
    as a str, or with `getList` for `restArgs`. Each gives
    `T | FlagError`: a name the command does not declare, or the getter
    of another kind, is the program's mistake. `read.command` is the
-   subcommand chosen, `""` or as `"agent start"`, and `read.help()` its
-   help text.
+   subcommand chosen, `""` or as `"agent start"`, `read.mode()` the mode
+   given (a `modeFlag`), its name without `--`, or `""` for none, and
+   `read.help()` its help text.
 4. `FlagError` has `message`, which says what to write instead,
    `kind`, `at` (the index of the argument at fault, or `null`) and
    `usage`, the command's usage line. Kinds: `"unknownFlag"`,
    `"unknownCommand"`, `"missingValue"`, `"invalidValue"`, `"repeated"`,
-   `"missingArgument"`, `"extraArgument"`, `"missingFlag"`, and `"spec"`
-   for a mistake in the declarations, which `parse` checks first.
+   `"conflict"` (two modes), `"missingArgument"`, `"extraArgument"`,
+   `"missingFlag"`, and `"spec"` for a mistake in the declarations, which
+   `parse` checks first.
 
 ```lsc-error
 // error: unknown method `getBool` for `lsc/flags.Help | lsc/flags.Parsed`

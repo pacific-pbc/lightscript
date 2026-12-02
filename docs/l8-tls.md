@@ -1328,8 +1328,8 @@ signed bytes.
    6. lsc has no labeled `text` yet (`x.text(radix: 16, width: 8, fill:
       "0")`), so lib/bigint writes its digits itself. lsc builds the
       cases program and the RSA vectors program, and on x86_64 Linux they
-      print what the Rust lsc's builds print (`lsc2_builds_the_cases_program`,
-      `lsc2_builds_the_rsa_vectors_program`).
+      print what the Rust lsc's builds print (`lsc_builds_the_cases_program`,
+      `lsc_builds_the_rsa_vectors_program`).
    7. For a misnamed call, lsc's help names the package: the unknown type
       or function `BigInt` or `BigInteger`, and `x.modPow(e, m)` on an
       `int`.
@@ -1532,7 +1532,7 @@ part 6a, every input is public: a key, a signature and the signed bytes.
    2. node, plain and poisoned, and lsc run the first case of each
       class of each file, 171 cases (168 before the Ed25519 file's
       three new classes) (`verify_vectors_on_native_and_node`,
-      `lsc2_builds_the_verify_vectors_program`). lsc's build runs on
+      `lsc_builds_the_verify_vectors_program`). lsc's build runs on
       x86_64 Linux only.
    3. RFC 8448 section 6's CertificateVerify (ecdsa_secp256r1_sha256)
       over the transcript of the trace's messages, its transcript hash,

@@ -40,7 +40,7 @@ use, from 2 to 32, where its caller set none; a caller's own value still
 reaches each test as it is. A test's programs, and the children that
 inherit the variable, start at most that many CPU workers: on 2 to 32 CPUs,
 as before; on a 256-CPU host, 32 where they started 256.
-tests/compiler_lsc2_test.rs,
+tests/compiler_lsc_test.rs,
 `each_test_runs_with_the_cpu_workers_capped_unless_the_caller_set_them`,
 holds it.
 

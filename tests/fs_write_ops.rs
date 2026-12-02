@@ -913,8 +913,8 @@ fn main[fs, args, log]():
 /// them, answers EINVAL), `fs.rename(noReplace: true)` links the file at
 /// its new name, which fails where the name exists, then unlinks the old
 /// one. The hook build (`--test-clock-hook`, `renameHookErrno`) makes the
-/// no-replace renameat2 answer EINVAL wherever LSC_TEST_RENAME_EINVAL is
-/// set, so this runs on any file system. With it: an existing target,
+/// no-replace renameat2 answer EINVAL where LSC_TEST_RENAME_EINVAL is
+/// "1", so this runs on any file system. With it: an existing target,
 /// a dangling link's name among them, is refused and nothing moves; an
 /// absent one gets the file, with one name and its bytes and mode; a
 /// symbolic link moves itself; a missing source is "not found"; a
@@ -1022,6 +1022,65 @@ fn no_replace_without_renameat2_flags_links_then_unlinks() {
     assert_eq!(read(&plain.join("moved-sub").join("kept")), "kept");
     assert_eq!(read(&plain.join("h1")), "linked");
     assert_eq!(std::fs::metadata(plain.join("h2")).unwrap().nlink(), 2);
+}
+
+/// The link-then-unlink fallback where the target already names the file
+/// and another process links it at a third name in the moment before the
+/// fallback's own link. The hook build's LSC_TEST_RENAME_LINKED makes that
+/// third link (`renameRaceLink`) just before the fallback's link. Without a
+/// check of the target before the link, the fallback's link would fail
+/// with EEXIST and find the target with one link more than the source had,
+/// which is what NFS's EEXIST for the fallback's own link looks like, and
+/// the move would go on. With the check, the refusal comes first and no
+/// third link is made. The move must be refused with "already exists", as
+/// renameat2's own no-replace refuses it, and the source must keep its
+/// name.
+#[test]
+fn no_replace_fallback_keeps_a_target_that_already_names_the_file() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = fresh("no-replace-race");
+    let src = dir.join("main.lsc");
+    std::fs::write(
+        &src,
+        format!(
+            "{HELPERS}fn main[fs, args, log]():
+  d = rootOf()
+  h <= fs.rename(d + \"/h1\", d + \"/h2\", noReplace: true)
+  print(\"its own hard link, linked elsewhere meanwhile: \" + done(h))
+"
+        ),
+    )
+    .unwrap();
+    let exe = dir.join("main");
+    let out = Command::new(lsc_test_compiler::path())
+        .args(["build", "--dev", "--test-clock-hook"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let root = dir.join("root");
+    std::fs::create_dir(&root).unwrap();
+    write(&root.join("h1"), "linked", 0o644);
+    std::fs::hard_link(root.join("h1"), root.join("h2")).unwrap();
+    let out = Command::new(&exe)
+        .arg(&root)
+        .env("LSC_TEST_RENAME_EINVAL", "1")
+        .env("LSC_TEST_RENAME_LINKED", root.join("h3"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "its own hard link, linked elsewhere meanwhile: already exists\n",
+        "a target that already names the file is refused, as renameat2's no-replace refuses it"
+    );
+    assert_eq!(read(&root.join("h1")), "linked", "the source keeps its name");
+    assert_eq!(read(&root.join("h2")), "linked", "the target is unchanged");
+    let links = std::fs::metadata(root.join("h1")).unwrap().nlink();
+    let raced = root.join("h3").exists();
+    assert_eq!(links, if raced { 3 } else { 2 }, "no name of the file was removed");
 }
 
 /// ENOSYS (a kernel without renameat2)

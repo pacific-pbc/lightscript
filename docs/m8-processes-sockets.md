@@ -455,7 +455,7 @@ until the timeout. Native and node behave the same.
       refuses it there, and lsc's arm64 macOS build still refuses the
       capability `proc` (N5). The probes are
       tests/compiler_lsc_n7/probes/proc-output*.lsc
-      (tests/compiler_lsc_n6.rs, and n7.rs's `lsc2_links_proc_output`).
+      (tests/compiler_lsc_n6.rs, and n7.rs's `lsc_links_proc_output`).
    2. The parser reads every `proc.output(` as this call, before names
       are resolved, so a local named `proc` cannot call a method named
       `output`: `proc.output(2)` on a local fails with

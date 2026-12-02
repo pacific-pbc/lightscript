@@ -488,7 +488,8 @@ it, since the scripts handle finance, AWS and other private data.
          than 2048 levels`. Each evaluation of an expression or path
          expression inside another is one level, each `$name` parameter
          bound in a call is one, and a builtin with arguments is two,
-         because its arguments run under the builtin's larger frame.
+         because its arguments run under two frames, jqCall's and the
+         builtin's own.
          Without definitions a program nests at most 1,024 levels (512 ×
          2), so the cap changes nothing for it.
       3. Calls through filter parameters are bounded by the same caps: a
@@ -691,7 +692,7 @@ New:
    frame holds the locals of all its arms, so while `jqEvalNode`, `jqCall`
    and `jqPathsNode` were one long `if` chain each, every level of a deep
    recursion carried the largest arm's frame: on arm64 macOS, whose main
-   thread has the OS's 8 MiB stack, 8 MiB held only 476 to 1,185
+   thread has the OS's 8 MiB stack, 8 MiB held only 528 to 1,215
    levels, under the 2,048-level cap, so `600 | down` crashed with SIGSEGV
    there. Since Nov 24 2026 each dispatches to one small function per node
    kind or builtin (`jqEvalPipe`, `jqBuiltinSelect`, `jqPathsIndex`, ...),

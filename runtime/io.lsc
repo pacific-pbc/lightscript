@@ -3194,54 +3194,101 @@ fn grownNames(names: Addr, length: int, room: int) -> Addr:
 
 // The names, 16 bytes each, sorted by bytes in place: once, after the
 // directory is read. Each name went in by insertion as it was read, which
-// is O(n^2): 20,000 names took 3.6 s. A merge sort of the 16-byte names
-// themselves (`sortItems`), with a spare block as large, makes about half
-// a heapsort's compares, each reading its two names' data and length
-// straight from their words with no text checks (`itemBefore`): the
-// heapsort's compare (`before`) was a quarter of a run listing and
-// reading 1,680 files (callgrind). Where the spare block can't be had,
-// the heapsort sorts in place as before.
+// is O(n^2): 20,000 names took 3.6 s. A merge sort makes about half a
+// heapsort's compares; where its spare block can't be had, the heapsort
+// sorts in place as before.
+//
+// The merge sorts records of 24 bytes, each name's first 8 bytes as one
+// big-endian word (`nameKey`) and then its 16 bytes, between two arrays
+// of them, and copies the names back sorted. Two keys that differ order
+// their names, so most compares are one compare of two words held in the
+// records, inline in the loops; equal keys fall back to the whole names
+// (`itemBefore`). The merge of the bare 16-byte names called
+// `itemBefore` for every compare, which read both names' buffers: 1,000
+// names sorted 100 times took about 18 ms of a run of fs.list and
+// fs.readTextStrict of each name (perf, 10% of its user cycles).
 fn sortNames(items: Addr, count: int):
   if count < 2: return
-  // 134,217,728 names would need a spare of 2 GiB (16 bytes a name): a
+  // 89,478,485 names would need 4 GiB of records (48 bytes a name): a
   // folder that large sorts in place with the heapsort rather than asking
   // for that much more memory. It is a size choice, not a bound the merge
   // needs.
-  if count >= 134217728:
+  if count >= 89478485:
     heapSortNames(items, count)
     return
-  block = rt.tryAlloc(count.mul(16, wrap).to(uint64, wrap), rt.null())
+  block = rt.tryAlloc(count.mul(48, wrap).to(uint64, wrap), rt.null())
   if block.isNull():
     heapSortNames(items, count)
     return
-  spare = rt.data(block)
-  sorted = sortItems(items, spare, count)
-  if not sorted.same(items): rt.copy(items, sorted, count.mul(16, wrap).to(uint64, wrap))
+  records = rt.data(block)
+  let at = 0
+  while at < count:
+    item = items.offset(at.mul(16, wrap))
+    record = records.offset(at.mul(24, wrap))
+    record.store(uint64, nameKey(item))
+    record.offset(8).store(Addr, item.load(Addr))
+    record.offset(16).store(int, item.offset(8).load(int))
+    now at = at.add(1, wrap)
+  sorted = sortRecords(records, records.offset(count.mul(24, wrap)), count)
+  now at = 0
+  while at < count:
+    item = items.offset(at.mul(16, wrap))
+    record = sorted.offset(at.mul(24, wrap))
+    item.store(Addr, record.offset(8).load(Addr))
+    item.offset(8).store(int, record.offset(16).load(int))
+    now at = at.add(1, wrap)
   rt.release(block)
 
-// `count` names of 16 bytes at `items` sorted by their bytes: runs of 8 by
-// insertion, then merged in pairs between `items` and `spare` (as many
+// The first 8 bytes of name `item` as a big-endian word, 0 for each byte
+// past its end. Where two names' keys differ, the larger key's name sorts
+// after: at the first byte that differs, either both names have a byte,
+// or the shorter name has ended (its 0) and the longer one's byte there
+// is not 0, so the shorter one, a prefix, sorts first. That holds for any
+// bytes, a 0 byte in a name included. Equal keys say nothing.
+fn nameKey(item: Addr) -> uint64:
+  word = item.offset(8).load(int)
+  length = word.bitAnd(2147483647)
+  data = rt.data(item.load(Addr)).offset(word.shiftRight(32))
+  let key = uint64(0)
+  let at = 0
+  while at < 8:
+    byte = if at < length: uint64(data.offset(at).load(uint8)) else: uint64(0)
+    now key = key.shiftLeft(8, wrap).bitOr(byte)
+    now at = at.add(1, wrap)
+  key
+
+// Whether record `a` (`sortNames`') sorts before record `b`.
+fn recordBefore(a: Addr, b: Addr) -> bool:
+  a_key = a.load(uint64)
+  b_key = b.load(uint64)
+  if a_key != b_key: return a_key < b_key
+  itemBefore(a.offset(8), b.offset(8))
+
+// `count` records of 24 bytes at `records` sorted: runs of 8 by
+// insertion, then merged in pairs between `records` and `spare` (as many
 // bytes); gives whichever holds them sorted. Stable, though no two names
 // in a folder are equal.
-fn sortItems(items: Addr, spare: Addr, count: int) -> Addr:
+fn sortRecords(records: Addr, spare: Addr, count: int) -> Addr:
+  held = rt.scratch(uint64, 3)
   let start = 0
   while start < count:
     stop = if start.add(8, wrap) < count: start.add(8, wrap) else: count
     let at = start.add(1, wrap)
     while at < stop:
+      rt.copy(held, records.offset(at.mul(24, wrap)), uint64(24))
+      key = held.load(uint64)
       let back = at
-      while (
-        back > start
-        and itemBefore(
-          items.offset(back.mul(16, wrap))
-          items.offset(back.sub(1, wrap).mul(16, wrap))
-        )
-      ):
-        swapNames(items, back, back.sub(1, wrap))
+      while back > start:
+        before = records.offset(back.sub(1, wrap).mul(24, wrap))
+        before_key = before.load(uint64)
+        moves = if before_key != key: key < before_key else: recordBefore(held, before)
+        if not moves: break
+        rt.copy(records.offset(back.mul(24, wrap)), before, uint64(24))
         now back = back.sub(1, wrap)
+      if back != at: rt.copy(records.offset(back.mul(24, wrap)), held, uint64(24))
       now at = at.add(1, wrap)
     now start = stop
-  let from = items
+  let from = records
   let to = spare
   let width = 8
   while width < count:
@@ -3249,7 +3296,7 @@ fn sortItems(items: Addr, spare: Addr, count: int) -> Addr:
     while left < count:
       middle = if left.add(width, wrap) < count: left.add(width, wrap) else: count
       end = if middle.add(width, wrap) < count: middle.add(width, wrap) else: count
-      mergeItems(from, to, left, middle, end)
+      mergeRecords(from, to, left, middle, end)
       now left = end
     swapped = from
     now from = to
@@ -3257,24 +3304,32 @@ fn sortItems(items: Addr, spare: Addr, count: int) -> Addr:
     now width = width.mul(2, wrap)
   from
 
-// The sorted names `left` up to `middle` and `middle` up to `end` of
-// `from`, merged into the same places of `to`.
-fn mergeItems(from: Addr, to: Addr, left: int, middle: int, end: int):
+// The sorted records `left` up to `middle` and `middle` up to `end` of
+// `from`, merged into the same places of `to`: the left one first where
+// they are equal, so the merge is stable.
+fn mergeRecords(from: Addr, to: Addr, left: int, middle: int, end: int):
   let a = left
   let b = middle
-  let out = left
-  while out < end:
-    take_b = (
-      a >= middle
-      or (b < end and itemBefore(from.offset(b.mul(16, wrap)), from.offset(a.mul(16, wrap))))
-    )
-    next = if take_b: b else: a
-    place = to.offset(out.mul(16, wrap))
-    item = from.offset(next.mul(16, wrap))
-    place.store(Addr, item.load(Addr))
-    place.offset(8).store(int, item.offset(8).load(int))
+  let out = to.offset(left.mul(24, wrap))
+  while a < middle and b < end:
+    a_record = from.offset(a.mul(24, wrap))
+    b_record = from.offset(b.mul(24, wrap))
+    a_key = a_record.load(uint64)
+    b_key = b_record.load(uint64)
+    take_b = if a_key != b_key:
+      b_key < a_key
+    else:
+      itemBefore(b_record.offset(8), a_record.offset(8))
+    next = if take_b: b_record else: a_record
+    out.store(uint64, next.load(uint64))
+    out.offset(8).store(uint64, next.offset(8).load(uint64))
+    out.offset(16).store(uint64, next.offset(16).load(uint64))
     if take_b: now b = b.add(1, wrap) else: now a = a.add(1, wrap)
-    now out = out.add(1, wrap)
+    now out = out.offset(24)
+  if a < middle:
+    rt.copy(out, from.offset(a.mul(24, wrap)), middle.sub(a, wrap).mul(24, wrap).to(uint64, wrap))
+  elif b < end:
+    rt.copy(out, from.offset(b.mul(24, wrap)), end.sub(b, wrap).mul(24, wrap).to(uint64, wrap))
 
 // Whether name `a`'s bytes sort before name `b`'s, as `before` sorts them:
 // 8 bytes at a time while they are equal, then the first that differs,
@@ -5124,25 +5179,34 @@ fn openTextDirect(cap: Addr, path: Span, flags: int32) -> int:
   // its own call with room for any (`openTextLong`).
   if length >= 256:
     return openTextLong(path, length, flags)
+  // The openat2 is made here, not in a helper, so one return fewer
+  // follows it (`systemPread`'s note in runtime/linux.lsc).
   input = rt.scratch(uint64, 32)
   if not cString(textData(path.data, path.length), length, input): return -1
-  openat2Text(input, flags)
+  how = rt.scratch(uint64, 3)
+  textHow(how, flags)
+  openat2Answer(systemOpenat2(here(), input, how, uint64(24)))
 
 // `openTextDirect`'s open of a path of 256 to 4,095 bytes.
 @target("linux-x86_64", "linux-arm64")
 fn openTextLong(path: Span, length: int, flags: int32) -> int:
   input = rt.scratch(uint64, 512)
   if not cString(textData(path.data, path.length), length, input): return -1
-  openat2Text(input, flags)
-
-// The openat2 of `openTextDirect`, of the NUL-terminated path at `input`.
-@target("linux-x86_64", "linux-arm64")
-fn openat2Text(input: Addr, flags: int32) -> int:
   how = rt.scratch(uint64, 3)
+  textHow(how, flags)
+  openat2Answer(systemOpenat2(here(), input, how, uint64(24)))
+
+// The `struct open_how` of `openTextDirect`'s openat2 at `how`: O_RDONLY
+// and `flags`, mode 0, RESOLVE_NO_SYMLINKS with RESOLVE_NO_MAGICLINKS.
+@target("linux-x86_64", "linux-arm64")
+fn textHow(how: Addr, flags: int32):
   how.store(uint64, int(flags).to(uint64, wrap))
   how.offset(8).store(uint64, uint64(0))
   how.offset(16).store(uint64, uint64(6))
-  got = systemOpenat2(here(), input, how, uint64(24))
+
+// `openTextDirect`'s descriptor from its openat2's result `got`, or -1.
+@target("linux-x86_64", "linux-arm64")
+fn openat2Answer(got: int) -> int:
   // No openat2 here (ENOSYS): remembered for the process, as `openNoLinks`
   // remembers it. An EPERM is not, since an O_RDONLY open can get one from
   // a fanotify listener's denial; a seccomp filter's EPERM is remembered
@@ -5334,8 +5398,12 @@ fn noReplaceMissing(number: int) -> bool:
 //    made, when the server made it and restarted before it said so
 //    (link(2), BUGS): where `to` is then the same file as `from` with one
 //    link more than `from` had, the link is this call's and the move goes
-//    on. A `to` that already named the file is not this call's: its link
-//    count is `from`'s, and the answer is EEXIST, as the native refusal's.
+//    on. A `to` that already names the file, as `from`'s own second name,
+//    is refused with EEXIST before the link, as the native refusal
+//    refuses it, so a third name another process gives the file in that
+//    moment can't make it look like this call's link; any other `to` is
+//    left to the link, which asks the server (on NFS a plain fstatat may
+//    answer from the client's cache, for a name another client removed).
 //    Where the unlink fails, the new name, which this call made, is
 //    removed again, so the file keeps one name, and the unlink's error is
 //    the answer.
@@ -5348,6 +5416,14 @@ fn linkThenUnlink(from_dir: int32, from: Addr, to_dir: int32, to: Addr) -> int:
   if stated < 0: return stated
   if status.offset(modeAt()).load(uint32).bitAnd(61440) == directoryKind():
     return 0.sub(unsupported(), wrap)
+  ahead = rt.scratch(uint64, 18)
+  if (
+    systemFstatat(to_dir, to, ahead, noFollowAt()) == 0
+    and ahead.offset(8).load(int) == status.offset(8).load(int)
+    and ahead.load(uint32) == status.load(uint32)
+  ):
+    return 0.sub(existing(), wrap)
+  renameRaceLink(from_dir, from)
   let linked = systemLinkat(from_dir, from, to_dir, to, 0)
   while linked == -4:
     now linked = systemLinkat(from_dir, from, to_dir, to, 0)
@@ -5367,9 +5443,13 @@ fn linkThenUnlink(from_dir: int32, from: Addr, to_dir: int32, to: Addr) -> int:
 // just made to the file whose fstatat, before the link, is `status`: the
 // same device and inode, and one link more (`linksOf`). st_ino is at 8 on
 // every target, and the device's first 4 bytes at 0 (macOS's st_dev is 4
-// bytes, Linux's 8, whose low half names a device). Another process that
-// links or unlinks the file meanwhile makes the count differ, and the
-// answer is then false: the caller's EEXIST stands.
+// bytes, Linux's 8, whose low half names a device). `linkThenUnlink` has
+// already refused a `to` that named the file before its link, so a `to`
+// that names the file here was made in that moment. Another process that links
+// or unlinks the file at another name meanwhile makes the count differ,
+// and the answer is then false: the caller's EEXIST stands. One race can't
+// be told from this call's link, and the move goes on: another process
+// links the file at `to` itself between the check and the link.
 fn linkedJustNow(to_dir: int32, to: Addr, status: Addr) -> bool:
   other = rt.scratch(uint64, 18)
   if systemFstatat(to_dir, to, other, noFollowAt()) < 0: return false
@@ -5404,6 +5484,24 @@ fn renameHookErrno() -> int:
     now at = at.add(1, wrap)
   if at == 0 or value.offset(at).load(uint8) != 0 or n < 2 or n > 4095: return invalid()
   n
+
+// A test hook: where LSC_TEST_RENAME_LINKED is set, `linkThenUnlink`
+// gives `from` that absolute path as one more name just before its own
+// link, as another process linking the file elsewhere in that moment
+// would, so tests/fs_write_ops.rs can make the race on any file system.
+// Only a build with the test-only `--test-clock-hook` reads it, as
+// `renameHookErrno`; every other build returns at its first test.
+fn renameRaceLink(from_dir: int32, from: Addr):
+  if rt.setting(int, "lsc.test_clock_hook") == 0: return
+  // "LSC_TEST_RENAME_LINKED", by `environmentValue` (runtime/linux.lsc's
+  // or runtime/darwin.lsc's).
+  name = rt.table(
+    uint8,
+    [76, 83, 67, 95, 84, 69, 83, 84, 95, 82, 69, 78, 65, 77, 69, 95, 76, 73, 78, 75, 69, 68, 0]
+  )
+  value = environmentValue(name)
+  if value.isNull(): return
+  systemLinkat(from_dir, from, here(), value, 0)
 
 @export("lsc_fs_rename")
 fn fsRename(out: Addr, from: Addr, to: Addr, keep: int, cap: Addr):

@@ -182,6 +182,7 @@ against their ports in `ports/c`,
 | `push_strings.lsc` | 20,000,000 pushes of `"a"` onto `List<String>`s, timed; not in compare's set: it checks that a push of an element that holds a buffer stays in line |
 | `arith.lsc` | 100,000,000 saturating adds |
 | `sum.lsc` | 10,000,000 saturating adds, sized for the node target |
+| `signed_div.lsc` | 50,000,000 rounds of signed `/` and `%` by the constants 10, 7, -3 and 8, of dividends of both signs, which native code takes without a divide instruction; not in compare's set (no ports) |
 | `m25-generator.lsc`, `m25-while.lsc` | 10,000,000 integers, summed through a generator or a direct loop |
 | `generator_nested.lsc` | 10,000,000 integers through nested generators, 1,000 outer items of 10,000 inner ones, with a `continue` and a `break` in the inner loop |
 | `generator.lsc`, `generator-waiting.lsc` | 1,000,000 integers from a generator, summed by a `for`, sized for the node target; the second file makes every `Seq<int>` reader take the waiting protocol ([Slice T4](../../docs/j1-js-backend.md)) |

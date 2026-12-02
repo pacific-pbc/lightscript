@@ -658,9 +658,11 @@ fn served_counted(script: &Path) -> PathBuf {
 /// with a `@check` or a type that holds a `Secret`
 /// (compiler/lsc/json_codec.lsc, `codecHostTypes`). Each prints what it
 /// read. A call counts as one `$jsonHostParse(` that is not the runtime's
-/// own definition (compiler/lsc/carried/jsgen-runtime-strings.js). The
-/// `finally` that ends a read's parse, `$jsonHostDone($jsonMark);`, is in
-/// the same builds and no others: the switch turns it off with the path.
+/// own definition (compiler/lsc/carried/jsgen-runtime-strings.js). A
+/// hostable program that decodes two types holds two `typedHostRead`
+/// functions. The `finally` that ends a read's parse,
+/// `$jsonHostDone($jsonMark);`, is in the same builds and no others, one
+/// per read: the switch turns it off with the path.
 #[test]
 fn the_host_parse_is_used_where_it_may_be_and_nowhere_else_on_node() {
     if !node_available() {
@@ -725,17 +727,41 @@ fn main[log]():
   else:
     log(f'${v.x} read')
 "#;
-    // Name, program, environment, whether the module calls the host parse, and its output.
-    type HostCase = (&'static str, &'static str, &'static [(&'static str, &'static str)], bool, &'static str);
-    let cases: [HostCase; 6] = [
-        ("host-used", PLAIN, &[], true, "1 a 1\n"),
-        ("host-switch-off", PLAIN, &[("LSC_JSON_HOST_PARSE", "off")], false, "1 a 1\n"),
-        ("host-number-ints-off", PLAIN, &[("LSC_JS_NUMBER_INTS", "off")], false, "1 a 1\n"),
-        ("host-warnings", WARNINGS, &[], false, "1 0\n"),
-        ("host-check", CHECKED, &[], false, "1 a\n"),
-        ("host-secret", SECRET, &[], false, "1 read\n"),
+    const TWO: &str = r#"import lsc/json
+
+struct P:
+  x: int
+  name: str
+
+struct Q:
+  id: int
+  tags: List<str>
+
+fn main[log]():
+  p = json.decode<P>("{\"x\":1,\"name\":\"a\"}")
+  q = json.decode<Q>("{\"id\":2,\"tags\":[\"t\"]}")
+  if p is json.DecodeError:
+    log(p.message)
+  elif q is json.DecodeError:
+    log(q.message)
+  else:
+    log(f'${p.x} ${p.name} ${q.id} ${q.tags.length()}')
+"#;
+    // Name, program, environment, how many `typedHostRead` functions read
+    // through the host parse (0: none may), and its output.
+    type HostCase =
+        (&'static str, &'static str, &'static [(&'static str, &'static str)], usize, &'static str);
+    let cases: [HostCase; 7] = [
+        ("host-used", PLAIN, &[], 1, "1 a 1\n"),
+        ("host-two-types", TWO, &[], 2, "1 a 2 1\n"),
+        ("host-switch-off", PLAIN, &[("LSC_JSON_HOST_PARSE", "off")], 0, "1 a 1\n"),
+        ("host-number-ints-off", PLAIN, &[("LSC_JS_NUMBER_INTS", "off")], 0, "1 a 1\n"),
+        ("host-warnings", WARNINGS, &[], 0, "1 0\n"),
+        ("host-check", CHECKED, &[], 0, "1 a\n"),
+        ("host-secret", SECRET, &[], 0, "1 read\n"),
     ];
-    for (name, source, envs, wanted, said) in cases {
+    for (name, source, envs, hosted, said) in cases {
+        let wanted = hosted > 0;
         let dir = scratch(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -752,9 +778,22 @@ fn main[log]():
         eprintln!("{name}: {calls} call(s) of $jsonHostParse");
         assert_eq!(calls > 0, wanted, "{name}: calls of $jsonHostParse in {}: {calls}", script.display());
         // Each read that parses ends its parse in a `finally` (js.lsc,
-        // `jsJsonHostWrap`), and a build that never parses holds none.
+        // `jsJsonHostWrap`): one per `typedHostRead` function where the
+        // path is used, and none in a build that never parses. With two
+        // decoded types there are two such functions (host-two-types), so
+        // a read that lost its `finally` while the other kept one fails.
         let wraps = js.matches("$jsonHostDone($jsonMark);").count();
-        assert_eq!(wraps > 0, wanted, "{name}: `finally` ends of a read in {}: {wraps}", script.display());
+        let reads = js.matches("function $f_lsc_mjson_mtypedHostRead").count();
+        let ends = if wanted { reads } else { 0 };
+        if wanted {
+            assert_eq!(reads, hosted, "{name}: typedHostRead functions in {}", script.display());
+        }
+        assert_eq!(
+            wraps,
+            ends,
+            "{name}: `finally` ends of a read in {}, against {reads} reads",
+            script.display()
+        );
         let node = Command::new("node").arg(&script).current_dir(&dir).output().unwrap();
         assert_eq!(text(&node.stdout), said, "{name}: node's standard output");
         assert_eq!(node.status.code(), Some(0), "{name}: node's exit status: {}", text(&node.stderr));

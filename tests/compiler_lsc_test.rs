@@ -745,16 +745,18 @@ fn in_scope(quota: &str) -> Command {
     command
 }
 
-/// `--jobs`'s default is half the CPUs `env.cpuCount()` counts, and at
-/// least 1, so a cgroup's CPU quota lowers it, as it lowers each test's
-/// share of the check's jobs. It used to be half of what `nproc` counts,
-/// which leaves the quota out: 24 tests at once under a 2-CPU grant on a
-/// 48-CPU host. In a scope with
+/// With no `PICK_JOBS`, `--jobs`'s default is half the CPUs
+/// `env.cpuCount()` counts, and at least 1, so a cgroup's CPU quota lowers
+/// it, as it lowers each test's share of the check's jobs. It used to be
+/// half of what `nproc` counts, which leaves the quota out: 24 tests at
+/// once under a 2-CPU grant on a 48-CPU host. In a scope with
 /// `CPUQuota=200%`, six tests run one at a time, and `--verbose` says
 /// `--jobs 1` and why; at `CPUQuota=400%`, at most two at a time (on a
 /// host of 4 CPUs or more); `--jobs 3` still sets the count under the
-/// quota. Linux only, and only where `systemd-run --user --scope` can
-/// start a scope with the quota as its `cpu.max`; elsewhere it says why it
+/// quota. With `PICK_JOBS=6`, a host reservation, under `CPUQuota=200%`,
+/// the default is capped at the scope's 2 CPUs, and `--verbose` says so.
+/// Linux only, and only where `systemd-run --user --scope` can start a
+/// scope with the quota as its `cpu.max`; elsewhere it says why it
 /// skipped.
 #[test]
 fn the_default_jobs_follow_the_cgroup_cpu_quota() {

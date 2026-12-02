@@ -486,6 +486,26 @@ fn a_failed_smoke_test_or_switch_check_keeps_the_old_version() {
     assert_eq!((setup.current().as_deref(), setup.previous().as_deref()), (Some(B), Some(A)));
 }
 
+/// A release whose `--version` prints the semver form,
+/// `lsc 0.1.0 (<commit>)` (docs/update.md, "Which lsc runs"), passes the checks before
+/// and after the switch, so `lsc --version` can take that form once the
+/// lsc that installs it accepts it (compiler/lscinstall checks.lsc,
+/// `semverLine`).
+#[test]
+fn a_release_that_prints_its_semver_beside_its_commit_installs() {
+    let setup = Setup::new("semver");
+    let a = Release::fake(A);
+    setup.publish(&[&a], Some(&a));
+    succeeded(&setup.run(&[]));
+    let b = Release::fake(B);
+    setup.publish(&[&a, &b], Some(&b));
+    setup.fake_version_semver(true);
+    succeeded(&setup.run(&["--dry-run"]));
+    succeeded(&setup.run(&[]));
+    setup.fake_version_semver(false);
+    assert_eq!((setup.current().as_deref(), setup.previous().as_deref()), (Some(B), Some(A)));
+}
+
 #[test]
 fn a_running_build_keeps_its_binary_through_an_update() {
     let setup = Setup::new("running");
@@ -765,6 +785,59 @@ impl Drop for TempTree {
     }
 }
 
+/// `lsc version` names the release's semver from the manifest.json beside
+/// the lsc that runs, where that manifest is its own commit's
+/// (compiler/lscinstall manifest.lsc, `semverLineOf`): `lsc <semver>
+/// (<commit>)`. `lsc --version` stays `lsc <commit>`, which every older
+/// lsc's update check wants exactly. With no manifest, or another
+/// commit's, `lsc version` prints what `lsc --version` does.
+#[test]
+fn lsc_version_names_the_semver_of_the_manifest_beside_it() {
+    let base = fresh_dir("semver-beside");
+    let _cleanup = TempTree(base.clone());
+    let printed = Command::new(lsc_test_compiler::path()).arg("--version").output().unwrap();
+    let printed = String::from_utf8(printed.stdout).unwrap();
+    let carried = printed.trim().strip_prefix("lsc ").unwrap().to_string();
+    let other = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3".to_string();
+    let manifest = |commit: &str| {
+        format!(
+            r#"{{"schema": 1, "version": "{commit}", "commit": "{commit}", "tree": "{tree}", "tag": "lsc-{short}", "semver": "0.46.61",
+  "targets": [{{"target": "riscv64gc-unknown-linux-gnu", "status": "unavailable", "reason": "no build host"}}],
+  "provenance": {{"source": "https://forge.example.com/owner/lightscript/commit/{commit}"}}}}
+"#,
+            tree = "7".repeat(40),
+            short = &commit[..8.min(commit.len())],
+        )
+    };
+    let lsc = base.join("lsc");
+    std::fs::copy(lsc_test_compiler::path(), &lsc).unwrap();
+    let shown = |word: &str| {
+        let out = Command::new(&lsc).arg(word).current_dir(&base).output().unwrap();
+        assert!(out.status.success(), "{word}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // No manifest beside it.
+    assert_eq!((shown("--version"), shown("version")), (printed.clone(), printed.clone()));
+    // Another commit's manifest.
+    std::fs::write(base.join("manifest.json"), manifest(&other)).unwrap();
+    assert_eq!((shown("--version"), shown("version")), (printed.clone(), printed.clone()));
+    // Its own commit's: only a release lsc carries a commit to match; a
+    // build with none prints `lsc 0.1.0` either way.
+    // compiler/lscinstall/tests/manifest.test.lsc tests the read itself
+    // through a real install layout either way.
+    if carried.len() == 40 && carried.bytes().all(|b| b.is_ascii_hexdigit()) {
+        std::fs::write(base.join("manifest.json"), manifest(&carried)).unwrap();
+        assert_eq!(shown("--version"), printed);
+        assert_eq!(shown("version"), format!("lsc 0.46.61 ({carried})\n"));
+    } else {
+        eprintln!(
+            "lsc_version_names_the_semver_of_the_manifest_beside_it: the lsc under test \
+             carries no commit ({printed:?}), so its own-manifest case is not run here; \
+             set LSC_TEST_COMPILER to a release-built lsc to run it"
+        );
+    }
+}
+
 #[test]
 fn the_installed_lsc_runs_from_a_fresh_folder_outside_the_checkout() {
     let base = std::env::temp_dir().join(format!(
@@ -795,6 +868,13 @@ fn the_installed_lsc_runs_from_a_fresh_folder_outside_the_checkout() {
     let lsc = setup.root.join("bin/lsc");
     let ran = Command::new(&lsc).args(["run", "hello.lsc"]).current_dir(&fresh).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "hello from the system lsc\n", "{ran:?}");
+    // The manifest beside it is release C's, whose commit is not the one
+    // this lsc carries, so `lsc version` names no semver: it prints what
+    // `lsc --version` does, and that is unchanged.
+    for word in ["--version", "version"] {
+        let shown = Command::new(&lsc).arg(word).current_dir(&fresh).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&shown.stdout), printed, "{word}");
+    }
 
     let status = Command::new(&lsc)
         .args(["update", "--status"])

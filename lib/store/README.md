@@ -166,22 +166,24 @@ fn serve[fs, task, clock](dir: str) -> null | IoError | store.LogError:
    the reply), writes every batch waiting in one write and syncs once
    (group commit). A failed write or sync stops the log: every later
    append gets the error, and the program should exit and replay.
-   `submitWritten` answers once its batch is written, before the sync
-   (`Synced.durable` false): a SIGKILL keeps it, a power cut may not. The
-   next batch that waits for a sync (`submit`, `append`, or `barrier`,
-   which writes nothing) syncs it, and `sync_within_ms` (50 ms by
-   default) bounds the wait on a quiet log. `submit` is unchanged.
+   `breakLog(e)` does the same for an error found outside the writer: the
+   queue closes, and `run` gives `e` back once the batches before are
+   written. `submitWritten` answers once its batch is written, before the
+   sync (`Synced.durable` false): a SIGKILL keeps it, a power cut may not.
+   The next batch that waits for a sync (`submit`, `append`, or `barrier`,
+   which writes nothing) syncs it, and `sync_within_ms` (50 ms by default)
+   bounds the wait on a quiet log. `submit` is unchanged.
    `LogFault.power_loss` (tests only) holds such batches in memory until
    the sync, so a SIGKILL drops exactly what a power cut would.
-   `LogWriter.appendNow(start_bytes, texts)` (`TypedLog.appendNow`)
-   writes one batch in the caller, with `fs` alone and no task, through
-   the same write, sync and cut-back (for writers that can't hold `task`,
-   such as the mail daemon's senders through lsc/outbox_durable's `endNow`). Call it
-   only under the lock every writer of the log takes, never while that
+   `LogWriter.appendNow(start_bytes, texts)` (`TypedLog.appendNow`) writes
+   one batch in the caller, with `fs` alone and no task, through the same
+   write, sync and cut-back (for writers that can't hold `task`, such as
+   the mail daemon's senders through lsc/outbox_durable's `endNow`). Call
+   it only under the lock every writer of the log takes, never while that
    log's `run` is going, from the size the replay under that hold gave or
    the last appendNow's `log_bytes`; a log not `start_bytes` long is a
-   `LogError` with nothing written. It never compacts. Its failure does
-   not stop the log: an `IoError` means the cut-back left the log at
+   `LogError` with nothing written. It never compacts. Its failure does not
+   stop the log: an `IoError` means the cut-back left the log at
    `start_bytes`; a `NotAppended` (`lines_may_remain`, `cut_failed`) means
    the batch may be in the log, so the caller replays before going on.
 5. Compaction: past `limit_bytes` (64 MiB), replies say `compact_due`;

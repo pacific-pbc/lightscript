@@ -46,7 +46,7 @@
 //!     recycle after each build, the second server's build is shadowed; a
 //!     rate that is no whole number of 1 or more starts no server, saying
 //!     why.
-//! 17. On Linux, lsc2 starts its own children tied (`fixChildTied`), so each ends with the lsc that started it, a SIGKILL
+//! 17. On Linux, lsc starts its own children tied (`fixChildTied`), so each ends with the lsc that started it, a SIGKILL
 //!     included. `LSC_CHILD_TEST_HOLD=<which>` (the tests' alone) makes
 //!     that child `/bin/sleep 120`, and each test SIGKILLs the sleep's
 //!     direct parent and asserts the sleep ends within 5 s: the shadow

@@ -16,7 +16,7 @@ runtime mutant only takes effect in an lsc built after the edit:
   runtime, not the runtime/*.lsc of the tree you edited. So editing
   runtime/tasks.lsc and then running `lsc test runtime/tests` tests the
   unedited runtime.
-- lsc2's stage 2 holds the runtime it was built with. A stage 2 built
+- lsc's stage 2 holds the runtime it was built with. A stage 2 built
   before the edit ignores the edit too.
 
 So edit the runtime first. Then build stage 2 with a cargo test that runs
@@ -36,5 +36,5 @@ The `lsc2-stage2-<hash>` directory's hash changes with the runtime, which
 shows the mutant went in. Check also that the mutant is on the path the
 test runs: a channel close wakes its waiter through `notifyLocked` and
 `makeNext`, not `makeNextMoving`.
-cargo's own suites (tests/*.rs) already build lsc2 from the tree, so they
+cargo's own suites (tests/*.rs) already build lsc from the tree, so they
 test the edited runtime.

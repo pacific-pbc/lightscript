@@ -1125,10 +1125,10 @@ the membrane costs no budget.
    wrapper's `filter` or reflection, paints the view's shape or pixels
    outside the root, so a page that hosts a view keys no such rule on it.
    The pins have side effects: a view's `backdrop-filter` blurs only what
-   the root paints (`contain: paint` and `clip-path` make the root a
-   backdrop root); a focusable root loses the browser's focus ring (it is
-   clipped to the root's border box); and a transition running on the
-   root when the page's root rules are set ends with `transitioncancel`,
+   the root paints (its `clip-path` makes the root a backdrop root); a
+   focusable root loses the browser's focus ring (it is clipped to the
+   root's border box); and a transition running on the root when the first
+   patch list stops the root's transitions ends with `transitioncancel`,
    not `transitionend`.
 3. No markup is parsed and no string reaches a sink: elements come from
    `createElement`, styles from the CSSOM (`style.setProperty`, never a

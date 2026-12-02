@@ -2718,6 +2718,23 @@ fn memo_said(output: &Output) -> Option<(String, usize)> {
     Some((mode.to_string(), hits))
 }
 
+/// The check's content reuse line under `mode` (check_cache.lsc: `check
+/// digest reuse: <mode>, <n> of <groups> groups reused, <c> compared, <d>
+/// differ`): how many groups it reused, of how many, and how many of those
+/// it compared differed.
+fn digest_reuse_said(output: &Output, mode: &str) -> Option<(usize, usize, usize)> {
+    let err = text(&output.stderr);
+    let head = format!("check digest reuse: {mode}, ");
+    let line = err.lines().find(|line| line.contains(&head))?;
+    let rest = &line[line.find(&head).unwrap() + head.len()..];
+    let words: Vec<&str> = rest.split(' ').collect();
+    // "<n> of <groups> groups reused, <c> compared, <d> differ"
+    let reused = words.first()?.parse().ok()?;
+    let groups = words.get(2)?.parse().ok()?;
+    let differ = words.get(7)?.parse().ok()?;
+    Some((reused, groups, differ))
+}
+
 /// The runs whose module's key part was known but whose memo was missing
 /// or no longer held, each as "<module> <first function>".
 fn memo_missed(output: &Output) -> Vec<String> {
@@ -3059,10 +3076,14 @@ pub fn routes() -> int:
 /// call and is never kept by the link, reads none. Then the route's path
 /// changes in `rdefs`, between a build that kept every memo and the next.
 /// Under `verify` every key is worked out whole and compared with the
-/// memo's, failing the build where one differs. The warm build after the
-/// neutral edits, and the build after the route's path changes, each give
-/// the bytes of a build without the cache, and the check's content reuse
-/// says it took nothing from the routed link.
+/// memo's, failing the build where one differs; the check's content reuse
+/// (`LSC_CHECK_DIGEST_REUSE`) runs in the same mode, and under `verify`
+/// works out every group it reused and fails the check where one differs.
+/// The check's content reuse keys the groups of the modules the link kept
+/// and works out the others (`routes`, the edited root) afresh
+/// (check_digest_reuse.lsc, `linkAfterReusableAt`). The warm build after
+/// the neutral edits, and the build after the route's path changes, each
+/// give the bytes of a build without the cache.
 #[test]
 fn the_key_memo_keys_a_program_with_typed_routes() {
     let args = ["build", "--target", "x86_64-linux", "main.lsc", "-o", "out"];
@@ -3077,7 +3098,8 @@ fn the_key_memo_keys_a_program_with_typed_routes() {
             .replace("import plain\n", "import plain\nimport routes\n")
             .replace("  log(\"zero\")\n", "  log(\"zero\")\n  log(routes.routes().text())\n");
         std::fs::write(directory.join("main.lsc"), main).unwrap();
-        let vars = [("LSC_LOWER_KEY_MEMO", mode), ("LSC_CHECK_RELOCATE", "on")];
+        let vars =
+            [("LSC_LOWER_KEY_MEMO", mode), ("LSC_CHECK_RELOCATE", "on"), ("LSC_CHECK_DIGEST_REUSE", mode)];
         let same_as_fresh = |when: &str, kept: &[u8], printed: &str| {
             let (fresh, fresh_printed, _) = outcome(&directory, &args, &[("LSC_BUILD_CACHE", "off")]);
             assert!(kept == fresh.as_slice(), "{mode}, {when}: other bytes than a build without the cache");
@@ -3100,14 +3122,14 @@ fn the_key_memo_keys_a_program_with_typed_routes() {
         }
         assert!(memo_unkeyed(&warm).iter().any(|m| m == "routes "), "{mode}: routes was keyed: {err}");
         assert!(
-            err.contains("check digest reuse: none, the link made typed routes"),
-            "{mode}: the check's content reuse did not say it refused the routed link: {err}"
+            err.contains("check digest reuse: the link made typed routes: the groups of its "),
+            "{mode}: the check's content reuse did not say it keyed a routed link's kept modules: {err}"
         );
-        assert!(
-            !err.lines()
-                .any(|l| l.contains("check digest reuse: on,") || l.contains("check digest reuse: verify,")),
-            "{mode}: the check's content reuse took a routed link's keys: {err}"
-        );
+        let (reused, groups, differ) = digest_reuse_said(&warm, mode)
+            .unwrap_or_else(|| panic!("{mode}: no check digest reuse line: {err}"));
+        assert!(reused > 0, "{mode}: the check's content reuse took no group of a kept module: {err}");
+        assert!(reused < groups, "{mode}: the check's content reuse took every group, routes' too: {err}");
+        assert_eq!(differ, 0, "{mode}: a reused group differs from working it out: {err}");
         same_as_fresh("a neutral edit", &kept, &printed);
         // A route's path changes, after a build that kept every memo.
         edit(&directory, "main.lsc", "log(\"two\")", "log(\"three\")");

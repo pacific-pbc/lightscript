@@ -58,7 +58,8 @@ can name itself in the file it locks, with no file beside it.
   any copy's: a second waits for the first to end, so two tasks' texts
   never mix. A task asked to stop gives up the wait and writes nothing;
   the task then stops, as at any wait (docs/m7-tasks.md, S1-13). If the
-  clock can't be read, the wait ends with that error, as `fs.lock`'s does.
+  clock can't be read, the wait ends with an `OtherIoError`, "the
+  monotonic clock could not be read", as `fs.lock`'s does.
 - Each waits, and needs no capability: the lock carries its open's
   authority, as a `FileHandle` does.
 - After `close` (by any copy), each fails with "the file lock is closed",

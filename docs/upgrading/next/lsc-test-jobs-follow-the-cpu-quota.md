@@ -42,7 +42,7 @@ From a report from a downstream project's technical lead.
 the count; it was half of what `nproc` counted, which leaves the quota
 out (24 at once under a 2-CPU quota on 48 CPUs, now 1). `--jobs <n>`
 still sets it, and `lsc test --verbose` says it on standard error.
-tests/compiler_lsc2_test.rs,
+tests/compiler_lsc_test.rs,
 `the_default_jobs_follow_the_cgroup_cpu_quota`, holds it.
 
 Not loud: ☑️ `--jobs`'s default is a command-line default of `lsc test`,

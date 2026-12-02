@@ -7,12 +7,14 @@ pr: 22828
 # `proc.start` and `proc.exec` name the error number when no fixable cause applies
 
 1. What changed. A `proc.start` or `proc.exec` that failed for a cause the
-   program can't fix gave `"I/O failed"`. It now names the path and the error, as the
-   fixable causes already did: `proc.start "<path>": text file busy
-   (ETXTBSY)`. The words come from a short table (ETXTBSY, ENOEXEC, E2BIG,
-   ENOMEM, EMFILE, ENFILE, EPERM, EISDIR, EIO), and any other number reads
-   `": errno <n>`. Native and node give the same text; `proc.exec`, native
-   only, names itself: `proc.exec "<path>": ...`.
+   program can't fix gave `"I/O failed"`. It now names the path and the
+   error, as the fixable causes already did: `proc.start "<path>": text file
+   busy (ETXTBSY)`. The words come from a short table (ETXTBSY, ENOEXEC,
+   E2BIG, ENOMEM, EMFILE, ENFILE, EPERM, EISDIR, EIO), and any other number
+   reads `": errno <n>`. Native and node give the same text, except under
+   node's permission model where node cannot stat the file or `cwd:`, which
+   stays "I/O failed"; `proc.exec`, native only, names itself: `proc.exec
+   "<path>": ...`.
 2. What they see. Where it said:
 
    ```

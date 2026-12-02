@@ -17,9 +17,10 @@
 //! - A task reading in a loop still lets the other tasks on its worker
 //!   run, though a direct read no longer hands the task off: the program
 //!   yields before each waited call that does I/O (compiler/lsc's
-//!   lower_tasks.lsc, `lowerIoWait`), and the direct read gives way after
-//!   the call where another task waits (runtime/files.lsc, `readChunk`'s
-//!   `taskYield`). Measured on the worker-call path this replaced, with one
+//!   lower_tasks.lsc, `lowerIoWait`), and a probe gives way after the call
+//!   where another task waits (runtime/files.lsc, `readChunk`'s
+//!   `taskYield`); a plain read keeps only the yield before it. Measured on
+//!   the worker-call path this replaced, with one
 //!   worker, two tasks playing ping-pong beside 200,000 direct reads made
 //!   1,600,005 rounds; 800,005 with lsc's yield taken out (a mutant
 //!   build); and 9 with both taken out, where only the preemption tick lets
@@ -136,6 +137,85 @@ fn deeps[fs](path: str, n: int, want: int) -> int | IoError:
     now d = d.add(1, saturate)
   bad
 
+// Reads of `h` until one is refused as closed, at most `most`: how many
+// gave other bytes than `want`, or failed for another reason.
+fn raceReads[fs](h: FileHandle, want: int, most: int) -> int:
+  let bad = 0
+  let i = 0
+  while i < most:
+    r <= h.readAt(0, 136)
+    if r is IoError:
+      if r.message != "the file handle is closed": now bad = bad.add(1, saturate)
+      return bad
+    if sumOf(r) != want: now bad = bad.add(1, saturate)
+    now i = i.add(1, saturate)
+  bad
+
+// The sum of the first 136 bytes of `h`, or -1 where that read fails.
+fn firstSumOf[fs](h: FileHandle) -> int:
+  r <= h.readAt(0, 136)
+  if r is IoError: return -1
+  sumOf(r)
+
+// `rounds` rounds of a close racing four tasks reading the same handle,
+// quiet or `waited`: each read gives the file's bytes or "closed", and
+// the descriptor numbers the close frees, taken at once by three opens of
+// `other`, are never read through the closed handle nor closed again. The
+// count of bad reads, and the open descriptors after the first round and
+// after the last.
+fn race[fs, task](path: str, other: str, rounds: int, waited: bool) -> str | IoError:
+  let bad = 0
+  let first = 0
+  let last = 0
+  let k = 0
+  while k < rounds:
+    h <= fs.open(path, write: false, create: false, noFollow: false)
+    if h is IoError: return h
+    want <= firstSumOf(h)
+    t1 = task raceReads(h, want, 20000)
+    t2 = task raceReads(h, want, 20000)
+    t3 = task raceReads(h, want, 20000)
+    t4 = task raceReads(h, want, 20000)
+    // A few reads first, a different number each round, so the close
+    // meets the tasks at different points of their reads.
+    let j = 0
+    while j < k % 16:
+      again <= firstSumOf(h)
+      if again != want: now bad = bad.add(1, saturate)
+      now j = j.add(1, saturate)
+    if waited:
+      c <= now h.close()
+      if c is IoError: now bad = bad.add(1, saturate)
+    else:
+      now h.close()
+    o1 <= fs.open(other, write: false, create: false, noFollow: false)
+    o2 <= fs.open(other, write: false, create: false, noFollow: false)
+    o3 <= fs.open(other, write: false, create: false, noFollow: false)
+    b1 <= t1
+    b2 <= t2
+    b3 <= t3
+    b4 <= t4
+    if o1 is IoError: return o1
+    if o2 is IoError: return o2
+    if o3 is IoError: return o3
+    now bad = bad.add(b1, saturate).add(b2, saturate).add(b3, saturate).add(b4, saturate)
+    otherWant = 136 * 255
+    s1 <= firstSumOf(o1)
+    s2 <= firstSumOf(o2)
+    s3 <= firstSumOf(o3)
+    if s1 != otherWant: now bad = bad.add(1, saturate)
+    if s2 != otherWant: now bad = bad.add(1, saturate)
+    if s3 != otherWant: now bad = bad.add(1, saturate)
+    now o1.close()
+    now o2.close()
+    now o3.close()
+    fds <= fs.list("/proc/self/fd")
+    if fds is IoError: return fds
+    if k == 0: now first = fds.length()
+    now last = fds.length()
+    now k = k.add(1, saturate)
+  "bad " + bad.text() + " fds " + first.text() + " " + last.text()
+
 // The SIGHUPs that arrive until `done` holds a value.
 fn sigCount[signals, clock](done: Channel<int>) -> int:
   let n = 0
@@ -223,6 +303,21 @@ fn main[fs, clock, task, log, args, signals, proc]() -> int in 0..255:
     _ <= done.send(1)
     seen <= counter
     log((if got is IoError: "error " + got.message else: "sum " + got.text()) + " signals " + seen.text())
+  elif mode == "tail":
+    // Two reads of 4,096 bytes at `n`, a page's start in a file that ends
+    // inside that page, on one handle: the first probes and maps the page,
+    // so the second is a plain read. Each one's length and sum.
+    h <= fs.open(path, write: false, create: false, noFollow: false)
+    if h is IoError:
+      log("error " + h.message)
+      return 1
+    r <= h.readAt(n, 4096)
+    log(if r is IoError: "error " + r.message else: "length " + r.length().text() + " sum " + sumOf(r).text())
+    again <= h.readAt(n, 4096)
+    log(if again is IoError: "error " + again.message else: "length " + again.length().text() + " sum " + sumOf(again).text())
+  elif mode == "race":
+    got <= race(path, list.get(3) ?: "", n, (list.get(4) ?: "") == "waited")
+    log(if got is IoError: "error " + got.message else: got)
   elif mode == "fairw":
     a = Channel<int>(capacity: 1)
     b = Channel<int>(capacity: 1)
@@ -900,5 +995,87 @@ fn a_task_reading_in_a_loop_lets_other_tasks_on_its_worker_run() {
     assert!(stdout.starts_with(&format!("sum {} ", first_sum())), "{stdout}{}", text(&out.stderr));
     let rounds: usize = stdout.trim().rsplit(' ').next().unwrap().parse().unwrap();
     assert!(rounds >= 20000, "the ping-pong pair made {rounds} rounds while 200,000 reads ran: {stdout}");
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// A close racing reads of the same handle: each read gives the file's
+/// bytes or "the file handle is closed", the close waits for reads in
+/// flight (a waited close) or the last of them closes the descriptor (a
+/// quiet one), and no read reaches the descriptor number once it is closed
+/// and taken by another open; the descriptor is closed exactly once, so
+/// none leaks and none of the later opens loses its own (runtime/files.lsc,
+/// `enter`, `leave`, `lastAfterClose`). Four workers, four reading tasks
+/// and 300 rounds of each kind of close; a hang past two minutes fails.
+#[test]
+fn a_close_racing_reads_of_the_handle_waits_for_them_and_closes_once() {
+    use std::io::Read;
+    let base =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("file_direct_io-c-{}", std::process::id()));
+    let exe = build(&base);
+    let path = data_file(&base);
+    let other = base.join("other.bin");
+    std::fs::write(&other, vec![255u8; 4096]).unwrap();
+    let rounds = std::env::var("LSC_RACE_ROUNDS").unwrap_or_else(|_| "300".to_string());
+    for kind in ["quiet", "waited"] {
+        let mut child = Command::new(&exe)
+            .args(["race", path.to_str().unwrap(), &rounds, other.to_str().unwrap(), kind])
+            .env("LSC_CPU_WORKERS", "4")
+            .env_remove("LSC_IO_DIRECT")
+            .env_remove("LSC_IO_DIRECT_LOG")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(120) {
+                child.kill().unwrap();
+                let _ = child.wait();
+                panic!("{kind}: the race did not end in two minutes");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let mut stdout = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+        let mut stderr = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+        assert!(status.success(), "{kind}: {status:?}: {stdout}{stderr}");
+        let words: Vec<&str> = stdout.split_whitespace().collect();
+        assert_eq!(words.len(), 5, "{kind}: {stdout}{stderr}");
+        assert_eq!(words[1], "0", "{kind}: reads that gave other bytes or another failure: {stdout}");
+        assert_eq!(words[3], words[4], "{kind}: open descriptors grew over the rounds: {stdout}");
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// A read that reaches past the end gives the bytes there and no more
+/// (runtime/files.lsc, `fileReadAt`'s one-buffer read sets the length to
+/// what the read got), on a probe and on the plain read after it. The file
+/// ends inside the page the reads start at, so the probe maps every page
+/// the request covers; strace, where it is on PATH, shows the second read
+/// as a pread64 that got the 1,308 bytes left.
+#[test]
+fn a_read_past_the_end_gives_only_the_bytes_there() {
+    let base =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("file_direct_io-e-{}", std::process::id()));
+    let exe = build(&base);
+    let path = base.join("tail.bin");
+    std::fs::write(&path, (0..9500u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>()).unwrap();
+    let p = path.to_str().unwrap();
+    let traced = strace_on_path();
+    let log = base.join("trace");
+    let (out, trace) = run(&exe, &["tail", p, "8192"], &[], traced.then_some(log.as_path()));
+    let want: u64 = (8192..9500u64).map(|i| i % 251).sum();
+    let line = format!("length 1308 sum {want}\n");
+    assert_eq!(text(&out.stdout), format!("{line}{line}"), "{}", text(&out.stderr));
+    if traced {
+        let (plain, _) = calls(&trace, "pread64", "1308");
+        assert_eq!(plain, 1, "the second read is a plain pread64 that got 1308 bytes:\n{trace}");
+    } else {
+        eprintln!("strace is not on PATH: the plain-read check is skipped");
+    }
     std::fs::remove_dir_all(&base).unwrap();
 }

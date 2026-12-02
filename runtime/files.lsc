@@ -675,24 +675,30 @@ fn failed(slot: Addr, code: int):
 fn closedBit() -> uint64:
   9223372036854775808
 
-// An operation starts: false once the handle is closed.
+// An operation starts: false once the handle is closed. One atomic add,
+// in place of a load and compare-and-swap loop: an add that finds the
+// handle closed takes itself back out (`leave`), so a close never sees an
+// operation that did not start as running past the add's own `leave`.
 fn enter(data: Addr) -> bool:
-  state = data.offset(16)
-  while true:
-    s = state.loadAcquire(uint64)
-    if s >= closedBit(): return false
-    if state.compareSwap(uint64, s, s.add(1, wrap)): return true
+  s = data.offset(16).add(uint64, 1, acquireRelease)
+  if s < closedBit(): return true
+  leave(data)
   false
 
-// An operation ends: the last one after a close releases the descriptor.
+// An operation ends: the last one after a quiet close releases the
+// descriptor (`lastAfterClose`).
 fn leave(data: Addr):
-  state = data.offset(16)
-  while true:
-    s = state.loadAcquire(uint64)
-    n = s.sub(1, wrap)
-    if state.compareSwap(uint64, s, n):
-      if n == closedBit(): release(data)
-      return
+  s = data.offset(16).sub(uint64, 1, acquireRelease)
+  if s == closedBit().add(1, wrap): lastAfterClose(data)
+
+// The state fell to the closed bit alone: no operation runs, and the close
+// was a quiet one (a waited close holds `closerBit` and closes itself). An
+// `enter` that found the handle closed adds and takes away 1 too, so the
+// state can pass through the closed bit alone more than once; the one
+// compare-and-swap to `closerBit` that succeeds releases the descriptor,
+// and no later fall reaches the closed bit alone again.
+fn lastAfterClose(data: Addr):
+  if data.offset(16).compareSwap(uint64, closedBit(), closedBit().bitOr(closerBit())): release(data)
 
 fn descriptor(data: Addr) -> int32:
   data.load(int).to(int32, wrap)
@@ -866,18 +872,23 @@ fn directFirst(data: Addr, n: int) -> bool:
 // A task reading in a loop still lets its worker's other tasks run, as
 // the hand-off did, with no count of its own: the program yields before
 // each waited call that does I/O (compiler/lsc's lower_tasks.lsc,
-// `lowerIoWait`), and `readChunk` gives way after the call where another
-// task waits for the worker (`taskYield`). On the worker-call path these
-// replace, with one worker, a ping-pong pair beside 200,000 direct reads
-// made 1,600,005 rounds, 800,005 with the first yield taken out, and 9
-// with both, the preemption tick alone (tests/file_direct_io.rs).
+// `lowerIoWait`), and a probe (`directReadWork`) gives way after the call
+// where another task waits for the worker (`taskYield`). On the
+// worker-call path these replace, with one worker, a ping-pong pair beside
+// 200,000 direct reads made 1,600,005 rounds, 800,005 with the first yield
+// taken out, and 9 with both, the preemption tick alone
+// (tests/file_direct_io.rs). A plain read (`plainReadFits`) keeps only the
+// yield before the call: with one worker, the pair beside 200,000 reads
+// made 812,313 rounds without the yield after it (a PR build host, Dec 1),
+// and `taskYield` was about 40 user instructions a call (callgrind).
 fn readChunk(data: Addr, packet: Addr):
   if directFirst(data, packet.offset(16).load(int)):
     if inPlaceReads():
       (
-        // On the task's own stack: one preadv2 a pass, with no switch to the
-        // worker's stack and back (`workerCallInPlace`), then a give-way
-        // where another task waits for the worker, as the worker call gave
+        // On the task's own stack: one preadv2 a pass (a plain pread64 where
+        // `plainReadFits`), with no switch to the worker's stack and back
+        // (`workerCallInPlace`), then, for a probe only, a give-way where
+        // another task waits for the worker, as the worker call gave
         // (`taskYield`). Signals run on the thread's signal stack
         // (SA_ONSTACK, runtime/linux.lsc), and `directReadWork`'s own entry
         // check grows the segment where it is short.
@@ -896,7 +907,6 @@ fn readChunk(data: Addr, packet: Addr):
             plainReadWork(data, packet)
           else:
             readWork(packet)
-          taskYield()
           return
         else:
           directReadWork(packet)
@@ -1057,6 +1067,12 @@ fn plainOff() -> uint64:
 fn pageMapBytes() -> int:
   2048
 
+// The pages the page map covers, `pageMapBytes()` times 8, written out:
+// the saturating multiply of the two constants was made on every plain
+// read, about 20 instructions of the compiled `plainReadFits`.
+fn pageMapPages() -> int:
+  16384
+
 // Whether the read in `packet` takes a plain pread64 (`plainAfterProbe`):
 // each of its pages is in the handle's page map, and fewer than
 // `plainProbeEvery()` plain reads ran since the last probe. It counts the
@@ -1068,7 +1084,7 @@ fn plainReadFits(data: Addr, packet: Addr) -> bool:
   n = packet.offset(16).load(int)
   if offset < 0 or n <= 0: return false
   last = offset.add(n, saturate).sub(1, saturate).shiftRight(12)
-  if last >= pageMapBytes().mul(8, saturate): return false
+  if last >= pageMapPages(): return false
   count = data.offset(56).load(uint64, relaxed)
   if count >= plainProbeEvery(): return false
   bytes = rt.data(rt.address(word))
@@ -1094,7 +1110,7 @@ fn plainReadFits(data: Addr, packet: Addr) -> bool:
 fn probed(data: Addr, packet: Addr):
   r = packet.offset(32).load(int)
   offset = packet.offset(24).load(int)
-  pages = pageMapBytes().mul(8, saturate)
+  pages = pageMapPages()
   if r == -11:
     map = rt.address(data.offset(48).loadAcquire(uint64))
     if map.isNull(): return
@@ -1703,6 +1719,29 @@ fn fileReadAt(slot: Addr, handle: Addr, offset: int, n: int):
   if count > maxOffset().sub(offset, saturate): now count = maxOffset().sub(offset, saturate)
   packet = rt.frame(int, 5)
   packet.store(int, data.load(int))
+  // A read of at most `firstChunk()` bytes, as most are, takes one buffer
+  // of `count` bytes and one `readChunk`, which reads on after a short
+  // read: the loop below would make the same one pass, after its grow
+  // arithmetic.
+  if count > 0 and count <= firstChunk():
+    one = rt.tryAlloc(count.to(uint64, wrap), rt.null())
+    if one.isNull():
+      leave(data)
+      return failed(slot, outOfBudget())
+    packet.offset(8).store(Addr, rt.data(one))
+    packet.offset(16).store(int, count)
+    packet.offset(24).store(int, offset)
+    readChunk(data, packet)
+    got = packet.offset(32).load(int)
+    leave(data)
+    if got < 0:
+      rt.release(one)
+      return failed(slot, errorCode(got))
+    rt.setLength(one, got.to(uint64, wrap))
+    done(slot)
+    slot.offset(24).store(Addr, one)
+    slot.offset(32).store(int, got)
+    return
   let buffer = rt.null()
   let size = 0
   let total = 0
@@ -2294,14 +2333,18 @@ fn closeQuiet(data: Addr):
   while true:
     s = state.loadAcquire(uint64)
     if s >= closedBit(): return
-    n = s.bitOr(closedBit())
+    // With no operation running, the close releases the descriptor itself
+    // and marks that with `closerBit`, as `lastAfterClose` does.
+    n = if s == 0: closedBit().bitOr(closerBit()) else: s.bitOr(closedBit())
     if state.compareSwap(uint64, s, n):
-      if n == closedBit(): release(data)
+      if s == 0: release(data)
       return
 
 // A waited close sets this beside the closed bit, so the last running
 // operation's `leave` does not release the descriptor: the close waits
 // for it (`closeWaited`) and makes the close itself, to give its result.
+// A quiet close's releaser sets it too (`closeQuiet`, `lastAfterClose`),
+// so the descriptor is released once.
 fn closerBit() -> uint64:
   4611686018427387904
 

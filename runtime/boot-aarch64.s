@@ -5,13 +5,13 @@
 // heap, no scheduler, and no libc of its own (M1 phase 2a's heap and print
 // live in the runtime units, runtime/heap.lsc and runtime/print.lsc, over
 // the platform unit, runtime/freestanding.lsc).
-// lsc2 assembles it with its own arm64 assembler,
+// lsc assembles it with its own arm64 assembler,
 // compiler/arm64/assemble.lsc, which reads the subset of GNU syntax this
 // file uses, and links it at a position-dependent load address, so every
 // address here is computed with `adrp`/`add :lo12:` (link-time constants,
 // no runtime relocation) rather than loaded from a GOT. It must stay GNU
 // syntax that `clang --target=aarch64-none-elf -c` assembles too:
-// tests/compiler_arm64_assemble.rs checks lsc2's bytes against clang's
+// tests/compiler_arm64_assemble.rs checks lsc's bytes against clang's
 // assembler and ld.lld. It began as the Rust lsc's
 // src/runtime-boot-aarch64.S, whose text it keeps below this header.
 //

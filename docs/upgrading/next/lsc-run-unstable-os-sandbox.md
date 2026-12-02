@@ -54,7 +54,8 @@ pr: 2291
    under Seatbelt by default
    (docs/upgrading/next/macos-confined-starts-use-seatbelt-by-default.md). On a
    Linux kernel without Landlock (before 5.13) or without seccomp, lsc
-   warns, and the other of the two still applies.
+   warned, and the other of the two still applied; it now refuses
+   (docs/upgrading/next/lsc-run-os-sandbox-is-stable-and-refuses.md).
 2. What they see. Nothing changes without the flag. With it, a program
    that stays inside its grants runs as before. A child that reaches past
    them fails, as a child `write` program started by a

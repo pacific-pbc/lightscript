@@ -57,7 +57,7 @@ standard error with status 1, where it printed
 `<path>: stands aside: <what>` on standard output with status 2; `run`
 and `test` fail at a check that stood aside, where they skipped it. Run
 the command and read standard error to see it;
-tests/compiler_lsc2_front.rs,
+tests/compiler_lsc_front.rs,
 `a_stand_aside_is_an_error_where_no_rust_lsc_takes_it` and
 `a_run_or_test_that_stands_aside_is_an_error_where_no_rust_lsc_takes_it`,
 hold it.

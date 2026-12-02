@@ -27,7 +27,7 @@ pr: 24648
    repository a sweep of the 1,313 `.lsc` files that compare with `null`
    (each of their 215 folders checked whole and each of their 639 files
    with a `main` checked alone, with a build of this change) found two:
-   tests/compiler_lsc2_n9/null-tests.lsc, which tested the old behaviour
+   tests/compiler_lsc_n9/null-tests.lsc, which tested the old behaviour
    on purpose, and tests/computed_const/print-closure.lsc's
    `print(x) == null`; both are rewritten.
 4. What to do. Work out what `null` meant in the old code, and test

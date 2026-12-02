@@ -351,7 +351,8 @@ fn native_keeps_static_blocks() {
 }
 
 /// Unit U4: computed constants are
-/// on by default, so the flag is refused for every command, before or
+/// on by default, so the flag is refused for every command but `server`,
+/// `ir` and `json`, before or
 /// after the command's word, but not
 /// after `lsc run`'s first source, where words are the program's own.
 #[test]

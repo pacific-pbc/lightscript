@@ -42,7 +42,7 @@
 //!    module is at that module's line, and a program of modules that the
 //!    typed path cannot lower is refused, with no file written. On x86_64
 //!    Linux, `--dep name=dir` adds a dependency as lsc's does.
-//! 6. Every function whose address runtime/ or lsc2 takes is listed with
+//! 6. Every function whose address runtime/ or lsc takes is listed with
 //!    where it runs, and every drop callback, with the other units'
 //!    functions that run in place on a task's segment, gets a checked entry
 //!    (the stack-bounds-through-addresses design).
@@ -1365,7 +1365,7 @@ fn lsc_runs_main_on_stack_segments_on_this_machine() {
 /// the whole's type, the program died with SIGSEGV or read null
 /// (a downstream project's report, Nov 13 2026: a model
 /// router test under lsc 84ed5e0b; also d47c1fca, 38c57d9a and
-/// a8b5a450). lsc2 builds each fixture for this machine and it prints its
+/// a8b5a450). lsc builds each fixture for this machine and it prints its
 /// expected lines:
 /// 1. tests/compiler_lsc_n9/coalesce-never-null.lsc: a String, a call, a
 ///    heap String from a call, an int, a struct, a list, a narrowed local,
@@ -5641,7 +5641,7 @@ fn main[net, log]():
     /// by its receiver's type without null (lower_tasks.lsc, `taskFormsIn`
     /// and `mapsInTasks`), and that its workers read the list without its
     /// null and release what they make (`parallelShape`). With the
-    /// receiver's own type, lsc2 refused it: "lsc has no scheduler to run
+    /// receiver's own type, lsc refused it: "lsc has no scheduler to run
     /// tasks yet" (a review finding).
     #[test]
     fn lsc_an_optional_parallel_map_alone_starts_its_tasks() {

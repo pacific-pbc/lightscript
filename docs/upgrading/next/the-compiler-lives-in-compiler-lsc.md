@@ -26,5 +26,5 @@ pr: 36282
    branch itself added.
 4. What stays. The internal names that are not the directory keep `lsc2`
    for now: the `lsc2` packages, `LSC2_*` variables, the `//:lsc2` Bazel
-   targets, the `tests/compiler_lsc2_*` files and the `LSC_COMPILER=lsc2`
-   value.
+   targets and the `LSC_COMPILER=lsc2` value. The `tests/compiler_lsc2_*`
+   files have since moved to `tests/compiler_lsc_*`.

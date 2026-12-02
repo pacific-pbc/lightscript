@@ -11,11 +11,12 @@ loop parked and woke for each value.
 
 1. What changed. A native `select` whose arm could go on at once let the
    worker's other tasks run every time, after it ran the arm's operation.
-   A Semaphore's acquire() and a Ticker's next() wait through the same
-   select, so they change the same way. Now it takes a channel turn, as a `send` or `receive` does
+   Now it takes a channel turn, as a `send` or `receive` does
    (runtime/tasks.lsc, `taskChannelTurn`): one in each 64 operations on a
-   worker yields, and the others go straight on. A select that waited,
-   and one that found nothing ready and runs its `else:`, are as before.
+   worker yields, and the others go straight on. A Semaphore's acquire()
+   and a Ticker's next() wait through the same select, so they change the
+   same way. A select that waited, and one that found nothing ready and
+   runs its `else:`, are as before.
 2. What they see. A loop of selects that are always ready runs up to 64
    of them between yields, so a ready task on the same worker may wait up
    to two such budgets (128 selects) for its turn, where before it waited

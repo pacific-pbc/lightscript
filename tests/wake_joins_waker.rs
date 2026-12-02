@@ -311,6 +311,36 @@ fn re_moves(stderr: &str) -> u64 {
     stderr.lines().find_map(|line| line.strip_prefix("lsc: re-moves=")).map_or(0, |n| n.parse().unwrap())
 }
 
+/// Runs `exe` as `moves_of` does, wanting `want`, up to `TRIES` times
+/// until a run gives a producer back, calling `each` on every run's
+/// stderr; fails, listing each run's moves and give-backs, if none does.
+///
+/// Whether a producer moves, and so can go back, rests on the OS running
+/// each worker thread when the program expects: a producer moves only once
+/// its own worker has gone to sleep within main's 20 µs pause, and its runs
+/// are timed on the wall clock against R (2 µs). On a loaded host a worker
+/// thread that waits for a CPU, or is preempted inside a short run, keeps
+/// the producer home, as the rules say it should, and a run can end with
+/// no move and so no give-back. So the program runs again until one gives
+/// a producer back; with the give-back broken, none ever does.
+fn until_given_back(what: &str, dir: PathBuf, exe: &PathBuf, want: &str, each: impl Fn(&str)) {
+    const TRIES: usize = 20;
+    let mut tries = Vec::new();
+    for _ in 0..TRIES {
+        let (moved, stderr) = moves_of(exe, None, want);
+        let moved = moved.unwrap_or(0);
+        let back = give_backs(&stderr).unwrap_or(0);
+        each(&stderr);
+        tries.push(format!("{moved} wake moves, {back} give-backs"));
+        if back > 0 {
+            eprintln!("{what} given back, at run {}: {}", tries.len(), tries.join("; "));
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+    }
+    panic!("no producer went back in {TRIES} runs: {}", tries.join("; "));
+}
+
 /// (f) Four producers each send 40 cheap values, as in (a): 16 fill the
 /// ring, and main's receives move each producer to its worker at the third
 /// wake (the first asks for its run record, the run after it counts as
@@ -318,7 +348,9 @@ fn re_moves(stderr: &str) -> u64 {
 /// Then 30 values that each take about 20 µs of work: its run on main's
 /// worker takes far longer than R while its own worker sleeps, so at that
 /// switch-out it goes back there (the give-back). A moved task keeps its
-/// mark however many short runs it makes first.
+/// mark however many short runs it makes first. A run under load may move
+/// no producer, so the program reruns until one goes back
+/// (`until_given_back`).
 #[test]
 fn a_moved_task_that_turns_cpu_heavy_is_given_back() {
     let source = format!(
@@ -366,12 +398,7 @@ fn main[task, log, clock]():
     );
     let (dir, exe) = build("heavy", &source);
     // 70 ones and 70 sent, from each of 4 producers.
-    let (moved, stderr) = moves_of(&exe, None, "560\n");
-    assert!(moved.is_some(), "no producer moved, so none could go back: {stderr}");
-    let back = give_backs(&stderr).unwrap_or_else(|| panic!("no `lsc: give-backs=` line: {stderr}"));
-    eprintln!("4 producers turning CPU-heavy: {} wake moves, {back} give-backs", moved.unwrap());
-    assert!(back > 0, "no moved producer went back: {stderr}");
-    std::fs::remove_dir_all(&dir).unwrap();
+    until_given_back("4 producers turning CPU-heavy", dir, &exe, "560\n", |_| {});
 }
 
 /// (g) Four producers each send 22 cheap values (main's receives move
@@ -387,15 +414,9 @@ fn main[task, log, clock]():
 /// producer given back does not move again. With 22, a producer sometimes
 /// reached 8 and, its mark cleared, moved again.
 ///
-/// Whether a producer moves, and so can go back, rests on the OS running
-/// each worker thread when the program expects: a producer moves only once
-/// its own worker has gone to sleep within main's 20 µs pause, and its runs
-/// are timed on the wall clock against R (2 µs). On a loaded host a worker
-/// thread that waits for a CPU, or is preempted inside a short run, keeps
-/// the producer home, as the rules say it should, and a run can end with
-/// no give-back, which never tries the mark. So the program runs again, up
-/// to `TRIES` times, until one gives a producer back: every run must show
-/// no re-move, and one must give back.
+/// A run under load may give no producer back, which never tries the mark,
+/// so the program reruns until one does (`until_given_back`): every run
+/// must show no re-move, and one must give back.
 #[test]
 fn a_given_back_task_is_not_moved_straight_back() {
     let source = format!(
@@ -442,13 +463,8 @@ fn main[task, log, clock]():
 "#
     );
     let (dir, exe) = build("back", &source);
-    const TRIES: usize = 20;
-    let mut tries = Vec::new();
-    for _ in 0..TRIES {
-        // 42 ones and a 5, and 43 sent, from each of 4 producers.
-        let (moved, stderr) = moves_of(&exe, None, "360\n");
-        let moved = moved.unwrap_or(0);
-        let back = give_backs(&stderr).unwrap_or(0);
+    // 42 ones and a 5, and 43 sent, from each of 4 producers.
+    until_given_back("4 producers", dir, &exe, "360\n", |stderr| {
         // A move of a producer within 8 runs of its give-back is a move
         // straight back: the runtime counts those on the `lsc: re-moves=`
         // line, from a count of runs the no-move rule doesn't read, so a
@@ -456,15 +472,8 @@ fn main[task, log, clock]():
         // (Inferring it from the ratio of moves to give-backs failed under
         // CI's load: a stray move elsewhere, with one or two give-backs,
         // read as one.)
-        assert_eq!(re_moves(&stderr), 0, "a producer moved within 8 runs of its give-back: {stderr}");
-        tries.push(format!("{moved} wake moves, {back} give-backs"));
-        if back > 0 {
-            eprintln!("4 producers given back, at run {}: {}", tries.len(), tries.join("; "));
-            std::fs::remove_dir_all(&dir).unwrap();
-            return;
-        }
-    }
-    panic!("no producer went back in {TRIES} runs, so the mark was never tried: {}", tries.join("; "));
+        assert_eq!(re_moves(stderr), 0, "a producer moved within 8 runs of its give-back: {stderr}");
+    });
 }
 
 /// (e) The joint fix: no move onto a waker whose worker already

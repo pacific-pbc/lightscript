@@ -28,7 +28,7 @@ written failed to start with "text file busy (ETXTBSY)".
    start keeps working; its retries now come on top of the runtime's, so
    each of its tries can take up to about 0.45 s, and it can drop its
    own loop once it builds with this release (a host picker's tests, a
-   camera runner and tests/compiler_lsc2_build_cache.rs's `output_of`
+   camera runner and tests/compiler_lsc_build_cache.rs's `output_of`
    have such loops).
 
 ## Behaviour change

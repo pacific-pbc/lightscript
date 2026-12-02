@@ -62,10 +62,14 @@ semver tag.
    forge and takes the release from there. lsc-release itself uploads nothing:
    its manual `publish` route, which uploaded with a forge token file
    outside the bot, was removed on Nov 15 2026, and its words now say so.
-3. There is no semver-bump logic yet: the version a staged binary reports
-   is the commit itself. `lsc --version` of a staged `lsc-<target>` prints
-   `lsc <commit>`, and `manifest-<target>.json`'s `version` field is the
-   commit too.
+3. The version a staged binary reports is the commit itself: `lsc
+   --version` of a staged `lsc-<target>` prints `lsc <commit>`, and
+   `manifest-<target>.json`'s `version` field is the commit too. The
+   semver is not lsc-release's: since Nov 28 2026 the release bot counts
+   one for each main release when it writes the release manifest, and
+   puts it there as `"semver"` with a `v<x.y.z>` tag; `lsc version`
+   prints it from the kept manifest (docs/update.md, "Which lsc runs",
+   item 3).
    1. `manifest` refuses a `manifest-<target>.json` whose `version` is not
       its `commit`.
    2. `lsc-release manifest <dir> --tree <tree> --record <text> --builder
@@ -84,7 +88,8 @@ semver tag.
 1. `lsc-<target>`: lsc's stage 2, not stripped.
 2. `manifest-<target>.json`:
    `{"target","asset","sha256","bytes","commit","version","compiler","carries_home","reproduced","stages","smoke","seed"}`.
-   1. `version` is the commit (no semver bump yet).
+   1. `version` is the commit (the release's semver is the release
+      manifest's, which the release bot writes: "How a release is staged", item 3).
    2. `commit` is the commit `lsc-release` built.
    3. `compiler` is `"lsc2"`, the compiler's old name, so the release
       manifest gives its `needs` (no clang).

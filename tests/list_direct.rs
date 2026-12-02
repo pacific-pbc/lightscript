@@ -323,3 +323,94 @@ fn errors_keep_their_kinds() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// Names that share their first bytes, or differ only past the eighth, or
+/// in a byte of 128 or more, so the sort's key (each name's first 8 bytes
+/// as one word, runtime/io.lsc's `nameKey`) ties, or decides by a high
+/// byte, or by a name that ends inside it: every listing, through both
+/// routes and for `fs.list`, `fs.listRaw` and `fs.listInfo`, must still be
+/// Rust's byte order. Folders of 2 to 17 names cross the sort's runs of 8,
+/// and the shuffled ones of 600 and 3,000 merge through many levels.
+#[test]
+fn names_sharing_their_first_bytes_sort_by_bytes() {
+    let base = fresh("keys");
+    let exe = build(&base);
+    let tree = base.join("tree");
+    let mut paths = Vec::new();
+    let mut add = |label: &str, names: &[String]| {
+        let dir = tree.join(label);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in names {
+            std::fs::write(dir.join(n), "").unwrap();
+        }
+        paths.push(dir.to_str().unwrap().to_string());
+    };
+    // Prefixes of one another, around the eighth byte.
+    let edges: Vec<String> = [
+        "a",
+        "ab",
+        "abcdefg",
+        "abcdefgh",
+        "abcdefgh0",
+        "abcdefghA",
+        "abcdefgi",
+        "abcdefg0",
+        "abcdefgh00",
+        "abcdefghz",
+        "abcdefgg",
+        "abcdefgé",
+        "abcdefghé",
+        "é",
+        "éa",
+        "z",
+        "zzzzzzzz",
+        "zzzzzzzzz",
+        "ÿ",
+        "日本",
+        "abcdefgh~",
+        "abcdefgh\u{7f}",
+        "B",
+        "_",
+        "abcdefghabcdefgh1",
+        "abcdefghabcdefgh",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for count in [2, 3, 7, 8, 9, 15, 16, 17] {
+        add(&format!("edges{count}"), &edges[..count]);
+    }
+    add("edges", &edges);
+    // Shuffled names over a small alphabet, 1 to 14 characters, so many
+    // keys tie and many names are prefixes of others.
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let alphabet = ["a", "b", "é", "0"];
+    for (label, count) in [("shuffled600", 600usize), ("shuffled3000", 3000)] {
+        let mut set = std::collections::BTreeSet::new();
+        while set.len() < count {
+            let len = 1 + next(14) as usize;
+            let name: String = (0..len).map(|_| alphabet[next(4) as usize]).collect();
+            set.insert(name);
+        }
+        let names: Vec<String> = set.into_iter().collect();
+        add(label, &names);
+    }
+    let got = run(&exe, &tree, &tree, &paths);
+    for (path, f) in paths.iter().zip(&got) {
+        let full = PathBuf::from(path);
+        let (plain, raw) = expected(&names(&full));
+        assert_eq!(&f[0], path);
+        assert_eq!(f[1], plain, "{path}: the whole fs");
+        assert_eq!(f[2], plain, "{path}: under the tree");
+        assert_eq!(f[3], raw, "{path}: listRaw, the whole fs");
+        assert_eq!(f[4], raw, "{path}: listRaw, under the tree");
+        let info = expected_info(&full, &names(&full));
+        assert_eq!(f[5], info, "{path}: listInfo, the whole fs");
+        assert_eq!(f[6], info, "{path}: listInfo, under the tree");
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

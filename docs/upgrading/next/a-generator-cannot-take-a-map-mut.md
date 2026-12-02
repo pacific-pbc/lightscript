@@ -24,7 +24,7 @@ From a bug report.
 3. Who it hits. No one found: a search of this repo's lib/, tools/ and
    compiler/, and of four downstream projects, finds no
    generator that takes a `Map` or `Set` `mut`. In tests/, only
-   tests/compiler_lsc2_front.rs had one, as its example of a form lsc2
+   tests/compiler_lsc_front.rs had one, as its example of a form lsc2
    had no code for; it now uses another. A program that had one got a
    wrong result, since the caller never saw its writes.
 4. What to do. Take the map without `mut`. If the generator changes it,

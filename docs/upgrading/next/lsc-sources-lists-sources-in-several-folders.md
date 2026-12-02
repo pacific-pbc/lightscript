@@ -33,7 +33,7 @@ From `fu-sources-multifolder`.
    `LSC_COMPILER=lsc2` or `LSC_TEST_COMPILER`; item 3 of
    docs/upgrading/next/a-stand-aside-is-an-error-on-standard-error.md) now finds it on standard
    error. The `lsc` front door is unchanged: its error comes from the same
-   line, read on either stream (tests/compiler_lsc2_front.rs,
+   line, read on either stream (tests/compiler_lsc_front.rs,
    `a_stand_aside_is_an_error_where_no_rust_lsc_takes_it`).
 4. What to do. Nothing; read the line on standard error where you read
    lsc2's own.

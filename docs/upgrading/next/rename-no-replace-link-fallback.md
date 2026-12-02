@@ -30,7 +30,8 @@ pr: 21254
 
 On a file system with no RENAME_NOREPLACE, such as NFS or AWS EFS,
 `fs.rename(from, to, noReplace: true)` now moves a file by a link
-and an unlink, where it failed with `I/O failed` before. An
+and an unlink, where it failed before: on NFS with `I/O failed`, on
+macOS with `not supported by the file system`. An
 existing `to` is refused with `already exists`, and a directory is
 `not supported by the file system`.
 

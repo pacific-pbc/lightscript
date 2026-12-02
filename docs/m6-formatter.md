@@ -90,7 +90,11 @@ fixes deprecated syntax, changing only the text it rewrites; `lsc fix
    one level, and the closing parenthesis on its own line. Since
    [M19](m19-lists-and-commas.md), the broken items are separated by new
    lines with no commas, except before an item that starts with `-`,
-   `+`, `(` or `[`. Tuples keep their commas.
+   `+`, `(`, `[` or `.`, or with a chain that a `[` list protects or
+   that ends before its item does, and before an operator item that
+   itself breaks, and so starts with an inserted `(` (that comma goes at
+   the end of the line before, which keeps a column for it). Tuples
+   keep their commas.
    1. A `fn` signature breaks in its parameter list first. Its type
       parameter and capability lists break only if the signature still
       does not fit:

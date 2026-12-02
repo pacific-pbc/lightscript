@@ -635,7 +635,7 @@ fn main[proc, log]():
 /// calls takes its capabilities' values, the hidden grants module's
 /// `proc.sandboxWarnings` among them. Its `proc.sandboxSupport()` reads
 /// what the kernel can hold of the OS sandbox, which no narrowing limits, so
-/// it warns as it does with the whole of `proc`. lsc2 refused the program
+/// it warns as it does with the whole of `proc`. lsc refused the program
 /// before it took that value ("lsc has no narrowed capability through
 /// `sandboxSupport` yet", lower_io.lsc).
 #[test]
@@ -693,8 +693,9 @@ fn a_flag_that_takes_a_value_never_swallows_a_grant() {
         &["--main-grants", "--grant=log", "files.lsc", "-o", "out"][..],
         &["files.lsc", "-o", "--grant=log"][..],
         &["--grant=log", "files.lsc", "-o", "out"][..],
-        // Before each flag that takes a value, and before the node, js and
-        // dom targets' own builds: the refusal comes before dispatch.
+        // As the value of each flag that takes one, and with the node, js
+        // and dom targets, whose builds go elsewhere: the refusal comes
+        // before dispatch.
         &["--plant-trap", "--grant=log", "files.lsc", "-o", "out"][..],
         &["--dep", "--grant=log", "files.lsc", "-o", "out"][..],
         &["--stamp", "--grant=log", "files.lsc", "-o", "out"][..],

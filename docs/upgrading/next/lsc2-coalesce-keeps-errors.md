@@ -19,7 +19,7 @@ pr: 1185
    `sorted.get(0) ?: return null`, so lsc2 built by lsc2 dropped every
    bounds and overflow proof error and dead type test it recorded, and
    accepted 45 tests/errors programs that lsc refuses.
-   tests/compiler_lsc2_compare.rs now checks each tests/errors program
+   tests/compiler_lsc_compare.rs now checks each tests/errors program
    with lsc2 built by lsc2 as well.
 3. What to do. Nothing for code that meant `?:` as its type says. Where
    `y` should stand in for an error too, test for the error first

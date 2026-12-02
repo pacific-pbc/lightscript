@@ -111,12 +111,14 @@ fn a_child_over_its_cpu_limit_is_reported_with_user_and_system_time_apart() {
 }
 
 /// The snapshots walk the child's descendants: `lsc run --dev` starts the
-/// program, or `node`, as its own child, and that grandchild is what spins.
+/// program, or `node`, as its own child, and the time may be spent there
+/// rather than in lsc itself.
 /// Here the child is a shell that waits on a spinning shell. The outer shell
 /// alone never reaches half its limit, so a walk that missed the grandchild
 /// (a kernel without `/proc/<pid>/task/<tid>/children`) would take no
-/// snapshot. The grandchild dies by SIGXCPU at 2 s, and the outer shell's
-/// wait4 time then counts it.
+/// snapshot. The grandchild is killed at its 2 s RLIMIT_CPU (soft and hard
+/// are equal, so by SIGKILL), and the outer shell's wait4 time then counts
+/// it.
 #[test]
 fn the_over_limit_snapshots_name_a_spinning_grandchild() {
     if !Path::new("/proc/self/task").exists() {

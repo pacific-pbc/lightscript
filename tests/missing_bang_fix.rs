@@ -121,9 +121,9 @@ fn lsc_fix_writes_the_bang_its_help_names() {
 }
 
 /// An outer `if`'s `else:`, shallower than a closure in the branch before it, is no part of that
-/// closure: the rule writes `line!` there. Only a closure on the line right before the `else:`
-/// reaches this, and such a closure, used on no later line, keeps an error of its own, so this
-/// checks the edit alone, not a build.
+/// closure: the rule writes `line!` there. Only a closure that ends the branch before the `else:`,
+/// outside brackets, reaches this; the one here is used on no later line and keeps an error of its
+/// own, so this checks the edit alone, not a build.
 #[test]
 fn lsc_fix_writes_the_bang_after_an_outer_else() {
     let before = "fn main[stdio]() -> null | IoError:\n  c = 1 > 2\n  for line in stdio.input.reader().lines():\n    if c:\n      f = x => x + 1\n    else: print(line.trim())\n";

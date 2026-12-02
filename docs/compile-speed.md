@@ -1310,7 +1310,8 @@ scans; `fast` keys and keeps as before.
 
 `LSC_BUILD_CACHE_READ=<dir>` adds a read layer: a second build cache,
 laid out as `lsc/build/` is, that every lookup (executables, units,
-checks, lowering, links, encoding, trees) reads after a miss in your own,
+checks, lowering, links, encoding, source trees; not the import memo or
+the link's hidden-module trees) reads after a miss in your own,
 and that nothing ever writes; stores and the prune stay in your own
 cache. It is used only where you cannot write to it: `<dir>`'s real path
 and every folder above it are another user's with no group or other

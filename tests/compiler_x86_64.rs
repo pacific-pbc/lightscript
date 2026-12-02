@@ -226,6 +226,12 @@ fn compare_with_fixtures(name: &str) -> usize {
 /// and `pblendw` with an immediate, between xmm registers; `pshufb` and
 /// `movdqa` with memory; and `cpuid`.
 ///
+/// The 32-bit forms a `uint32` result computes in
+/// (compiler/codegen/target_x86_64.lsc, `zx32Fused`): `add`, `or`, `and`,
+/// `sub` and `xor` from a register, an immediate and memory; `imul` from a
+/// register, memory and with an immediate; `neg`; `shl` by 1 to 31; and
+/// `lea` into a 32-bit register.
+///
 /// The bit scans (compiler/codegen/target_x86_64.lsc, `emitBitScan`): `bsf`
 /// and `bsr` over the register pairs and with memory over every base.
 #[test]

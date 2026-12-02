@@ -875,7 +875,7 @@ const UNUSED: &str = "the task is never waited: wait for it with `<=`, or start 
 
 /// One program for each shape that multiplied the must-use paths in lsc,
 /// each with `n` of its parts, named for the shape: as
-/// tests/m18_tasks.rs's `many_fallbacks`. lsc2 checks the uses of a function
+/// tests/m18_tasks.rs's `many_fallbacks`. lsc checks the uses of a function
 /// only where it may hold a task (uses.lsc, `mayHoldTask`), so each function
 /// with the parts starts a task `h`, and waits for it after them.
 fn many_fallbacks(n: usize) -> Vec<(&'static str, String)> {
@@ -1289,7 +1289,7 @@ fn lsc_checks_fs_walk_against_its_home_from_anywhere() {
 /// passes the probe, and a call in a module the root imports, as lsc's
 /// check does; a native build, scheduled or not, and a node build write
 /// the program. Node's program prints what lsc's printed, `3`; so does the
-/// native one on x86_64 Linux, the target lsc2 builds for by default.
+/// native one on x86_64 Linux, the target lsc builds for by default.
 #[test]
 fn lsc_links_proc_output() {
     let probe = "tests/compiler_lsc_n7/probes/proc-output.lsc";

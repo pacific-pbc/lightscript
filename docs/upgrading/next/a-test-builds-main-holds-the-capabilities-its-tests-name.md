@@ -40,7 +40,7 @@ form of a test build takes `--grant` now, and `lsc test` runs
 it under no OS sandbox. On node, the program's own checks of `fs.read`
 and `fs.write` (js.lsc, `$grantRoots`) now follow `main`'s parts; they
 allow each operation the checker allows a part, so a node test that
-passed still passes, as tests/compiler_lsc2_test_tool.rs runs one. The
+passed still passes, as tests/compiler_lsc_test_tool.rs runs one. The
 one command that stops working is lsc2's own build form given both
 `--tests` and `--grant`, which now refuses the grant loudly
 (docs/upgrading/next/lsc2s-build-form-refuses-a-grant-with-tests.md)

@@ -486,7 +486,7 @@ fn inlining_copies_leaves_into_their_callers() {
 /// keeps values in the registers a call keeps across a task switch and a
 /// stack segment switch: five, in rbx and r12 to r15, on x86_64, and ten, in
 /// x19 to x28, on arm64 (`arm64_expected`).
-const PROGRAMS: [&str; 72] = [
+const PROGRAMS: [&str; 74] = [
     "arguments",
     "in-place",
     "zx32-fused",
@@ -496,6 +496,8 @@ const PROGRAMS: [&str; 72] = [
     "fused-flags",
     "thread-branches",
     "divisions",
+    "signed-divisions",
+    "constant-divisions",
     "saturations",
     "memory",
     "system",
@@ -700,6 +702,21 @@ fn expected(name: &str) -> &'static str {
         "divisions" => {
             concat!("0\n", "1844674407370955161\n5\n2635249153387078802\n1\n", "1000000\n7\n2\n7\n")
         }
+        // `signed-divisions`: no `/` or `%` by a constant, into a third value
+        // or in place, differs from the one by the divisor in a value; then,
+        // each `/` and `%`, -7 by 2, 7 by -2, -7 by -2, `int`'s minimum by 2
+        // and by 7, its maximum by -3, -1,000,000,007 by 1,000, 5 by -1, and
+        // -1 and `int`'s minimum by `int`'s minimum: truncated toward zero,
+        // the remainder with the dividend's sign.
+        "signed-divisions" => concat!(
+            "0\n",
+            "-3\n-1\n-3\n1\n3\n-1\n",
+            "-4611686018427387904\n0\n-1317624576693539401\n-1\n-3074457345618258602\n1\n",
+            "-1000000\n-7\n-5\n0\n0\n-1\n1\n0\n"
+        ),
+        // `constant-divisions`: the wrapped sum of each quotient and remainder
+        // of three dividends by its constants.
+        "constant-divisions" => "-939760902942440764\n",
         // `saturations`: no `+sat` or `-sat`, with its operands and result in
         // values, constants and each other's values, differs from the wrapped
         // result, its overflow flag and the limit from `a`'s sign.
@@ -1219,7 +1236,7 @@ fn each_arm64_program_prints_what_it_should() {
 /// and runs out of memory on `budget-words`', both measured on the
 /// dispatch loop, which each still gets: their jump targets pass the
 /// stackifier's 512 (compiler/codegen/target_wasm32.lsc, `planLimit`).
-const WASM_PROGRAMS: [&str; 40] = [
+const WASM_PROGRAMS: [&str; 42] = [
     "flow-break-first",
     "flow-break-second",
     "flow-break-far",
@@ -1241,6 +1258,8 @@ const WASM_PROGRAMS: [&str; 40] = [
     "bits",
     "fused-flags",
     "divisions",
+    "signed-divisions",
+    "constant-divisions",
     "saturations",
     "aligned",
     "memory",
@@ -1461,6 +1480,55 @@ fn every_frame_keeps_rsp_16_byte_aligned() {
         for frame in frames {
             assert_eq!(frame % 16, 0, "{name}: a frame of {frame:#x} bytes");
         }
+    }
+}
+
+/// A division by a constant divides with no divide instruction but by -1 and
+/// by `int`'s minimum (compiler/codegen/divide.lsc, `divisorOf`), on both
+/// native targets, with the allocator and without it. `constant-divisions`
+/// keeps 10 such signed divides, and `PrintInt`'s helper divides by 10 with
+/// one more; no unsigned one is left. x86_64's code is read with objdump,
+/// as the frame check reads it; arm64's as its 4-byte words, which is all
+/// that program's image holds past its headers: `sdiv` and `udiv` of 64 bits.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn x86_64_divides_by_a_constant_without_a_divide() {
+    let found = Command::new("objdump").arg("--version").output().is_ok_and(|o| o.status.success());
+    assert!(found || std::env::var_os("CI").is_none(), "`objdump` is not on PATH, and `CI` is set");
+    if !found {
+        eprintln!("skipping the divide check: `objdump` is not on PATH");
+        return;
+    }
+    let (directory, _) = written();
+    for name in ["constant-divisions", "constant-divisions.off"] {
+        let output = Command::new("objdump")
+            .args(["-d", "-M", "intel", "--no-show-raw-insn"])
+            .arg(directory.join(name))
+            .output()
+            .unwrap();
+        let text = String::from_utf8(succeeded("objdump", output)).unwrap();
+        let count = |wanted: &str| {
+            text.lines()
+                .filter_map(|line| line.split('\t').nth(1))
+                .filter(|insn| insn.split_whitespace().next() == Some(wanted))
+                .count()
+        };
+        assert_eq!(count("idiv"), 11, "{name}: the signed divides");
+        assert_eq!(count("div"), 0, "{name}: the unsigned divides");
+    }
+}
+
+/// arm64's half of `x86_64_divides_by_a_constant_without_a_divide`.
+#[test]
+fn arm64_divides_by_a_constant_without_a_divide() {
+    let (directory, _) = written();
+    for name in ["constant-divisions.arm64", "constant-divisions.arm64.off"] {
+        let image = std::fs::read(directory.join(name)).unwrap();
+        let words: Vec<u32> = image.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+        let sdiv = words.iter().filter(|&&w| w & 0xFFE0_FC00 == 0x9AC0_0C00).count();
+        let udiv = words.iter().filter(|&&w| w & 0xFFE0_FC00 == 0x9AC0_0800).count();
+        assert_eq!(sdiv, 11, "{name}: the signed divides");
+        assert_eq!(udiv, 0, "{name}: the unsigned divides");
     }
 }
 

@@ -124,7 +124,9 @@ fn system_tzdata() -> Option<(String, Vec<String>)> {
 
 /// The tzdata release of lsc/tzdata's table, which the oracle reads every
 /// zone through: lib/tzdata/data.lsc's `embeddedVersion`. lsc/time's 10
-/// are generated from the same release (tools/generate-time-zones.lsc).
+/// zones (lib/time/zonedata.lsc) come from the same tool and, when
+/// regenerated together, the same release (tools/generate-time-zones.lsc,
+/// `--time`).
 fn embedded_version() -> String {
     let source = include_str!("../lib/tzdata/data.lsc");
     // Its head spells the string type `String` or `str` (`lsc fix --str`).

@@ -243,7 +243,7 @@ with the Rust lsc's.
    golden_node.rs run, and which the lsc compare suites build natively
    and on node; and tests/l9_testing/caller-location.lsc, which
    tests/l9_testing.rs runs as those run tests/programs.
-3. tests/compiler_lsc_n7.rs, `lsc2_gives_each_call_its_place_as_lsc_does`:
+3. tests/compiler_lsc_n7.rs, `lsc_gives_each_call_its_place_as_lsc_does`:
    lsc's native and node programs print the places the Rust `lsc run` prints, for
    one file and for a program of modules; tests/compiler_lsc_n13.rs holds
    lsc's node modules, and a library export's, to the Rust lsc's byte for byte.

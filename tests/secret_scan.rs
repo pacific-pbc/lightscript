@@ -1320,9 +1320,10 @@ fn a_hex_digest_is_no_card_on_standard_error() {
 /// 7): `log.err`, `log.errBytes` and `stdio.error.write`. Note's DEPLOY-092
 /// failed on Nov 23 on lsc 0f125442, from before the digest rule, when a
 /// commit's sha held a card-shaped run (`b(secret: card)aaa...`). So each
-/// path writes a git sha and a sha256 that hold one, at the start, in the
-/// middle and at the end, unchanged; and a card alone, after a space and
-/// beside punctuation, redacted. A card glued to a hex letter in a word
+/// path writes git shas that hold one at the start, near the start (Note's
+/// `b…aaa`) and at the end, and sha256s that hold one at the start and in
+/// the middle, unchanged; and a card alone, after a space and beside
+/// punctuation, redacted. A card glued to a hex letter in a word
 /// shorter than a digest stays redacted, as before (Nov 24:
 /// no wider rule, which would leak a real card next to a hex letter).
 #[test]
@@ -2668,8 +2669,8 @@ fn unseen_key_source() -> String {
 /// `viewCover`'s whole-text view pass read as a stream.
 const VIEW_AS_STREAM: (&str, &str, &str) = (
     "scrub.lsc",
-    "    end\n    scanFrom(slot).load(int),\n    scanFree(slot).load(int) == 1\n    coveredTo(slot).load(int)\n    false\n",
-    "    end\n    scanFrom(slot).load(int),\n    scanFree(slot).load(int) == 1\n    coveredTo(slot).load(int)\n    true\n",
+    "    end\n    scanFrom(slot).load(int)\n    scanFree(slot).load(int) == 1\n    coveredTo(slot).load(int)\n    false\n",
+    "    end\n    scanFrom(slot).load(int)\n    scanFree(slot).load(int) == 1\n    coveredTo(slot).load(int)\n    true\n",
 );
 
 /// The stream's settle pass read as a stream.

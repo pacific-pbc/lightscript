@@ -197,10 +197,13 @@ command writes one per release, and the release bot records it on main:
       can't compute it, or while its `lsc-key.off` is there.
    10. `semver`, optional, before `tag`: the release's
       `<major>.<minor>.<patch>`, each part plain digits, which the release
-      bot counts and tags `v<major>.<minor>.<patch>` at `commit`. lsc leaves it alone; the commit and sha256s still
-      decide the bytes. The bot leaves it out while its `semver.off` is
-      there, for `lsc2-` and train releases, when it can't count one
-      safely, and
+      bot counts and tags `v<major>.<minor>.<patch>` at `commit`. lsc
+      checks nothing with it; the commit and sha256s still decide the
+      bytes. `lsc version` prints it ("Which lsc runs", item 3). A
+      `semver` of another shape is passed over as if it were not there,
+      never refused: a semver never holds an install. The bot leaves it
+      out while its `semver.off` is there, for `lsc2-` and train releases,
+      when it can't count one safely, and
       in every release before Nov 28 2026.
    11. `s3_bucket`, optional, after `semver` and before `tag`: the S3
       bucket the release's assets are kept in, 3 to 63 of `a-z`, `0-9`,
@@ -807,7 +810,10 @@ order. The first failure stops the command, and `current` does not move.
    Mach-O 64 with CPU type arm64 on macOS. This catches an asset
    that was uploaded under the wrong name, whose hashes match.
 7. lsc writes the bytes as `staging/<random>/lsc` and makes it mode 0555.
-   `lsc --version` must print exactly `lsc <version>` within 30 seconds.
+   `lsc --version` must print exactly `lsc <version>`, or
+   `lsc <semver> (<version>)` with a semver of item 1.10's shape (the
+   form `lsc --version` may take once the fleet's lsc accepts it: "Which
+   lsc runs", item 2), within 30 seconds.
    This item, the smoke test, and the manifest written beside the binary
    are compiler/lscinstall's `stageBytes`, which lsc-install runs too.
    Both checks run the new binary with a clean environment: only `PATH`,
@@ -833,7 +839,8 @@ order. The first failure stops the command, and `current` does not move.
    (`removeStaging`); `--dry-run` removes its temporary folder either way.
 10. lsc checks `bin/lsc`, or makes it if it is missing, then switches
     `previous`, then `current`.
-11. After the switch, `bin/lsc --version` must print `lsc <version>`. When
+11. After the switch, `bin/lsc --version` must print `lsc <version>`, or
+    item 7's semver form. When
     it does not, lsc switches both symlinks back and reports the failure.
     This is the rollback after a failed check. When a switch back fails
     too, the error's first line, which `update.log` keeps, names where
@@ -1081,7 +1088,22 @@ last: 1760480000 install 5d1cce4b... ok
    system lsc` (a project's pinned lsc, a checkout's build, or an older
    version).
 2. `lsc --version` stays one line, `lsc <version>`, since
-   `tests/version.rs` and the release tools read it.
+   `tests/version.rs` and the release tools read it, and every installed
+   lsc's update check (items 7 and 11 of "The checks before activation")
+   wants exactly that line of the release it switches to. An lsc from
+   the first release whose `lsc version` names a semver (item 3) on
+   accepts `lsc <semver> (<version>)` there too, so once
+   every host's and every pin's lsc does, `lsc --version` can print the
+   semver form; before then, an older lsc would refuse to update to it.
+3. `lsc version` prints `lsc <semver> (<version>)`, for example
+   `lsc 0.46.61 (1a50a08f...)`, where the `manifest.json` beside the
+   running lsc's own file (its `versions/<commit>/`, which `lsc update`
+   and lsc-install keep) is the manifest of the commit that lsc carries
+   and names a `semver` (item 1.10 of "The release-discovery manifest").
+   Anywhere else (a pinned lsc in a cache, lsc-prebuilt's, a checkout's
+   build, a release from before Nov 28 2026) it prints what
+   `lsc --version` does. It reads only that one file and never fails for
+   it.
 
 ## What is left, and why
 
@@ -1114,8 +1136,9 @@ last: 1760480000 install 5d1cce4b... ok
 `tests/lsc_update.rs` runs `lsc update` against a fake forge and a fake
 asset host in the test (each a `TcpListener` on 127.0.0.1), and a temporary
 install root. The fake releases are built from
-`tests/lsc_update/fake_lsc.lsc`: each prints `lsc <commit>` for `--version`
-and `ok` for `run`. The acceptance tests map to these:
+`tests/lsc_update/fake_lsc.lsc`: each prints `lsc <commit>` for `--version`,
+or `lsc 0.1.0 (<commit>)` while `fake_version_semver` is on, and `ok` for
+`run`. The acceptance tests map to these:
 
 1. First install and upgrade: `first_install_then_upgrade_then_rollback`.
 2. Bad hash: `a_bad_hash_is_refused_before_any_switch`. It also covers a
@@ -1221,6 +1244,17 @@ and `ok` for `run`. The acceptance tests map to these:
     names, the source file's reading and the asset-URL reading, and the
     bucket `updateConfig` picks for the recorded forge,
     another forge, `off` and a named bucket.
+15. The semver ("Which lsc runs", items 2 and 3):
+    `a_release_that_prints_its_semver_beside_its_commit_installs` (a fake
+    release printing `lsc 0.1.0 (<commit>)` passes `--dry-run`, the
+    staging check and the after-switch check) and
+    `lsc_version_names_the_semver_of_the_manifest_beside_it`.
+    `compiler/lscinstall/tests/manifest.test.lsc` reads `lsc version`'s
+    line through a real install layout (`bin/lsc` -> `../current/lsc` ->
+    `versions/<commit>/lsc`, `semverLineBeside`): its own commit's
+    manifest, another commit's, one over the size limit, one with no
+    semver and none at all; `checks.test.lsc` holds the forms the update
+    check accepts and refuses.
 
 The release bot's `test_e2e_*.lsc` test the release side ("Who writes
 the files"): the real `lsc update` reads the files the release bot wrote

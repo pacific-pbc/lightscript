@@ -491,6 +491,17 @@ impl Setup {
         }
     }
 
+    /// Makes the fake lsc's `--version` print `lsc 0.1.0 (<commit>)`, the
+    /// semver form (fake_lsc.lsc), or `lsc <commit>` again.
+    pub fn fake_version_semver(&self, on: bool) {
+        let file = self.work.join("fake-lsc-version-semver");
+        if on {
+            std::fs::write(&file, "").unwrap();
+        } else if file.exists() {
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
     /// `lsc update <args>`.
     pub fn command(&self, args: &[&str]) -> Command {
         let mut command = self.lsc();

@@ -475,7 +475,7 @@ and `T | null` where M4 first had `Option[T]`.
       and `bare-metal: exit 101` on the console, then powers off.
    8. Tests: tests/heap_exhaustion.rs; for the stack's line,
       src/codegen/stack_tests.rs and tests/compiler_lsc_n9.rs
-      (`lsc2_scheduled_stack_stop_writes_the_rust_lsc_line`).
+      (`lsc_scheduled_stack_stop_writes_the_rust_lsc_line`).
 
 ## Code generation
 

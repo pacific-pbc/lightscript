@@ -26,6 +26,6 @@ field where it lies instead of a copy of it; what a program prints and returns i
 same.
 
 Not loud: ☑️ no program's output changes, so there is nothing for a
-compile error to catch; tests/compiler_lsc2_compare.rs part 6 builds
+compile error to catch; tests/compiler_lsc_compare.rs part 6 builds
 every test program with `LSC_BORROW_FIELDS` on, off and check and holds
 their output the same, and `LSC_BORROW_FIELDS=off` is the kill switch.

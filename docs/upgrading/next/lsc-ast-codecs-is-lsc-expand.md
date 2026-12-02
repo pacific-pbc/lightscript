@@ -23,7 +23,7 @@ pr: 21084
    ```
 
 3. Who it hits. Scripts and tests that ran `lsc ast --codecs`. In this
-   repo, tests/js_source_maps.rs and tests/compiler_lsc2_codecs.rs moved
+   repo, tests/js_source_maps.rs and tests/compiler_lsc_codecs.rs moved
    to `lsc expand` in the same change. `lsc fix` rewrites LightScript
    source, not scripts, so there is no automatic fix.
 4. What to do. Run `lsc expand <file>` where you ran `lsc ast --codecs

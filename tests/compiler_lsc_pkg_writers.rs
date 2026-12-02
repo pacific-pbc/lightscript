@@ -1,4 +1,4 @@
-//! The registry log's writers in lsc2: `lsc pkg registry init` and `rotate-key`, `owner add` and
+//! The registry log's writers in lsc: `lsc pkg registry init` and `rotate-key`, `owner add` and
 //! `update`, `yank`, `unyank`, `block` and `witness`, and `publish`
 //! into a registry with a log and into one without, end to end,
 //! against what the Rust lsc printed and wrote. The suites that reach

@@ -284,9 +284,9 @@ fn main[log]():
     assert_eq!(std::fs::read_to_string(dir.join("main.lsc")).unwrap(), source);
 }
 
-/// A Stream's `readAll` goes through `reader()` too, where the program
-/// already makes a Reader (here in `firstLine`), so the Reader module is
-/// linked: `lsc fix` writes it and the program checks.
+/// A Stream's `readAll` goes through `reader()` too, here in a program that
+/// already makes a Reader (in `firstLine`), so the run needs no relink:
+/// `lsc fix` writes it and the program checks.
 #[test]
 fn lsc_fix_writes_a_streams_read_all() {
     let source = "fn firstLine[stdio]() -> int:
