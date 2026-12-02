@@ -9,9 +9,14 @@
 // the identity `encodeCutoffOf` gives (lsc's own, or its reach identity
 // under early cutoff), the target, whether the register allocator runs and
 // the program's root file (`encodePackKey`): each build of the program
-// reads the pack its last build stored and stores one with the units it
-// used, so the pack holds one program's units, about the size of its
-// code, and is pruned with the other entries. A program's first build in
+// reads the pack its last build stored, with its side entry, and stores
+// the units it used that the pack lacks in a small side entry beside it
+// (`encodeSideKey`), rewriting the pack whole, without the units no longer
+// used, only once the side entry and those unused units pass a share of
+// it (`encodeStorePlanOf`, `encodeSideShare`). So the pack holds one
+// program's units, about the size of its code, an edit that adds a unit
+// writes a little, not the whole pack, and both are pruned with the other
+// entries. A program's first build in
 // a cache, which finds no pack of its own, reads the pack its family entry
 // names, the largest stored (`encodeFamilyTakes`), of programs built with
 // the same identity, target and register allocator (`encodeFamilyKey`, a
@@ -209,15 +214,49 @@ fn encodeCacheMode[env]() -> str:
   if mode == "": "on" else: mode
 
 // The first line of the pack's meta file, so no entry of another kind is
-// read as one.
+// read as one. 2 since the pack carries its token (`encodePackBytes`) and
+// may have a side entry (`encodeSideKey`): a pack of 1, keyed by it, is
+// never read and is pruned with the other entries.
 fn encodePackVersion() -> str:
-  "lsc2-encode-pack 1"
+  "lsc2-encode-pack 2"
 
 // The first bytes of a pack.
 fn encodePackMagic() -> str:
   "lsc2-encode-pack\n"
 
-// The key of the pack of the program rooted at `program`, built by lsc2
+// The first line of a side entry's meta file.
+fn encodeSideVersion() -> str:
+  "lsc2-encode-side 1"
+
+// The first bytes of a side entry.
+fn encodeSideMagic() -> str:
+  "lsc2-encode-side\n"
+
+// The key of the side entry of the pack at `pack`: the units a build used
+// that its pack lacks, beside it, so a build that adds a unit writes them,
+// not the whole pack (`encodeStorePlanOf`). It names its pack's token, and
+// is read with that pack only (`readEncodePackAt`).
+fn encodeSideKey(pack: str) -> str:
+  mut key = Bytes.withCapacity(128)
+  keyField(mut key, encodeSideVersion().bytes())
+  keyField(mut key, pack.bytes())
+  hash.sha256(key).finish().hex()
+
+// A pack is rewritten whole, folding its side entry in and leaving out the
+// units no longer used, once the side entry's bytes and the unused units'
+// bytes pass one in this many of the pack's. Measured on a pack of 283 MB
+// and 46,723 units (6 KB a unit), whose whole write took 0.4 to 0.5 s on a
+// warm edit: an edit of a function not edited since the last whole write
+// adds about 12 KB of both (one edited again replaces its side unit, adding
+// nothing), so 1 in 256 (1.1 MB)
+// keeps every side entry under about 0.6 MB and rewrites the pack about
+// once in 90 such edits, about 3.4 MB written an edit, against about 1.8
+// MB at the least (1 in 77), whose side entries reach 1.8 MB, past the
+// 1 MB goal.
+fn encodeSideShare() -> int:
+  256
+
+// The key of the pack of the program rooted at `program`, built by lsc
 // `own` for `target`, with the register allocator on where `regalloc`
 // holds.
 fn encodePackKey(own: str, target: str, regalloc: bool, program: str) -> str:
@@ -296,12 +335,18 @@ fn encodeFamilyKey(own: str, target: str, regalloc: bool) -> str:
 
 // A pack's units, by key, as `readEncodePack` read them, and how long
 // the read took; `seeded` when they are another program's pack's (the
-// family's), read because this program had none.
+// family's), read because this program had none. `units` holds its side
+// entry's units too (`side`, those the pack itself lacks); `token` is the
+// pack's (`encodePackBytes`), "" where none was read, and `base_bytes` the
+// size of its units in the pack file, without the side entry's.
 struct EncodePack:
   units: Map<str, Bytes>
   bytes: int
   ms: int
   seeded: bool = false
+  token: str = ""
+  base_bytes: int = 0
+  side: Map<str, Bytes> = Map<str, Bytes>()
 
 fn noEncodePack() -> EncodePack:
   EncodePack(units: Map<str, Bytes>(), bytes: 0, ms: 0)
@@ -321,8 +366,11 @@ fn readEncodePack[clock, fs.read, fs.write, env](use: EncodeCacheUse) -> EncodeP
   if not (seed is EncodePack): return noEncodePack()
   EncodePack(...seed, ms: clock.monoMs().sub(started, saturate), seeded: true)
 
-// The units of the pack stored at `key` and the size of its file, or null
-// where there is no whole pack there.
+// The units of the pack stored at `key`, with those of its side entry
+// where it names this pack's token, and the size of both files, or null
+// where there is no whole pack there. A side entry that is not whole, or
+// names another token (a pack rewritten since), is left out: a miss of its
+// units, never an error.
 fn readEncodePackAt[fs.read, fs.write, clock, env](
   use: EncodeCacheUse
   key: str
@@ -331,16 +379,64 @@ fn readEncodePackAt[fs.read, fs.write, clock, env](
   if hit is null: return null
   read <= fs.readBytes(hit.program)
   if read is IoError: return null
-  units = encodePackUnits(read) ?: return null
-  EncodePack(units: units, bytes: read.length(), ms: 0)
+  mut units = Map<str, Bytes>()
+  token = encodeEntryInto(read, encodePackMagic(), mut units) ?: return null
+  base_bytes = read.length().sub(encodeHeaderBytes(), saturate)
+  mut side = Map<str, Bytes>()
+  let side_bytes = 0
+  side_hit <= cacheHit(use.dir, encodeSideKey(key), encodeSideVersion(), read: use.read)
+  if side_hit is CacheHit:
+    side_read <= fs.readBytes(side_hit.program)
+    // Its token is compared before any unit is read, so a side entry left
+    // from before a rewrite costs its read, not its parse.
+    if not (side_read is IoError) and encodeEntryToken(side_read, encodeSideMagic()) == token:
+      mut found = Map<str, Bytes>()
+      names = encodeEntryInto(side_read, encodeSideMagic(), mut found)
+      if names == token:
+        for (unit, entry) in found:
+          if units.has(unit): continue
+          now units[unit] = entry
+          now side[unit] = entry
+        now side_bytes = side_read.length()
+  EncodePack(
+    units: units
+    bytes: read.length().add(side_bytes, saturate)
+    ms: 0
+    token: token
+    base_bytes: base_bytes
+    side: side
+  )
+
+// The bytes of a pack's or side entry's header: its magic, both 17 bytes,
+// and a token's 16.
+fn encodeHeaderBytes() -> int:
+  encodePackMagic().length().add(16, saturate)
 
 // The units a pack holds (`encodePackBytes`), or null where it is not one
 // whole pack.
 fn encodePackUnits(data: Bytes) -> Map<str, Bytes> | null:
-  magic = encodePackMagic().bytes()
-  if not data.startsWith(magic): return null
-  let at = magic.length()
   mut units = Map<str, Bytes>()
+  token = encodeEntryInto(data, encodePackMagic(), mut units)
+  if token == null: return null
+  units
+
+// The token of `data`, a pack or a side entry that starts with `magic`,
+// as 32 hex digits, or null where it has no whole header.
+fn encodeEntryToken(data: Bytes, magic: str) -> str | null:
+  starts = magic.bytes()
+  if not data.startsWith(starts): return null
+  token = data.slice(starts.length(), encodeHeaderBytes()) ?: return null
+  token.hex()
+
+// The units of `data`, a pack or a side entry that starts with `magic`,
+// put in `units`, and its token's 32 hex digits, or null where it is not
+// one whole entry (`units` may then hold some).
+fn encodeEntryInto(data: Bytes, magic: str, mut units: Map<str, Bytes>) -> str | null:
+  starts = magic.bytes()
+  if not data.startsWith(starts): return null
+  let at = starts.length()
+  token = data.slice(at, at.add(16, saturate)) ?: return null
+  now at = at.add(16, saturate)
   while at < data.length():
     key = data.slice(at, at.add(32, saturate)) ?: return null
     now at = at.add(32, saturate)
@@ -351,16 +447,26 @@ fn encodePackUnits(data: Bytes) -> Map<str, Bytes> | null:
     entry = data.slice(next, end) ?: return null
     now units[key.hex()] = entry
     now at = end
-  units
+  token.hex()
 
-// A pack of `units`: the magic, then each unit's key, as its 32 bytes,
-// and its entry, its length first.
-fn encodePackBytes(units: List<codegen.X86KeptUnit>) -> Bytes:
-  let size = encodePackMagic().length()
+// A pack of `units`: the magic, its `token` (32 hex digits; "" for 16
+// zero bytes), then each unit's key, as its 32 bytes, and its entry, its
+// length first.
+fn encodePackBytes(units: List<codegen.X86KeptUnit>, token: str = "") -> Bytes:
+  encodeEntryBytes(encodePackMagic(), token, units)
+
+// A side entry of `units` beside the pack whose token is `token`.
+fn encodeSideBytes(units: List<codegen.X86KeptUnit>, token: str) -> Bytes:
+  encodeEntryBytes(encodeSideMagic(), token, units)
+
+fn encodeEntryBytes(magic: str, token: str, units: List<codegen.X86KeptUnit>) -> Bytes:
+  let size = encodeHeaderBytes()
   for unit in units:
     now size = size.add(unit.entry.length(), saturate).add(42, saturate)
   mut out = Bytes.withCapacity(size)
-  now out.append(encodePackMagic().bytes())
+  now out.append(magic.bytes())
+  raw_token = Bytes.fromHex(token) ?: Bytes(size: 16, fill: 0)
+  now out.append(if raw_token.length() == 16: raw_token else: Bytes(size: 16, fill: 0))
   for unit in units:
     raw = Bytes.fromHex(unit.key) ?: continue
     if raw.length() != 32: continue
@@ -368,6 +474,26 @@ fn encodePackBytes(units: List<codegen.X86KeptUnit>) -> Bytes:
     now out.pushVarint(unit.entry.length().to(uint64, saturate))
     now out.append(unit.entry)
   out
+
+// The bytes a unit whose entry is `entry` takes in a pack: its key, its
+// length as a varint and the entry.
+fn encodeUnitBytes(entry: Bytes) -> int:
+  let n = entry.length()
+  let length = 1
+  while n >= 128:
+    now n = n / 128
+    now length = length.add(1, saturate)
+  entry.length().add(32, saturate).add(length, saturate)
+
+// A new pack's token, from its key and the time: two builds that write
+// the pack at once write two tokens, so a side entry is only ever read
+// beside the pack whose units it was written against.
+fn encodePackTokenFor[clock](key: str) -> str:
+  mut seed = Bytes.withCapacity(128)
+  keyField(mut seed, key.bytes())
+  keyField(mut seed, f'${clock.nowMs()} ${clock.monoNs()}'.bytes())
+  whole = hash.sha256(seed).finish()
+  (whole.slice(0, 16) ?: whole).hex()
 
 // The units a build used, for its pack: each kept unit it used, from
 // `pack`, then each it recorded, once each, in order.
@@ -389,15 +515,53 @@ fn encodePackUnitsUsed(
     now out.push(unit)
   out
 
-// Whether the units a build used are just its pack's: then the pack it
-// read serves the next build as it is, and is not written again. A seed
-// (another program's pack) is never this program's own.
-fn encodePackSame(pack: EncodePack, units: List<codegen.X86KeptUnit>) -> bool:
-  if pack.seeded: return false
-  if units.length() != pack.units.length(): return false
+// What a build stores of the `units` it used, given the `pack` it read:
+// "same", nothing, where the pack and its side entry hold every one and
+// the side entry no other; "side", a side entry of `side`, the units the
+// pack itself lacks, where the pack stays; "pack", the whole pack again,
+// where there is none of this program's to keep (none read, a seed, or
+// none after a mismatch: compile.lsc's `x86PartsChecked` then gives
+// `noEncodePack()`), where a unit the build `recorded` has another entry in
+// the pack than it encoded now, or where the side entry's bytes and those of the pack's units no longer
+// used (`waste`) pass one in `share` of the pack's (`encodeSideShare`).
+// Units left unused in the pack cost nothing until then: a kept unit is
+// found by its key, whatever else the pack holds.
+struct EncodeStorePlan:
+  kind: str
+  side: List<codegen.X86KeptUnit>
+  waste: int
+
+fn encodeStorePlanOf(
+  pack: EncodePack
+  units: List<codegen.X86KeptUnit>
+  recorded: List<codegen.X86KeptUnit>
+  share: int
+) -> EncodeStorePlan:
+  none: List<codegen.X86KeptUnit> = []
+  if pack.seeded or pack.token == "": return EncodeStorePlan(kind: "pack", side: none, waste: 0)
+  // A unit encoded now whose key the pack holds with other bytes: the pack
+  // is written again whole, so the fresh entry replaces the old.
+  for unit in recorded:
+    held = pack.units.get(unit.key) ?: continue
+    if held.length() != unit.entry.length() or held.hex() != unit.entry.hex():
+      return EncodeStorePlan(kind: "pack", side: none, waste: 0)
+  let live = 0
+  let side_bytes = 0
+  let same = true
+  mut side: List<codegen.X86KeptUnit> = []
   for unit in units:
-    if not pack.units.has(unit.key): return false
-  true
+    if pack.units.has(unit.key) and not pack.side.has(unit.key):
+      now live = live.add(encodeUnitBytes(unit.entry), saturate)
+      continue
+    now side.push(unit)
+    now side_bytes = side_bytes.add(encodeUnitBytes(unit.entry), saturate)
+    if not pack.side.has(unit.key): now same = false
+  if side.length() != pack.side.length(): now same = false
+  waste = side_bytes.add(pack.base_bytes.sub(live, saturate), saturate)
+  if waste.mul(share, saturate) > pack.base_bytes:
+    return EncodeStorePlan(kind: "pack", side: none, waste: waste)
+  if same: return EncodeStorePlan(kind: "same", side: none, waste: waste)
+  EncodeStorePlan(kind: "side", side: side, waste: waste)
 
 fn encodeCacheLog[log](use: EncodeCacheUse, message: str):
   if use.log: log.error(f'lsc build: ${message}')
@@ -463,14 +627,20 @@ fn encodeTallyOf(parts: List<codegen.X86KeptPart>) -> EncodeTally:
     stored: stored
   )
 
-// The pack of a build's units stored at `use.key`, where they differ from
-// what `pack` held, and the log's line of what the build kept (`tally`)
+// The units of a build stored at `use.key`, where they differ from what
+// `pack` held (`encodeStorePlanOf`): nothing, a side entry beside the pack,
+// or the whole pack; and the log's line of what the build kept (`tally`)
 // and what its first pass's cutoff sample compared (`first`, the same as
 // `tally` but after a mismatch, which encodes afresh). Under "verify" the
 // line says how many kept units it compared, which the edit-and-verify bench
-// reads. A store that fails is said and passed over. Where the pack is
+// reads. A store that fails is said and passed over. Where the whole pack is
 // stored and the seed is on (`use.family` set), the family entry is set to
 // name it where it is the largest (`encodeFamilyTakes`).
+// Each file is written under a temporary name and renamed in (`cacheStore`),
+// so two builds that store at once leave one whole pack and one whole side
+// entry: a side entry written against a pack the other build rewrote names
+// the old token and is not read, and a side entry the other build replaced
+// loses its units, which the next build encodes again.
 fn storeEncodePack[clock, fs.read, fs.write, log, env](
   use: EncodeCacheUse
   pack: EncodePack
@@ -480,11 +650,34 @@ fn storeEncodePack[clock, fs.read, fs.write, log, env](
   if use.mode == "off": return
   started = clock.monoMs()
   units = encodePackUnitsUsed(pack, tally.used, tally.stored)
+  plan = encodeStorePlanOf(pack, units, tally.stored, encodeSideShare())
   let stored = "pack unchanged"
-  if not encodePackSame(pack, units):
-    bytes = encodePackBytes(units)
+  if plan.kind == "side":
+    bytes = encodeSideBytes(plan.side, pack.token)
+    no_side_warnings: List<str> = []
+    put <= cacheStore(use.dir, encodeSideKey(use.key), bytes, no_side_warnings, encodeSideVersion())
+    now stored = if put is IoError:
+      f'side entry not stored: ${put.message}'
+    else:
+      f'side entry of ${plan.side.length()} units, ${bytes.length()} bytes, stored beside the pack'
+  elif plan.kind == "pack":
+    token = encodePackTokenFor(use.key)
+    bytes = encodePackBytes(units, token)
     no_warnings: List<str> = []
     put <= cacheStore(use.dir, use.key, bytes, no_warnings, encodePackVersion())
+    // An empty side entry naming the new token takes the old one's place,
+    // so no build reads a side entry left from before the rewrite. A
+    // failed write leaves the old one, which its token keeps out.
+    if not (put is IoError):
+      empty: List<codegen.X86KeptUnit> = []
+      no_empty_warnings: List<str> = []
+      _ <= cacheStore(
+        use.dir
+        encodeSideKey(use.key)
+        encodeSideBytes(empty, token)
+        no_empty_warnings
+        encodeSideVersion()
+      )
     now stored = if put is IoError:
       f'pack not stored: ${put.message}'
     else:
@@ -505,12 +698,12 @@ fn storeEncodePack[clock, fs.read, fs.write, log, env](
         )
   took = clock.monoMs().sub(started, saturate)
   if use.mode == "verify":
-    await encodeCacheLog(
+    encodeCacheLog(
       use
       f'encode cache verify: ${tally.checked} kept units match, of ${tally.units} keyed; ${stored} in ${took} ms'
     )
     return
-  await encodeCacheLog(use, encodeCacheLine(use, pack, tally, first, stored, took))
+  encodeCacheLog(use, encodeCacheLine(use, pack, tally, first, stored, took))
 
 // What a line says of kept units that came from another program's pack:
 // " from another program's pack (seeded)", or nothing.

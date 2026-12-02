@@ -1684,8 +1684,9 @@ fn a_write_to_a_gone_peer_is_a_broken_pipe_and_other_errors_keep_theirs() {
 
 /// Stage 3c: `p.sendSignal` on node reads libuv's raw kill answer, a negated errno, and names it as
 /// native's `osFailure` does (`$procKillFailure`): its code from node's own table, else by the
-/// number. Linux's numbers. A real kill cannot be made to fail with each, so the runtime's function
-/// that `$procSendSignal` returns is called directly.
+/// number; libuv's own numbers (UV_UNKNOWN -4094) read bare. Linux's numbers. A real kill cannot be
+/// made to fail with each, so the runtime's function that `$procSendSignal` returns is called
+/// directly.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_kill_names_its_errno_on_node() {

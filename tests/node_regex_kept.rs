@@ -1,5 +1,6 @@
 //! lsc/regex's `compile` and `compileBacktracking` keep what they return,
-//! by the pattern's text, on the JS targets. A program prints on node what it prints natively,
+//! by the pattern's text, on the JS targets (compiler/lsc/js.lsc's
+//! `jsKeptSlot` and `jsKeepLines`). A program prints on node what it prints natively,
 //! where each call compiles: for a pattern compiled again and again, for
 //! more patterns than the keep holds, for an invalid pattern, for a kept
 //! struct a caller then changes, for a backtracking regex given another

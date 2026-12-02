@@ -1042,6 +1042,69 @@ order. The first failure stops the command, and `current` does not move.
        docs/upgrading/2026-11.md for the first release from the 2026-11
        candidate.
 
+### Finding the pinned lsc
+
+`lsc pin path`, `lsc pin verify` and the carried package `lsc/pin`
+(lib/pin) find the lsc a project's `lightscript.pin` names, and check its
+bytes before anything starts it, so a tool never runs whatever `lsc` is
+first on PATH. The commands are the package's own code:
+compiler/lsc/pin.lsc imports lib/pin. The package's functions are in docs/reference.md's package table.
+
+1. The pin is the nearest `lightscript.pin`, from the working folder up,
+   for the commands; a tool passes `lsc/pin` the pin's text and its root,
+   the folder that holds the pin.
+2. It looks in this order, and the first candidate that passes item 3
+   wins:
+   1. the explicit override: `LSC_PIN_LSC` for `lsc pin path`, and
+      `lsc/pin`'s `explicit` argument, which a project reads from its own
+      variable. It must be an absolute path; a relative one is refused,
+      by name, since what it names depends on the working folder. When it
+      is given, it is the only candidate.
+   2. Bazel's runfiles compiler: under `bazel test` (`TEST_SRCDIR` set),
+      `lsc` in the runfiles folder whose name ends `lsc_toolchain`.
+   3. `<pin folder>/.compiler/versions/<commit>/lsc`, a checkout's own
+      copy.
+   4. `<dir>/<commit>/lsc` for each folder of `LSC_PIN_DIR`, in order,
+      `:` between them. An empty entry is skipped; a relative one is
+      refused, by name, and not searched. A host whose pinned compilers
+      are shared, such as a CI host, sets it to their folder.
+   5. `$LSC_UPDATE_ROOT/versions/<commit>/lsc`, where `lsc pin upgrade`
+      and `lsc update` install. The root defaults as `lsc update`'s does,
+      to `${XDG_DATA_HOME:-$HOME/.local/share}/lsc` ("The install
+      layout"); a relative one is refused.
+   6. With `lsc pin path --use-path` (`use_path` in `lsc/pin`), last, the
+      first `lsc` on PATH this process may run.
+
+   Places 3 to 5 need the pin's commit.
+3. Each candidate is resolved, links followed, and its bytes hashed. It
+   passes only when its sha256 is the one the pin names for this host:
+   shape 3's `[lsc_sha256]` row for the host's target, keyed by its Rust
+   triple or `<arch>-<os>`, or shape 2's one `lsc_sha256` line. A
+   candidate with other bytes is refused without being started, and the
+   search goes on to the next place. A pin with no sha256 for this host
+   (shape 1, `"commit-only"`, or no row for the target) or a host with no
+   release target cannot authenticate a compiler, so every candidate is
+   refused. `lsc/pin`'s `also_sha256` names other bytes its caller vouches
+   for, such as a CI's build of a LightScript pull request.
+4. `lsc pin path` prints the resolved path of the candidate that passed:
+   run that path, not the name you started from. Otherwise it exits 1
+   with `no pinned lsc found; looked in`, then each place it looked, in
+   order, with why it gave none: not there, a setting that named none, or
+   why its candidate was refused. It never starts a candidate.
+5. `lsc pin verify <path>` checks one file against the nearest pin, and
+   exits 0, or 1 with the sha256 found and the one the pin names. It never
+   starts the file.
+6. Unknown keys and tables are kept unread, as item 3.5 says: only the
+   top-level `commit` (or a bare commit line), `version_output` and
+   `lsc_sha256` lines and the `[lsc_sha256]` table are read. An older
+   `lsc/pin` reading a newer pin finds the rows it knows; a shape that put
+   the sha256 somewhere it does not read would give no sha256 for this
+   host, so the check fails closed, never open.
+7. `checkExplicit(pin_text, explicit)` is one downstream app's check of
+   its explicit override: its bytes must be the row's, but a pin that is
+   `"commit-only"` for this host, or has no row for it, leaves the
+   override to that app's own version check.
+
 ## One compiler per build
 
 1. A process that runs `versions/A/lsc` keeps running A after an update.
@@ -1096,14 +1159,21 @@ last: 1760480000 install 5d1cce4b... ok
    every host's and every pin's lsc does, `lsc --version` can print the
    semver form; before then, an older lsc would refuse to update to it.
 3. `lsc version` prints `lsc <semver> (<version>)`, for example
-   `lsc 0.46.61 (1a50a08f...)`, where the `manifest.json` beside the
-   running lsc's own file (its `versions/<commit>/`, which `lsc update`
-   and lsc-install keep) is the manifest of the commit that lsc carries
-   and names a `semver` (item 1.10 of "The release-discovery manifest").
+   `lsc 0.46.61 (1a50a08f...)`, where a manifest of the commit that lsc
+   carries, naming a `semver` (item 1.10 of "The release-discovery
+   manifest"), is in one of two places, looked for from the running lsc's
+   own file with links resolved, the first that has one winning:
+   1. `manifest.json` beside it: its `versions/<commit>/`, which
+      `lsc update` and lsc-install keep;
+   2. the prefix layout, for an installer that copies lsc to
+      `<prefix>/bin/lsc`: `<prefix>/lib/lsc/lsc-<the commit's first
+      8>/manifest.json`, where `<prefix>/bin` is the folder of the real
+      file (for `/usr/local/bin/lsc`, `/usr/local/lib/lsc/lsc-<8>/`).
    Anywhere else (a pinned lsc in a cache, lsc-prebuilt's, a checkout's
    build, a release from before Nov 28 2026) it prints what
-   `lsc --version` does. It reads only that one file and never fails for
-   it.
+   `lsc --version` does. It reads only those two files and never fails
+   for them; a manifest of another commit in either place counts for
+   nothing.
 
 ## What is left, and why
 
@@ -1250,11 +1320,17 @@ or `lsc 0.1.0 (<commit>)` while `fake_version_semver` is on, and `ok` for
     staging check and the after-switch check) and
     `lsc_version_names_the_semver_of_the_manifest_beside_it`.
     `compiler/lscinstall/tests/manifest.test.lsc` reads `lsc version`'s
-    line through a real install layout (`bin/lsc` -> `../current/lsc` ->
-    `versions/<commit>/lsc`, `semverLineBeside`): its own commit's
-    manifest, another commit's, one over the size limit, one with no
-    semver and none at all; `checks.test.lsc` holds the forms the update
-    check accepts and refuses.
+    line (`semverLineBeside`) through a real install layout (`bin/lsc` ->
+    `../current/lsc` -> `versions/<commit>/lsc`): its own commit's
+    manifest, another commit's lsc, one over the size limit, one with no
+    semver, none at all and an lsc path that doesn't resolve; and through
+    the prefix layout (a plain `<prefix>/bin/lsc` with
+    `<prefix>/lib/lsc/lsc-<8>/manifest.json`): none in either place, its
+    own commit's manifest, through a link to it from elsewhere, another
+    commit's lsc, another commit's manifest in the folder, one over the
+    size limit, one with no semver, and one beside the binary winning or,
+    with no semver, falling through. `checks.test.lsc` holds the forms the
+    update check accepts and refuses.
 
 The release bot's `test_e2e_*.lsc` test the release side ("Who writes
 the files"): the real `lsc update` reads the files the release bot wrote

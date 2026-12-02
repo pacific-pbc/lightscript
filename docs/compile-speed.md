@@ -891,20 +891,20 @@ Single-module and other programs (same binary, main 6704a853 stage 2,
 benchmark host D with 16 CPUs visible that run, `LSC_CHECK_JOBS` of 1, 3 and 6
 rotated; the Nov 8 table's compiler/lsc row was the one slower with jobs).
 Cold `lsc check compiler/lsc`, 5 rounds, wall s (peak RSS GB): 1 job 18.46
-(1.28), 3 jobs 18.86 (1.79), 6 jobs 18.95 (1.79), so jobs are about 2%
+(1.28), 3 jobs 18.86 (1.79), 6 jobs 18.95 (1.79), so jobs are 2 to 3%
 slower there and use 0.5 GB more: lsc is one module of 13 runs, with
 nothing to overlap. Cold `lsc check` of the PR tool, 5 rounds: 13.68 (1.57),
 13.30 (1.96), 13.19 (1.96), 3.5% faster. An edit build of compiler/lsc (a
 function added to lexer.lsc each round; rounds 2 and 3, round 1 being a
 cold start), typecheck: 11.8 and 11.4 s serial, 9.1 and 8.5 s with 3 jobs,
 7.3 and 7.1 s with 6; wall 25.1 s serial, 20.5 s with 6 jobs; peak RSS 4.12
-to 4.19-4.25 GB. So the cost of the new default is a 2% slower cold check
+to 4.19-4.25 GB. So the cost of the new default is a 2 to 3% slower cold check
 of a single-module program and about 0.4 to 0.5 GB of RSS on cold checks.
 
 On 4 CPUs (`taskset -c 0-3`), cold check of today's app: 26.7 s serial, 19.6
 s with 2 jobs, 17.5 s with 3. Every count from 2 up was faster than serial
 for app; the Nov 8 slowdown at 2 and 4 jobs is gone there on today's
-checker, and remains, small, for a single-module program (below). 6 and 7 jobs
+checker, and remains, small, for a single-module program (above). 6 and 7 jobs
 are within noise of each other, so the default stays CPUs minus one.
 
 A/B on benchmark host D (7 CPUs, exclusive claim, 9 interleaved rounds, each side

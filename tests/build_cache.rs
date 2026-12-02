@@ -28,8 +28,9 @@ fn command(dir: &Path, args: &[&str]) -> Command {
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("LSC_RUN_CACHE_LOG", "1")
         .env("LSC_DIAGNOSTICS_LOG", "off")
-        // The tests below of `-o` from the entry by a hard link set it on;
-        // the rest hold an `-o` of its own (mode 0755), as before it.
+        // The tests below of `-o` from the entry by a hard link set it on,
+        // or unset it to take its default (on); the rest hold an `-o` of
+        // its own (mode 0755), as before it.
         .env("LSC_OUTPUT_LINK", "off")
         .env_remove("LSC_RUN_CACHE")
         .env_remove("LSC_RUN_CACHE_MAX_BYTES");
@@ -319,6 +320,18 @@ const BYE: &str = "fn main[log]():\n  log(\"bye\")\n";
 /// `LSC_OUTPUT_EXCHANGE` and `LSC_TEST_OUTPUT_SWAP_FAIL` are unset unless
 /// `env` sets them.
 fn build_out(dir: &Path, env: &[(&str, &str)]) -> Output {
+    build_out_command(dir, env).output().unwrap()
+}
+
+/// `build_out` with `LSC_OUTPUT_LINK` unset, so the build takes the
+/// switch's default.
+fn build_out_link_default(dir: &Path) -> Output {
+    let mut command = build_out_command(dir, &[]);
+    command.env_remove("LSC_OUTPUT_LINK");
+    command.output().unwrap()
+}
+
+fn build_out_command(dir: &Path, env: &[(&str, &str)]) -> Command {
     let mut command = command(dir, &["build", "main.lsc", "-o", "out"]);
     command
         .env("LSC_BUILD_CACHE_LOG", "1")
@@ -332,7 +345,7 @@ fn build_out(dir: &Path, env: &[(&str, &str)]) -> Output {
     for (name, value) in env {
         command.env(name, value);
     }
-    command.output().unwrap()
+    command
 }
 
 /// The names in `dir`, sorted, but the build cache's folder.
@@ -493,8 +506,9 @@ fn entry_facts(path: &Path) -> (u32, u64, u64) {
     (m.mode() & 0o777, m.ino(), m.nlink())
 }
 
-/// `-o` from the cache entry by a hard link (`LSC_OUTPUT_LINK=on`, off by
-/// default; the maintainers' ruling, Nov 29 2026): where no clone can be made, as
+/// `-o` from the cache entry by a hard link (`LSC_OUTPUT_LINK`, on by
+/// default, which the first build here takes with the switch unset; the
+/// maintainers' ruling, Nov 29 2026): where no clone can be made, as
 /// on ext4, `-o` is a second name of the entry, read-only (0555), so the
 /// program is written once. A clone (btrfs, xfs, APFS) is a file of its
 /// own, which the test reads as such. Then (the ruling's 4d) a build
@@ -510,7 +524,7 @@ fn a_builds_output_is_a_read_only_link_of_the_entry_where_no_clone_can_be_made()
     }
     let dir = workspace("output-link");
     std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
-    let miss = build_out(&dir, &[("LSC_OUTPUT_LINK", "on")]);
+    let miss = build_out_link_default(&dir);
     let said = text(&miss.stderr);
     assert!(miss.status.success(), "{said}");
     let program = std::fs::read(dir.join("out")).unwrap();

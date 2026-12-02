@@ -24,8 +24,8 @@ pr: 37320
    Before, `g(long_name_one)` was written `g(long_name_one),`, so one call
    had commas after only some of its items.
 2. What they see. `lsc fmt --check` flags files it passed before: each
-   such comma the old release wrote. In this repo, 2,249 files
-   changed (the reformat commit).
+   such comma the old release wrote. A large repo can see thousands
+   of files change in one reformat.
 3. Who it hits. Any repo whose `lsc fmt --check` runs in CI, at its
    first pin bump to a release built from this change.
 4. What to do. Reformat in a commit of its own, with the new release:

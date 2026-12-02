@@ -290,7 +290,7 @@ fn no_other_package_can_make_rsp_an_index() {
         (
             "made",
             "index: x86_64.Index(reg: x86_64.rsp())",
-            "`Index` in module `lsc2/x86_64` is not `pub`: another package can use only its `pub` items",
+            "`Index` in module `lsc/x86_64` is not `pub`: another package can use only its `pub` items",
         ),
     ];
     for (name, field, expected) in cases {

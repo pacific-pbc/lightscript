@@ -8,7 +8,7 @@ pr: 21289
 
 From the fix (merged Nov 24 2026 as 0c5fd5e7) and its follow-up.
 
-1. What was wrong. A program with tasks could silently overwrite memory before it ever crashed: tests/programs/tasks-segment-release.lsc ran clean on arm64 at every commit measured from Nov 5 through Nov 15, while its stack work overran the reserve. When a task's stack grew past a segment, the runtime took and gave back a segment while it was still running on the caller's segment, in the 1,024 bytes it keeps free under a segment's limit. That work used more than 1,024 bytes, so it wrote below the segment's start, into whatever memory sat there.
+1. What was wrong. A program with tasks could silently overwrite memory before it ever crashed: tests/programs/tasks-segment-release.lsc ran clean on arm64 Linux at every commit measured from 1b631bb6 (Nov 5) through Nov 15, while its counted stack work overran the reserve. When a task's stack grew past a segment, the runtime took and gave back a segment while it was still running on the caller's segment, in the 1,024 bytes it keeps free under a segment's limit. That work used more than 1,024 bytes, so it wrote below the segment's start, into whatever memory sat there.
    - Measured before the fix:
      - in a run, from a `--dev` build of the fix's own tree (not re-measured on a release): x86_64 1,184 bytes, arm64 Linux 1,488 bytes;
      - counted from frame sizes on the lsc-0e054288 release build: with `LSC_REUSE_VALUES=on`, x86_64 1,264 bytes, arm64 Linux 1,520, arm64 macOS 1,488; with its default, reuse off, arm64 Linux 1,472.

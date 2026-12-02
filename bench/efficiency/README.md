@@ -156,6 +156,35 @@ against their ports in `ports/c`,
    and so do the sample records that the `compare_medians` program reads
    as its input.
 
+## Judging a change
+
+A change that moves code (inlining, register allocation, code layout,
+cold-path placement, a runtime function's size) can move a program's
+cycles by 3 to 6% through alignment alone, with no change to the work
+it does (the spread jsonbench showed between the two layouts below on a
+bench host, Dec 1-2, 2026). A win measured on one program at one layout can be that luck.
+So, for such a change:
+
+1. Judge it on cycles (`perf stat`, 3 or more runs on each side, base
+   and head alternating, with the host's load beside each run) and on
+   wall time over 21 interleaved rounds of base and head, beside an A/A
+   (base against itself) that shows the noise. Fewer instructions or
+   fewer store-to-load forwards are not evidence on their own: changes
+   that cut either have measured slower.
+2. Measure it at two layouts at least: as built, and built with
+   `LSC_FUNC_ALIGN=off` set for the `lsc build` (and for the harness's
+   build phase), not only for the run. Check that it took effect, for
+   example with `nm -n` on the binary: some functions should start on an
+   odd multiple of 32 bytes. A win that is gone, or reversed, at the
+   second layout is alignment, not the change.
+3. Measure it on a large real program too, such as the compiler building
+   one of these programs, not only on the small programs here. jsonbench
+   in particular is layout-sensitive.
+
+`--recheck on`'s placement pads (above) shift the code after a program's
+main file; they do not change function alignment, so they do not replace
+item 2. The harness does not yet run both layouts by itself.
+
 ## Programs
 
 | Program | Measures |

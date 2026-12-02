@@ -465,14 +465,19 @@ fn an_fs_write_of_nothing_stays_a_bare_failure() {
     assert_eq!(output_of(command), "writeAtomic: other I/O failed\n");
 }
 
-/// Linux: a seccomp filter fails the narrowed walk's openat(2)s, which
-/// open each directory on the way with O_PATH, O_DIRECTORY, O_NOFOLLOW and
-/// O_CLOEXEC, with EBUSY: `fs.open` under `fs.under` names it
-/// (runtime/files.lsc's `walkFailure`),
-/// as node's narrowed open does. It runs twice: as the host has it, and
-/// with openat2(2) refused (ENOSYS), as on a kernel before 5.6. The check
-/// (`lsc.io.authorized`) never opens a directory with openat(2), so the
-/// narrowed walk is the first openat the filter meets either way.
+/// Linux: a seccomp filter fails, with EBUSY, each openat(2) with exactly
+/// O_PATH, O_DIRECTORY, O_NOFOLLOW and O_CLOEXEC, which is how the narrowed
+/// walk opens each directory below the root (the root's open has no
+/// O_NOFOLLOW and passes, and the EBUSY rule does not touch the check's
+/// openat2): `fs.open` under `fs.under` names it (runtime/files.lsc's
+/// `walkFailure`), as node's narrowed open does. It runs twice: as the
+/// host has it, and with openat2(2) refused (ENOSYS), as on a kernel
+/// before 5.6. With openat2 refused, the check's `parentOf`
+/// (runtime/io.lsc) falls back to openat(2) with the same four flags, so
+/// the filter may meet the check's opens before the walk's, and then
+/// that run covers the check's error naming rather than `walkFailure`'s;
+/// the first run covers `walkFailure`'s. The line printed is the same
+/// either way.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_narrowed_walk_names_an_errno_no_kind_names() {

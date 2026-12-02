@@ -257,7 +257,10 @@ else was weighed.
       leaves the ELF name.
    2. Rejected: a hard link from the cache to the output. It saves the
       copy, but a later `strip` or `chmod` of the output would change the
-      kept program too.
+      kept program too. The self-hosted lsc makes that link where no clone
+      can be made (`LSC_OUTPUT_LINK`, on by default): it makes the entry
+      read-only (0555) and serves it only while its size, inode and mtime
+      hold.
 8. `lsc build` and `lsc run` share a cache entry only when `lsc run`
    warns of no node gaps (`// targets: native`, or `LSC_NODE_GAPS=off`).
    `lsc run` warns of them and `lsc build` does not, and an entry replays

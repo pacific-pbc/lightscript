@@ -895,3 +895,208 @@ fn an_update_during_the_validation_leaves_the_validated_binary_in_place() {
     assert_eq!(file_sha256(&setup.root.join("versions").join(B).join("lsc")), b.sha256);
     assert_eq!((setup.current().as_deref(), setup.previous().as_deref()), (Some(B), Some(A)));
 }
+
+// `lsc pin path` and `lsc pin verify` (compiler/lsc/pin.lsc, on lib/pin's
+// search; docs/update.md, "Finding the pinned lsc"), run as a user runs
+// them: the lsc under test as a child, from a folder under a temp project,
+// with only the environment each test gives it. The candidates are a fake
+// compiler, a sh script that leaves `<its path>.ran` when it is started,
+// so a test can tell that lsc never started one.
+
+/// The commit the pins of these tests name.
+const PIN_COMMIT: &str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+
+/// The fake compiler whose sha256 the pin's row for this machine holds.
+const PINNED: &str = "#!/bin/sh\n: > \"$0.ran\"\nexit 0\n";
+
+/// A compiler with other bytes, which prints the pinned version.
+const OTHER: &str = "#!/bin/sh\n: > \"$0.ran\"\necho lsc c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\n";
+
+/// A temp folder holding `project/lightscript.pin` (shape 3, with this
+/// machine's row the sha256 of `PINNED`), `project/src/deep` to run from
+/// and an empty `home`; gives the folder and that sha256.
+fn pin_path_project(name: &str) -> (PathBuf, String) {
+    let dir = fresh_dir(name);
+    let staged = dir.join("staged-lsc");
+    std::fs::write(&staged, PINNED).unwrap();
+    let sha = file_sha256(&staged);
+    std::fs::create_dir_all(dir.join("project/src/deep")).unwrap();
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let pin = format!(
+        "commit = \"{PIN_COMMIT}\"\nfuture_key = \"kept unread\"\n\n[lsc_sha256]\n{TARGET} = \"{sha}\"\n\n[vendored]\nx = \"y\"\n"
+    );
+    std::fs::write(dir.join("project/lightscript.pin"), pin).unwrap();
+    (dir, sha)
+}
+
+/// Puts `bytes` at `folder`/lsc, mode 0755, and gives its resolved path.
+fn put_lsc(folder: &Path, bytes: &str) -> String {
+    std::fs::create_dir_all(folder).unwrap();
+    let lsc = folder.join("lsc");
+    std::fs::write(&lsc, bytes).unwrap();
+    std::fs::set_permissions(&lsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::canonicalize(&lsc).unwrap().display().to_string()
+}
+
+/// Whether the fake compiler at `path` was ever started.
+fn started(path: &str) -> bool {
+    Path::new(&format!("{path}.ran")).exists()
+}
+
+/// `lsc pin <args>` from `dir`/project/src/deep, with HOME `dir`/home, the
+/// diagnostics and timings logs off, and `vars`; nothing else of this
+/// process's environment.
+fn pin_cli(dir: &Path, args: &[&str], vars: &[(&str, &str)]) -> Output {
+    let mut command = std::process::Command::new(tool());
+    command
+        .arg("pin")
+        .args(args)
+        .current_dir(dir.join("project/src/deep"))
+        .env_clear()
+        .env("HOME", dir.join("home"))
+        .env("LSC_DIAGNOSTICS_LOG", "off")
+        .env("LSC_TIMINGS_LOG", "off");
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+
+/// The pin's folder's install, found from a folder below it: stdout is its
+/// resolved path and a line end, exit 0, and it was not started.
+#[test]
+fn pin_path_prints_the_checkouts_install_from_below_the_pin() {
+    let (dir, _) = pin_path_project("pin-path-checkout");
+    let real = put_lsc(&dir.join(format!("project/.compiler/versions/{PIN_COMMIT}")), PINNED);
+    let out = pin_cli(&dir, &["path"], &[]);
+    assert_eq!(succeeded(&out), format!("{real}\n"));
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!started(&real), "lsc pin path started the compiler it found");
+}
+
+/// `LSC_PIN_DIR` from the environment: an entry that is relative is refused
+/// by name and one with no install is passed over, on the way to the folder
+/// that holds `<commit>/lsc`.
+#[test]
+fn pin_path_reads_lsc_pin_dir_from_the_environment() {
+    let (dir, _) = pin_path_project("pin-path-pindir");
+    let real = put_lsc(&dir.join(format!("opt/compilers/{PIN_COMMIT}")), PINNED);
+    let (empty, opt) = (dir.join("empty"), dir.join("opt/compilers"));
+    let entries = format!("relative/dir:{}:{}", empty.display(), opt.display());
+    let got = succeeded(&pin_cli(&dir, &["path"], &[("LSC_PIN_DIR", entries.as_str())]));
+    assert_eq!(got, format!("{real}\n"));
+}
+
+/// lsc's own update root, named as `lsc update` names it: from HOME, and
+/// from `LSC_UPDATE_ROOT`.
+#[test]
+fn pin_path_finds_the_update_roots_install() {
+    let (dir, _) = pin_path_project("pin-path-root");
+    let home = put_lsc(&dir.join(format!("home/.local/share/lsc/versions/{PIN_COMMIT}")), PINNED);
+    assert_eq!(succeeded(&pin_cli(&dir, &["path"], &[])), format!("{home}\n"));
+    let given = put_lsc(&dir.join(format!("root/versions/{PIN_COMMIT}")), PINNED);
+    let root = dir.join("root").display().to_string();
+    let got = succeeded(&pin_cli(&dir, &["path"], &[("LSC_UPDATE_ROOT", root.as_str())]));
+    assert_eq!(got, format!("{given}\n"));
+}
+
+/// Bazel's runfiles compiler, from `TEST_SRCDIR`, comes before the pin's
+/// folder's install.
+#[test]
+fn pin_path_takes_bazels_runfiles_copy_first() {
+    let (dir, _) = pin_path_project("pin-path-runfiles");
+    let real = put_lsc(&dir.join("runfiles/+lsc_toolchain+lsc_toolchain"), PINNED);
+    put_lsc(&dir.join(format!("project/.compiler/versions/{PIN_COMMIT}")), PINNED);
+    let runfiles = dir.join("runfiles").display().to_string();
+    let got = succeeded(&pin_cli(&dir, &["path"], &[("TEST_SRCDIR", runfiles.as_str())]));
+    assert_eq!(got, format!("{real}\n"));
+}
+
+/// `LSC_PIN_LSC`: an absolute one is the only place looked; a relative one
+/// is refused, by name, with exit 1; an empty one counts as unset.
+#[test]
+fn pin_path_takes_lsc_pin_lsc_from_the_environment() {
+    let (dir, _) = pin_path_project("pin-path-explicit");
+    let checkout = put_lsc(&dir.join(format!("project/.compiler/versions/{PIN_COMMIT}")), PINNED);
+    let explicit = put_lsc(&dir.join("explicit"), PINNED);
+    let absolute = dir.join("explicit/lsc").display().to_string();
+    let got = succeeded(&pin_cli(&dir, &["path"], &[("LSC_PIN_LSC", absolute.as_str())]));
+    assert_eq!(got, format!("{explicit}\n"));
+    let refused = failed(&pin_cli(&dir, &["path"], &[("LSC_PIN_LSC", "explicit/lsc")]));
+    assert!(refused.contains("explicit/lsc (the explicit lsc): not an absolute path"), "{refused}");
+    assert!(!refused.contains(".compiler/versions"), "a refused LSC_PIN_LSC looked further: {refused}");
+    assert_eq!(succeeded(&pin_cli(&dir, &["path"], &[("LSC_PIN_LSC", "")])), format!("{checkout}\n"));
+}
+
+/// `--use-path` takes the lsc on PATH, checked as any candidate; without it
+/// PATH is not looked at.
+#[test]
+fn pin_path_takes_the_lsc_on_path_only_with_use_path() {
+    let (dir, _) = pin_path_project("pin-path-use-path");
+    let real = put_lsc(&dir.join("bin"), PINNED);
+    let bin = dir.join("bin").display().to_string();
+    let refused = failed(&pin_cli(&dir, &["path"], &[("PATH", bin.as_str())]));
+    assert!(refused.contains("no pinned lsc found; looked in "), "{refused}");
+    let got = succeeded(&pin_cli(&dir, &["path", "--use-path"], &[("PATH", bin.as_str())]));
+    assert_eq!(got, format!("{real}\n"));
+    assert!(!started(&real), "lsc pin path started the lsc on PATH");
+}
+
+/// A candidate with other bytes is refused without being started, and the
+/// refusal names each place looked; empty TEST_SRCDIR, LSC_PIN_DIR,
+/// LSC_UPDATE_ROOT and HOME count as unset.
+#[test]
+fn pin_path_refuses_other_bytes_unstarted_and_names_each_place() {
+    let (dir, sha) = pin_path_project("pin-path-other");
+    let other = put_lsc(&dir.join(format!("project/.compiler/versions/{PIN_COMMIT}")), OTHER);
+    let empty = [("TEST_SRCDIR", ""), ("LSC_PIN_DIR", ""), ("LSC_UPDATE_ROOT", ""), ("HOME", "")];
+    let refused = failed(&pin_cli(&dir, &["path"], &empty));
+    let parts = [
+        "lsc pin path: no pinned lsc found; looked in Bazel's runfiles: TEST_SRCDIR is unset".to_string(),
+        format!("(the pin's folder): {other} has sha256 "),
+        format!("row is {sha}; it was not run"),
+        "LSC_PIN_DIR: unset".to_string(),
+        "the lsc update root: neither LSC_UPDATE_ROOT nor HOME is set".to_string(),
+        "lightscript.pin)".to_string(),
+    ];
+    for part in &parts {
+        assert!(refused.contains(part.as_str()), "{part} is not in {refused}");
+    }
+    assert!(!started(&other), "a compiler with other bytes was started");
+}
+
+/// The other refusals: an unknown argument, no pin above the working
+/// folder; and `--help`.
+#[test]
+fn pin_path_refuses_an_unknown_argument_and_a_folder_with_no_pin() {
+    let (dir, _) = pin_path_project("pin-path-args");
+    let refused = failed(&pin_cli(&dir, &["path", "--bogus"], &[]));
+    assert!(refused.contains("lsc pin path: unknown argument `--bogus`"), "{refused}");
+    let help = succeeded(&pin_cli(&dir, &["path", "--help"], &[]));
+    assert!(help.contains("lsc pin path [--use-path]") && help.contains("lsc pin verify <path>"), "{help}");
+    let bare = std::env::temp_dir().join(format!("lsc-pin-path-nopin-{}", std::process::id()));
+    std::fs::create_dir_all(bare.join("project/src/deep")).unwrap();
+    std::fs::create_dir_all(bare.join("home")).unwrap();
+    let none = failed(&pin_cli(&bare, &["path"], &[]));
+    let _ = std::fs::remove_dir_all(&bare);
+    assert!(none.contains("lsc pin: no lightscript.pin in "), "{none}");
+}
+
+/// `lsc pin verify <path>`: exit 0 for the pinned bytes, exit 1 naming the
+/// sha256 found and the row for other bytes, never starting either; exit 1
+/// with no file named.
+#[test]
+fn pin_verify_checks_one_file_against_the_nearest_pin() {
+    let (dir, sha) = pin_path_project("pin-verify");
+    let good = put_lsc(&dir.join("good"), PINNED);
+    let other = put_lsc(&dir.join("other"), OTHER);
+    let passed = succeeded(&pin_cli(&dir, &["verify", good.as_str()], &[]));
+    assert!(passed.contains(&format!("{good}: the lsc ")), "{passed}");
+    assert!(passed.contains("names for this host"), "{passed}");
+    let refused = failed(&pin_cli(&dir, &["verify", other.as_str()], &[]));
+    assert!(refused.contains(&format!("{other} has sha256 ")), "{refused}");
+    assert!(refused.contains(&format!("row is {sha}")), "{refused}");
+    assert!(!started(&good) && !started(&other), "lsc pin verify started a compiler");
+    let none = failed(&pin_cli(&dir, &["verify"], &[]));
+    assert!(none.contains("lsc pin verify: name one lsc file"), "{none}");
+}

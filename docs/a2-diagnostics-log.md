@@ -235,7 +235,15 @@ belongs to no compile request.
     otherwise be `on`, a `.lsc-no-autofix` marker over the sources turns it
     off and records `off_flag`. These are
     derived enum names, not environment values. This field does not say
-    a repair was attempted. Compiler children observe their own policy:
+    a repair was attempted: whether one ran for that request, and
+    whether it cleared the failure, is the `fix_outcome` (`not_run`,
+    `cleared` or `stopped`) of the row with the same `compile_id` in the
+    sibling `fix-outcomes.jsonl`, as no diagnostic row waits for the
+    repair. The failed request a repair answers owns its outcome; a
+    retry or recheck under the same command has its own row, `not_run`
+    unless it entered repair itself, so whether any repair ran for the
+    whole command is read from every row with the same `root_compile_id`
+    (see "Request-end fix outcomes"). Compiler children observe their own policy:
     children given `LSC_FIX=off` record `off_lsc_fix`, even where their
     parent will repair the source after they finish.
 20. On a positioned error or warning whose constructed diagnostic was
@@ -394,7 +402,10 @@ Its diagnostic counts, caller groups and failure-retention window are unchanged.
    1. the value of `LSC_AGENT`, cut to 32 of `a-z 0-9 - _ .`, lowercased,
       when set;
    2. `claude-code`, when `CLAUDECODE` or `CLAUDE_CODE_ENTRYPOINT` is set;
-   3. `unknown` otherwise: a person, or a tool that does not say.
+   3. `clip`, when `CLIP_SESSION_ID` is set: a command from an agent
+      harness that sets that variable on every call its model makes. Only
+      whether it is set is read, never its value;
+   4. `unknown` otherwise: a person, or a tool that does not say.
 2. Only this label is logged as an environment value. No other variable,
    value or path from the environment is written; the derived closed
    `fix_gate` enum above contains no environment value.
@@ -466,8 +477,9 @@ Its diagnostic counts, caller groups and failure-retention window are unchanged.
       unchanged;
    6. the file mode is 0600 and the directory mode is 0700;
    7. rotation at a small `LSC_DIAGNOSTICS_LOG_MAX_BYTES`;
-   8. the caller label from `LSC_AGENT` and from `CLAUDECODE`, and no other
-      environment value in the file;
+   8. the caller label from `LSC_AGENT`, from `CLAUDECODE` and from
+      `CLIP_SESSION_ID`, `LSC_AGENT` winning over both and `claude-code`
+      over `clip`, and no other environment value in the file;
    9. twenty concurrent `lsc check` processes give twenty whole lines;
    10. `lsc diagnostics summary` counts kinds, codes, guesses and fixes;
    11. a token in a string literal and in a comment is `[redacted]` in the

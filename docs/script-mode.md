@@ -42,7 +42,7 @@ and the other packages under `lib/` with no `--dep` flag and no
    `csv`, `done`, `flags`, `git`, `gzip`, `hold`, `http`, `https`,
    `icons`, `jobs`, `json`, `jsonpath`, `jsonschema`, `log`, `migrate`,
    `notedb`, `oslog`, `ot`, `outbox`, `outbox_durable`, `page`, `path`,
-   `plist`, `push`, `regex`, `retry`, `scrub`, `search`, `sha1`,
+   `pin`, `plist`, `push`, `regex`, `retry`, `scrub`, `search`, `sha1`,
    `sha256`, `sourcelines`, `sqlite`, `sqlite_disk`, `sqlite_reader`,
    `sqlite_registry`, `sse`, `store`, `svc`, `sync`, `testing`, `time`,
    `tls`, `tls_client`, `tls_roots`, `toml`, `tzdata`, `ui`, `url`,
@@ -66,7 +66,7 @@ and the other packages under `lib/` with no `--dep` flag and no
    a script whose `#!` line is line 1 and `import lsc/nosuch` line 2,
    naming every package under `lib/`:
    <!-- docs-packages: error -->
-   `` typo.lsc:2:1: error: `import lsc/nosuch` names no module: lsc carries bigint, browser, catalog_server, catalog_web, crdt, css, csv, done, flags, git, gzip, hold, http, https, icons, jobs, json, jsonpath, jsonschema, log, migrate, notedb, oslog, ot, outbox, outbox_durable, page, path, plist, push, regex, retry, scrub, search, sha1, sha256, sourcelines, sqlite, sqlite_disk, sqlite_reader, sqlite_registry, sse, store, svc, sync, testing, time, tls, tls_client, tls_roots, toml, tzdata, ui, url, utf8, wasm, web, websocket, which, yaml, zoneinfo ``
+   `` typo.lsc:2:1: error: `import lsc/nosuch` names no module: lsc carries bigint, browser, catalog_server, catalog_web, crdt, css, csv, done, flags, git, gzip, hold, http, https, icons, jobs, json, jsonpath, jsonschema, log, migrate, notedb, oslog, ot, outbox, outbox_durable, page, path, pin, plist, push, regex, retry, scrub, search, sha1, sha256, sourcelines, sqlite, sqlite_disk, sqlite_reader, sqlite_registry, sse, store, svc, sync, testing, time, tls, tls_client, tls_roots, toml, tzdata, ui, url, utf8, wasm, web, websocket, which, yaml, zoneinfo ``
    <!-- /docs-packages: error -->
    A package lsc
    removed names what replaced it instead: `import lsc/base64` says

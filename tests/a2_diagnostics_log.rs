@@ -37,6 +37,7 @@ fn command(dir: &Path, log: &Path, args: &[&str], env: &[(&str, &str)]) -> Comma
         .env_remove("LSC_AGENT")
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .env_remove("CLIP_SESSION_ID")
         .env_remove("LSC_DIAGNOSTICS_LOG_MAX_BYTES");
     for (name, value) in env {
         cmd.env(name, value);
@@ -247,6 +248,9 @@ fn the_caller_is_a_label_and_no_other_environment_value() {
         (&[("LSC_AGENT", "My Agent!/v2")][..], "myagentv2"),
         (&[("CLAUDECODE", "1")][..], "claude-code"),
         (&[("CLAUDE_CODE_ENTRYPOINT", "cli")][..], "claude-code"),
+        (&[("CLIP_SESSION_ID", "child_clipsessionvalue")][..], "clip"),
+        (&[("CLIP_SESSION_ID", "child_clipsessionvalue"), ("LSC_AGENT", "lane-a")][..], "lane-a"),
+        (&[("CLIP_SESSION_ID", "child_clipsessionvalue"), ("CLAUDECODE", "1")][..], "claude-code"),
         (&[][..], "unknown"),
     ] {
         let log = dir.join(format!("log/{expected}-{}.jsonl", env.len()));
@@ -258,7 +262,10 @@ fn the_caller_is_a_label_and_no_other_environment_value() {
         let records = records(&log);
         assert_eq!(text(&records[0], "caller"), expected);
         let raw = std::fs::read_to_string(&log).unwrap();
-        assert!(!raw.contains(secret) && !raw.contains("cli\""), "{raw}");
+        assert!(
+            !raw.contains(secret) && !raw.contains("cli\"") && !raw.contains("clipsessionvalue"),
+            "{raw}"
+        );
     }
 }
 

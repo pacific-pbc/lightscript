@@ -71,9 +71,9 @@ pub const CHECK_LIMIT: Duration = Duration::from_secs(810);
 /// jobs a check runs at (`JOBS`), so each job has a thread of its own, as
 /// in the 16-CPU scope of `QUIET_LARGEST_CHECK`'s Nov 11 measurement.
 /// Unset, lsc takes a worker per CPU, and its CPU time grows with them:
-/// on a PR build host (256 CPUs) the check of a large tool program took 164.5 s of CPU then,
-/// 78.9 s at 16 and 68.5 s at 2 (Nov 20 2026). CI's steps have no CPU
-/// quota, so an unset count there grows with the host.
+/// on a PR build host (256 CPUs) the check of a large tool program took
+/// 164.5 s of CPU then, 78.9 s at 16 and 68.5 s at 2 (Nov 20 2026). CI's
+/// steps have no CPU quota, so an unset count there grows with the host.
 pub const CHECK_CPU_WORKERS: &str = "16";
 
 /// The CPU time one check or build of lsc itself may take.

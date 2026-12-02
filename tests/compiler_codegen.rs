@@ -1820,8 +1820,8 @@ fn x86_64_cold_bodies_follow_their_function() {
 /// functions of compiler/codegen/tests (`rangeCases`): each block as its
 /// first op and its loop depth; each def-use web, with its value, its
 /// interval (op k reads at position 2k and writes at 2k + 1), its spill
-/// weight (10^depth for each read and write) and the call-like ops it
-/// spans; and the web of each read and of each write, in op order.
+/// weight (its block's weight, 10^depth or 1 in a cold region, for each
+/// read and write) and the call-like ops it spans; and the web of each read and of each write, in op order.
 #[test]
 fn live_ranges_of_hand_written_ops() {
     let (directory, _) = written();

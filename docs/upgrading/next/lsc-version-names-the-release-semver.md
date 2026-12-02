@@ -8,9 +8,10 @@ pr: 37681
 
 1. What changed. `lsc version` (the word, not the flag) prints
    `lsc <semver> (<commit>)`, for example `lsc 0.46.61 (1a50a08f...)`,
-   for a release installed by `lsc update` or lsc-install whose manifest
-   names a semver (every main release from Nov 28 2026; docs/update.md,
-   "Which lsc runs", item 3). It printed `lsc <commit>`, as
+   for a release installed by `lsc update` or lsc-install, or copied to
+   `<prefix>/bin/lsc` with its manifest in `<prefix>/lib/lsc/lsc-<8>/`,
+   whose manifest names a semver (every main release from Nov 28 2026;
+   docs/update.md, "Which lsc runs", item 3). It printed `lsc <commit>`, as
    `lsc --version` does.
 2. What stays. `lsc --version` prints `lsc <commit>` byte for byte. A
    pinned lsc, lsc-prebuilt's, a checkout's build and a release from

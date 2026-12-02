@@ -1799,7 +1799,13 @@ fn a_fix_off_dry_fix_writes_no_diagnostics_record() {
     for name in CI_VARIABLES {
         command.env_remove(name);
     }
-    for name in ["LSC_AGENT", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "LSC_DIAGNOSTICS_LOG_MAX_BYTES"] {
+    for name in [
+        "LSC_AGENT",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLIP_SESSION_ID",
+        "LSC_DIAGNOSTICS_LOG_MAX_BYTES",
+    ] {
         command.env_remove(name);
     }
     let out = command.env("LSC_FIX", "off").env("LSC_DIAGNOSTICS_LOG", &log_text).output().unwrap();

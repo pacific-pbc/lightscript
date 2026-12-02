@@ -1775,8 +1775,9 @@ fn lsc_refuses_narrowed_capabilities_it_cannot_pass_yet() {
 /// `proc.sandboxWarnings` (carried/proc_grants.lsc). Until lsc took the
 /// `proc` value that `sandboxSupport` is given (a report,
 /// Nov 13 2026), it refused every program that narrows a
-/// capability and links that module, lsc itself among them, with "lsc
-/// has no narrowed capability through `sandboxSupport` yet". lsc builds
+/// capability and links that module, lsc itself among them, with "lsc2
+/// has no narrowed capability through `sandboxSupport` yet" (lsc2's
+/// lower_io.lsc). lsc builds
 /// it for this machine and it prints its expected lines: each operation
 /// reads the same under a narrowing as with the whole capability, the
 /// narrowed `sandboxSupport` gives this machine's real answer, and each
@@ -5641,8 +5642,8 @@ fn main[net, log]():
     /// by its receiver's type without null (lower_tasks.lsc, `taskFormsIn`
     /// and `mapsInTasks`), and that its workers read the list without its
     /// null and release what they make (`parallelShape`). With the
-    /// receiver's own type, lsc refused it: "lsc has no scheduler to run
-    /// tasks yet" (a review finding).
+    /// receiver's own type, lsc2 refused it: "lsc2 has no scheduler to run
+    /// tasks yet" (lsc2's lower_tasks.lsc, a review finding of Nov 13 2026).
     #[test]
     fn lsc_an_optional_parallel_map_alone_starts_its_tasks() {
         reuses_what_its_places_release("optional-parallel-map");

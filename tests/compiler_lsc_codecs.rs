@@ -133,11 +133,12 @@ fn a_codec_records_no_location() {
 /// only from labels no program used before (`@wire(absent:)`, `omit:`,
 /// `group:`, `max_bytes:`, `max_depth:` and `@check`), so a struct with
 /// none of them gets the same codec source as before they were built.
-/// tests/json_typed/codecs/ holds `lsc expand --target wire` of three
+/// tests/json_typed/codecs/ holds `lsc expand --target wire` of four
 /// fixtures: plain structs with defaults, every `@wire` struct and field
-/// form, and tagged unions, whose members' encoders are inline. Their
-/// functions are the compiler's before the rules (release lsc-b6194df0),
-/// byte for byte, apart from the model's name that each decode entry
+/// form, tagged unions, whose members' encoders are inline, and
+/// struct_commas, whose `omit:` structs pin the comma forms. The first
+/// three's functions are the compiler's before the rules (release
+/// lsc-b6194df0), byte for byte, apart from the model's name that each decode entry
 /// passes for `DecodeError.object`, and from a
 /// struct encoder's form, which now writes its "{" with its first
 /// key, a string, int or bool member with its key in one append, and a

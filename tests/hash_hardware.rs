@@ -4,8 +4,10 @@
 //! instructions (SHA-NI, or arm64's SHA2) where it has them; the
 //! LightScript compression of compiler/lsc/carried/hash.lsc runs where it
 //! has none, where the kill switch, `LSC_SHA256_SCALAR=1`, asks for it,
-//! and on every other target. On a Linux host and on an arm64 Mac both
-//! paths run here, through the switch, and give the same digests:
+//! and on every other target. On a Linux host whose CPU has the
+//! instructions, and on an arm64 Mac, both paths run here, through the
+//! switch, and give the same digests (elsewhere both runs are the
+//! LightScript's):
 //!
 //! 1. FIPS 180-4's examples (and NIST's CAVP short and long messages'
 //!    first answers): "abc", the empty message, the 448-bit and 896-bit

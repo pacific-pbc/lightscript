@@ -175,6 +175,7 @@ fn the_log_marks_the_error_and_keeps_codes() {
         .env_remove("LSC_AGENT")
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .env_remove("CLIP_SESSION_ID")
         .output()
         .unwrap();
     let said = stderr(&output);
@@ -313,6 +314,7 @@ fn the_log_marks_a_counter_step() {
         .env_remove("LSC_AGENT")
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .env_remove("CLIP_SESSION_ID")
         .output()
         .unwrap();
     let said = stderr(&output);

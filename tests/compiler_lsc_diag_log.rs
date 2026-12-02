@@ -71,6 +71,7 @@ fn command(program: &Path, dir: &Path, step: &Step) -> Command {
         .env_remove("LSC_AGENT")
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .env_remove("CLIP_SESSION_ID")
         .env_remove("LSC_DIAGNOSTICS_LOG_MAX_BYTES");
     for (name, value) in &step.env {
         match value {

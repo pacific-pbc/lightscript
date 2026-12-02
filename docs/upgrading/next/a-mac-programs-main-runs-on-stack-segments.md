@@ -45,4 +45,4 @@ with the budget's line and SIGKILL.
 Not loud: ☑️ how deep a program recurses is decided at run time, which no
 compile error can see; the change turns a crash into the Linux behaviour
 (language team, Nov 24; tests/compiler_lsc_n9.rs,
-`lsc2_runs_main_on_stack_segments_on_this_machine`).
+`lsc_runs_main_on_stack_segments_on_this_machine`).

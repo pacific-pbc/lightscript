@@ -922,9 +922,9 @@ fn a_directory_swapped_for_a_link_mid_glob_never_leaks() {
             // refusal (an existing node behaviour, not this PR's).
             // On macOS a link swapped into the middle of a path is ELOOP
             // to the walk, which `fs.info` gives as a failed I/O (kind
-            // `isLink` since `isLink` was named, `other` where a path comes
-            // first), where Linux's ENOTDIR reads as `notFound`: a
-            // refusal either way, never a path from outside.
+            // `isLink` since its row is spelled as `ioMessageKinds` does;
+            // `other` is still accepted), where Linux's ENOTDIR reads as
+            // `notFound`: a refusal either way, never a path from outside.
             if found == "error sandbox"
                 || found == "error notFound"
                 || (name == "node" && found == "error permission")

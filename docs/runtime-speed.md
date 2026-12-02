@@ -39,7 +39,7 @@ and 0.638 times Go's over the 29 that have a Go port. 18 of the 33 beat
 Rust; one over 2 times: select_fanin 2.922. Written by the nightly's
 land step.
 
-select_fanin, Nov 24 (written by hand, not by the nightly). It joined compare's set in a separate change and has no nightly row yet. On benchmark host B it was the goal-6 program furthest over 2x Rust. Where it stands, and what is left:
+select_fanin, Nov 24 (written by hand, not by the nightly). It joined compare's set in a separate change; its first nightly row is the Nov 25 night (2.922 times Rust). On benchmark host B it was the goal-6 program furthest over 2x Rust. Where it stands, and what is left:
 1. **Done:**
    - A select answered at once took a full yield every time, where send and receive yield once in 64; a fix took one-worker fan-in from 74.1 to 33.9 ms.
      - Measured on benchmark host B, exclusive, 11 interleaved rounds whose order rotates each round. Both lsc builds were from source: base bde7b798, head 7f961d31.

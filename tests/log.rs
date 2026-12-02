@@ -676,6 +676,94 @@ fn mirror_lock_check_fails_on_a_block_in_a_checked_log() {
     assert!(!err.contains("Could not read the log"), "{err}");
 }
 
+/// The checkpoint's size line in the signed checkpoint file at `path`.
+fn checkpoint_size(w: &Workspace, path: &str) -> usize {
+    let text = std::fs::read_to_string(w.path(path)).unwrap();
+    text.lines().nth(1).unwrap().parse().unwrap()
+}
+
+/// In a `mirrored_log` workspace, another history signed by the same log
+/// key, of the seen checkpoint's size, with `origin`: the registry `dir`
+/// holds `lsc/json` 1.0.0 with another tree, then two more releases, and a
+/// mirror base `<dir>-base` serves its log where the logged registry's
+/// belongs, at `registry/reg/log`. Gives the seen checkpoint's size.
+fn other_history(w: &Workspace, dir: &str, origin: &str) -> usize {
+    let ok = |args: &[&str]| {
+        let out = lsc_mirrors(w, args, None);
+        assert!(out.status.success(), "lsc {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    ok(&["pkg", "registry", "init", dir, "--origin", origin, "--log-key", "keys/log"]);
+    ok(&["pkg", "owner", "add", "--registry", dir, "--log-key", "keys/log", "lsc", "keys/bob.pub"]);
+    w.write("src/json/json.lsc", "pub fn one() -> int in 0..10: 7\n");
+    for name in ["alpha", "bravo"] {
+        w.write(
+            &format!("src/{name}/package.lsc"),
+            &format!("Package(name: \"lsc/{name}\", version: \"1.0.0\")\n"),
+        );
+        w.write(&format!("src/{name}/m.lsc"), "pub fn m() -> int: 1\n");
+    }
+    for src in ["src/json", "src/alpha", "src/bravo"] {
+        ok(&["pkg", "publish", "--registry", dir, "--log-key", "keys/log", "--sign", "keys/bob", src]);
+    }
+    let seen = checkpoint_size(w, "reg-away/log/checkpoint");
+    assert_eq!(checkpoint_size(w, &format!("{dir}/log/checkpoint")), seen);
+    copy_tree(&w.path(&format!("{dir}/log")), &w.path(&format!("{dir}-base/registry/reg/log")));
+    seen
+}
+
+/// A review finding: a base whose checkpoint is signed under the pinned key
+/// and as large as the one this host saw, but does not extend it, shows
+/// the log forked. That fails at once, as a block does, and a later
+/// source that serves the honest log is never tried. An older checkpoint,
+/// the honest log before its last entries, is still passed over.
+#[test]
+fn mirror_lock_check_fails_on_a_fork_of_the_seen_checkpoint() {
+    let w = mirrored_log("mirror-lock-check-fork");
+    let url = |dir: &str| format!("file://{}", w.path(dir).display());
+    // Another history under the same origin and log key.
+    let seen = other_history(&w, "forked", "test.local/reg");
+    let url_forked = url("forked-base");
+    let check = |bases: &str| lsc_mirrors(&w, &["pkg", "lock", "--check", "dapp"], Some(bases));
+    let out = check(&format!("{url_forked},{}", url("by-hash")));
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "a fork in the first source passed");
+    assert!(err.contains("forked or shrank"), "{err}");
+    assert!(err.contains(&format!("as read at `{url_forked}/registry/reg/log/`")), "{err}");
+    assert!(!err.contains("Could not read the log"), "{err}");
+    // The stale log is older than the checkpoint this host saw: it is
+    // passed over for the next base, which serves the log.
+    assert!(checkpoint_size(&w, "stale/registry/reg/log/checkpoint") < seen);
+    let out = check(&format!("{},{}", url("stale"), url("by-hash")));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = check(&url("stale"));
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success());
+    assert!(err.contains("Could not read the log of the registry `"), "{err}");
+    assert!(err.contains(&format!("{}/registry/reg/log/: ", url("stale"))), "{err}");
+}
+
+/// A review finding: a log key may sign the logs of registries of other
+/// origins, so a base serving a checkpoint of another origin under the
+/// pinned key, as large as the one this host saw, shows another log, not a
+/// fork of this one. It is passed over for the next base, as a base that
+/// serves no log is, and alone it is named in the list of sources tried.
+#[test]
+fn mirror_lock_check_passes_over_a_checkpoint_of_another_origin() {
+    let w = mirrored_log("mirror-lock-check-origin");
+    let url = |dir: &str| format!("file://{}", w.path(dir).display());
+    other_history(&w, "other", "other.local/reg");
+    let url_other = url("other-base");
+    let check = |bases: &str| lsc_mirrors(&w, &["pkg", "lock", "--check", "dapp"], Some(bases));
+    let out = check(&format!("{url_other},{}", url("by-hash")));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = check(&url_other);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "a log of another origin alone passed");
+    assert!(err.contains("Could not read the log of the registry `"), "{err}");
+    assert!(err.contains(&format!("{url_other}/registry/reg/log/: ")), "{err}");
+    assert!(err.contains("the log's origin changed from `test.local/reg` to `other.local/reg`"), "{err}");
+}
+
 /// The log's sources in order: each base, then the registry. A base with
 /// no log, or with an older log that lacks the locked release, is passed
 /// over for the next base; with no base serving it, the registry does.

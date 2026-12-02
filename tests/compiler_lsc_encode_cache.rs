@@ -412,7 +412,7 @@ fn pack_files(directory: &Path) -> Vec<PathBuf> {
         })
         .filter(|path| {
             let meta = std::fs::read(path.with_extension("meta")).unwrap_or_default();
-            text(&meta).lines().next() == Some("lsc2-encode-pack 1")
+            text(&meta).lines().next() == Some("lsc2-encode-pack 2")
         })
         .collect();
     out.sort();

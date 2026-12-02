@@ -110,7 +110,8 @@ each call at compile time (see "Native", item 2).
 6. A missing file, with `create: false`, is `not found`. Under an
    `fs.under` narrowing, a path that cannot be resolved is
    `permission denied`, a `SandboxError`, when it leads out of the
-   narrowing; a missing directory on it, or, with `noFollow: false`, a
+   narrowing or fails other than as missing, such as past 40 links in all
+   (ELOOP); a missing directory on it, or, with `noFollow: false`, a
    missing file, inside the narrowing is `not found`, as with no narrowing
    and as for `fs.readText` (docs/m11-files.md, "Narrowing", item 3;
    S1-01).
@@ -1089,7 +1090,7 @@ the message. `path` is the path `fs.open` or `fs.syncDir` was given, and
 | `not a regular file` | `invalid` | `fs.open` of a FIFO, a socket or a device |
 | `is a symbolic link` | `isLink` | a link at the path, with `noFollow: true`; `fs.syncDir` of a link to a directory on a macOS that refuses it as `ELOOP` |
 | `not a directory` | `notDir` | `fs.open` of a path that ends in `/`; `fs.syncDir` of a file, of a path with a file where a directory should be, or of a link to a directory; `d.rename` of a directory over a file |
-| `permission denied` | `sandbox` when the narrowing refuses it, `permission` when the system does | outside a narrowing; under one, a path that cannot be resolved and leads out of it; or refused by the system |
+| `permission denied` | `sandbox` when the narrowing refuses it, `permission` when the system does | outside a narrowing; under one, a path that cannot be resolved and leads out of it, or that fails other than as missing, such as past 40 links; or refused by the system |
 | `the file handle is closed` | `closed` | any method after `close` |
 | `the file handle is read-only` | `invalid` | `writeAt`, `truncate`, or an exclusive `lock` or `flock`, without `write: true` |
 | `a negative offset or length` | `invalid` | a negative offset, length or size |

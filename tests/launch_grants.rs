@@ -635,9 +635,9 @@ fn main[proc, log]():
 /// calls takes its capabilities' values, the hidden grants module's
 /// `proc.sandboxWarnings` among them. Its `proc.sandboxSupport()` reads
 /// what the kernel can hold of the OS sandbox, which no narrowing limits, so
-/// it warns as it does with the whole of `proc`. lsc refused the program
-/// before it took that value ("lsc has no narrowed capability through
-/// `sandboxSupport` yet", lower_io.lsc).
+/// it warns as it does with the whole of `proc`. lsc2 refused the program
+/// before it took that value ("lsc2 has no narrowed capability through
+/// `sandboxSupport` yet", lsc2's lower_io.lsc, from Oct 13 2026).
 #[test]
 fn a_proc_grant_leaves_the_sandbox_warnings_as_they_are() {
     let warn = "fn main[proc, log]():
